@@ -40,7 +40,6 @@ run() {   # run TAG EXTRA...
     "${BIN}" "${SNAP}" "${TMP}/${tag}" "${COMMON[@]}" "$@" > "${TMP}/${tag}.log" 2>&1 \
         || { echo "FAIL: run ${tag} exited non-zero (log ${TMP}/${tag}.log)"; exit 1; }
 }
-export LAMINA_GPU=0
 run plain
 run box --ps-cell-streams 64
 run part --ps-cell-streams 64 --partition 2 2 2

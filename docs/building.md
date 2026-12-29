@@ -1,8 +1,7 @@
 # Building
 
 Lamina runs on macOS (Apple Silicon or Intel) and Linux. It needs a C++20 compiler with OpenMP, and GSL, Boost,
-CGAL, MPFR, GMP, HDF5 and FFTW. The GPU path is written in Metal and needs Apple Silicon; elsewhere the programs run
-on the CPU.
+CGAL, MPFR, GMP, HDF5 and FFTW.
 
 ## The install script
 
@@ -10,10 +9,10 @@ on the CPU.
 ./scripts/install.sh
 ```
 
-It installs missing dependencies, builds the programs with the best backend for this computer (Metal on Apple
-Silicon, else the CPU), rebuilds any double-precision or 2D pair already built, installs `dtfelib` and sets up the
-app. A failed compile keeps the previous programs. Its flags (`--cpu`, `--double`, `--jobs N`, `--no-deps`,
-`--no-python`, `--no-gui` for a cluster, `--no-app`, `--docker`) are explained by `./scripts/install.sh --help`.
+It installs missing dependencies, builds the programs, rebuilds any double-precision or 2D pair already built, installs
+`dtfelib` and sets up the app. A failed compile keeps the previous programs. Its flags (`--double`, `--jobs N`,
+`--no-deps`, `--no-python`, `--no-gui` for a cluster, `--no-app`, `--docker`) are explained by
+`./scripts/install.sh --help`.
 On a cluster without root, build with the cluster's modules instead: `scripts/cluster/build.sh` ([cluster.md](cluster.md)).
 
 ## Dependencies by hand
@@ -57,15 +56,12 @@ without Python), which `scripts/install_dependencies.sh` installs.
 
 ## Building by hand
 
-On Apple Silicon, with the GPU path:
-
 ```bash
-make DTFE PS-DTFE METAL=1 -j8
+make DTFE PS-DTFE lamina -j8
 ```
 
-On Linux and Intel Macs leave out `METAL=1`. On a Metal build, give `METAL=1` to every later `make DTFE`,
-`make PS-DTFE` and `make library` too: a `make` without it rebuilds for the CPU. Then install `dtfelib`; installed
-editable, it finds `./DTFE` and `./PS-DTFE` in the repository by itself:
+On Apple Silicon `./lamina` gets the GPU code of its [zoom simulations](tng.md#zoom-simulations-lamina-zoom) by itself.
+Then install `dtfelib`; installed editable, it finds `./DTFE` and `./PS-DTFE` in the repository by itself:
 
 ```bash
 python3 -m pip install -e python
@@ -75,8 +71,9 @@ python3 -m pip install -e python
 | --- | --- |
 | `make deps-check` | Checks every required header and prints the install command for anything missing |
 | `DOUBLE=1` | The double-precision pair, `./DTFE-double` and `./PS-DTFE-double` |
-| `DIM=2` | The 2D pair, `./DTFE-2d` and `./PS-DTFE-2d` (CPU only) |
+| `DIM=2` | The 2D pair, `./DTFE-2d` and `./PS-DTFE-2d` |
 | `TBB=0`, `LIBDEFLATE=0`, `BLOSC=0` | Build without those libraries |
+| `BUILD_MODE=debug`, `ARCH_FLAGS=...`, `EXTRA_FLAGS=...` | An unoptimised build with symbols, CGAL's own checks and the sanitizers, for another processor (default: this one), with more compiler flags. Other values than the last build's compile everything again |
 | `make library` | The shared library that `demo/examples` links against |
 | `make lamina` | `./lamina`, the analysis program (C++20): `./lamina --help` lists its commands, `./lamina <command> --help` explains one |
 | `make lamina-app` | `./lamina-app`, the desktop app (Qt 6; [launcher.md](launcher.md)) |

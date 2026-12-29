@@ -6,7 +6,6 @@
 #include "../posix_compat.h"
 
 #include <filesystem>
-#include <thread>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -17,7 +16,6 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
-#include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QStackedWidget>
@@ -30,6 +28,7 @@
 #include "../analysis/run_layout.h"
 #include "../analysis/util.h"
 #include "../env_knobs.h"
+#include "off_window.h"
 #include "run_panel.h"
 #include "widgets.h"
 
@@ -464,18 +463,11 @@ void SetupDialog::count_sims(const std::string& root) {
     sims_of_ = root;
     sims_.reset();
     if (root.empty()) return;
-    QPointer<SetupDialog> self(this);
-    std::thread([self, root] {
-        auto found = jobs::simulations(root);
-        QMetaObject::invokeMethod(
-            qApp,
-            [self, root, found = std::move(found)] {
-                if (!self || root != self->sims_of_) return;
-                self->sims_ = found;
-                self->folder_notes();
-            },
-            Qt::QueuedConnection);
-    }).detach();
+    off_window(this, [root] { return jobs::simulations(root); }, [root](SetupDialog& x, auto&& found) {
+        if (root != x.sims_of_) return;
+        x.sims_ = std::move(found);
+        x.folder_notes();
+    });
 }
 
 void SetupDialog::root_note() {
@@ -590,17 +582,9 @@ void SetupDialog::show_programs(const std::string& text, bool built, bool double
 void SetupDialog::programs() {
     const int gen = ++programs_gen_;
     if (prog_info_->text().isEmpty()) prog_info_->setText("Checking the programs…");
-    QPointer<SetupDialog> self(this);
-    std::thread([self, gen] {
-        Programs p = read_programs();
-        QMetaObject::invokeMethod(
-            qApp,
-            [self, gen, p = std::move(p)] {
-                if (!self || gen != self->programs_gen_) return;
-                self->show_programs(p.text, p.built, p.doubles, p.two_d);
-            },
-            Qt::QueuedConnection);
-    }).detach();
+    off_window(this, read_programs, [gen](SetupDialog& x, const Programs& p) {
+        if (gen == x.programs_gen_) x.show_programs(p.text, p.built, p.doubles, p.two_d);
+    });
 }
 
 void SetupDialog::programs_now() {

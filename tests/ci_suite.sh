@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Linux CI suite: ONE list shared by .github/workflows/ci.yml and the Dockerfile so the two cannot drift.
-# CPU-only: the GPU suites need a Metal build and stay local. Several stages may be given; the first failing suite stops the run
+# Several stages may be given; the first failing suite stops the run
 # (CI_KEEP_GOING=1 reports every failure and goes on). Every exit lists the steps with their wall times.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,6 +52,21 @@ if [ "${CI_KEEP_GOING:-0}" = 1 ]; then
     trap 'step_failed $?' ERR
 fi
 
+# make, and at most <limit> places in our sources that the compiler warns of, under gcc 13 (GitHub's and the Dockerfile's:
+# another compiler warns of other things). A limit goes down with the warnings, never up.
+ENGINE_WARNINGS=9
+make_counted() {   # make_counted <limit> <make's arguments>
+    local limit="$1" log n; shift
+    log="$(mktemp)"
+    make "$@" 2>&1 | tee "$log"
+    # (a header reached by two ways, src/dtfe/../message.h, counts once)
+    n="$(awk '/^(\.\/)?src\/[^ ]+: warning: / { while (sub(/\/[^\/.]+\/\.\.\//, "/")) ; if (!seen[$0]++) n++ } END { print n + 0 }' "$log")"
+    rm -f "$log"
+    [ "$(g++ -dumpversion 2>/dev/null)" = 13 ] || return 0
+    echo "warnings: $n (at most $limit)"
+    [ "$n" -le "$limit" ] || { echo "FAIL: the compiler warns of more places than before (above)"; return 1; }
+}
+
 stage_build() {
     step "build: the single pair"
     make deps-check
@@ -63,14 +78,14 @@ stage_build() {
     ./DTFE --version; ./PS-DTFE --version; ./DTFE-double --version; ./PS-DTFE-double --version
     ./DTFE-2d --version; ./PS-DTFE-2d --version
     step "build: lamina (voids, slice stacks and the analysis tools)"
-    make lamina ARCH_FLAGS="$ARCH" -j"$JOBS"
+    make_counted 0 lamina ARCH_FLAGS="$ARCH" -j"$JOBS"
     # the Qt app (the launcher: job tabs, run panel, Runs, Explore); the core stage's app suites need it
     step "build: lamina-app (the Qt app)"
-    make lamina-app ARCH_FLAGS="$ARCH" -j"$JOBS"
+    make_counted 0 lamina-app ARCH_FLAGS="$ARCH" -j"$JOBS"
 }
 
 # the suites that run the programs (also the double pass, but for face_sweep_check, interlacing_check, pm_force_check,
-# view_kernels_check, smooth3d_check, flat_delaunay_check, dtfe_sweep_test and dtfe_particle_store_test, which read no precision)
+# view_kernels_check, app_parts_check, smooth3d_check, flat_delaunay_check, dtfe_sweep_test and dtfe_particle_store_test, which read no precision)
 run_program_suites() {
     step "standard DTFE regression (stored reference)"; env -u LAMINA_TEST_REFERENCE_DIR "$PY" tests/run_tests.py
     step "standard DTFE Monte-Carlo average (unbiased, split-invariant)"; tests/dtfe_mc_average_check.sh --no-build
@@ -80,7 +95,7 @@ run_program_suites() {
         step "face sweep geometry (sections, pieces, Gauss on a tessellation)"; tests/face_sweep_check.sh --no-build
     fi
     step "standard DTFE --face-gradient (== the per-tet gradient; threads, deposits, splits)"; tests/dtfe_face_gradient_check.sh --no-build
-    # the run-wide fixed-point units: the exact '_a' grids byte-identical at any split (its CPU half; the GPU's SKIPs)
+    # the run-wide fixed-point units: the exact '_a' grids byte-identical at any split
     step "standard DTFE split independence (run-wide units)"; tests/split_bytes_check.sh --no-build
     if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then
         step "the programs' own tessellation == CGAL's, the sweep's tetrahedra close up"; tests/flat_delaunay_check.sh --no-build
@@ -147,16 +162,16 @@ run_program_suites() {
         step "interlacing (unit, 2D + 3D)";         tests/interlacing_check.sh
         step "the twin's particle-mesh force and its transforms (lamina twin --code pm) against double-precision FFTW"; tests/pm_force_check.sh
         step "Explore's line filters, line sums and derived fields against the plain formulas"; tests/view_kernels_check.sh
+        step "the app's worker thread and an overlay's finds"; tests/app_parts_check.sh
         step "the void tools' smoothing, extrema, Hessian and potential against the plain ways"; tests/smooth3d_check.sh
     fi
     step "composite server split";              tests/serve_split_check.sh --no-build
     step "flat meshes (--flat-mesh): point values bit-identical without reloads"; tests/ps_flat_mesh_check.sh --no-build
-    step "ordered merge, look-ahead, crash-safe outputs, progress"; tests/ps_runtime_check.sh --no-build
+    step "ordered merge, crash-safe outputs, progress"; tests/ps_runtime_check.sh --no-build
     step "resume of a killed partitioned run";  tests/ps_resume_check.sh --no-build
     step "resume of a killed partitioned standard run"; tests/dtfe_resume_check.sh --no-build
-    step "run modes (gentle / balanced / performance, --gpu-share)"; tests/run_mode_check.sh --no-build
-    # the device the programs choose without '--gpu' (LAMINA_GPU, the pick), its header and checkpoint key lines.
-    step "the programs' defaults: the device, its header and key lines, the padding, the '_a' average"; tests/defaults_check.sh --no-build
+    step "run modes (gentle / balanced / performance)"; tests/run_mode_check.sh --no-build
+    step "the programs' defaults: the removed GPU options, the checkpoint key's lines, the padding, the '_a' average"; tests/defaults_check.sh --no-build
     step "resume with --sample-points";         tests/ps_resume_points_check.sh --no-build
 }
 
@@ -197,7 +212,7 @@ stage_programs() {
     # and the out-of-core accumulators bit-identical to in-RAM runs
     step "auto-tune (memory model, budget, splits)"; tests/ps_auto_tune_check.sh --no-build
     # the standard binary's tuner too (its report, the counted padded vertices of the run's own split, the
-    # user's thread count, the SUMMARY's memory model line). CPU-only here: its GPU half (E with --gpu --exact)
+    # user's thread count, the SUMMARY's memory model line)
     step "standard auto-tune (report, counted split, memory model)"; tests/dtfe_auto_tune_check.sh --no-build
     step "--scratch-dir (out-of-core accumulators)"; tests/ps_scratch_check.sh --no-build
 }
@@ -227,12 +242,14 @@ stage_analysis() {
     step "the point-evaluated maps from lamina (lamina pointmaps == PointPlane's fields, sub-samples, derived and smoothed maps, PointStack's slices, cuts and slab means; plot_pointeval_stack draws them)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_pointmaps_test.py
     step "the figure scripts only draw (python/plot and the dtfelib modules they import load no analysis module, no scipy / h5py)"; "$PY" tests/py_plot_imports_test.py
     step "the field table (src/field_table.h == python/dtfelib/field_table.json, dtfelib.io's tables, Explore's labels and units)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_field_table_test.py
+    step "what the analysis commands share stands once (the voids' sample, the statistics, the text and file helpers), one kind of cancel, one wording of a wrong option"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_shared_helpers_test.py
     step "one manifest per output (the mean-field and coarse records, old stamps still read, the run record)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_manifest_test.py
     step "fast-read copies (lamina bricks: the format's bytes, planes across bricks, the record, --keep-free)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_bricks_test.py
     step "the marked correlations from lamina (lamina correlation == the old Python's curves and bands)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_correlation_test.py
     step "the potential's maxima among the voids from lamina (lamina phi-voids == the old Python's match, bands and profile; the match by void radius)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_phivoids_test.py
     step "two grid sets of a snapshot against each other from lamina (lamina compare: every number numpy's, any thread count)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_compare_test.py
     step "the velocity divergence against the contrast from lamina (lamina veldiv == the old Python's slopes, sample and planes)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_veldiv_test.py
+    step "the memory of the tools that read whole grids (the bytes a cell each plans with against its peak at two sizes; a grid that does not fit is refused)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_grid_memory_test.py
     step "the power spectrum from lamina (lamina spectrum == the old Python's P(k), intervals and linear theory; known spectra; cell window, Halofit, header cosmology)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_spectrum_test.py
     step "the shear's magnitude and triaxiality from lamina (lamina shear == the old Python's middle slices; whole-cube statistics)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_shear_test.py
     step "void tracking from lamina (lamina track == the old tracker: merger-tree tracers and particle links, one void sample)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_track_test.py
@@ -251,6 +268,7 @@ stage_analysis() {
     step "the tree solver's forces against an exact Ewald sum, and those of its GPU kernels run on the CPU"; tests/treepm_force_check.sh
     step "a cluster zoomed (lamina zoom: the clusters, initial conditions, run, stop and continue, PS-DTFE and DTFE on it)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_zoom_test.py
     step "dark energy other than Lambda in lamina twin --code pm (growth, plane waves, headers, H(z) in the tools)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_dark_energy_test.py
+    step "one cosmology for every reader of a snapshot (Gadget-4's /Parameters, SWIFT's /Cosmology, TNG's header, twin.json: lamina veldiv == Explore's flow lines, cluster preset and caustic skeleton)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_cosmology_test.py
     step "a twin and its mirror universe (lamina anti-halos == a k-d tree and NumPy reference: groups, regions, ellipsoids, correlation, void matches, history; plot_anti_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_anti_halos_test.py
     step "the multi-stream volume at points (lamina multistream == every tetrahedron in NumPy: waves, a lattice, a glass, fewer particles, voids; plot_multistream.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_multistream_test.py
     step "void, wall, filament or halo from the folds (lamina fold-class == every pair on a line in NumPy: lattices, a glass, the grid, voids; plot_fold_class.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_fold_class_test.py
@@ -258,6 +276,7 @@ stage_analysis() {
     step "TNG's own fields as grids (lamina tng-fields == the nearest gas cell in scipy and ./DTFE --scalar-dataset: gas, potential, dispersion; the columns' places; after a run with TNG_FIELDS)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tng_fields_test.py
     step "every stream at a point (lamina stream-velocities on a sheet folded once: densities, velocities, starts; plot_stream_velocities.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_stream_velocities_test.py
     step "Lamina in a batch job (cgroup and Slurm limits on CPUs and memory, lamina resources, lamina twin with srun, the time limit and --continue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_cluster_test.py
+    step "a job's options (each member of each kind of job is saved, read again and kept by the queue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_job_options_test.py
     step "the Grids job from lamina (lamina job grids == runspec.py: settings, checks, commands, steps, exported script, Advanced rows, slice-stack plans)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobs_test.py
     step "the Pipeline job from lamina (lamina job pipeline == runspec_pipeline.py: settings, checks, commands, adaptive steps, plane staleness, memory-check step)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_pipeline_job_test.py
     step "the Custom job from lamina (lamina job custom == runspec_custom.py: snapshot probes, checks, program call, steps, demo, settings sidecar)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_custom_job_test.py
@@ -297,13 +316,13 @@ stage_analysis() {
     step "how Explore's presets end (none, another preset, another output, the next session, the output gone: all that a person sets is as it was before the preset)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_preset_ends_test.py
     step "the Explore map's caustic skeleton and tides (the slice's cuts == NumPy's of lamina skeleton-mesh; the bars == NumPy's tidal tensor; the Overlays rows, the two presets, both figure drawers)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_marks_test.py
     step "the tables of Explore's presets (lamina explore tables on a Zel'dovich run against NumPy; the Grids tab's preset Voids and folds, its job through lamina run; what grey presets lack, the Missing window)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_voids_and_folds_test.py
-    step "the mean-field passes on the GPU (lamina-app --gpu-check: each axis's planes, the grid kept, sent slab by slab, small slabs, many planes a pass == the CPU's to 1e-5)"; "$PY" tests/py_lamina_gpu_sums_test.py
     step "the tessellation cache read without the binary (lamina explore tess == grids.py: server_cost, cached_partition_sets, tessellation_state, globals_recorded, occupancy maps)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tess_cache_test.py
     step "halos around voids (lamina void-halos == a NumPy reference: shells, bias, census, randoms, mass function; plot_void_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_void_halos_test.py
     step "halo assembly (lamina halo-assembly == a NumPy reference: branches, mergers, nearest voids, tidal web, ranks, stacks; plot_halo_assembly.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_halo_assembly_test.py
     step "halos in phase space (lamina phase-halos == a NumPy reference: stream and collapse classes, profiles, boundary, FoF split; plot_phase_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_phase_halos_test.py
     step "tidal torques (lamina tidal-torque == a NumPy reference on a Zel'dovich universe: Lagrangian patches by ID, tidal tensor, predicted vs initial vs final spin, stacks; plot_tidal_torque.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tidal_torque_test.py
     step "satellites (lamina satellites == a NumPy reference on designed orbits: hosts, members and nearby halos, infall, pericentres, classes, BK08 merging times, merged satellites, tidal axes, stacks; plot_satellites.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_satellites_test.py
+    step "the halo commands' options (lamina alone has the defaults: the five scripts and figure_sets.json against --options-json)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_halo_options_test.py
     step "halo tracking additions (lamina halos --env-smooth/--tidal-smooth/--voids/--shape-iterative == a NumPy reference)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_halos_extras_test.py
     step "the batch drivers' plan from lamina (lamina run --dry-run == the bash drivers' recorded DRY_RUN=1 output; the scripts are its wrappers)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_run_test.py
     step "the pipeline from lamina (lamina run pipeline == the bash pipeline's recorded output, dry runs and the resume test)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_pipeline_test.py
@@ -332,6 +351,11 @@ stage_oldpy() {
     step "every .py parses under the oldest supported Python (required)"; old_python_parse required
 }
 
+# (it fetches packages from PyPI: no part of core)
+stage_wheel() {
+    step "dtfelib's wheel in an empty environment ('pip install ./python', not the editable install)"; tests/wheel_check.sh
+}
+
 # Compile-only checks of the configurations the main job does not build. Run in a fresh checkout:
 # the TBB toggle wipes o_ps/ by its stamp, but nothing else here should reuse the pairs' objects.
 stage_variants() {
@@ -353,6 +377,34 @@ stage_variants() {
     fi
 }
 
+# A build that stops at a memory error or undefined behaviour, and on it the checks of the C++ parts, small runs of both engines
+# and lamina suites. Like the variants it compiles everything again: a fresh checkout. At -O1 the suites take a few times as
+# long as on the main job's build: those of lamina that need more than a minute there stay out.
+stage_sanitizers() {
+    # exported: the suites that compile a check take them too. No leak check: a program that ends on an error leaves its open
+    # file and its buffers to the system.
+    export CXX=g++ ARCH_FLAGS="$ARCH" ASAN_OPTIONS=detect_leaks=0
+    export EXTRA_FLAGS="-O1 -g1 -Wall -Wno-sign-compare -Wno-stringop-overflow -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+    step "build with the sanitizers"
+    make_counted "$ENGINE_WARNINGS" DTFE PS-DTFE -j"$JOBS"      # (lamina's are counted by the build stage, which has -Wall for it)
+    make lamina -j"$JOBS"
+    local t
+    for t in face_sweep flat_delaunay interlacing pm_force view_kernels smooth3d; do
+        step "sanitizers: tests/${t}_check.sh"; "tests/${t}_check.sh"
+    done
+    # (without the GPU's kernels on the CPU: their threads jump from stack to stack, which the address sanitizer cannot follow)
+    step "sanitizers: tests/treepm_force_check.sh, the CPU's forces"; tests/treepm_force_check.sh --size 1
+    step "sanitizers: PS-DTFE smoke test"; tests/ps_smoke_test.sh --no-build
+    step "sanitizers: DTFE integration tests"; env -u LAMINA_TEST_REFERENCE_DIR "$PY" tests/run_tests.py
+    step "sanitizers: every input format in both programs"; "$PY" tests/reading_test.py --no-build
+    step "sanitizers: tests/py_job_options_test.py"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_job_options_test.py
+    for t in compare veldiv shear spectrum fieldstats critical basins void_tree correlation fields export halos void_halos \
+             halo_assembly tidal_torque satellites nexus fold_class stream_velocities shapes phivoids skeleton pointmaps \
+             explore_view explore_data explore_nested view3d; do
+        step "sanitizers: tests/py_lamina_${t}_test.py"; LAMINA_TEST_REQUIRED=1 "$PY" "tests/py_lamina_${t}_test.py"
+    done
+}
+
 # after stage_build the pairs EXIST.
 stage_double() {
     step "the double pair against the single pair"; LAMINA_TEST_REQUIRED=1 tests/ps_double_check.sh --no-build
@@ -372,9 +424,9 @@ for s in "$@"; do
     STAGE="$s"
     case "$s" in
         build) stage_build ;;
-        core|programs|analysis|double|2d|oldpy|variants) win_names make; "stage_$s" ;;
+        core|programs|analysis|double|2d|oldpy|wheel|variants|sanitizers) win_names make; "stage_$s" ;;
         all) STAGE=build; stage_build; win_names make; STAGE=core; stage_core; STAGE=double; stage_double; STAGE=2d; stage_2d ;;
-        *) echo "unknown stage '$s' (build core programs analysis double 2d oldpy variants all)"; exit 2 ;;
+        *) echo "unknown stage '$s' (build core programs analysis double 2d oldpy wheel variants sanitizers all)"; exit 2 ;;
     esac
 done
 if [ -n "${STEP_FAILED[*]-}" ]; then

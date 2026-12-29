@@ -460,6 +460,11 @@ std::shared_ptr<const SlabRows> kept_slab_rows(const std::string& path, int axis
     }
 }
 
+int64_t particle_rows_held() {
+    std::lock_guard<std::mutex> l(g_rows_lock);
+    return rows_held();
+}
+
 int64_t drop_particle_rows() {
     std::lock_guard<std::mutex> l(g_rows_lock);
     int64_t freed = 0;

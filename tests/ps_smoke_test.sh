@@ -34,7 +34,6 @@ echo "============================================================"
 if [ "${DO_BUILD}" -eq 1 ]; then
     echo ">> [1/4] Building PS-DTFE ..."
     # macOS SDK handling (MACOS_ISYSROOT) lives in the Makefile.
-    # Respect the build mode: a plain 'make PS-DTFE' would strip the GPU support from a METAL=1 binary.
     BUILD_MODE="$(cat o_ps/.build_mode 2>/dev/null || true)"
     make PS-DTFE ${BUILD_MODE:+"$BUILD_MODE"}
 else

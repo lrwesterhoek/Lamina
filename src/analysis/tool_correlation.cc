@@ -4,9 +4,9 @@
 // widen with separation, the Pearson correlation of the two voids' ellipticity e and prolateness p, the marked
 // correlation M(r) = <e_i e_j> / <e>^2 and the orientation correlation 2 <|cos|> - 1 of the major axes, each smoothed
 // over the windows, with the central band of the same statistic over random reassignments of the marks to the voids
-// (numpy's default_rng(seed).permutation, draw for draw). numpy's arithmetic throughout (pairwise sums, two-pass
-// standard deviations, scipy's gaussian_filter1d 'nearest', nanpercentile), so the curves agree with Python's to the
-// rounding of the major axes' dot products (a BLAS product in Python). One HDF5 table.
+// (numpy's default_rng(seed).permutation, draw for draw; scipy's gaussian_filter1d 'nearest', numpy's nanpercentile). The
+// pairs are sorted once into the bins between the windows' edges and each reassignment is one pass over them, its sums
+// added up window by window: the curves agree with Python's, which sums every window anew, to rounding. One HDF5 table.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,6 +18,7 @@
 #include <omp.h>
 
 #include "cli.h"
+#include "grid.h"
 #include "grid_input.h"
 #include "ndfilter.h"
 #include "npstats.h"
@@ -65,82 +66,136 @@ std::vector<double> smooth_row(const std::vector<double>& c, const std::vector<d
     return out;
 }
 
-// np.std (ddof 0) of a run, numpy's two passes
-double std_of(const double* a, int64_t m, std::vector<double>& work) {
-    const double mu = pairwise_sum<double>(a, m) / double(m);
-    work.resize(size_t(m));
-    for (int64_t t = 0; t < m; t++) {
-        const double x = a[t] - mu;
-        work[size_t(t)] = x * x;
+// The windows (build_windows): np.linspace(0, r_max, n_eval), each w0 (1 + r / r_max) wide, w0 = r_max / 8. They overlap:
+// a pair is sorted once, into the bins between the edges of them all, and a window is a run of whole bins.
+struct Windows {
+    std::vector<double> r;              // the separations evaluated
+    std::vector<double> edge;           // the bins' lower edges, ascending from 0; none of the windows reaches past the last
+    std::vector<size_t> first, end;     // window k: the bins first[k] .. end[k] - 1
+    size_t bins() const { return edge.size() - 1; }
+};
+Windows windows_of(double r_max, int64_t n_eval) {
+    Windows w;
+    const double step = r_max / double(n_eval - 1), w0 = r_max / 8.0;
+    std::vector<double> from, to;
+    for (int64_t k = 0; k < n_eval; k++) {
+        const double r = k + 1 < n_eval ? double(k) * step + 0.0 : r_max, wide = w0 * (1.0 + r / r_max);
+        w.r.push_back(r);
+        from.push_back(std::max(0.0, r - wide / 2));
+        // (a pair at the window's upper end is in it: the next bin begins at the number after)
+        to.push_back(std::nextafter(std::min(r_max, r + wide / 2), std::numeric_limits<double>::infinity()));
     }
-    return std::sqrt(pairwise_sum<double>(work.data(), m) / double(m));
+    w.edge = from;
+    w.edge.insert(w.edge.end(), to.begin(), to.end());
+    std::sort(w.edge.begin(), w.edge.end());
+    w.edge.erase(std::unique(w.edge.begin(), w.edge.end()), w.edge.end());
+    for (size_t k = 0; k < w.r.size(); k++) {
+        w.first.push_back(size_t(std::lower_bound(w.edge.begin(), w.edge.end(), from[k]) - w.edge.begin()));
+        w.end.push_back(size_t(std::lower_bound(w.edge.begin(), w.edge.end(), to[k]) - w.edge.begin()));
+    }
+    return w;
 }
 
-struct Scratch {
-    std::vector<double> a, b, c, w;
+// The pairs i < j by the bin of their separation (the nearest image's), 4 bytes a pair.
+struct Pairs {
+    int64_t n = 0;
+    size_t bins = 0;
+    std::vector<uint32_t> partner;      // row by row the voids j of void i, bin by bin; those in no window's reach left out
+    std::vector<uint32_t> at;           // [i (bins + 1) + b]: where bin b begins in row i
+    int64_t row(int64_t i) const { return i * (2 * n - i - 1) / 2; }
+    const uint32_t* starts(int64_t i) const { return at.data() + size_t(i) * (bins + 1); }
+};
+Pairs pairs_of(const std::vector<std::array<double, 3>>& P, double box, const Windows& w) {
+    Pairs out;
+    const int64_t n = out.n = int64_t(P.size());
+    const size_t bins = out.bins = w.bins();
+    large_zeros(out.partner, n * (n - 1) / 2);
+    out.at.assign(size_t(n) * (bins + 1), 0);
+#pragma omp parallel
+    {
+        std::vector<uint32_t> bin(static_cast<size_t>(n)), next;
+#pragma omp for schedule(dynamic, 16)
+        for (int64_t i = 0; i < n; i++) {
+            uint32_t* const start = out.at.data() + size_t(i) * (bins + 1);
+            for (int64_t j = i + 1; j < n; j++) {
+                std::array<double, 3> d{};
+                for (int a = 0; a < 3; a++) {
+                    d[size_t(a)] = P[size_t(j)][size_t(a)] - P[size_t(i)][size_t(a)];
+                    d[size_t(a)] = d[size_t(a)] - box * std::nearbyint(d[size_t(a)] / box);
+                }
+                const double dist = std::sqrt((d[0] * d[0] + d[1] * d[1]) + d[2] * d[2]);
+                const size_t b = size_t(std::upper_bound(w.edge.begin(), w.edge.end(), dist) - w.edge.begin()) - 1;
+                bin[size_t(j)] = uint32_t(b);
+                if (b < bins) start[b + 1]++;
+            }
+            for (size_t b = 0; b < bins; b++) start[b + 1] += start[b];
+            next.assign(start, start + bins);
+            uint32_t* const row = out.partner.data() + out.row(i);
+            for (int64_t j = i + 1; j < n; j++)
+                if (const uint32_t b = bin[size_t(j)]; b < bins) row[next[b]++] = uint32_t(j);
+        }
+    }
+    return out;
+}
+
+// What the statistics take of a void: its marks less their means over the voids, their squares, and its major axis.
+struct alignas(64) Marks {
+    double e, p, ee, pp, x, y, z;
 };
 
-// The statistics of one row in every window (NaN where a window holds fewer than min_pairs pairs).
-// pearson: the marks' Pearson correlation over the pairs (pearson_curves)
-std::vector<double> pearson(const std::vector<double>& mark, const std::vector<int64_t>& ii, const std::vector<int64_t>& jj,
-                            const std::vector<std::vector<int64_t>>& members, int64_t min_pairs, Scratch& s) {
-    std::vector<double> out(members.size(), kNaN);
-    for (size_t k = 0; k < members.size(); k++) {
-        const std::vector<int64_t>& idx = members[k];
-        const int64_t m = int64_t(idx.size());
-        if (m < min_pairs) continue;
-        s.a.resize(size_t(m));
-        s.b.resize(size_t(m));
-        s.c.resize(size_t(m));
-        for (int64_t t = 0; t < m; t++) {
-            s.a[size_t(t)] = mark[size_t(ii[size_t(idx[size_t(t)])])];
-            s.b[size_t(t)] = mark[size_t(jj[size_t(idx[size_t(t)])])];
-        }
-        const double ma = pairwise_sum<double>(s.a.data(), m) / double(m), mb = pairwise_sum<double>(s.b.data(), m) / double(m);
-        for (int64_t t = 0; t < m; t++) {
-            s.a[size_t(t)] = s.a[size_t(t)] - ma;
-            s.b[size_t(t)] = s.b[size_t(t)] - mb;
-        }
-        const double si = std_of(s.a.data(), m, s.w), sj = std_of(s.b.data(), m, s.w);
-        for (int64_t t = 0; t < m; t++) s.c[size_t(t)] = s.a[size_t(t)] * s.b[size_t(t)];
-        const double cov = pairwise_sum<double>(s.c.data(), m) / double(m);
-        if (si > 1e-10 && sj > 1e-10) out[k] = std::clamp(cov / (si * sj), -1.0, 1.0);
-    }
-    return out;
-}
+// The four statistics in every window (NaN where a window holds fewer than min_pairs pairs)
+enum Statistic { kEllipticity, kProlateness, kMarked, kOrientation, kStatistics };
+using Curves = std::array<std::vector<double>, kStatistics>;
 
-// mcf: <m_i m_j> / <m>^2 over the pairs (mcf_curves)
-std::vector<double> mcf(const std::vector<double>& mark, const std::vector<int64_t>& ii, const std::vector<int64_t>& jj,
-                        const std::vector<std::vector<int64_t>>& members, int64_t min_pairs, Scratch& s) {
-    std::vector<double> out(members.size(), kNaN);
-    const double mbar = np_mean_of(mark), mbar2 = mbar * mbar;
-    for (size_t k = 0; k < members.size(); k++) {
-        const std::vector<int64_t>& idx = members[k];
-        const int64_t m = int64_t(idx.size());
-        if (m < min_pairs) continue;
-        s.c.resize(size_t(m));
-        for (int64_t t = 0; t < m; t++)
-            s.c[size_t(t)] = mark[size_t(ii[size_t(idx[size_t(t)])])] * mark[size_t(jj[size_t(idx[size_t(t)])])];
-        out[k] = (pairwise_sum<double>(s.c.data(), m) / double(m)) / mbar2;
-    }
-    return out;
-}
-
-// alignment: 2 <A[P_i, P_j]> - 1 over the pairs, A the major axes' |cos| (alignment_curves)
-std::vector<double> alignment(const std::vector<int64_t>& perm, const std::vector<double>& A, int64_t n,
-                              const std::vector<int64_t>& ii, const std::vector<int64_t>& jj,
-                              const std::vector<std::vector<int64_t>>& members, int64_t min_pairs, Scratch& s) {
-    std::vector<double> out(members.size(), kNaN);
-    for (size_t k = 0; k < members.size(); k++) {
-        const std::vector<int64_t>& idx = members[k];
-        const int64_t m = int64_t(idx.size());
-        if (m < min_pairs) continue;
-        s.c.resize(size_t(m));
-        for (int64_t t = 0; t < m; t++) {
-            const int64_t p = idx[size_t(t)];
-            s.c[size_t(t)] = A[size_t(perm[size_t(ii[size_t(p)])] * n + perm[size_t(jj[size_t(p)])])];
+// Those of the voids' marks given to the positions as 'v' has them: per window the marks' Pearson correlation over the pairs
+// (pearson_curves), <e_i e_j> / <e>^2 (mcf_curves) and 2 <|cos|> - 1 of the major axes (alignment_curves), all from sums
+// per bin made in one pass over the pairs.
+Curves curves_of(const Pairs& pairs, const Windows& w, const std::vector<int64_t>& counts, const std::vector<Marks>& v, double e_mean,
+                 int64_t min_pairs) {
+    struct Mark {
+        double i = 0, j = 0, ii = 0, jj = 0, ij = 0;      // the sums of m_i, m_j, m_i^2, m_j^2, m_i m_j
+        void add(const Mark& o) { i += o.i, j += o.j, ii += o.ii, jj += o.jj, ij += o.ij; }
+    };
+    struct Sums {
+        Mark e, p;
+        double cos = 0;
+    };
+    std::vector<Sums> bin(pairs.bins);
+    for (int64_t i = 0; i < pairs.n; i++) {
+        const Marks& a = v[size_t(i)];
+        const uint32_t *const row = pairs.partner.data() + pairs.row(i), *const start = pairs.starts(i);
+        for (size_t b = 0; b < pairs.bins; b++) {
+            if (start[b] == start[b + 1]) continue;
+            double e = 0, p = 0, ee = 0, pp = 0, cos = 0;
+            for (uint32_t t = start[b]; t < start[b + 1]; t++) {
+                const Marks& o = v[row[t]];
+                e += o.e, p += o.p, ee += o.ee, pp += o.pp;
+                cos += std::fabs((a.x * o.x + a.y * o.y) + a.z * o.z);
+            }
+            const double m = double(start[b + 1] - start[b]);
+            bin[b].e.add({m * a.e, e, m * a.ee, ee, a.e * e});
+            bin[b].p.add({m * a.p, p, m * a.pp, pp, a.p * p});
+            bin[b].cos += cos;
         }
-        out[k] = 2.0 * (pairwise_sum<double>(s.c.data(), m) / double(m)) - 1.0;
+    }
+    const auto pearson = [](const Mark& s, double m) {
+        const double mi = s.i / m, mj = s.j / m, vi = s.ii / m - mi * mi, vj = s.jj / m - mj * mj;
+        // (one void on a side of all the window's pairs: no spread, but for the squares' rounding)
+        if (!(vi > 1e-12 * s.ii / m && vj > 1e-12 * s.jj / m)) return kNaN;
+        const double si = std::sqrt(vi), sj = std::sqrt(vj);
+        return si > 1e-10 && sj > 1e-10 ? std::clamp((s.ij / m - mi * mj) / (si * sj), -1.0, 1.0) : kNaN;
+    };
+    Curves out;
+    for (auto& c : out) c.assign(counts.size(), kNaN);
+    for (size_t k = 0; k < counts.size(); k++) {
+        if (counts[k] < min_pairs) continue;
+        Sums s;
+        for (size_t b = w.first[k]; b < w.end[k]; b++) s.e.add(bin[b].e), s.p.add(bin[b].p), s.cos += bin[b].cos;
+        const double m = double(counts[k]);
+        out[kEllipticity][k] = pearson(s.e, m);
+        out[kProlateness][k] = pearson(s.p, m);
+        out[kMarked][k] = (s.e.ij / m + e_mean * ((s.e.i + s.e.j) / m) + e_mean * e_mean) / (e_mean * e_mean);
+        out[kOrientation][k] = 2.0 * (s.cos / m) - 1.0;
     }
     return out;
 }
@@ -234,102 +289,67 @@ int run_correlation(int argc, char** argv) {
             say("lamina correlation: only " + std::to_string(n) + " voids with valid shape marks (10 needed)");
             return 1;
         }
-        // the pairs (pair_geometry): i < j, row by row; the nearest image's separation
-        std::vector<int64_t> ii, jj;
-        std::vector<double> dist;
-        ii.reserve(size_t(n * (n - 1) / 2));
-        jj.reserve(ii.capacity());
-        dist.reserve(ii.capacity());
-        for (int64_t i = 0; i < n; i++)
-            for (int64_t j = i + 1; j < n; j++) {
-                std::array<double, 3> d{};
-                for (int a = 0; a < 3; a++) {
-                    d[size_t(a)] = P[size_t(j)][size_t(a)] - P[size_t(i)][size_t(a)];
-                    d[size_t(a)] = d[size_t(a)] - box * std::nearbyint(d[size_t(a)] / box);
-                }
-                ii.push_back(i);
-                jj.push_back(j);
-                dist.push_back(std::sqrt((d[0] * d[0] + d[1] * d[1]) + d[2] * d[2]));
-            }
-        // the windows (build_windows): np.linspace(0, r_max, n_eval), each w0 (1 + r / r_max) wide, w0 = r_max / 8
         const double r_max = max_sep > 0 ? max_sep : std::pow(3.0, 0.5) / 2 * box;
-        const double step = r_max / double(n_eval - 1);
-        std::vector<double> r_eval(static_cast<size_t>(n_eval));
-        for (int64_t k = 0; k < n_eval; k++) r_eval[size_t(k)] = double(k) * step + 0.0;
-        r_eval.back() = r_max;
-        const double w0 = r_max / 8.0;
-        std::vector<std::vector<int64_t>> members(static_cast<size_t>(n_eval));
+        const Windows windows = windows_of(r_max, n_eval);
+        const Pairs pairs = pairs_of(P, box, windows);
+        const int64_t n_pairs = n * (n - 1) / 2;
         std::vector<int64_t> counts(static_cast<size_t>(n_eval));
         int64_t n_masked = 0;
-        for (int64_t k = 0; k < n_eval; k++) {
-            const double r = r_eval[size_t(k)], w = w0 * (1.0 + r / r_max);
-            const double lo = std::max(0.0, r - w / 2), hi = std::min(r_max, r + w / 2);
-            for (size_t q = 0; q < dist.size(); q++)
-                if (dist[q] >= lo && dist[q] <= hi) members[size_t(k)].push_back(int64_t(q));
-            counts[size_t(k)] = int64_t(members[size_t(k)].size());
-            n_masked += counts[size_t(k)] < min_pairs;
+        for (size_t k = 0; k < counts.size(); k++) {
+            for (int64_t i = 0; i < n; i++) counts[k] += pairs.starts(i)[windows.end[k]] - pairs.starts(i)[windows.first[k]];
+            n_masked += counts[k] < min_pairs;
         }
-        say("lamina correlation: " + std::to_string(n) + " voids, " + std::to_string(dist.size()) + " pairs, " +
+        say("lamina correlation: " + std::to_string(n) + " voids, " + std::to_string(n_pairs) + " pairs, " +
             std::to_string(n_eval) + " separations (" + std::to_string(n_masked) + " with fewer than " +
             std::to_string(min_pairs) + " pairs), " + std::to_string(n_perm) + " reassignments");
+        const double e_mean = np_mean_of(e_mark), p_mean = np_mean_of(p_mark);
+        std::vector<Marks> marks;
+        for (size_t i = 0; i < size_t(n); i++) {
+            const double e = e_mark[i] - e_mean, p = p_mark[i] - p_mean;
+            marks.push_back({e, p, e * e, p * p, major[i][0], major[i][1], major[i][2]});
+        }
+        const std::vector<double> gw = gaussian_weights(smooth);
+        const auto smoothed = [&](const std::vector<Marks>& v) {
+            Curves c = curves_of(pairs, windows, counts, v, e_mean, min_pairs);
+            for (auto& row : c) row = smooth_row(row, gw);
+            return c;
+        };
+        const Curves measured = smoothed(marks);
         // the reassignments: rng.permutation(n), one stream, in order
         NumpyRng rng(seed);
-        std::vector<std::vector<int64_t>> perms(static_cast<size_t>(n_perm));
-        for (auto& pr : perms) pr = rng.permutation(n);
-        // the major axes' |cos| for every pair of voids (np.abs(major @ major.T))
-        std::vector<double> A(static_cast<size_t>(n * n));
-#pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < n; i++)
-            for (int64_t j = 0; j < n; j++) {
-                const auto& a = major[size_t(i)];
-                const auto& b = major[size_t(j)];
-                A[size_t(i * n + j)] = std::fabs((a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]);
-            }
-        const std::vector<double> gw = gaussian_weights(smooth);
-        const std::vector<double> q = {band_lo, band_hi};
-        std::vector<int64_t> identity(static_cast<size_t>(n));
-        for (int64_t i = 0; i < n; i++) identity[size_t(i)] = i;
-        TableWriter tw(out);
-        // one statistic: the data's curve and the band of the reassigned ones, each smoothed (curve_with_band)
-        auto statistic = [&](const std::string& name, auto&& curve_of) {
-            Scratch s0;
-            const std::vector<double> curve = smooth_row(curve_of(identity, s0), gw);
-            std::vector<std::vector<double>> rows(static_cast<size_t>(n_perm));
+        std::vector<uint32_t> perms;
+        perms.reserve(size_t(n_perm * n));
+        for (int64_t b = 0; b < n_perm; b++)
+            for (const int64_t i : rng.permutation(n)) perms.push_back(uint32_t(i));
+        std::vector<Curves> reassigned(static_cast<size_t>(n_perm));
 #pragma omp parallel
-            {
-                Scratch s;
-#pragma omp for schedule(dynamic, 4)
-                for (int64_t b = 0; b < n_perm; b++) rows[size_t(b)] = smooth_row(curve_of(perms[size_t(b)], s), gw);
+        {
+            std::vector<Marks> v(static_cast<size_t>(n));
+#pragma omp for schedule(dynamic, 1)
+            for (int64_t b = 0; b < n_perm; b++) {
+                for (int64_t i = 0; i < n; i++) v[size_t(i)] = marks[perms[size_t(b * n + i)]];
+                reassigned[size_t(b)] = smoothed(v);
             }
+        }
+        const std::vector<double> q = {band_lo, band_hi};
+        TableWriter tw(out);
+        // each measured curve and the band of the reassigned ones (curve_with_band)
+        const char* const names[kStatistics] = {"ellipticity_correlation", "prolateness_correlation", "marked_M_ellipticity",
+                                                "orientation_correlation"};
+        for (size_t s = 0; s < kStatistics; s++) {
             std::vector<double> lo(static_cast<size_t>(n_eval)), hi(static_cast<size_t>(n_eval)), col(static_cast<size_t>(n_perm));
-            for (int64_t k = 0; k < n_eval; k++) {
-                for (int64_t b = 0; b < n_perm; b++) col[size_t(b)] = rows[size_t(b)][size_t(k)];
+            for (size_t k = 0; k < size_t(n_eval); k++) {
+                for (size_t b = 0; b < size_t(n_perm); b++) col[b] = reassigned[b][s][k];
                 const std::vector<double> pc = np_nanpercentiles(col, q);
-                lo[size_t(k)] = pc[0];
-                hi[size_t(k)] = pc[1];
+                lo[k] = pc[0];
+                hi[k] = pc[1];
             }
-            tw.f64(name, curve);
+            const std::string name = names[s];
+            tw.f64(name, measured[s]);
             tw.f64(name + "_lo", lo);
             tw.f64(name + "_hi", hi);
-        };
-        auto permuted = [&](const std::vector<double>& mark, const std::vector<int64_t>& perm) {
-            std::vector<double> m(static_cast<size_t>(n));
-            for (int64_t t = 0; t < n; t++) m[size_t(t)] = mark[size_t(perm[size_t(t)])];
-            return m;
-        };
-        statistic("ellipticity_correlation", [&](const std::vector<int64_t>& perm, Scratch& s) {
-            return pearson(permuted(e_mark, perm), ii, jj, members, min_pairs, s);
-        });
-        statistic("prolateness_correlation", [&](const std::vector<int64_t>& perm, Scratch& s) {
-            return pearson(permuted(p_mark, perm), ii, jj, members, min_pairs, s);
-        });
-        statistic("marked_M_ellipticity", [&](const std::vector<int64_t>& perm, Scratch& s) {
-            return mcf(permuted(e_mark, perm), ii, jj, members, min_pairs, s);
-        });
-        statistic("orientation_correlation", [&](const std::vector<int64_t>& perm, Scratch& s) {
-            return alignment(perm, A, n, ii, jj, members, min_pairs, s);
-        });
-        tw.f64("r", r_eval);
+        }
+        tw.f64("r", windows.r);
         tw.i64("pairs", counts);
         if (!counts.empty()) {                  // the summary's pairs per window: min, int(np.median), max
             std::vector<double> c(counts.begin(), counts.end());
@@ -347,7 +367,7 @@ int run_correlation(int argc, char** argv) {
         tw.attr("box_mpc", box);
         tw.attr("max_sep", r_max);
         tw.attr("n_voids", n);
-        tw.attr("n_pairs", int64_t(dist.size()));
+        tw.attr("n_pairs", n_pairs);
         tw.attr("n_masked", n_masked);
         tw.attr("min_pairs", min_pairs);
         tw.attr("permutations", n_perm);
@@ -355,9 +375,9 @@ int run_correlation(int argc, char** argv) {
         tw.attr("band_lo", band_lo);
         tw.attr("band_hi", band_hi);
         tw.attr("smooth", smooth);
-        tw.attr("e_mean", np_mean_of(e_mark));
+        tw.attr("e_mean", e_mean);
         tw.attr("e_std", np_std(e_mark, 0));
-        tw.attr("p_mean", np_mean_of(p_mark));
+        tw.attr("p_mean", p_mean);
         tw.attr("p_std", np_std(p_mark, 0));
         tw.close();
         say("lamina correlation: -> " + out);

@@ -43,6 +43,7 @@
 #include "explore_voids_ui.h"
 #include "explore_tables.h"
 #include "quiet_work.h"
+#include "text.h"
 #include "volume_rhi.h"
 #include "wrap_row.h"
 
@@ -55,8 +56,6 @@ namespace json = boost::json;
 namespace ps = explore::presets;
 
 namespace {
-QString qs(const std::string& s) { return QString::fromStdString(s); }
-std::string ss(const QString& s) { return s.toStdString(); }
 const char* const kAxes[3] = {"x", "y", "z"};
 constexpr double kMarkCells = 1.5;           // a void without an ellipsoid: a sphere of this many cells (its mark)
 constexpr double kOneVoidReach = 1.75;       // "Inside one void": the window's half side, in the void's radii
@@ -135,12 +134,6 @@ const char* kRangeTip = "Transparent below the low end";
 const char* kNoRange = "Once the volume is drawn";
 const char* kResetTip = "Also resets the opacity";
 const char* kOpacityTip = "Opacity at the high end of the range";
-
-std::string fmt(const char* f, double v) {
-    char b[64];
-    std::snprintf(b, sizeof b, f, v);
-    return b;
-}
 
 // a value s on the volume's scale (a slider's; an end of the range at the start) as the shortest number of the field's unit
 // within a tenth of 'step', the slider's: the box says what is drawn
@@ -691,10 +684,11 @@ void View3DPanel::clear() {
     resumed_ = false;
 }
 
+int64_t View3DPanel::held() const { return shown_ && v3_->volume() ? 0 : v3_->gpu_bytes(); }
+
 int64_t View3DPanel::let_go() {
-    int64_t n = v3_->gpu_bytes();
+    const int64_t n = held();
     if (!shown_) clear();
-    else if (v3_->volume()) n = 0;
     if (!v3_->volume()) v3_->drop();
     return n;
 }
@@ -1306,8 +1300,6 @@ void View3DPanel::start(std::shared_ptr<Request3D> q) {
                 r = read_planes(*q);
             }
         } catch (const lamina::Cancelled&) {
-            cancelled = true;
-        } catch (const vol::Cancelled&) {
             cancelled = true;
         } catch (const std::exception& e) {
             why = e.what();

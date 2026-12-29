@@ -13,8 +13,8 @@
 #   --no-build    use the programs already built in the repository
 #
 # The programs are built for x86-64-v3 (AVX2, every x86 PC since about 2015; ARCH_FLAGS overrides it): on an older
-# processor they say so and stop. The DLLs come from MSYS2 (ldd), Qt's plugins from windeployqt; the 3D view and
-# Explore's GPU sums use Direct3D 11.
+# processor they say so and stop. The DLLs come from MSYS2 (ldd), Qt's plugins from windeployqt; the 3D view uses
+# Direct3D 11.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION=""; PYRT=""; OUT="$REPO/dist"; BUILD=1

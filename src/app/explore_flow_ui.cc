@@ -1,6 +1,7 @@
 #include "explore_flow_ui.h"
 #include "explore_rows.h"
 #include "explore_save.h"
+#include "text.h"
 #include "wrap_row.h"
 
 #include <QColor>
@@ -18,11 +19,12 @@
 #include <cstring>
 #include <map>
 
+#include "off_window.h"
 #include "quiet_work.h"
-#include "../analysis/cancel.h"
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_slice.h"
 #include "../analysis/explore_view.h"
+#include "../analysis/json_get.h"
 #include "../gb_units.h"
 
 namespace lamina::app {
@@ -32,16 +34,8 @@ namespace fl = lamina::explore::flow;
 namespace json = boost::json;
 
 namespace {
-QString qs(const std::string& s) { return QString::fromStdString(s); }
-std::string ss(const QString& s) { return s.toStdString(); }
 double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-template <class... A>
-std::string fmt(const char* f, A... a) {
-    char b[512];
-    std::snprintf(b, sizeof b, f, a...);
-    return b;
 }
 
 constexpr int kDefaultCount = 32;          // lines a side, any whole number from kMinCount to kMaxCount (Luuk 17 Dec)
@@ -111,7 +105,10 @@ int64_t points_of(const fl::Result& r) {
 }
 }  // namespace
 
-FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(form) {
+FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner)
+    : QObject(owner), form_(form),
+      worker_(back_to(this), [](const std::shared_ptr<Job>& j, const std::atomic<bool>& halt) { return lines_of(*j, halt); },
+              [this](const std::shared_ptr<Job>& j, const std::string& error) { finished(j, error); }) {
     auto* row = new WrapRow;
     mode_ = new QComboBox;
     for (const auto& m : kModes) mode_->addItem(m[0], m[1]);
@@ -184,21 +181,10 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
         spread_pref_[mode()] = ss(spread_->currentData().toString());
         again();
     });
-    thread_ = std::thread([this] { loop(); });
     sync();
 }
 
-FlowPanel::~FlowPanel() {
-    QuietWork::app().want("flow", {}, 1);
-    {
-        std::lock_guard<std::mutex> l(m_);
-        stop_ = true;
-        if (job_) job_->prog.cancel = true;
-        if (pending_) pending_->prog.cancel = true;
-    }
-    cv_.notify_all();
-    thread_.join();
-}
+FlowPanel::~FlowPanel() { QuietWork::app().want("flow", {}, 1); }
 
 QWidget* FlowPanel::widget(const std::string& name) const {
     const std::map<std::string, QWidget*> w{{"flow_mode", mode_},     {"flow_from", from_}, {"flow_count", count_},
@@ -329,18 +315,14 @@ json::object FlowPanel::state() const {
 }
 
 void FlowPanel::restore_state(const json::object& d, bool kind) {
-    auto number = [&](const char* k, double none) {
-        const json::value* v = d.if_contains(k);
-        return v && v->is_number() ? v->to_number<double>() : none;
-    };
     auto choose = [&](const char* k, QComboBox* b) {
         const json::value* v = d.if_contains(k);
         const int i = v && v->is_string() ? b->findData(qs(std::string(v->as_string()))) : -1;
         if (i >= 0) b->setCurrentIndex(i);
     };
-    count_pref_ = std::clamp(int(number("count", kDefaultCount)), kMinCount, kMaxParticleCount);
-    reso_pref_ = int64_t(number("resolution", 0));
-    if (const double z = number("redshift", NAN); std::isfinite(z)) z_pref_ = z;     // (null: none chosen; below 0: past today)
+    count_pref_ = std::clamp(int(jget::num(d, "count", kDefaultCount)), kMinCount, kMaxParticleCount);
+    reso_pref_ = int64_t(jget::num(d, "resolution"));
+    if (const double z = jget::num(d, "redshift", NAN); std::isfinite(z)) z_pref_ = z;     // (null: none chosen; below 0: past today)
     {
         const QSignalBlocker b1(mode_);
         if (const json::value* v = d.if_contains("colour"); v && v->is_string())
@@ -468,8 +450,7 @@ std::shared_ptr<const FlowLayer> FlowPanel::layer(const std::optional<SliceGeom>
             ask(req);
         }
     } else if (job_) {                                   // (back at the lines on screen before the others were made)
-        job_->prog.cancel = true;
-        next_.reset();
+        leave();
         say(text(*res_));
     }
     ahead(slice);
@@ -505,67 +486,43 @@ void FlowPanel::ahead(const std::function<std::optional<double>(int)>& slice) {
 }
 
 void FlowPanel::ask(std::shared_ptr<Job> j) {
-    if (job_ && !job_->prog.cancel && job_->key == j->key && job_->colour == j->colour) {
-        next_.reset();
-    } else if (job_) {
-        job_->prog.cancel = true;
-        next_ = std::move(j);
-    } else {
-        start(std::move(j));
-    }
-}
-
-void FlowPanel::start(std::shared_ptr<Job> j) {
+    if (job_ && job_->key == j->key && job_->colour == j->colour) return;
     job_ = j;
     j->t0 = now_s();
     j->prog.say = [p = j.get()](const std::string& t) {
         std::lock_guard<std::mutex> l(p->m);
         p->said = t;
     };
-    {
-        std::lock_guard<std::mutex> l(m_);
-        pending_ = j;
-    }
-    cv_.notify_all();
     tick_->start();
+    worker_.only(std::move(j));
 }
 
-void FlowPanel::loop() {
-    for (;;) {
-        std::shared_ptr<Job> j;
-        {
-            std::unique_lock<std::mutex> l(m_);
-            cv_.wait(l, [this] { return stop_ || pending_; });
-            if (stop_) return;
-            j = std::move(pending_);
-            pending_.reset();
+void FlowPanel::leave() {
+    worker_.give_up();
+    job_.reset();
+    tick_->stop();
+}
+
+// the lines of 'j' and their layer, on the worker's thread; why there are none ("": they are there)
+std::string FlowPanel::lines_of(Job& j, const std::atomic<bool>& halt) {
+    j.prog.cancel_too = &halt;
+    try {
+        if (!j.res) j.res = fl::kept_lines(j.key);                // (made in the quiet meanwhile)
+        if (!j.res) {
+            const double from = now_s();
+            j.res = std::make_shared<const fl::Result>(fl::compute(j.req));
+            j.seconds = now_s() - from;
+            fl::keep_lines(j.key, j.res);
         }
-        std::string err;
-        try {
-            const lamina::CancelScope scope(&j->prog.cancel);
-            if (!j->res) j->res = fl::kept_lines(j->key);          // (made in the quiet meanwhile)
-            if (!j->res) {
-                const double from = now_s();
-                j->res = std::make_shared<const fl::Result>(fl::compute(j->req));
-                j->seconds = now_s() - from;
-                fl::keep_lines(j->key, j->res);
-            }
-            j->layer = flow_layer(*j->res, j->req, j->colour);
-        } catch (const fl::Cancelled&) {
-        } catch (const std::exception& e) {
-            err = e.what();
-            if (err.empty()) err = "failed";
-        }
-        QMetaObject::invokeMethod(this, [this, j, err] { finished(j, err); }, Qt::QueuedConnection);
+        j.layer = flow_layer(*j.res, j.req, j.colour);
+    } catch (const std::exception& e) {
+        return *e.what() ? e.what() : "failed";
     }
+    return "";
 }
 
-void FlowPanel::finished(std::shared_ptr<Job> j, std::string error) {
-    if (j == job_) job_.reset();
-    auto nxt = std::move(next_);
-    next_.reset();
-    if (nxt) start(nxt);
-    else if (!job_) tick_->stop();
+void FlowPanel::finished(std::shared_ptr<Job> j, const std::string& error) {
+    leave();
     auto want = request();
     if (!want || want->key != j->key) return;           // the map moved on meanwhile (its own request follows)
     if (!j->layer) {
@@ -580,8 +537,7 @@ void FlowPanel::finished(std::shared_ptr<Job> j, std::string error) {
 }
 
 void FlowPanel::show(std::shared_ptr<Job> j) {
-    if (job_ && job_ != j) job_->prog.cancel = true;
-    next_.reset();
+    leave();
     key_ = j->key;
     res_ = j->res;
     if (j->seconds >= 0) made_s_ = j->seconds;
@@ -590,10 +546,6 @@ void FlowPanel::show(std::shared_ptr<Job> j) {
 }
 
 void FlowPanel::progress() {
-    if (!job_) {
-        tick_->stop();
-        return;
-    }
     if (now_s() - job_->t0 < 0.4) return;
     std::string t;
     {
@@ -609,10 +561,7 @@ void FlowPanel::say(const std::string& text) {
 }
 
 void FlowPanel::clear(bool keep_job) {
-    if (!keep_job && job_) {
-        job_->prog.cancel = true;
-        next_.reset();
-    }
+    if (!keep_job) leave();
     key_.clear();
     res_.reset();
     res_job_.reset();
@@ -638,11 +587,11 @@ std::string FlowPanel::title_words() const {
 
 std::string FlowPanel::text(const fl::Result& r) const {
     if (r.mode == "stream") return "";
-    const std::string n = std::to_string(r.snapshots) + " snapshots";
-    if (r.mode == "streak") return "Released at the dots · " + n;
-    if (!r.moved || !std::isfinite(*r.moved)) return n;
+    const std::string n = std::to_string(r.snapshots) + " snapshots", note = r.note.empty() ? "" : " · " + r.note;
+    if (r.mode == "streak") return "Released at the dots · " + n + note;
+    if (!r.moved || !std::isfinite(*r.moved)) return n + note;
     const bool across = res_job_ && res_job_->req.output->dim == 3 && r.out_of_plane && std::isfinite(*r.out_of_plane);
-    return n + fmt(" · median move %.1f Mpc in the plane", *r.moved) + (across ? fmt(", %.1f Mpc across it", *r.out_of_plane) : "");
+    return n + fmt(" · median move %.1f Mpc in the plane", *r.moved) + (across ? fmt(", %.1f Mpc across it", *r.out_of_plane) : "") + note;
 }
 
 // ------------------------------------------------------------------------------------------------- the layer

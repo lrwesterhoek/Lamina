@@ -44,15 +44,6 @@
 
 using namespace std;
 
-// The builds whose grid work has a GPU path: the guards the deposits compile their GPU code under
-// (averaged_interpolation_1.cc DTFE_GPU_ACTIVE: standard DTFE's GPU macro, 3D, not MY_SCALAR; ps_interpolation.cc:
-// PS-DTFE's GPU macro, 3D). The program's pick of the device (gpuPathRuns) and the header's device and GPU share
-// lines read it, so a change of either guard belongs here too.
-#if ( defined(PHASE_SPACE) && defined(PS_GPU) && NO_DIM==3 ) \
-    || ( !defined(PHASE_SPACE) && defined(DTFE_GPU) && NO_DIM==3 && !defined(MY_SCALAR) )
-#define GPU_PATH_BUILT
-#endif
-
 
 #ifndef INPUT_FILE_DEFAULT
 #define INPUT_FILE_DEFAULT 101
@@ -98,15 +89,8 @@ User_options::User_options()
     runMode = RunMode::Balanced;      // resolveRunMode: --run-mode, else LAMINA_RUN_MODE, else the binaries' default (balanced; performance inside a batch job)
     runModeSource = "";
     coreBudget = 0;           // set by applyRunMode (the mode's threads)
-    coreBudgetOwn = 0;        // ... and before a '--max-concurrent' raise (autoTuneGpuShare's threads under 'mixed')
     coreBudgetNote = "";
     priorityNote = "";
-    psGpuShareSpec = -1;      // --gpu-share (PS-DTFE): -1 = auto (the default), -2 = mixed, else per mille as given
-    psGpuShareText = "auto";
-    psGpuShareMille = 1000;   // resolved by DTFE.cpp psResolveGpuShare before the auto-tuner
-    psGpuShareSource = "";
-    psGpuLive = false;        // --gpu-share live / list:... (resolved by psResolveGpuShare)
-    psGpuListSet = false;
 
     paddingOn = false;
     paddingMpcOn = false;
@@ -121,17 +105,12 @@ User_options::User_options()
     method = 1;
     noPoints = 100;
     noPointsOn = false;
-    useMetal = false;     // the CPU; checkGpuOptions resolves the device ('--gpu', LAMINA_GPU, the program's pick), so a library caller that skips readOptions keeps the CPU
-    gpuAlias = false;
-    deviceSource = "";
-    gpuPicked = false;
-    deviceLine = "";
     exactAverage = false; // standard DTFE: readOptions resolves the '_a' average (resolveAverageMode: exact by default); a library caller that skips readOptions keeps the sampled one
     exactFlag = false;    // --exact
     sampledFlag = false;  // --sampled
     averageModeSource = "";
     faceGradient = false; // the velocity gradient: the face gradient is both binaries' default where it applies
-                          // (checkGpuOptions), unless --per-tet-gradient
+                          // (resolveGradientRoute), unless --per-tet-gradient
     perTetGradient = false;
     faceGradientSource = "";
     psSamplePointsFile = "";          // point-evaluation mode off unless --sample-points is given (both binaries)
@@ -148,7 +127,6 @@ User_options::User_options()
     psServeFlat = false;              // --flat-mesh
 #ifdef PHASE_SPACE
     psAvgSubsamples = 1;  // nSub for PS-DTFE's sampled '_a' deposit: one point per cell (an exact run without a count keeps kPsExactSliverSubsamples: resolveAverageMode)
-    psUseMetal = false;   // the CPU; checkGpuOptions resolves the device, so a library caller that skips readOptions keeps the CPU
     psCaustics = false;               // no '.caustic' fold-flag grid unless --ps-caustics
     psCausticCusps = false;   // --ps-caustic-cusps: A3 indicator, opt-in (finite-difference estimator)
     psHaloRelease = Real(0.);         // 0 = deposit every tetrahedron by bbox rasterization (no release)
@@ -200,28 +178,15 @@ User_options::User_options()
     psOrderedMergeFlag = false;   // a given --ps-merge index-order, or --resume (folded into psOrderedMerge after parsing)
     psCompletionOrderMergeFlag = false;   // --ps-merge completion-order
     psSpeedSplit = false;    // set by the auto-tuner's speed split (auto_tune.h)
-    psNoOverlap = false;     // --no-overlap
-    psLookAheadOffBudget = false;   // set by the auto-tuner when the look-ahead does not fit the budget
     psDynamicConcurrency = false;   // set from the auto-tuner's report (DTFE.cpp)
     psReserveEnd = 0.;
     psReserveRecords = 0.;
     psReserveFirstMerge = 0.;
     psBudgetBytes = 0.;
     psParkRoom = HUGE_VAL;          // set from the auto-tuner's report (DTFE.cpp): no budget known = the free-memory rule alone
-    psLookAheadRoom = HUGE_VAL;     // set from the auto-tuner's report (DTFE.cpp): no budget known = no budget limit
     psPartitionBytes = 0.;   // set from the auto-tuner's report (DTFE.cpp): the partition memory gate
-    psOnceBytes = 0.;        // ... the part of it that one partition at a time holds
-    psInFlightCap = 0;       // ... the lane share's limit on the partitions in flight (0: none)
     psUseSubgrid = false;
-    psTessellationPrebuilt = false;   // set only by psInterpolatePrebuilt (the partition look-ahead)
     psMayClearDT = false;   // set only by the DTFE_interpolation overload that owns its DT
-#endif
-#ifndef PHASE_SPACE
-    stdTessellationPrebuilt = false;   // set only by dtfeInterpolatePrebuilt (the standard look-ahead)
-    stdNoOverlap = false;              // --no-overlap
-    stdLookAheadOffBudget = false;     // set by the auto-tuner when the look-ahead does not fit the budget
-    stdLookAheadRoom = HUGE_VAL;       // set from the auto-tuner's report (DTFE.cpp): no budget known = no budget limit
-    stdLookAheadCounted = 0.;          // set by the auto-tuner (its counted look-ahead)
 #endif
     psResume = false;        // --resume (both binaries)
     psNoCheckpoint = false;  // set under --interlace (below)
@@ -389,15 +354,14 @@ void User_options::addOptions(po::options_description &allOptions,
                     "  velocity = \tthe velocity.\n"
                     "  gradient = \tits gradient; divergence, shear and vorticity = its parts.\n"
                     "  velocityStd_a = \tthe standard deviation of the velocity in a cell ('--average-method 2').\n"
-                    "  momentum_a = \tthe mean of (rho/rho_bar) v, to '.a_momentum' (3D, exact, on the CPU).\n"
-                    "  densityGradient_a = \tthe mean of grad(rho/rho_bar) per Mpc, to '.a_denGrad' (3D, exact, on the "
-                    "CPU).\n"
+                    "  momentum_a = \tthe mean of (rho/rho_bar) v, to '.a_momentum' (3D, exact).\n"
+                    "  densityGradient_a = \tthe mean of grad(rho/rho_bar) per Mpc, to '.a_denGrad' (3D, exact).\n"
 #ifdef PHASE_SPACE
                     "  dispersion = \tthe mass-weighted velocity dispersion between the streams: its trace to '.velDisp', "
                     "the tensor to '.velDispTensor'.\n"
                     "  velocityRho_a, divergenceRho_a, shearRho_a, vorticityRho_a = \tthe density-weighted velocity "
                     "sum_s rho_s v_s / sum_s rho_s and its derivatives, to '.a_velRho', '.a_velDivRho', '.a_velShearRho' "
-                    "and '.a_velVortRho' (3D, exact, on the CPU).\n"
+                    "and '.a_velVortRho' (3D, exact).\n"
                     "  (The velocity, gradient and scalar fields are volume-weighted over the streams in a cell.)\n"
 #endif
 #endif
@@ -432,6 +396,13 @@ void User_options::addOptions(po::options_description &allOptions,
                     "'--redshift-cone' are always sampled. LAMINA_EXACT_AVERAGE=0 is '--sampled'.")
             ("sampled", po::bool_switch(&(this->sampledFlag)), "cell averages from sample points instead ('--average-method', '--subsamples').")
 #endif
+            ("exact-extras-cpu-only", po::bool_switch(&(this->exactExtrasCpuOnly)), "leave out "
+#ifdef PHASE_SPACE
+                    "'momentum_a', 'densityGradient_a' and the density-weighted fields "
+#else
+                    "'momentum_a' and 'densityGradient_a' "
+#endif
+                    "where the run cannot make them (a sampled run), instead of stopping.")
             ("seed", po::value<size_t>(&(this->randomSeed)), "the seed of the random numbers of '--average-method 2', '--particle-fraction' and '--poisson'. "
                     "Default: from the clock.")
 #ifndef PHASE_SPACE
@@ -442,25 +413,8 @@ void User_options::addOptions(po::options_description &allOptions,
             ;
 
 
-    po::options_description deviceOptions("Device and run mode");
-    deviceOptions.add_options()
-#ifdef PHASE_SPACE
-            ("gpu", po::bool_switch(&(this->gpuAlias)), "deposit on the GPU (Apple silicon, built with METAL=1; elsewhere a warning and the CPU). Without "
-                    "it the exact deposit runs on the CPU, and the sampled one on the GPU where it can. LAMINA_GPU=1 "
-                    "or 0 chooses too.")
-#else
-            ("gpu", po::bool_switch(&(this->gpuAlias)), "average on the GPU (Apple silicon, built with METAL=1; elsewhere a warning and the CPU). Without "
-                    "it the program chooses. LAMINA_GPU=1 or 0 chooses too.")
-#endif
-            ("exact-extras-cpu-only", po::bool_switch(&(this->exactExtrasCpuOnly)),
-#ifdef PHASE_SPACE
-                    "choose the device as if 'momentum_a', 'densityGradient_a' and the density-weighted fields, which are made "
-                    "on the CPU only, were not asked for, and leave them out of a run on the GPU. "
-#else
-                    "choose the device as if 'momentum_a' and 'densityGradient_a', which are made on the CPU only, were not "
-                    "asked for, and leave them out of a run on the GPU. "
-#endif
-                    "'lamina meanfield' makes the first two from the grids.")
+    po::options_description runModeOptions("Run mode");
+    runModeOptions.add_options()
             ("run-mode", po::value<std::string>(), "how much of the computer the run takes: performance (every core), balanced (the default: the "
                     "performance cores less a quarter) or gentle (half of them, at a lower priority on Linux). In a "
                     "batch job the default is performance. LAMINA_RUN_MODE sets it too.")
@@ -647,10 +601,10 @@ void User_options::addOptions(po::options_description &allOptions,
             ("ps-no-diagnostics", po::bool_switch(&(this->psNoDiagnostics)), "leave out '.hidden_streams', '.a_hidden_streams', '.tetTouch' and '.caustic' ('.causticClass' "
                     "stays), to save memory.")
             ("ps-map", po::bool_switch(&(this->psMap)), "the exact density made faster where very many streams overlap: for a fine map of a small region "
-                    "such as a cluster ('--grid-window'), quickest with few cells along z. 3D, on the CPU, "
+                    "such as a cluster ('--grid-window'), quickest with few cells along z. 3D, "
                     "'density_a' alone. Implies '--exact' and '--ps-no-diagnostics'.")
             ("point-values", po::bool_switch(&(this->psPointValues)), "the plain fields at the cell centres in one sweep of the box, far faster than '--sample-points': for maps, "
-                    "not averages, so the mass is not kept. 3D, '--periodic', on the CPU.")
+                    "not averages, so the mass is not kept. 3D, '--periodic'.")
             ("ps-stack", po::value<std::string>(&(this->psStackFile)), "write planes of the '--grid' grid into the files that this file names, in one sweep of the box, "
                     "for 'lamina stack --method exact'. 3D, periodic, '--exact', 'density_a' alone, with or without "
                     "'--ps-caustics'. Exit status 4: not possible with these options or this memory; nothing was "
@@ -662,11 +616,6 @@ void User_options::addOptions(po::options_description &allOptions,
                     "then 0.")
             ("ps-stream-twins", po::value<std::vector<std::string> >()->multitoken(), "with '--face-gradient': which averages of the streams' own gradients to write beside the fields "
                     "asked for: divergence, gradient, shear, vorticity, all (the default) or none.")
-            ("no-overlap", po::bool_switch(&(this->psNoOverlap)), "in a partitioned GPU run, do not build the next partition's tessellation while the GPU works on "
-                    "this one: less memory, more time.")
-#else
-            ("no-overlap", po::bool_switch(&(this->stdNoOverlap)), "in a partitioned GPU run, do not build the next partition's tessellations while the GPU works on "
-                    "this one: less memory, more time. LAMINA_OVERLAP=0 does the same.")
 #endif
             ("parallel-triangulation", po::bool_switch(&(this->parallelTriangulationForced)), "build every tessellation on several cores (needs TBB), not only those of a million particles and "
                     "more. The order of the particles, and with it the last bits of some fields, then differs between "
@@ -683,14 +632,6 @@ void User_options::addOptions(po::options_description &allOptions,
             ("no-padding-test", "do not test with dummy particles at the edge whether the padding is wide enough.")
 #endif
 #ifdef PHASE_SPACE
-            ("gpu-share", po::value<std::string>(), "which partitions of an exact run deposit on the GPU, the others on the free cores at the same "
-                    "time:\n"
-                    "  auto = \tby the run mode (the default with '--gpu').\n"
-                    "  mixed = \ta split in every run mode.\n"
-                    "  0 to 1 = \tthis part of them.\n"
-                    "  live = \tdecided as the run goes; the log names the split for a repeat.\n"
-                    "  list:I,J,... = \tthese partitions.\n"
-                    "Anything but 0 asks for the GPU. The grids of a split run differ in the last digits.")
             ("ps-lagrangian-padding", po::value<Real>(&(this->psLagPadding)), "the margin of a partition in mean particle spacings, at least 4.2 times '--ps-alpha-shape' "
                     "(default 8; 0: as '--padding').")
 #endif
@@ -708,6 +649,9 @@ void User_options::addOptions(po::options_description &allOptions,
     hidden.add_options()
             ("input-file", po::value<std::string>(&(this->inputFilename)), "name of the input position file")
             ("output-file", po::value<std::string>(&(this->outputFilename)), "root name of the output file/files")
+            ("gpu", po::bool_switch(&(this->gpuFlag)), "ignored")
+            ("gpu-share", po::value<std::string>(&(this->gpuShare)), "ignored")
+            ("no-overlap", po::bool_switch(&(this->noOverlapFlag)), "ignored")
             ;
 
 
@@ -715,7 +659,7 @@ void User_options::addOptions(po::options_description &allOptions,
     visibleOptions.add(inputOptions);
     visibleOptions.add(gridFieldOptions);
     visibleOptions.add(cellAverageOptions);
-    visibleOptions.add(deviceOptions);
+    visibleOptions.add(runModeOptions);
     visibleOptions.add(splitOptions);
     visibleOptions.add(regionOptions);
     visibleOptions.add(pointOptions);
@@ -731,7 +675,7 @@ void User_options::addOptions(po::options_description &allOptions,
     allOptions.add(inputOptions);
     allOptions.add(gridFieldOptions);
     allOptions.add(cellAverageOptions);
-    allOptions.add(deviceOptions);
+    allOptions.add(runModeOptions);
     allOptions.add(splitOptions);
     allOptions.add(regionOptions);
     allOptions.add(pointOptions);
@@ -798,9 +742,8 @@ void User_options::shortHelp( char *progName )
             ("exact", "exact averages over each cell (the default)")
             ("sampled", "averages from sample points, noisy")
             ;
-    po::options_description deviceOptions("Device and run mode");
-    deviceOptions.add_options()
-            ("gpu", "use the GPU (else the program chooses)")
+    po::options_description runModeOptions("Run mode");
+    runModeOptions.add_options()
             ("run-mode", po::value<std::string>(), "balanced (the default), performance or gentle")
             ;
     po::options_description splitOptions("Split, memory and resume");
@@ -840,7 +783,7 @@ void User_options::shortHelp( char *progName )
     shortList.add(inputOptions);
     shortList.add(gridFieldOptions);
     shortList.add(cellAverageOptions);
-    shortList.add(deviceOptions);
+    shortList.add(runModeOptions);
     shortList.add(splitOptions);
     shortList.add(estimatorOptions);
     shortList.add(helpOptions);
@@ -856,7 +799,7 @@ void User_options::shortHelp( char *progName )
 
 
 // The run log's run mode line (resolveRunMode, applyRunMode): what it set and why, on every run -- the threads (an
-// OMP_NUM_THREADS kept, a '--max-concurrent' that raised them), the GPU buffers of a GPU run, gentle's nice.
+// OMP_NUM_THREADS kept, a '--max-concurrent' that raised them), gentle's nice.
 std::string User_options::runModeLine() const
 {
     RunModeState const &rm = runModeState();
@@ -867,15 +810,6 @@ std::string User_options::runModeLine() const
     else
         line << this->coreBudget << " of " << rm.ompDefault << " threads"
              << ( this->coreBudgetNote.empty() ? std::string() : " (" + this->coreBudgetNote + ")" );
-#if defined(PS_GPU)
-    bool const gpuBuffers = this->psUseMetal;
-#elif defined(DTFE_GPU)
-    bool const gpuBuffers = this->useMetal;
-#else
-    bool const gpuBuffers = false;   // (this build has no GPU path)
-#endif
-    if ( gpuBuffers )
-        line << "; GPU buffers up to " << std::lround( rm.gpuTargetSec * 1000. ) << " ms";
     if ( not this->priorityNote.empty() )
         line << "; " << this->priorityNote;
     line << ")\n";
@@ -998,16 +932,6 @@ void User_options::printOptions()
         else
             message << "\t partition merge order  : completion order (--ps-merge completion-order; not bit-reproducible)\n";
     }
-    if ( this->psNoOverlap )
-        message << "\t look-ahead tessellation: off (--no-overlap)\n";
-    else if ( this->psLookAheadOffBudget )
-        message << "\t look-ahead tessellation: off (one partition plus the look-ahead does not fit the memory budget)\n";
-#endif
-#ifndef PHASE_SPACE
-    if ( this->stdNoOverlap )
-        message << "\t look-ahead tessellation: off (--no-overlap)\n";
-    else if ( this->stdLookAheadOffBudget )
-        message << "\t look-ahead tessellation: off (the busiest partition plus the look-ahead does not fit the memory budget)\n";
 #endif
     if ( this->partitionGiven and not this->partitionOn )
         message << "\t splitting the data in  : 1   (--partition 1: a single triangulation, no auto-selected split)\n";
@@ -1043,10 +967,6 @@ void User_options::printOptions()
             message << "\t random generator seed  : " << this->randomSeed << "\n";
         if ( averageDensity>Real(0.) )
             message << "\t density scaling value  : " << averageDensity << "\n";
-        // the device of the '_a' work and why (checkGpuOptions), on the GPU and on the CPU alike (empty only for a
-        // caller that prints without readOptions)
-        if ( not this->deviceLine.empty() )
-            message << "\t '_a' interpolation     : " << this->deviceLine << "\n";
     }
 #endif
 
@@ -1068,10 +988,6 @@ void User_options::printOptions()
                                         + std::to_string( nSubPts ) + " points: more points, a smoother cell average and more time" )
                     << ")\n";
     }
-    // the device of the deposit and why (checkGpuOptions), on the GPU and on the CPU alike, for every run whose
-    // deposit makes a field, averaged or not (empty only for a caller that prints without readOptions)
-    if ( ( this->aField.selected() or this->uField.selected() ) and not this->deviceLine.empty() )
-        message << "\t PS deposit             : " << this->deviceLine << "\n";
     // with the option only the rule is known here: the read decides, and readInputData says when the file is not read
     if ( this->psElements == "smooth" and not this->lagrangianInputFilename.empty() )
         message << "\t Lagrangian positions   : '" << this->lagrangianInputFilename
@@ -1118,7 +1034,6 @@ void User_options::printOptions()
     else if ( this->psExactDeposit )
         message << "\t grid deposit           : EXACT tetrahedron-cell intersection moments (" << this->averageModeSource << "; "
                 << ( this->psMap ? "from the tetrahedra's edges, map_sweep.h"
-                     : this->psUseMetal ? "z-sweep on the GPU"
                      : ( NO_DIM == 3 && Env::integer( "LAMINA_TEST_EXACT_R3D", 0 ) == 0 )
                        ? "cell volumes and moments from the faces in projection, exact_proj.h"
                        : "r3d clipping" ) << "; count "
@@ -1132,7 +1047,7 @@ void User_options::printOptions()
     // run_velocity_weighting, tests/reference/gui/results.py) take this line as the record that its grids' velocity moments
     // are volume-weighted
     message << "\t velocity moments       : volume-weighted (the dispersion mass-weighted)\n";
-    // the velocity gradient's route (checkGpuOptions), where a field built on the gradient is computed: the mean flow's
+    // the velocity gradient's route (resolveGradientRoute), where a field built on the gradient is computed: the mean flow's
     // from the face sums, or the stream average of each stream's own gradient and why ('.a_velDivStreams' comes with an
     // '_a' field of that family only)
     bool const aGradient = this->aField.velocity_gradient or this->aField.selectedVelocityDerivatives();
@@ -1162,7 +1077,7 @@ void User_options::printOptions()
     if ( this->aField.selected() and this->DTFE and not this->Voronoi and not this->averageModeSource.empty() )
     {
         if ( this->exactAverage )
-            message << "\t volume averaging       : EXACT cell-tetrahedron integration of the linear interpolant (" << this->averageModeSource << ( this->gpuPicked ? "; r3d, or a z-sweep on the GPU; --subsamples ignored)\n" : "; r3d, or a z-sweep on the GPU with --gpu; --subsamples ignored)\n" );
+            message << "\t volume averaging       : EXACT cell-tetrahedron integration of the linear interpolant (" << this->averageModeSource << "; r3d; --subsamples ignored)\n";
         else
             message << "\t volume averaging       : SAMPLED (" << this->averageModeSource << ")\n";
     }
@@ -1194,22 +1109,6 @@ void User_options::printOptions()
         message << "\t triangulation          : sequential insertion (this build has no parallel insert: TBB=auto/1 or TBB_STD=1 with the tbb library)\n";
 #endif
     message << this->runModeLine();
-#ifdef PHASE_SPACE
-    // the GPU share of a GPU run: 'auto', the default, where it is resolved (DTFE.cpp psResolveGpuShare: the exact
-    // deposit of a build with the 3D GPU deposit); 'mixed' or a number given on any GPU run
-#ifdef GPU_PATH_BUILT
-    bool const autoShareResolved = this->psExactDeposit;
-#else
-    bool const autoShareResolved = false;
-#endif
-    if ( this->psUseMetal and ( this->psGpuShareSpec != -1 or autoShareResolved ) )
-        message << "\t GPU share              : " << this->psGpuShareText << " ("
-                << ( this->psGpuShareSpec == -2 ? "the GPU and the free cores in every mode, resolved with the plan"
-                     : this->psGpuShareSpec == -3 ? "the free device takes each partition, in the partition loop"
-                     : this->psGpuShareSpec == -4 ? "these partitions on the GPU, the others on the free cores"
-                     : this->psGpuShareSpec < 0 ? "the run mode's share, resolved with the plan" : "--gpu-share" )
-                << ")\n";
-#endif
     message << "\t 1Mpc = " << MpcValue << " in units of input data.\n";
     if ( poisson>0 )
         message << "\t Particle positions will be generated randomly. Particle number = " << (NO_DIM==2? poisson*poisson : poisson*poisson*poisson) << ".\n";
@@ -1252,7 +1151,7 @@ void User_options::sayInitialPositions(bool const inSnapshot) const
 
 
 // The short log's header: what the run reads, makes and how. The lines that a program reads back from a saved log
-// (src/analysis/runlog.cc, python/dtfelib/io.py: command, average, gradient, moments, device, run mode) begin as the full
+// (src/analysis/runlog.cc, python/dtfelib/io.py: command, average, gradient, moments, run mode) begin as the full
 // header's do.
 void User_options::printShortOptions()
 {
@@ -1300,8 +1199,6 @@ void User_options::printShortOptions()
     line( "velocity moments", "volume-weighted" );
     if ( gradient )
         line( "velocity gradient", this->faceGradient ? "from EXACT FACE sums (of the mean velocity)" : "the average of each stream's own" );
-    if ( ( this->aField.selected() or this->uField.selected() ) and not this->deviceLine.empty() )
-        line( "PS deposit", this->deviceLine );
 #else
     if ( average )
         line( "volume averaging", this->exactAverage ? "EXACT cell-tetrahedron integration" : "SAMPLED" );
@@ -1309,8 +1206,6 @@ void User_options::printShortOptions()
         line( "velocity gradient", "from EXACT FACE integrals" );
     else if ( this->perTetGradient or gradient )
         line( "velocity gradient", "each tetrahedron's own" );
-    if ( this->aField.selected() and this->DTFE and not this->deviceLine.empty() )
-        line( "'_a' interpolation", this->deviceLine );
 #endif
     line( "run mode", std::string( runModeName( this->runMode ) ) + ", " + std::to_string(
               this->coreBudgetNote.rfind( "kept:", 0 ) == 0 ? runModeState().ompDefault : this->coreBudget ) + " threads" +
@@ -1645,7 +1540,7 @@ void User_options::resolveAverageMode(po::variables_map &vm)
         source = this->exactFlag ? "--exact" : "--exact from LAMINA_EXACT_AVERAGE=1";
         // a redshift cone grid samples its '_a' fields (method 2, updateEntries): a warning and the sampled average,
         // not a refusal -- unless the request is refused anyway (MY_SCALAR, another method, '--average-method 2',
-        // velocityStd_a: checkGpuOptions and readAveragingOptions then say why)
+        // velocityStd_a: resolveGradientRoute and readAveragingOptions then say why)
         bool refused = otherMethod or a.velocity_std or ( methodGiven and this->method != 1 );
 #ifdef MY_SCALAR
         refused = true;
@@ -1672,8 +1567,7 @@ void User_options::resolveAverageMode(po::variables_map &vm)
 // The run mode (run_mode.h) into runMode, with the reason the run log's 'run mode' line gives (runModeSource). First given
 // wins: '--run-mode MODE' (exact lower case), LAMINA_RUN_MODE (any case; unset, empty or 'auto' is not given), else the
 // default: performance inside a batch job (SLURM_JOB_ID or PBS_JOBID set and not empty), else balanced; any other word errors.
-// PS-DTFE's '--gpu-share': 'auto' (default: the run mode's share, resolved with the plan), 'mixed' (auto's model in every run
-// mode) or a fraction 0..1 kept in per mille; DTFE.cpp psResolveGpuShare decides where it applies. applyRunMode sets the levers.
+// applyRunMode sets the levers.
 void User_options::resolveRunMode(po::variables_map &vm)
 {
     auto const modeOf = [](std::string const &w, RunMode &m)
@@ -1721,36 +1615,6 @@ void User_options::resolveRunMode(po::variables_map &vm)
             this->runModeSource = "--run-mode balanced, the default";
         }
     }
-#ifdef PHASE_SPACE
-    if ( vm.count("gpu-share") )
-    {
-        std::string const v = vm["gpu-share"].as<std::string>();
-        this->psGpuShareText = v;
-        if ( v == "auto" )
-            this->psGpuShareSpec = -1;
-        else if ( v == "mixed" )
-            this->psGpuShareSpec = -2;
-        else if ( v == "live" )
-            this->psGpuShareSpec = -3;
-        else if ( v.rfind( "list:", 0 ) == 0 )
-        {
-            if ( not psParseGpuList( v.substr( 5 ), this->psGpuList ) )
-                throwError( "Unknown value '", v, "' for '--gpu-share'; a 'list:' value is the partition indices that deposit on the GPU, comma-separated (list:0,2,5; 'list:' alone puts none on it)." );
-            this->psGpuShareSpec = -4;
-        }
-        else
-        {
-            // a fraction, the whole text a number from 0 to 1
-            double f = -1.;
-            size_t used = 0;
-            try { f = std::stod( v, &used ); }
-            catch (exception const &) { used = 0; }
-            if ( used == 0 or used != v.size() or not std::isfinite( f ) or f < 0. or f > 1. )
-                throwError( "Unknown value '", v, "' for '--gpu-share'; use a fraction from 0 to 1 (0.6: 60% of the partitions deposit on the GPU), 'auto' (the run mode's share), 'mixed' (the GPU and the free cores in every run mode), 'live' (whichever is free takes the next partition) or 'list:I,J,...' (these partitions on the GPU)." );
-            this->psGpuShareSpec = std::lround( f * 1000. );
-        }
-    }
-#endif
 }
 
 
@@ -1766,7 +1630,7 @@ static constexpr bool kPsFaceGradientDefault = true;
 // Why the face gradient (the velocity gradient from exact face integrals) is not this run's default route, or "" where it is:
 // it is 3D, on the DTFE interpolant, not in the MY_SCALAR build; PS-DTFE's face sums are integrated beside the exact
 // deposit, give the gradient of the VOLUME-weighted mean velocity and need every tetrahedron's faces (no halo release), and
-// are its default only while kPsFaceGradientDefault says so. checkGpuOptions asks only when neither flag nor
+// are its default only while kPsFaceGradientDefault says so. resolveGradientRoute asks only when neither flag nor
 // LAMINA_FACE_GRADIENT decides; the run then keeps the deposit's own gradient and the header's line gives this reason.
 std::string User_options::faceGradientBlocker(po::variables_map const &vm) const
 {
@@ -1800,18 +1664,14 @@ std::string User_options::faceGradientBlocker(po::variables_map const &vm) const
 }
 
 
-// Whether this run's grid work has a GPU path, as far as the options tell: a GPU build; a (PS-)DTFE field on a regular
-// '--grid' (no '--redshift-cone', no '--serve'); at most one scalar component; averaging method 1; in PS-DTFE no
-// '--ps-caustic-cusps'. A pass can still take the CPU (the 2^32-cell limit: avg1GpuUsable, psGpuEligible), with a warning
-// and a counted fall-back. Keep in step with those guards.
-// The sweep makes the exact averages of the density, the velocity and its face gradient, or of a scalar, over the whole periodic box
-// on the CPU: nothing asked for may need the partitions or CGAL's tessellation. LAMINA_STD_SWEEP=0: never.
+// The sweep makes the exact averages of the density, the velocity and its face gradient, or of a scalar, over the whole periodic
+// box: nothing asked for may need the partitions or CGAL's tessellation. LAMINA_STD_SWEEP=0: never.
 bool User_options::sweepOptions() const
 {
 #if NO_DIM==3 && !defined(PHASE_SPACE)
     if ( not std::is_same<Real, float>::value or Env::integer( "LAMINA_STD_SWEEP", 1 ) == 0 ) return false;
     Field a = this->aField, u = this->uField;
-    if ( not this->DTFE or this->method != 1 or not this->exactAverage or this->useMetal or not this->periodic or this->regionOn
+    if ( not this->DTFE or this->method != 1 or not this->exactAverage or not this->periodic or this->regionOn
          or this->redshiftConeOn or this->userDefinedSampling or u.selected() or this->partitionGiven or this->partNo >= 0
          or this->psServe or this->psResume or not this->psSamplePointsFile.empty() or not this->tessellationCacheDir.empty()
          or this->Voronoi or this->approxPSD or this->poisson != 0 or this->randomSample >= Real(0.) )
@@ -1827,55 +1687,10 @@ bool User_options::sweepOptions() const
 #endif
 }
 
-bool User_options::gpuPathRuns(po::variables_map const &vm) const
-{
-#ifdef GPU_PATH_BUILT
-    Field a = this->aField;   // the '_a' fields this build computes (as resolveAverageMode)
-#ifdef PHASE_SPACE
-    Field u = this->uField;   // PS-DTFE's unaveraged fields: the same deposit makes them, on the same device
-#else
-    Field u;                  // (standard DTFE's GPU path averages: its unaveraged fields are the CPU's)
-#endif
-#ifndef VELOCITY
-    a.deselectVelocity();
-    u.deselectVelocity();
-#endif
-#ifndef SCALAR
-    a.deselectScalar();
-    u.deselectScalar();
-#endif
-    bool const otherMethod = vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph")
-                             or vm.count("voronoi");
-    if ( not ( a.selected() or u.selected() ) or otherMethod or this->gridSize.empty() or vm.count("redshift-cone")
-         or this->psServe )
-        return false;
-    if ( a.selectedExactExtras() and not this->exactExtrasCpuOnly )   // 'momentum_a', 'densityGradient_a': the CPU
-        return false;                                                // deposit's (checkExactExtras; the flag drops them)
-#ifdef SCALAR
-    if ( ( a.scalar or a.scalar_gradient ) and noScalarComp != 1 )
-        return false;
-#ifdef PHASE_SPACE
-    // (PS-DTFE's unaveraged pass deposits on the same device, and psGpuEligible tests its fields too)
-    if ( ( this->uField.scalar or this->uField.scalar_gradient ) and noScalarComp != 1 )
-        return false;
-#endif
-#endif
-#ifdef PHASE_SPACE
-    return not this->psCausticCusps;
-#else
-    return this->method == 1;
-#endif
-#else
-    (void)vm;
-    return false;
-#endif
-}
 
-
-// Resolves the device into the Metal member, the triangulation's insert and the gradient route, and checks the
-// '--exact' combinations (exactAverage is resolved already: only an explicit '--exact' or LAMINA_EXACT_AVERAGE=1 reaches the
-// refusals).
-void User_options::checkGpuOptions(po::variables_map &vm)
+// Resolves the triangulation's insert and the velocity gradient's route, and checks the '--exact' combinations (exactAverage
+// is resolved already: only an explicit '--exact' or LAMINA_EXACT_AVERAGE=1 reaches the refusals).
+void User_options::resolveGradientRoute(po::variables_map &vm)
 {
     // the triangulation's insert: the default rule (psParallelTriangulation: the parallel insert above the size threshold),
     // '--parallel-triangulation' forces it, '--sequential-triangulation' turns it off; both at once is an error
@@ -1883,144 +1698,6 @@ void User_options::checkGpuOptions(po::variables_map &vm)
         throwError( "'--parallel-triangulation' and '--sequential-triangulation' exclude each other." );
     if ( this->sequentialTriangulation )
         this->psParallelTriangulation = false;
-    // THE DEVICE of the grid work (useMetal / psUseMetal), once, after the average and the run mode. First given wins:
-    // '--gpu' asks for the GPU; LAMINA_GPU (Env::tristate); in PS-DTFE an exact deposit's '--gpu-share' other than 0; else
-    // the program picks the GPU where the grid work has a GPU path (gpuPathRuns) and, in standard DTFE, the average is
-    // exact, in PS-DTFE the deposit is the sampled one. An asked GPU gets the warnings and the fall-back, a picked one none. The launcher reads a deviceLine starting with 'CPU' as the CPU, else one holding ' GPU' as the GPU.
-    {
-        int const pin = Env::tristate( "LAMINA_GPU" );   // 1 = as '--gpu', 0 = the CPU, -1 = unset or auto
-        std::string const pinSource = "LAMINA_GPU=" + Env::text( "LAMINA_GPU" );
-        bool const canRun = this->gpuPathRuns( vm );
-        bool gpu = false;
-        this->deviceSource = "";
-        this->gpuPicked = false;
-        if ( this->gpuAlias )
-        {
-            gpu = true;
-            this->deviceSource = "--gpu";
-        }
-        else if ( pin == 1 )
-        {
-            gpu = true;
-            this->deviceSource = pinSource;
-        }
-        else if ( pin == 0 )
-            this->deviceSource = pinSource;
-        else
-        {
-#ifdef PHASE_SPACE
-            // PS-DTFE's pick: the EXACT deposit on the CPU (its geometry in double, so a cell gets its share of a thin
-            // caustic tetrahedron to the output's rounding; the GPU's float32 clipping put up to 2-3% of such a share in
-            // the wrong cell of TNG100's 1024^3 grid, 17 Dec), the sampled one on the GPU where it runs. A '--gpu-share'
-            // other than 0 names how the GPU takes part, so it asks for the GPU.
-            bool const shareAsked = vm.count( "gpu-share" ) and this->psGpuShareSpec != 0;
-            if ( canRun and this->psExactDeposit and shareAsked )
-            {
-                gpu = true;
-                this->deviceSource = "--gpu-share " + this->psGpuShareText;
-            }
-            else
-            {
-                gpu = canRun and not this->psExactDeposit;
-                this->gpuPicked = gpu;
-            }
-#else
-            gpu = canRun and this->exactAverage;
-            this->gpuPicked = gpu;
-#endif
-        }
-        // 'momentum_a' and 'densityGradient_a' are made by the exact CPU deposit only: an asked GPU takes the CPU, but
-        // with '--exact-extras-cpu-only' (lamina run's MEAN_FIELD_EXTRA) the GPU keeps the run and they are left out
-        if ( gpu and this->exactExtrasCpuOnly and this->aField.selectedExactExtras() )
-        {
-            bool const two = this->aField.momentum or this->aField.density_gradient;
-            std::string const words = this->aField.exactExtrasWords();
-            this->aField.momentum = this->aField.density_gradient = false;
-            this->aField.deselectDensityWeighted();
-            MESSAGE::Message note( MESSAGE::brief( this->verboseLevel ) );
-            note << "Note: the deposit runs on the GPU, so this run leaves out " << words
-                 << " (made on the CPU only; '--exact-extras-cpu-only')"
-                 << ( two ? ": 'lamina meanfield' makes 'momentum_a' and 'densityGradient_a' from the grids" : "" ) << ".\n"
-                 << MESSAGE::Flush;
-        }
-        bool const extrasOnCpu = gpu and this->aField.selectedExactExtras();
-        std::string const extrasWords = this->aField.exactExtrasWords();
-        bool const extrasPlural = extrasWords.find( "' and '" ) != std::string::npos;
-        if ( extrasOnCpu )
-        {
-            gpu = false;
-            MESSAGE::Warning warning( this->verboseLevel );
-            warning << this->deviceSource << " asks for the GPU, but " << extrasWords << ( extrasPlural ? " are" : " is" )
-                    << " deposited on the CPU only: this run deposits on the CPU.\n" << MESSAGE::EndWarning;
-        }
-#ifdef PHASE_SPACE
-        // '--ps-cell-streams' on the Delaunay path: its records come from the CPU deposit's pieces
-        if ( gpu and this->psCellStreams > 0 and this->psElements == "delaunay" )
-        {
-            gpu = false;
-            MESSAGE::Warning warning( this->verboseLevel );
-            warning << this->deviceSource << " asks for the GPU, but '--ps-cell-streams' takes the CPU deposit's pieces: "
-                    << "this run deposits on the CPU.\n" << MESSAGE::EndWarning;
-        }
-        if ( gpu and ( this->psMap or this->psPointValues ) )   // (its sums are the CPU deposit's)
-        {
-            gpu = false;
-            MESSAGE::Warning warning( this->verboseLevel );
-            warning << this->deviceSource << " asks for the GPU, but '" << ( this->psMap ? "--ps-map" : "--point-values" ) << "' runs on the CPU: this run deposits on the CPU.\n"
-                    << MESSAGE::EndWarning;
-        }
-        if ( gpu and this->psAnnihilation )
-        {
-            gpu = false;
-            if ( not this->gpuPicked )
-            {
-                MESSAGE::Warning warning( this->verboseLevel );
-                warning << this->deviceSource << " asks for the GPU, but '--ps-annihilation' runs on the CPU.\n" << MESSAGE::EndWarning;
-            }
-        }
-        this->psUseMetal = gpu;
-#else
-        this->useMetal = gpu;
-#endif
-#ifdef GPU_PATH_BUILT
-        if ( extrasOnCpu )
-            this->deviceLine = "CPU (" + this->deviceSource + " given, but " + extrasWords + ( extrasPlural ? " are" : " is" )
-                               + " deposited on the CPU only)";
-        else if ( gpu and not this->gpuPicked )
-            this->deviceLine = std::string( GPU_BACKEND_NAME " GPU (" ) + this->deviceSource + ")";
-        else if ( gpu )
-#ifdef PHASE_SPACE
-            this->deviceLine = GPU_BACKEND_NAME " GPU (the default for the sampled deposit; LAMINA_GPU=0 keeps the run on the CPU)";
-#else
-            this->deviceLine = GPU_BACKEND_NAME " GPU (the default for the exact average; LAMINA_GPU=0 keeps the run on the CPU)";
-#endif
-        else if ( not this->deviceSource.empty() )
-            this->deviceLine = "CPU (" + this->deviceSource + ")";
-        else if ( this->aField.selectedExactExtras() and not this->exactExtrasCpuOnly )
-            this->deviceLine = "CPU (the default: " + extrasWords + ( extrasPlural ? " are" : " is" ) + " deposited on the CPU only)";
-#ifdef PHASE_SPACE
-        else if ( canRun )
-            this->deviceLine = "CPU (the default for the exact deposit; --gpu, LAMINA_GPU=1 or a --gpu-share runs it on the GPU)";
-#else
-        else if ( canRun )
-            this->deviceLine = "CPU (the default for the sampled average; --gpu runs it on the GPU)";
-#endif
-        else
-#ifdef PHASE_SPACE
-            this->deviceLine = "CPU (the default: this deposit has no GPU path)";
-#else
-            this->deviceLine = "CPU (the default: this average has no GPU path)";
-#endif
-#else
-        // a build without a GPU path: an asked GPU falls back with the deposits' warning, as '--gpu' does
-        if ( gpu )
-            this->deviceLine = "CPU (" + this->deviceSource + " given but this binary was built without GPU support; falling back)";
-        else if ( not this->deviceSource.empty() )
-            this->deviceLine = "CPU (" + this->deviceSource + ")";
-        else
-            this->deviceLine = "CPU (this binary was built without GPU support)";
-#endif
-    }
 
     // The velocity gradient's route (both binaries): the face gradient is the DEFAULT where faceGradientBlocker finds nothing
     // against it, unless '--per-tet-gradient' or LAMINA_FACE_GRADIENT=0 keeps the deposit's per-tetrahedron gradient (PS-DTFE:
@@ -2417,9 +2094,8 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
                 << MESSAGE::EndWarning;
     }
 
-    // the mean-flow gradient from face integrals (--face-gradient): the exact deposit (on the
-    // CPU, or on the GPU with the face sums from a CPU walk beside it), the volume-weighted mean (every PS-DTFE
-    // run's; the quotient form (dS - <v> dN) / sum V_s is that mean's), 3D
+    // the mean-flow gradient from face integrals (--face-gradient): the exact deposit, the volume-weighted mean (every
+    // PS-DTFE run's; the quotient form (dS - <v> dN) / sum V_s is that mean's), 3D
     if ( this->faceGradient )
     {
         if ( NO_DIM != 3 )
@@ -2525,7 +2201,7 @@ void User_options::readPaddingOptions(po::variables_map &vm)
 
 
 // 'momentum_a' and 'densityGradient_a': the exact cell averages of (rho/rho_bar) v and of grad(rho/rho_bar), made by the
-// exact CPU deposit of a 3D DTFE run (checkGpuOptions keeps such a run on the CPU). Standard DTFE: the density gradient is
+// exact deposit of a 3D DTFE run. Standard DTFE: the density gradient is
 // each tetrahedron's own (the interpolant is continuous), the momentum the integral of the product of two linear fields
 // (the pieces' second moments). PS-DTFE: the momentum from the mass-weighted sums (the density times the mass-weighted
 // mean velocity), the density gradient from the face integrals of the streams' density (Gauss: it holds the jumps at
@@ -2541,7 +2217,7 @@ void User_options::checkExactExtras(po::variables_map &vm)
         bool const two = f.momentum or f.density_gradient, rho = f.selectedDensityWeighted();
         return std::string( two ? " ('lamina meanfield --extra momentum density_gradient' makes them from the grids a run wrote)"
                                 : "" )
-               + ( rho ? " (the density-weighted fields need the exact CPU deposit of a 3D PS-DTFE run; no other route "
+               + ( rho ? " (the density-weighted fields need the exact deposit of a 3D PS-DTFE run; no other route "
                          "makes them)" : "" ) + ".";
     };
     // which of the selected ones a refusal takes: the two, the density-weighted velocity, its derivatives
@@ -2636,11 +2312,6 @@ void User_options::readAveragingOptions(po::variables_map &vm)
                         " (Monte Carlo sampling inside the Delaunay cell) to compute the velocity standard deviation inside the grid cell. Please use the averaging method 2 '--average-method 2' (Monte Carlo sampling inside the grid cell) to compute the velocity standard deviation." );
     }
 #endif
-    if ( this->useMetal and this->method!=1 )   // (an asked GPU only: the program picks it for method 1 alone)
-    {
-        MESSAGE::Warning warning( this->verboseLevel );
-        warning << this->gpuRequest() << " accelerates only the method-1 ('--average-method 1') volume-averaged interpolation; method " << this->method << " will run on the CPU.\n" << MESSAGE::EndWarning;
-    }
 #ifndef PHASE_SPACE
     if ( vm.count("subsamples") )
     {
@@ -2865,9 +2536,7 @@ void User_options::applyMethodFieldRules()
 // OpenMP default at start-up, by the mode's formula (runModeCoreBudget), unless an explicit lever beats it: a non-empty
 // OMP_NUM_THREADS keeps its count, a '--max-concurrent' above the mode's threads raises them. It goes into the process-wide
 // state the thread counts read and, when lowered, into this thread's OpenMP default (dtfeAdoptCoreBudget for later threads).
-
-// GPU buffer target / PS exact item cap: performance 0.25 s / 4M items, gentle and balanced 0.05 s / 500k. Gentle on Linux
-// also lowers the priority to nice 10.
+// Gentle on Linux also lowers the priority to nice 10.
 void User_options::applyRunMode()
 {
 #ifdef OPEN_MP
@@ -2888,29 +2557,24 @@ void User_options::applyRunMode()
     int budget = N0;
     this->coreBudgetNote = N0 < runtimeN ? "limited: this job's " + std::to_string( N0 ) + " of " +
                                                std::to_string( runtimeN ) + " CPUs" : std::string();
-    this->coreBudgetOwn = N0;
     std::string const ompThreads = Env::text( "OMP_NUM_THREADS" );
     if ( not ompThreads.empty() )
         this->coreBudgetNote = "kept: OMP_NUM_THREADS=" + ompThreads + " was given";
     else
     {
         budget = runModeCoreBudget( this->runMode, N0, perf );
-        this->coreBudgetOwn = budget;   // (the share of '--gpu-share mixed' follows it, never the raise below)
         if ( this->maxConcurrentOn and this->maxConcurrent > budget )
         {
             budget = this->maxConcurrent;
             this->coreBudgetNote = "raised: --max-concurrent " + std::to_string( this->maxConcurrent ) + " was given";
         }
     }
-    bool const performance = this->runMode == RunMode::Performance;
     RunModeState &state = runModeState();
     state.mode = this->runMode;
     state.ompDefault = N0;
     state.runtimeDefault = runtimeN;
     state.coreBudget = budget;
     state.budgetLowered = budget < runtimeN;
-    state.gpuTargetSec = performance ? 0.25 : 0.05;
-    state.psItemCap = performance ? size_t(4000000) : size_t(500000);
     this->coreBudget = budget;
 #ifdef OPEN_MP
     if ( state.budgetLowered )
@@ -3049,7 +2713,7 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
     this->readRegionOptions( vm );
     this->resolveAverageMode( vm );     // before every reader of exactAverage / psExactDeposit
     this->resolveRunMode( vm );
-    this->checkGpuOptions( vm );
+    this->resolveGradientRoute( vm );
     this->checkDirectoryOptions();
     this->checkPointEvalOptions( vm );
 #ifdef PHASE_SPACE
@@ -3094,25 +2758,15 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
                     "'--ngp', '--cic', '--tsc', '--pcs' or '--sph'." );
 #endif
 
-#ifndef PHASE_SPACE
-    // the sweep on the CPU is faster than partition by partition on the GPU: it goes before a GPU that nobody asked for
-    if ( this->useMetal and this->gpuPicked )
-    {
-        this->useMetal = false;
-        if ( this->sweepOptions() )
-        {
-            this->gpuPicked = false;
-            this->gpuGivenUp = this->deviceLine;
-            this->deviceLine = "CPU (the default: the whole box in one sweep; --gpu deposits its partitions on the GPU)";
-        }
-        else this->useMetal = true;
-    }
-#endif
-
     this->applyRunMode();   // the run mode's levers, before any thread exists (after readPartitionOptions: maxConcurrentOn)
 
     if ( showOptions and not this->listOutputs )   // ('--list-outputs' prints its plan alone)
+    {
         this->printOptions();
+        // (an old saved command; in the header, where the Runs tab reads the device: src/analysis/runlog.cc read_device)
+        if ( this->gpuFlag or this->gpuShare.find_first_not_of( "0." ) != std::string::npos )
+            MESSAGE::Message( MESSAGE::brief( this->verboseLevel ) ) << "the GPU deposit was removed: this runs on the CPU\n" << MESSAGE::Flush;
+    }
 }
 
 
@@ -3202,22 +2856,6 @@ void User_options::updateEntries(size_t const noTotalParticles,
             warning << "When computing the volume average of the fields on a redshift cone grid only volume averaging method 2 is available. The program will use volume averaging method '2 - Monte Carlo sampling using random points inside the grid cells' using '"<< noPoints <<"' random samples in each grid cell." << MESSAGE::EndWarning;
         }
     }
-#ifndef PHASE_SPACE
-    // a GPU the program picked (checkGpuOptions) runs method 1 alone: where user-given sampling points or a redshift
-    // cone grid took method 2 above (a cone given on the command line never meets the pick: gpuPathRuns), the pick
-    // takes the CPU without a warning, and the header's device line is replaced as its EXACT line is (an asked GPU
-    // stays as '--gpu': method 2 never reads it)
-    if ( this->gpuPicked and this->method != 1 )
-    {
-        this->useMetal = false;
-        this->gpuPicked = false;
-        this->deviceLine = "CPU (the default: this average has no GPU path)";
-        MESSAGE::Message corrected( MESSAGE::brief( verboseLevel ) );
-        corrected << "\t '_a' interpolation     : CPU (the default: this average has no GPU path; this replaces "
-                  << "the header's GPU line)\n" << MESSAGE::Flush;
-    }
-#endif
-
 
     // check that the option "--partition" is disabled when dealing with redshift cone or used defined sampling coordinates
     if ( partitionOn and (userSampling or redshiftConeOn) )

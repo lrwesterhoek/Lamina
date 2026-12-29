@@ -26,10 +26,6 @@ struct ProfileGrids {
 
 // profiles.DEFAULT_BINS: r / R of the shells (np.round(np.linspace(0.1, 3.0, 30), 4)).
 std::vector<double> default_shell_bins();
-// np.linspace(a, b, num) as numpy computes it (the last value exactly b).
-std::vector<double> np_linspace(double a, double b, int64_t num);
-// np.interp(x, xp, fp) for increasing xp (numpy's own arithmetic, including its edge rules).
-std::vector<double> np_interp(const std::vector<double>& x, const std::vector<double>& xp, const std::vector<double>& fp);
 
 // profiles.default_edges_mpc: the radius bin edges (Mpc) for a stack, DEFAULT_EDGES_SIGMA x sigma closed at L / 6.
 std::vector<double> default_edges_mpc(double sigma_mpc, double box_mpc, const std::string& radius);
@@ -136,9 +132,17 @@ Environment measure_environment(const Grid<float>& density, const std::vector<st
 // classify.vic_fraction: the fraction and the 16/84% of n_boot bootstrap fractions (numpy's default_rng(seed)).
 std::array<double, 3> vic_fraction(const std::vector<uint8_t>& vic, int n_boot, uint64_t seed);
 
-// The rows that are distinct among those where 'sample' is set (catalog.distinct_mask: distinct_voids over every
-// well-resolved void with an R_eff, then narrowed to the sample).
-std::vector<uint8_t> distinct_mask(const VoidCatalogue& cat, const std::vector<uint8_t>& sample);
+// The voids an analysis takes from a catalogue: the well-resolved ones (with 'deep' those below the deep-void threshold)
+// that have a radius 'r' (Mpc, a value a row: r_v_mpc_of, r_eff_mpc_of; NaN: none), of them the distinct ones unless
+// keep_overlaps (which are distinct is settled among all well-resolved voids with an R_eff: distinct_resolved).
+struct VoidSample {
+    std::vector<int64_t> rows;                   // of the catalogue, ascending
+    std::vector<double> r;                       // their radii
+    int64_t n_sample = 0, n_no_radius = 0, n_overlapping = 0;    // well resolved (and deep); of these without a radius, not distinct
+};
+VoidSample void_sample(const VoidCatalogue& cat, const std::vector<double>& r, bool deep, bool keep_overlaps);
+// The rows of void_sample's distinct voids by the crossing R_v, deep or not, as the catalogue keeps them.
+std::vector<int64_t> distinct_rows(const VoidCatalogue& cat);
 // R_v in Mpc per row under a definition ("crossing", "delta08", "ridge").
 std::vector<double> r_v_mpc_of(const VoidCatalogue& cat, const std::string& definition);
 // R_eff in Mpc per row (float32 as catalog.r_eff_mpc, NaN where not resolved).

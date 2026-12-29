@@ -148,7 +148,7 @@ def recentred_radii_cells(rho_mean, coords, r0_cells, fallback_cells=None, smoot
     """The raw -0.8 radius about RE-CENTRED centres: each of 'coords' moves to the minimum of the raw 'rho_mean'
     smoothed by 'smooth_cells' within search_frac x its uncentred radius 'r0_cells' (else 'fallback_cells'), up to
     n_iter passes. Returns raw_radii_cells' dict + 'coords_rc', 'offset_cells', 'rule' (0 not moved, 1 R0, 2 fallback)."""
-    from .fields import smooth_field
+    from .gridtools import smooth_field
     smooth_cells = float(RC_SMOOTH_CELLS if smooth_cells is None else smooth_cells)
     search_frac = float(RC_SEARCH_FRAC if search_frac is None else search_frac)
     n_iter = int(RC_ITER if n_iter is None else n_iter)

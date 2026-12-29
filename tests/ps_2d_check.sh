@@ -44,9 +44,10 @@ for o in m2 d2; do
     for f in "$TMP"/pan_g2.a_*; do cmp "$f" "$TMP/pan_$o.${f##*.}" || { echo "FAIL: 2D reader / particle store: ${f##*.} differs ($o)"; exit 1; }; done
 done
 echo "  PASS  2D: the straight reader and the particle store give the general reader's outputs"
-# --gpu where no GPU can run: the deposit falls back pass by pass, on any thread -- the run counts every
-# pass and says it once
-RUN "$TMP/pan_gfb" ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_gfb" --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density --partition 2 2 --max-concurrent 2 --gpu
+# an earlier version's --gpu: one line, and the run without it
+GONE=(--grid 32 --periodic --mpc-unit 1 --field density --partition 2 2 --max-concurrent 2)
+RUN "$TMP/pan_nogpu" ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_nogpu" "${GONE[@]}"
+RUN "$TMP/pan_gpu"   ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_gpu"   "${GONE[@]}" --gpu
 echo ">> convergence series (single-stream density, nSub 3, grid 96)"
 for n in 16 24 32 48; do
     GEN --out "$TMP/conv_$n.hdf5" --n $n --box 100 --amplitude-factor 1.8 --jitter-frac 0.02 --seed 42
@@ -130,10 +131,6 @@ rr=$?
 rs_said=0; grep -q -- "--resume: 2 of " "$TMP/rs.log" && rs_said=1
 rs_same=0; [ ! -e "$TMP/rs.runlog.checkpoint" ] && same "$TMP/rs_ref" "$TMP/rs" && rs_same=1
 echo "$rk ${nk:-0} $rr $rs_said $rs_same" > "$TMP/rscheck.txt"
-# the device with nothing given (LAMINA_GPU unset: the program picks; every other run here has tests/lib.sh's LAMINA_GPU=0)
-echo ">> the device line with LAMINA_GPU unset"
-RUN "$TMP/dv_ps"  env -u LAMINA_GPU ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/dv_ps"  --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density_a
-RUN "$TMP/dv_std" env -u LAMINA_GPU ./DTFE-2d    "$TMP/pan.hdf5" "$TMP/dv_std" --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density_a
 "$PY" - "$TMP" "$G" "$ROOT" <<'PYEOF'
 import numpy as np, re, sys
 from pathlib import Path
@@ -263,9 +260,9 @@ check("S --ps-alpha-shape counts mean spacings in the plane", said and abs(float
 log2 = (tmp / "pan_c2.log").read_text()
 same = all((tmp / f"pan_c1.{e}").read_bytes() == (tmp / f"pan_c2.{e}").read_bytes() for e in ("a_den", "a_streams"))
 check("S tessellation cache", "Reused the cached tessellation" in log2 and same, "the second run hits and its grids are identical")
-gfb = (tmp / "pan_gfb.log").read_text(errors="replace")
-check("S --gpu fallback counted", "4 partition deposit pass(es) were meant for the GPU and ran on the CPU instead" in gfb,
-      "a --gpu run with --partition 2 2 on the CPU-only 2D build says '4 partition deposit pass(es) ... ran on the CPU'")
+said = (tmp / "pan_gpu.log").read_text(errors="replace").count("the GPU deposit was removed: this runs on the CPU")
+check("S --gpu", said == 1 and all((tmp / f"pan_gpu.{e}").read_bytes() == (tmp / f"pan_nogpu.{e}").read_bytes() for e in ("den", "streams")),
+      f"accepted, {said} line(s) that say it runs on the CPU, the bytes of the run without it")
 
 # PE: point evaluation
 pst = np.fromfile(tmp / "pts.pts_streams", np.int32)
@@ -399,18 +396,6 @@ check("RS DTFE-2d '--average-method 2' killed and resumed",
       f"killed after 2 partitions (exit {rs_rk}, {rs_nk} of 4 in its checkpoint), resumed (exit {rs_rr}, "
       f"'--resume: 2 of' said: {rs_said == '1'}); every output the uninterrupted run's bytes, the checkpoint removed: "
       f"{rs_same == '1'}")
-
-# DV: the 2D builds have no GPU path: with nothing given the header's device line says so, and under tests/lib.sh's
-# LAMINA_GPU=0 (the other runs) it names the pin; neither warns about the GPU
-import re
-def device(name):
-    lines = re.findall(r"^\s*(?:'_a' interpolation|PS deposit) *: (.*)$", (tmp / f"{name}.log").read_text(errors="replace"), re.M)
-    return lines[-1] if lines else None
-for b, nothing, pinned in (("PS-DTFE-2d", "dv_ps", "pan_s"), ("DTFE-2d", "dv_std", "std")):
-    got, pin = device(nothing), device(pinned)
-    warned = "requested but this binary was built without GPU support" in (tmp / f"{nothing}.log").read_text(errors="replace")
-    check(f"DV {b} device line", got == "CPU (this binary was built without GPU support)" and pin == "CPU (LAMINA_GPU=0)"
-          and not warned, f"nothing given: '{got}', LAMINA_GPU=0: '{pin}'{', a GPU warning' if warned else ''}")
 
 # D: the standard 2D build
 sd = np.fromfile(tmp / "std.a_den", np.float32)

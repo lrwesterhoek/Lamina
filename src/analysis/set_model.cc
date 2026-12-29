@@ -6,11 +6,7 @@
 
 namespace lamina {
 
-namespace {
-constexpr double kLambda = 0.6911;             // (lamina twin's: TNG's, Planck 2015)
-}
-
-double SetModel::omega_l() const { return !dark_energy ? 0. : omega_m == kTwinOmegaM ? kLambda : 1. - omega_m; }
+double SetModel::omega_l() const { return !dark_energy ? 0. : omega_m == kTwinOmegaM ? kTngOmegaL : 1. - omega_m; }
 
 bool SetModel::operator==(const SetModel& o) const {
     auto near = [](double a, double b) { return std::abs(a - b) < 1e-5; };         // (a twin.json has six digits)

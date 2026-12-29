@@ -6,7 +6,6 @@
 // bootstrap test of the smoothings (fixed_r_statistics). One HDF5 table (-o) each; the script only draws.
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <iostream>
 #include <map>
 #include <set>
@@ -21,6 +20,7 @@
 #include "grid_input.h"
 #include "abundance.h"
 #include "npstats.h"
+#include "sample_stats.h"
 #include "spectral.h"
 #include "table_io.h"
 #include "theory.h"
@@ -37,12 +37,6 @@ namespace po = boost::program_options;
 
 void say(const std::string& s) { std::cerr << s << std::endl; }
 
-std::string gfmt(double v, int digits = 6) {
-    char b[64];
-    std::snprintf(b, sizeof b, "%.*g", digits, v);
-    return b;
-}
-
 const std::vector<double> kPct{16, 50, 84};
 constexpr double kRatioHalfWidth = 0.25;
 // fixed R (plot_void_population.FIXED_R_*)
@@ -56,14 +50,8 @@ std::vector<double> pick(const std::vector<double>& v, const std::vector<uint8_t
     return o;
 }
 
-// np.percentile of the finite values of x[sel] at 16/50/84 (NaN x 3 when none)
-std::vector<double> pct_of(const std::vector<double>& x, const std::vector<uint8_t>& sel) {
-    std::vector<double> v;
-    for (size_t i = 0; i < x.size(); i++)
-        if (sel[i] && std::isfinite(x[i])) v.push_back(x[i]);
-    if (v.empty()) return {NAN, NAN, NAN};
-    return np_percentiles(v, kPct);
-}
+// np.percentile of the finite values at 16/50/84 (NaN x 3 when none)
+std::vector<double> pct_of(const std::vector<double>& x) { return np_nanpercentiles(x, kPct); }
 
 // plot_void_population.ratio_at: measured / model of the voids within exp(+-half) of r0, the model averaged over that
 // window; (ratio, its Poisson error, the count)
@@ -116,7 +104,7 @@ BootCounts bootstrap_counts(const std::vector<double>& r, const std::vector<doub
         const size_t c = size_t((ijk[0] * nsub + ijk[1]) * nsub + ijk[2]);
         const double x = r[i];
         if (x < edges.back()) {
-            const std::vector<int64_t> h = abundance_histogram({x}, edges);
+            const std::vector<int64_t> h = figstats::histogram({x}, edges);
             for (size_t j = 0; j < nb; j++) hist[c * nb + j] += double(h[j]);
         }
         for (size_t j = 0; j < nr; j++) cum[c * nr + j] += x > radii[j];
@@ -231,8 +219,8 @@ int combine(const std::vector<std::string>& files, const std::string& out, const
     const double b = have[0].box_mpc, z = have[0].redshift;
     for (const auto& h : have)
         if (std::fabs(h.box_mpc - b) > 1e-9 * b)
-            return say("lamina population: --fixed-r-combine takes the tables of ONE output (box " + gfmt(b) + " vs " +
-                       gfmt(h.box_mpc) + " Mpc in " + h.file + ")"), 2;
+            return say("lamina population: --fixed-r-combine takes the tables of ONE output (box " + fmt_g(b) + " vs " +
+                       fmt_g(h.box_mpc) + " Mpc in " + h.file + ")"), 2;
     const double vol = std::pow(b, 3.0);
     double smax = 0;
     for (const auto& h : have) smax = std::max(smax, h.sigma_mpc);
@@ -391,8 +379,8 @@ int combine(const std::vector<std::string>& files, const std::string& out, const
     tw.attr("converged", paired[0] <= chi2_95);
     tw.attr("too_few", nmin < kFixedMinCount);
     tw.close();
-    say("lamina population: fixed R " + gfmt(lo, 4) + "-" + gfmt(hi, 4) + " Mpc over " + std::to_string(k) +
-        " catalogues, measured/" + model + " " + gfmt(rmean, 3) + " -> " + out);
+    say("lamina population: fixed R " + fmt_g(lo, 4) + "-" + fmt_g(hi, 4) + " Mpc over " + std::to_string(k) +
+        " catalogues, measured/" + model + " " + fmt_g(rmean, 3) + " -> " + out);
     return 0;
 }
 
@@ -403,20 +391,10 @@ std::vector<double> median_ci(const std::vector<double>& v, int64_t n_boot, uint
     for (double a : v)
         if (std::isfinite(a)) x.push_back(a);
     if (x.empty()) return {NAN, NAN, NAN};
-    const int64_t n = int64_t(x.size()), rows = std::max<int64_t>(n_boot, 1);
     NumpyRng rng(seed);
-    std::vector<int64_t> idx;
-    idx.reserve(size_t(n));
-    std::vector<double> meds(static_cast<size_t>(rows)), row(static_cast<size_t>(n));
-    for (int64_t b = 0; b < rows; b++) {
-        idx.clear();
-        rng.below(n, n, idx);
-        for (int64_t i = 0; i < n; i++) row[size_t(i)] = x[size_t(idx[size_t(i)])];
-        meds[size_t(b)] = np_median(row);
-    }
-    const std::vector<double> band = np_percentiles(meds, {16.0, 84.0});
-    std::vector<double> xs = x;
-    return {np_median(xs), band[0], band[1]};
+    std::vector<double> meds = bootstrap(x, std::max<int64_t>(n_boot, 1), rng, np_median);
+    const std::vector<double> q = np_percentiles(meds, {16.0, 84.0});
+    return {np_median(x), q[0], q[1]};
 }
 
 }  // namespace
@@ -516,7 +494,7 @@ int run_population(int argc, char** argv) {
         const theory::Cosmo cosmo = theory::snapshot_cosmology(in.root, &cosmo_source);
         // the samples (plot_void_population.snapshot_stats)
         std::vector<double> e(nv), p(nv), delta(nv);
-        std::vector<uint8_t> valid(nv), resolved(nv), deep(nv), all(nv, 1);
+        std::vector<uint8_t> valid(nv), resolved(nv), deep(nv);
         for (size_t i = 0; i < nv; i++) {
             e[i] = cat.bbks[i][0];
             p[i] = cat.bbks[i][1];
@@ -526,55 +504,40 @@ int run_population(int argc, char** argv) {
             deep[i] = resolved[i] && cat.deep[i];
         }
         const std::vector<double> r_eff = r_eff_mpc_of(cat), r_v = r_v_mpc_of(cat, "crossing");
-        std::vector<uint8_t> with_rv(nv);
-        for (size_t i = 0; i < nv; i++) with_rv[i] = resolved[i] && std::isfinite(r_v[i]);
-        const std::vector<uint8_t> counted = keep_overlaps ? with_rv : distinct_mask(cat, with_rv);
+        const VoidSample counted = void_sample(cat, r_v, false, keep_overlaps);
         const bool has_raw = !cat.raw_r_cells.empty();
         std::vector<double> raw_mpc(nv, NAN);
         if (has_raw)
             for (size_t i = 0; i < nv; i++) raw_mpc[i] = cat.raw_r_cells[i] * cell;
         std::string sf_def;
         std::vector<double> r_sf;
-        std::vector<uint8_t> sf_sel;
-        if (size_rv == "crossing" || (size_rv == "delta08raw" && !has_raw)) {
+        if (size_rv == "delta08raw" && has_raw) {
+            r_sf = raw_mpc;
+            sf_def = "delta08raw";
+        } else if ((size_rv == "delta08" && !cat.r_v_delta08_cells.empty()) || (size_rv == "ridge" && !cat.r_v_ridge_cells.empty())) {
+            r_sf = r_v_mpc_of(cat, size_rv);
+            sf_def = size_rv;
+        } else {
             r_sf = r_v;
             sf_def = "crossing";
-            sf_sel = counted;
-        } else {
-            if (size_rv == "delta08raw") {
-                r_sf = raw_mpc;
-                sf_def = "delta08raw";
-            } else if ((size_rv == "delta08" && !cat.r_v_delta08_cells.empty()) ||
-                       (size_rv == "ridge" && !cat.r_v_ridge_cells.empty())) {
-                r_sf = r_v_mpc_of(cat, size_rv);
-                sf_def = size_rv;
-            } else {
-                r_sf = r_v;
-                sf_def = "crossing";
-            }
-            std::vector<uint8_t> with_sf(nv);
-            for (size_t i = 0; i < nv; i++) with_sf[i] = resolved[i] && std::isfinite(r_sf[i]);
-            sf_sel = keep_overlaps ? with_sf : distinct_mask(cat, with_sf);
         }
-        int64_t n_counted = 0, n_with = 0, n_no_rv = 0, n_rv_all = 0, n_sf = 0, n_def = 0, n_never = 0, n_cap = 0;
-        for (size_t i = 0; i < nv; i++) {
-            n_counted += counted[i];
-            n_with += with_rv[i];
-            n_no_rv += resolved[i] && !std::isfinite(r_v[i]);
-            n_rv_all += std::isfinite(r_v[i]);
-            n_sf += sf_sel[i];
-            if (counted[i]) {
-                n_def += std::isfinite(r_sf[i]);
-                if (sf_def == "delta08raw") {
-                    n_never += cat.raw_never_below[i];
-                    n_cap += cat.raw_capped[i];
-                }
+        const std::vector<double> rv_sf = void_sample(cat, r_sf, false, keep_overlaps).r;
+        const std::vector<double>& rv_counted = counted.r;
+        const int64_t n_counted = int64_t(counted.rows.size()), n_rv_all = std::count_if(r_v.begin(), r_v.end(), [](double x) { return std::isfinite(x); });
+        int64_t n_def = 0, n_never = 0, n_cap = 0;
+        std::vector<double> delta_counted;
+        for (int64_t row : counted.rows) {
+            const size_t i = size_t(row);
+            delta_counted.push_back(delta[i]);
+            n_def += std::isfinite(r_sf[i]);
+            if (sf_def == "delta08raw") {
+                n_never += cat.raw_never_below[i];
+                n_cap += cat.raw_capped[i];
             }
         }
         auto count = [](const std::vector<uint8_t>& m) { int64_t c = 0; for (auto x : m) c += x; return c; };
         std::vector<uint8_t> reff_ok(nv);
         for (size_t i = 0; i < nv; i++) reff_ok[i] = resolved[i] && std::isfinite(r_eff[i]);
-        const std::vector<double> rv_sf = pick(r_sf, sf_sel), rv_counted = pick(r_v, counted);
 
         TableWriter tw(out);
         tw.attr("format", "lamina-void-population-1");
@@ -607,8 +570,8 @@ int run_population(int argc, char** argv) {
         tw.attr("n_resolved", count(resolved));
         tw.attr("n_deep", count(deep));
         tw.attr("n_counted", n_counted);
-        tw.attr("n_no_rv", n_no_rv);
-        tw.attr("n_overlapping", n_with - n_counted);
+        tw.attr("n_no_rv", counted.n_no_radius);
+        tw.attr("n_overlapping", counted.n_overlapping);
         tw.attr("n_rv_all", n_rv_all);
         {   // the figures' densities per Mpc^3 (Poisson error of the distinct count) and the resolved fraction
             const double vol = std::pow(box, 3.0);          // Python's box ** 3
@@ -619,20 +582,20 @@ int run_population(int argc, char** argv) {
             tw.attr("total_per_mpc3", double(nt) / vol);
             tw.attr("rv_all_per_mpc3", double(n_rv_all) / vol);
         }
-        tw.attr("n_sf", n_sf);
+        tw.attr("n_sf", int64_t(rv_sf.size()));
         tw.attr("frac_sf_defined", n_counted ? double(n_def) / double(n_counted) : NAN);
         tw.attr("n_sf_never_below", n_never);
         tw.attr("n_sf_capped", n_cap);
-        tw.f64("r_eff_pct", pct_of(r_eff, resolved));
-        tw.f64("r_v_pct", pct_of(r_v, counted));
-        tw.f64("e_pct", pct_of(e, valid));
-        tw.f64("p_pct", pct_of(p, valid));
-        tw.f64("delta_pct", pct_of(delta, all));
+        tw.f64("r_eff_pct", pct_of(pick(r_eff, resolved)));
+        tw.f64("r_v_pct", pct_of(rv_counted));
+        tw.f64("e_pct", pct_of(pick(e, valid)));
+        tw.f64("p_pct", pct_of(pick(p, valid)));
+        tw.f64("delta_pct", pct_of(delta));
         // the samples the distribution and abundance figures draw
         tw.f64("r_eff", pick(r_eff, reff_ok));
         tw.f64("delta_resolved", pick(delta, reff_ok));
         tw.f64("r_v", rv_counted);
-        tw.f64("delta_counted", pick(delta, counted));
+        tw.f64("delta_counted", delta_counted);
         tw.f64("e", pick(e, valid));
         tw.f64("p", pick(p, valid));
         tw.f64("delta_valid", pick(delta, valid));
@@ -757,23 +720,13 @@ int run_population(int argc, char** argv) {
                     kept.push_back(i);
                 }
             } else {
-                std::vector<uint8_t> s0(nv);
-                for (size_t i = 0; i < nv; i++) s0[i] = resolved[i] && std::isfinite(r[i]);
-                sel = distinct_mask(cat, s0);
-                if (recentre) {
-                    // _drop_same_centre: two minima re-centred onto one raw minimum count once (the deeper kept)
-                    std::vector<size_t> rows;
-                    for (size_t i = 0; i < nv; i++)
-                        if (sel[i]) rows.push_back(i);
-                    std::stable_sort(rows.begin(), rows.end(), [&](size_t a, size_t b2) { return delta[a] < delta[b2]; });
-                    std::set<std::array<int64_t, 3>> seen;
-                    for (size_t i : rows) {
-                        const Cell& c = cat.rc_coords[i];
-                        if (!seen.insert({c[0], c[1], c[2]}).second) {
-                            sel[i] = 0;
-                            n_dup++;
-                        }
-                    }
+                std::vector<int64_t> rows = void_sample(cat, r, false, false).rows;
+                // _drop_same_centre: two minima re-centred onto one raw minimum count once (the deeper kept)
+                if (recentre) std::stable_sort(rows.begin(), rows.end(), [&](int64_t a, int64_t b2) { return delta[size_t(a)] < delta[size_t(b2)]; });
+                std::set<Cell> seen;
+                for (int64_t i : rows) {
+                    if (recentre && !seen.insert(cat.rc_coords[size_t(i)]).second) n_dup++;
+                    else sel[size_t(i)] = 1;
                 }
             }
             std::vector<double> rs, ps, off, offs, r0s;
@@ -830,8 +783,8 @@ int run_population(int argc, char** argv) {
         }
         tw.close();
         say("lamina population: " + std::to_string(nv) + " minima, " + std::to_string(count(resolved)) + " resolved, " +
-            std::to_string(n_counted) + " distinct with an R_v; size function (" + sf_def + ") " + std::to_string(n_sf) +
-            " voids, measured/" + model + " " + gfmt(ra[0], 3) + " at the median " + gfmt(med, 3) + " Mpc -> " + out);
+            std::to_string(n_counted) + " distinct with an R_v; size function (" + sf_def + ") " + std::to_string(rv_sf.size()) +
+            " voids, measured/" + model + " " + fmt_g(ra[0], 3) + " at the median " + fmt_g(med, 3) + " Mpc -> " + out);
         return 0;
     } catch (const std::exception& e) {
         say(std::string("lamina population: ") + e.what());

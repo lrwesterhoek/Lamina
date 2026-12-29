@@ -21,6 +21,7 @@
 
 #include "../field_table.h"
 #include "fieldset.h"
+#include "h5util.h"
 #include "numpy_ops.h"
 
 namespace fs = std::filesystem;
@@ -546,10 +547,9 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
         const auto box = header_attr(combined, "BoxSize");
         const auto np = header_attr(combined, "NumPart_ThisFile", 1);
         auto mass = header_attr(combined, "MassTable", 1);
-        const auto h = header_attr(combined, "HubbleParam");
         if (box && np && mass && *mass > 0) {
             double m = *mass;
-            if (!header_has(combined, "HFreeUnits") && h) m /= *h;
+            if (!header_has(combined, "HFreeUnits")) m /= h5::snapshot_value(h5::open_file(combined), "HubbleParam").value_or(1.);
             const double bm = *box / 1000.0;
             in.rho_bar = *np * m / (bm * bm * bm);
         }

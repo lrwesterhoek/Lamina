@@ -14,7 +14,7 @@
 # are ad-hoc signed, not notarized (that needs a paid Apple Developer account): the first time, macOS refuses to open
 # the .pkg and System Settings > Privacy & Security offers "Open Anyway". The app it installs then opens normally
 # (an installer's files carry no quarantine). Runs on the macOS version it was built on and newer (Homebrew's
-# libraries are built for it). On Apple Silicon the 3D programs are built with the Metal GPU code (METAL=1).
+# libraries are built for it).
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION=""; PYRT=""; OUT="$REPO/dist"; BUILD=1
@@ -38,9 +38,9 @@ ARCH="$(uname -m)"
 BUNDLE_ID="io.github.lrwesterhoek.lamina"
 BREW="$(brew --prefix)"
 if [ "$ARCH" = arm64 ]; then
-    ARCH_FLAGS="${ARCH_FLAGS:--mcpu=apple-m1}"; GPU=(METAL=1)
+    ARCH_FLAGS="${ARCH_FLAGS:--mcpu=apple-m1}"
 else
-    ARCH_FLAGS="${ARCH_FLAGS:--march=x86-64-v3 -mtune=generic}"; GPU=()
+    ARCH_FLAGS="${ARCH_FLAGS:--march=x86-64-v3 -mtune=generic}"
 fi
 JOBS="$(sysctl -n hw.ncpu)"
 # our programs for this macOS version on (Homebrew's libraries are built for it too); the installer's minimum is
@@ -49,8 +49,8 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$(sw_vers -productV
 
 cd "$REPO"
 if [ "$BUILD" -eq 1 ]; then
-    make DTFE PS-DTFE lamina lamina-app ${GPU[@]+"${GPU[@]}"} ARCH_FLAGS="$ARCH_FLAGS" -j"$JOBS"
-    make DTFE PS-DTFE DOUBLE=1 ${GPU[@]+"${GPU[@]}"} ARCH_FLAGS="$ARCH_FLAGS" -j"$JOBS"
+    make DTFE PS-DTFE lamina lamina-app ARCH_FLAGS="$ARCH_FLAGS" -j"$JOBS"
+    make DTFE PS-DTFE DOUBLE=1 ARCH_FLAGS="$ARCH_FLAGS" -j"$JOBS"
     make DTFE PS-DTFE DIM=2 ARCH_FLAGS="$ARCH_FLAGS" -j"$JOBS"
 fi
 [ -x ./lamina-app ] || { echo "error: ./lamina-app is not built" >&2; exit 1; }
@@ -150,14 +150,14 @@ for b in "$C/MacOS/lamina-app" "$TREE/lamina" "$TREE/DTFE" "$TREE/PS-DTFE"; do
     QT_QPA_PLATFORM=offscreen "$b" --help >/dev/null 2>&1 || { echo "error: $b does not start" >&2; "$b" --help 2>&1 | tail -5 >&2; exit 1; }
 done
 # a real run, not only --help: the bundled Python's packages, the demo's snapshot (lamina demo-snapshot, as the app
-# makes it), PS-DTFE on it (on the CPU: a build machine may have no GPU), lamina voids on the grids (a library copied
+# makes it), PS-DTFE on it, lamina voids on the grids (a library copied
 # twice, two HDF5s in one process, shows only here)
 if [ -n "$PYRT" ]; then
     R="$WORK/smoke"; mkdir -p "$R"
     env -i HOME="$R" PATH=/usr/bin:/bin PYTHONNOUSERSITE=1 "$TREE/python-runtime/bin/python3" -c "import numpy, scipy, h5py, matplotlib.pyplot" \
         && env -i HOME="$R" PATH=/usr/bin:/bin "$TREE/lamina" demo-snapshot \
             --out "$R/cw16.hdf5" --n 16 --box 100 --amplitude-factor 1.5 --crossed-waves >/dev/null \
-        && env -i HOME="$R" PATH=/usr/bin:/bin LAMINA_GPU=0 "$TREE/PS-DTFE" "$R/cw16.hdf5" "$R/demo" --grid 16 --input-format 105 --mpc-unit 1 \
+        && env -i HOME="$R" PATH=/usr/bin:/bin "$TREE/PS-DTFE" "$R/cw16.hdf5" "$R/demo" --grid 16 --input-format 105 --mpc-unit 1 \
             --periodic --field density_a velocity_a --exact > "$R/ps.log" 2>&1 \
         && env -i HOME="$R" PATH=/usr/bin:/bin "$TREE/lamina" voids "$R/demo" --box-mpc 100 --cache-dir "$R/voids" > "$R/voids.log" 2>&1 \
         || { echo "error: the demo run from the app failed:" >&2; tail -20 "$R"/*.log >&2 2>/dev/null; exit 1; }

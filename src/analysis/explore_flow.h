@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "cancel.h"
 #include "expansion.h"
 #include "explore_data.h"
 
@@ -62,22 +63,11 @@ struct Progress {
     const std::atomic<bool>* cancel_too = nullptr;       // another job's stop flag, read beside 'cancel'
     std::function<void(const std::string&)> say;
 };
-struct Cancelled : std::runtime_error {
-    Cancelled() : std::runtime_error("flow lines: no longer wanted") {}
+struct Cancelled : lamina::Cancelled {
+    Cancelled() : lamina::Cancelled("flow lines: no longer wanted") {}
 };
 
-// ---- the cosmology
-struct Cosmology {
-    double H0 = 67.74, Om = 0.3089, OL = 0.6911;
-    DarkEnergy de;          // a twin's other dark energy (theory::Cosmo)
-    bool curvature = true;
-};
-Cosmology cosmology(const OutputSet& o);          // the snapshot header's, else IllustrisTNG's Planck 2015
-// whether cosmology() opens no file for this snapshot (read before, util.h's remembered_value), and what makes it so: for a
-// thread other than the screen's, which would wait for whatever else reads with HDF5
-bool cosmology_known(const std::string& snapshot);
-void read_cosmology(const std::string& snapshot);
-double hubble_rate(double a, const Cosmology& c); // km/s/Mpc
+double hubble_rate(double a, const theory::Cosmo& c); // km/s/Mpc
 
 // ---- one snapshot's velocity on the flow grid
 class FlowGrid {
@@ -180,8 +170,8 @@ std::shared_ptr<const FlowGrid> flow_slice(const std::shared_ptr<const OutputSet
 // the grid's fastest speed (FlowGrid::vmax), kept in the user cache once known (the steps of path lines need every
 // snapshot's speed first; with it, a large grid's file is read only where the lines pass)
 double flow_vmax(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr, int64_t at_most = 0);
-int64_t drop_flow_grids();                       // the flow grids, particle rows and lines held: let go; the bytes they held
-                                                 // (not mapped files')
+int64_t flow_grids_held();                       // the bytes of the flow grids, particle rows and lines kept (not mapped files')
+int64_t drop_flow_grids();                       // let go of them; the bytes they held
 int64_t flow_memo_bytes();
 std::string cache_dir();
 
@@ -194,11 +184,11 @@ Outputs between(const Outputs& chain, double z0, double z1);
 // ---- the time-dependent flow
 class Flow {
 public:
-    Flow(std::vector<std::shared_ptr<const FlowGrid>> grids, const Cosmology& c);
+    Flow(std::vector<std::shared_ptr<const FlowGrid>> grids, const theory::Cosmo& c);
     // Snapshots read when a step needs them: only the two around the time being stepped are held (grids too large
     // to hold all at once). 'outs' any order; vmax[i] is outs[i]'s fastest speed (flow_vmax).
     Flow(const std::vector<std::shared_ptr<const OutputSet>>& outs, const std::vector<double>& vmax, int64_t at_most,
-         const Cosmology& c, std::function<std::shared_ptr<const FlowGrid>(const std::shared_ptr<const OutputSet>&)> load);
+         const theory::Cosmo& c, std::function<std::shared_ptr<const FlowGrid>(const std::shared_ptr<const OutputSet>&)> load);
     mutable std::vector<std::shared_ptr<const FlowGrid>> grids;   // (lazy: null where not held)
     std::vector<double> a, k, vmax;
     int d;
@@ -261,17 +251,6 @@ Head head(const Line& line);
 std::vector<Pt> mass_seed_points(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
                                  int count, uint64_t rng_seed = 0);
 
-// numpy's default_rng(seed) (SeedSequence + PCG64): uniform(low, high) draws
-class Pcg64 {
-public:
-    explicit Pcg64(uint64_t seed);
-    uint64_t next64();
-    double next_double() { return double(next64() >> 11) * (1.0 / 9007199254740992.0); }
-    double uniform(double low, double high) { return low + (high - low) * next_double(); }
-private:
-    unsigned __int128 state_ = 0, inc_ = 0;
-};
-
 // ---- the particles' own paths: the snapshot files' dark-matter particles (PartType1) that sit on the slice at the
 // snapshot shown, found again by their IDs in every snapshot between (each one's combined_NNN.hdf5), the curve between
 // two snapshots the cubic in a through both positions with the velocities' dx/da = v / (a^2 H) as its slopes. The
@@ -284,7 +263,7 @@ struct ParticleSnap {
     double a = 1;
 };
 std::string particles_why(const OutputSet& o);   // '' when its snapshot file holds PartType1 coordinates and IDs
-Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& snaps, const Cosmology& c, int axis,
+Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& snaps, const theory::Cosmo& c, int axis,
                      std::array<int, 2> rest, double position, double half_width, std::array<double, 2> lo,
                      std::array<double, 2> hi, int count, Progress* prog = nullptr, int64_t chunk = 0,
                      bool uniform = false);
@@ -325,6 +304,7 @@ struct Result {
     std::optional<double> z_other;
     std::optional<double> moved, out_of_plane;
     std::optional<std::array<double, 3>> motion;      // Request::frame's, taken off the velocity (km/s)
+    std::string note;                     // cosmology_note of what carried the matter (streamlines: none)
 };
 Result compute(const Request& req);
 // the lines made last, by the caller's key for the request (its files as they are included): kept up to 128 MB, the least

@@ -66,17 +66,6 @@ def smoothing_length_mpc() -> float:
     return max(float(config.SMOOTHING_SIGMA_CELLS), 1.0) * float(config.CELL_SIZE)
 
 
-def ellipsoid_cuts_mpc() -> dict[str, float]:
-    """config.ELLIPSOID_CUT_RULES in Mpc for the current simulation and smoothing, read at CALL time (the plot
-    scripts' --smooth sets config.SMOOTHING_SIGMA_CELLS after import, so an import-time value would hold the
-    gate at 100 cells): min_axis_mpc = rule x cell, max_axis_mpc = min(rule x sigma, rule x box), the ratio."""
-    r, cell = config.ELLIPSOID_CUT_RULES, float(config.CELL_SIZE)
-    return {'min_axis_mpc': float(r['min_axis_cells']) * cell,
-            'max_axis_mpc': min(float(r['max_axis_sigma']) * smoothing_length_mpc(),
-                                float(r['max_axis_box_frac']) * float(config.BOX_SIZE)),
-            'max_axis_ratio': float(r['max_axis_ratio'])}
-
-
 VOID_GATES = ('none', 'ellipsoid')      # the default first
 
 
@@ -87,15 +76,6 @@ def void_gate() -> str:
     if g not in VOID_GATES:
         raise ValueError(f"LAMINA_VOID_GATE must be one of {VOID_GATES}, got {g!r}")
     return g
-
-
-def gate_cuts_mpc() -> dict[str, float]:
-    """The cuts the returned catalogue's well_resolved is taken with under void_gate(): ellipsoid_cuts_mpc(), with
-    max_axis_mpc = inf under 'none'."""
-    cuts = ellipsoid_cuts_mpc()
-    if void_gate() == 'none':
-        cuts['max_axis_mpc'] = float('inf')
-    return cuts
 
 
 def _param_hash():

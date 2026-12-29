@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "cancel.h"
 #include "explore_data.h"
 #include "explore_view.h"
 #include "run_times.h"
@@ -91,7 +92,7 @@ struct ExactPlan {
     int64_t i0 = 0, k = 1;                   // the slab's cells along the axis: i0 .. i0+k-1
     std::optional<std::array<int, 3>> partition;
     uint64_t whole_bytes = 0;                // the size of the kept tessellation it takes, one that is not split (0: none)
-    std::vector<std::string> env;            // NAME=value: this program's environment, the device pinned
+    std::vector<std::string> env;            // NAME=value: this program's environment, for a log without colours
     std::array<std::array<double, 2>, 3> window{};   // a phase-space run's deposit window (Mpc, per axis)
     bool periodic = true;
     TessRun tess;                            // the tessellation it takes (not on lattice cells)
@@ -164,7 +165,7 @@ struct ExactStep {
 };
 ExactStep exact_step(const std::string& line);
 // run the plan's command; 'progress' per new step; throws runtime_error (its last lines) on a failure and
-// "cancelled" on a cancel. The output folder is left for load_exact_fields (remove it after).
+// Cancelled on a cancel. The output folder is left for load_exact_fields (remove it after).
 void run_exact(const ExactPlan& plan, ExactRun& run, const std::function<void(const ExactStep&)>& progress);
 
 // ---- the fields it wrote

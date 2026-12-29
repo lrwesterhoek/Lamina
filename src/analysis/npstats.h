@@ -3,6 +3,7 @@
 // halves of the 64-bit outputs), np.percentile's linear rule and np.nanmean's NaN handling.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -20,6 +21,7 @@ public:
     uint32_t next32();
     // Generator.random() / uniform(0, 1): the top 53 bits of next64() over 2^53.
     double next_double() { return double(next64() >> 11) * (1.0 / 9007199254740992.0); }
+    double uniform(double low, double high) { return low + (high - low) * next_double(); }
     // Generator.integers(0, n) for 1 <= n <= 2^32 (one draw; successive calls continue one stream, as successive
     // elements of one call do).
     int64_t below(int64_t n);
@@ -71,8 +73,17 @@ double np_std(const std::vector<double>& v, int ddof);
 // np.var(v, ddof), the same two passes without the square root.
 double np_var(const std::vector<double>& v, int ddof);
 
+// np.linspace(a, b, num) as numpy computes it (the last value exactly b).
+std::vector<double> np_linspace(double a, double b, int64_t num);
+// np.interp(x, xp, fp) for increasing xp (numpy's own arithmetic, including its edge rules).
+std::vector<double> np_interp(const std::vector<double>& x, const std::vector<double>& xp, const std::vector<double>& fp);
+
 // The eigen-decomposition of a symmetric 3x3 matrix given as (00, 01, 02, 11, 12, 22): eigenvalues descending, unit
 // eigenvectors (vec[k] = eigenvector k) with the sign that makes the largest component positive.
 void sym3_eigen(const double* h6, double ev[3], double vec[3][3]);
+
+// The solution x of the 3x3 system M x = b (M row by row): np.linalg.solve's elimination with partial pivoting; false when
+// M is singular or x is not finite.
+bool solve3(std::array<double, 9> M, std::array<double, 3> b, double x[3]);
 
 }  // namespace lamina

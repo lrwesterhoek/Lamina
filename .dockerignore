@@ -13,8 +13,6 @@ libDTFE.*
 DTFE_include/
 tests/tmp/
 tests/__pycache__/
-metal/*.air
-metal/*.metallib
 # third_party/r3d MUST ship: r3d.o is unconditionally on both binaries' link lines, so excluding
 # the whole directory breaks the image build. Only metal-cpp is macOS-only and safe to drop.
 third_party/metal-cpp/

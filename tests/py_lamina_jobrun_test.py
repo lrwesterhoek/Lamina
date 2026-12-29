@@ -503,6 +503,17 @@ def t_queue_kept(tmp):
             assert spec["keep_tess"] is True, spec
 
 
+def t_queue_device(tmp):
+    """A job queued with a Device: the setting goes, and a waiting one that asked for the GPU says that it runs on the CPU."""
+    said = "the GPU deposit was removed: this runs on the CPU"
+    cases = [(False, "waiting", "", ""), (True, "waiting", "", said), ("mixed", "waiting", "", said), (True, "waiting", "own", "own"), (True, "done", "", "")]
+    entries = [{"kind": kind, "spec": {"sim": "A", "snapshots": [4], "advanced": {"gpu": gpu, "partition": 2}}, "title": "x", "state": state, "note": note}
+               for kind in ("grids", "custom") for gpu, state, note, _ in cases]
+    for e, got, want in zip(entries, lamina_queue(entries, plain_env(tmp))["entries"], [c[3] for c in cases] * 2):
+        d = got["dict"]
+        assert got["ok"] and d["note"] == want and d["spec"]["advanced"] == {"partition": 2}, (e, d)
+
+
 def t_tng_job(tmp):
     """TNG's own fields from the Runs tab's 'Make missing files…', in the job of the mean-field grids: alone, beside them, kept in a
     saved queue; without the density that they lie beside, or of an unknown name."""
@@ -774,6 +785,7 @@ def app_part():
     check("160 saved queue entries: the same ones read, with the launcher's settings and state (lamina job queue)",
           lambda: t_queue_entries(tmp), required=True)
     check("a queued job of the Grids tab keeps every setting; an older version's runs as it did", lambda: t_queue_kept(tmp), required=True)
+    check("a queued job with a Device: it runs on the CPU, and says so where it asked for the GPU", lambda: t_queue_device(tmp), required=True)
     check("TNG's own fields as a queued job of the Runs tab", lambda: t_tng_job(tmp), required=True)
     words.check("what the Queue tab says of them", lambda: t_queue_words(tmp), required=True)
     check("4 saved queues run by the Qt app and by the launcher: skipped and empty jobs, a failing job with and without "

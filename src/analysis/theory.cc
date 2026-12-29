@@ -15,13 +15,15 @@
 #include "fieldset.h"
 #include "grid_input.h"
 #include "h5util.h"
+#include "npstats.h"
 #include "numpy_ops.h"
 #include "run_layout.h"
 #include "table_io.h"
 #include "util.h"
-#include "void_stats.h"
 
 namespace lamina::theory {
+
+double tophat_w(double x) { return x > 1e-6 ? 3.0 * (std::sin(x) - x * std::cos(x)) / std::pow(x, 3.0) : 1.0; }
 
 namespace {
 
@@ -49,8 +51,6 @@ double growth_raw(double a, const Cosmo& c) {
     for (size_t i = 0; i < x.size(); i++) f[i] = 1.0 / std::pow(x[i] * e_of_a(x[i], c.omega_m, c.omega_l), 3.0);
     return e_of_a(a, c.omega_m, c.omega_l) * trapz(f.data(), x.data(), x.size());
 }
-
-double tophat_w(double x) { return x > 1e-6 ? 3.0 * (std::sin(x) - x * std::cos(x)) / std::pow(x, 3.0) : 1.0; }
 
 // spectra.sigma_r of the unnormalised k^n_s T^2 at R = 8/h: the sigma_8 normalisation.
 double linear_amplitude(const Cosmo& c) {
@@ -98,8 +98,22 @@ const Pk0& pk0(const Cosmo& c) {
     return cache.back().second;
 }
 
-// The cosmology the twin.json or zoom.json of a run gives ('path': a file or folder of the run), and that file's name.
-std::optional<std::pair<Cosmo, std::string>> run_cosmology(const std::string& path) {
+// a snapshot file (no id: it is not there, or cannot be read) and its values
+h5::Id opened(const std::string& file) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec)) return {};
+    try {
+        h5::quiet();
+        return h5::open_file(file);
+    } catch (const h5::Error&) {
+        return {};
+    }
+}
+std::optional<double> stored(const h5::Id& file, const char* name) { return file.ok() ? h5::snapshot_value(file, name) : std::nullopt; }
+
+}  // namespace
+
+std::optional<RunCosmology> run_cosmology(const std::string& path) {
     const std::string folder = runs::marked_folder(path);
     for (const char* marker : {"zoom.json", "twin.json"}) {
         const auto file = folder.empty() ? std::nullopt : read_json_file(folder + "/" + marker);
@@ -113,12 +127,36 @@ std::optional<std::pair<Cosmo, std::string>> run_cosmology(const std::string& pa
         take("sigma_8", c.sigma8), take("sigma_8_run", c.sigma8);     // (of its initial conditions, and its own)
         take("w0", c.de.w0), take("wa", c.de.wa);
         c.curvature = c.omega_l != 0.0;
-        return std::pair{c, std::string(marker)};
+        return RunCosmology{c, marker};
     }
     return std::nullopt;
 }
 
-}  // namespace
+FoundCosmo find_cosmology(const std::function<std::optional<double>(const char*)>& value, const std::optional<RunCosmology>& run) {
+    FoundCosmo f;
+    Cosmo& c = f.c;
+    if (run) c = run->c;
+    auto get = [&](const char* name) {
+        const auto v = value ? value(name) : std::nullopt;
+        return v && std::isfinite(*v) ? v : std::nullopt;
+    };
+    const auto om = get("Omega0"), ol = get("OmegaLambda"), h = get("HubbleParam");
+    const bool om_ok = om && *om > 0.0 && *om <= 1.5, h_ok = h && *h > 0.1 && *h < 2.0, ol_ok = ol && *ol >= 0.0 && *ol <= 2.0;
+    if (om_ok) c.omega_m = *om;
+    if (ol_ok) c.omega_l = *ol;
+    else if (om_ok && !run) c.omega_l = 1.0 - c.omega_m;       // flat
+    if (h_ok) c.h = *h;
+    if (const auto w0 = get("DarkEnergyW0")) c.de.w0 = *w0, c.de.wa = get("DarkEnergyWa").value_or(0.0);
+    if (const auto ok = get("OmegaCurvature"); ok && *ok == 0.0) c.curvature = false;
+    if (const auto ob = get("OmegaBaryon"); ob && *ob > 0.005 && *ob < c.omega_m) c.omega_b = *ob;
+    if (const auto ns = get("SpectralIndex"); ns && *ns > 0.5 && *ns < 1.5) c.n_s = *ns;
+    if (const auto s8 = get("Sigma8"); s8 && *s8 > 0.0 && *s8 < 5.0) c.sigma8 = *s8;
+    f.no_omega = !run && !om_ok, f.no_h = !run && !h_ok;
+    const std::string rest = run ? run->marker : "planck2015";
+    const int found = int(om_ok) + int(ol_ok) + int(h_ok);
+    f.source = found == 3 ? "header" : found == 0 ? rest : "header+" + rest;
+    return f;
+}
 
 Cosmo snapshot_cosmology(const std::string& path, std::string* source) {
     namespace fs = std::filesystem;
@@ -138,44 +176,27 @@ Cosmo snapshot_cosmology(const std::string& path, std::string* source) {
             if (const auto there = snapshot_files(grids); !there.empty()) file = there.front();
         }
     }
-    const auto run = run_cosmology(file.empty() ? path : file);
-    Cosmo c = run ? run->first : Cosmo{};
-    int found = 0;
-    std::string missing = "cosmology";
-    if (!file.empty()) {
-        auto get = [&](const char* name, const char* group = "Header") -> std::optional<double> {
-            const auto v = h5_attr(file, group, name);
-            if (!v || v->empty() || !std::isfinite((*v)[0])) return std::nullopt;
-            return (*v)[0];
-        };
-        auto any = [&](const char* name, const char* swift) {
-            auto v = get(name);
-            if (!v) v = get(name, "Parameters");
-            return v ? v : get(swift, "Cosmology");
-        };
-        const auto om = any("Omega0", "Omega_m"), ol = any("OmegaLambda", "Omega_lambda"), h = any("HubbleParam", "h");
-        const bool om_ok = om && *om > 0.0 && *om <= 1.5, h_ok = h && *h > 0.1 && *h < 2.0;
-        if (om_ok) c.omega_m = *om, found++;
-        if (ol && *ol >= 0.0 && *ol <= 2.0) c.omega_l = *ol, found++;
-        else if (om_ok && !run) c.omega_l = 1.0 - c.omega_m;       // flat
-        if (h_ok) c.h = *h, found++;
-        missing = om_ok && h_ok ? "" : om_ok ? "HubbleParam" : h_ok ? "Omega0" : "cosmology";
-        if (const auto w0 = any("DarkEnergyW0", "w_0")) c.de.w0 = *w0, c.de.wa = any("DarkEnergyWa", "w_a").value_or(0.0);
-        if (const auto ok = get("OmegaCurvature"); ok && *ok == 0.0) c.curvature = false;
-        if (const auto ob = get("OmegaBaryon"); ob && *ob > 0.005 && *ob < c.omega_m) c.omega_b = *ob;
-        if (const auto ns = get("SpectralIndex"); ns && *ns > 0.5 && *ns < 1.5) c.n_s = *ns;
-        if (const auto s8 = get("Sigma8"); s8 && *s8 > 0.0 && *s8 < 5.0) c.sigma8 = *s8;
-    }
-    if (!run && !missing.empty()) {
+    const std::string& at = file.empty() ? path : file;
+    const h5::Id snapshot = opened(file);
+    const FoundCosmo f = find_cosmology([&](const char* name) { return stored(snapshot, name); }, run_cosmology(at));
+    if (const std::string missing = f.missing(); !missing.empty()) {
         static std::mutex mu;
         static std::set<std::string> told;
-        const std::string& at = file.empty() ? path : file;
         std::lock_guard<std::mutex> lock(mu);
         if (told.insert(at).second) std::cerr << "no " << missing << " found with " << at << ": Planck 2015's taken" << std::endl;
     }
-    const std::string rest = run ? run->second : "planck2015";
-    if (source) *source = found == 3 ? "header" : found == 0 ? rest : "header+" + rest;
-    return c;
+    if (source) *source = f.source;
+    return f.c;
+}
+
+Cosmo twin_cosmology(const std::string& file, const std::string& ics) {
+    const h5::Id snapshot = opened(file), start = opened(ics);
+    const FoundCosmo f = find_cosmology([&](const char* name) {
+        const auto v = stored(snapshot, name);
+        return v ? v : stored(start, name);
+    }, run_cosmology(file));
+    if (f.no_omega || f.no_h) throw std::runtime_error(file + ": no " + (f.no_omega ? "Omega0" : "HubbleParam") + " in its header");
+    return f.c;
 }
 
 void write_cosmology(TableWriter& t, const Cosmo& c, const std::string& source) {
@@ -232,7 +253,7 @@ double age_gyr(double a, const Cosmo& c) {
         const double s = double(i) / n;
         sum += 2.0 / (s * hubble_of_a(a * s * s, c)) * (i == n ? 1.0 : (i % 2 ? 4.0 : 2.0));
     }
-    return sum / (3.0 * n) * 977.792221;     // Mpc / (km/s) in Gyr
+    return sum / (3.0 * n) * kGyrPerMpcKms;
 }
 
 std::vector<double> geomspace(double lo, double hi, int num) {

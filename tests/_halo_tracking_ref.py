@@ -9,7 +9,7 @@ import numpy as np
 from dtfelib.trees import TreeSet
 from dtfelib import groupcat as gc
 from dtfelib import environment as env
-from dtfelib.fields import unit_cos
+from dtfelib.gridtools import unit_cos
 
 BRANCH_FIELDS = ["SubhaloMass", "SubhaloPos", "SubhaloHalfmassRad", "SubhaloSpin",
                  "Group_R_Crit200", "SubhaloID", "FirstSubhaloInFOFGroupID", "SubhaloGrNr"]

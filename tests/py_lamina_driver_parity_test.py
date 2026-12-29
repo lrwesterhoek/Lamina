@@ -81,7 +81,7 @@ def fresh_root():
 def driver_env(env):
     e = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_"))}
     e.update({"LAMINA_DATA_ROOT": str(ROOT), "LAMINA_BIN": str(LAMINA), "THREADS": "2", "OMP_NUM_THREADS": "2",
-              "LAMINA_CACHE_DIR": os.environ["LAMINA_CACHE_DIR"], "SPACE_CHECK": "0", "PYTHON": sys.executable, "LAMINA_GPU": "0", "LC_ALL": "C",
+              "LAMINA_CACHE_DIR": os.environ["LAMINA_CACHE_DIR"], "SPACE_CHECK": "0", "PYTHON": sys.executable, "LC_ALL": "C",
               "KEEP_TESSELLATION": "0"})   # (kept or not by the disk's free space: the same everywhere)
     e.update(env)
     return e

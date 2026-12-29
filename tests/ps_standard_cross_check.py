@@ -46,14 +46,12 @@ def main():
     print("=" * 60)
 
     if not args.no_build and not DOUBLE:
-        # respect the current build mode of each build dir: a plain 'make' after a GPU build
-        # (METAL=1) flips the mode stamp and silently strips the GPU support;
-        # .build_mode records the make argument of the current mode
+        # rebuild each in its current mode (.build_mode records the make arguments)
         def make_cmd(target, obj_dir):
             try:
                 mode = open(os.path.join(ROOT, obj_dir, ".build_mode")).read().strip()
             except OSError:
-                mode = "METAL=1" if os.path.exists(os.path.join(ROOT, obj_dir, ".metal_mode_on")) else ""
+                mode = ""
             return ["make", target] + ([mode] if mode else [])
         run(make_cmd("DTFE", "o"))
         run(make_cmd("PS-DTFE", "o_ps"))

@@ -27,6 +27,7 @@
 #include "cancel.h"
 #include "explore_slice.h"
 #include "h5util.h"
+#include "npstats.h"
 #include "numpy_ops.h"
 #include "free_later.h"
 #include "particle_rows.h"
@@ -400,42 +401,11 @@ std::string fixed2(double v) {
 
 }  // namespace
 
-// ---------------------------------------------------------------------- the cosmology
-void read_cosmology(const std::string& snapshot) {
-    for (const char* v : {"HubbleParam", "Omega0", "OmegaLambda", "DarkEnergyW0", "DarkEnergyWa", "OmegaCurvature"}) (void)header_value(snapshot, v);
-}
-bool cosmology_known(const std::string& snapshot) {
-    const RememberedOnly known;
-    read_cosmology(snapshot);
-    return !known.missed();
-}
-
-Cosmology cosmology(const OutputSet& o) {
-    const auto src = o.snapshot_file();
-    if (src) {
-        const std::string& s = *src;
-        auto ends = [&](const char* e) { return s.size() >= std::strlen(e) && s.compare(s.size() - std::strlen(e), std::string::npos, e) == 0; };
-        if (ends(".hdf5") || ends(".h5")) {
-            const double h = o.header_hubble().value_or(0.6774);        // (a twin's header has none: its twin.json's)
-            if (const auto om = header_value(s, "Omega0")) {
-                const auto ol = header_value(s, "OmegaLambda");
-                if (0.0 < *om && *om <= 1.5 && 0.1 < h && h < 2.0) {
-                    Cosmology c{100.0 * h, *om, ol ? *ol : 1.0 - *om};
-                    if (const auto w0 = header_value(s, "DarkEnergyW0"))
-                        c.de = {*w0, header_value(s, "DarkEnergyWa").value_or(0.0)};
-                    if (const auto ok = header_value(s, "OmegaCurvature"); ok && *ok == 0.0) c.curvature = false;
-                    return c;
-                }
-            }
-        }
-    }
-    return Cosmology{};
-}
-
-double hubble_rate(double a, const Cosmology& c) {
-    const double ok = c.curvature ? 1.0 - c.Om - c.OL : 0.0;
-    const double de = c.de.lambda() ? c.OL : c.OL * dark_energy_density(a, c.de);
-    return c.H0 * std::sqrt(c.Om / std::pow(a, 3.0) + ok / (a * a) + de);
+// (the terms in this order: theory::hubble_of_a's sum rounds otherwise)
+double hubble_rate(double a, const theory::Cosmo& c) {
+    const double ok = c.curvature ? 1.0 - c.omega_m - c.omega_l : 0.0;
+    const double de = c.de.lambda() ? c.omega_l : c.omega_l * dark_energy_density(a, c.de);
+    return 100.0 * c.h * std::sqrt(c.omega_m / std::pow(a, 3.0) + ok / (a * a) + de);
 }
 
 // ---------------------------------------------------------------------- the flow grid
@@ -798,11 +768,23 @@ void keep_lines(const std::string& key, std::shared_ptr<const Result> lines) {
     for (; all > kKeptLineBytes; kept_results.pop_front()) all -= kept_results.front().bytes;
 }
 
-int64_t drop_flow_grids() {
-    std::lock_guard<std::mutex> lk(memo_mu);
+namespace {
+int64_t held_locked() {
     int64_t b = 0;
     for (const auto& k : kept_results) b += k.bytes;
     for (const auto& [k, g] : memo) b += g->owned_bytes();   // (what the app held: a mapped grid's pages are the file's)
+    return b;
+}
+}  // namespace
+
+int64_t flow_grids_held() {
+    std::lock_guard<std::mutex> lk(memo_mu);
+    return held_locked() + particle_rows_held();
+}
+
+int64_t drop_flow_grids() {
+    std::lock_guard<std::mutex> lk(memo_mu);
+    const int64_t b = held_locked();
     free_later(kept_results, memo);
     return b + drop_particle_rows();
 }
@@ -1174,7 +1156,7 @@ Outputs between(const Outputs& chain, double z0, double z1) {
 }
 
 // ---------------------------------------------------------------------- the time-dependent flow
-Flow::Flow(std::vector<std::shared_ptr<const FlowGrid>> g, const Cosmology& c) : grids(std::move(g)) {
+Flow::Flow(std::vector<std::shared_ptr<const FlowGrid>> g, const theory::Cosmo& c) : grids(std::move(g)) {
     std::stable_sort(grids.begin(), grids.end(), [](const auto& x, const auto& y) { return x->a < y->a; });
     for (const auto& gr : grids) {
         a.push_back(gr->a);
@@ -1195,7 +1177,7 @@ Flow::Flow(std::vector<std::shared_ptr<const FlowGrid>> g, const Cosmology& c) :
 }
 
 Flow::Flow(const std::vector<std::shared_ptr<const OutputSet>>& outs, const std::vector<double>& vm, int64_t at_most,
-           const Cosmology& c, std::function<std::shared_ptr<const FlowGrid>(const std::shared_ptr<const OutputSet>&)> load)
+           const theory::Cosmo& c, std::function<std::shared_ptr<const FlowGrid>(const std::shared_ptr<const OutputSet>&)> load)
     : load_(std::move(load)) {
     std::vector<size_t> order(outs.size());
     for (size_t i = 0; i < order.size(); i++) order[i] = i;
@@ -1803,7 +1785,7 @@ std::vector<Pt> mass_seed_points(const FlowGrid& g, int axis, double position, s
     double acc = 0;
     for (size_t i = 0; i < cells.size(); i++) cdf[i] = (acc += std::isfinite(rho[i]) ? std::max(rho[i], 0.0) : 0.0);
     if (!(acc > 0)) return seed_points(lo, hi, count, rng_seed);
-    Pcg64 rng(rng_seed);
+    NumpyRng rng(rng_seed);
     const int64_t N = int64_t(count) * count;
     std::vector<Pt> out;
     for (int64_t k = 0; k < N; k++) {
@@ -1815,67 +1797,8 @@ std::vector<Pt> mass_seed_points(const FlowGrid& g, int axis, double position, s
     return out;
 }
 
-// ---------------------------------------------------------------------- numpy's default_rng
-namespace {
-constexpr uint32_t kInitA = 0x43b0d7e5, kMultA = 0x931e8875, kInitB = 0x8b51f9dd, kMultB = 0x58f38ded;
-constexpr uint32_t kMixL = 0xca01f9dd, kMixR = 0x4973f715;
-}  // namespace
-
-Pcg64::Pcg64(uint64_t seed) {
-    // SeedSequence(seed).generate_state(4, uint64)
-    std::vector<uint32_t> ent;
-    if (seed == 0) ent.push_back(0);
-    for (uint64_t n = seed; n > 0; n >>= 32) ent.push_back(uint32_t(n & 0xffffffffu));
-    uint32_t pool[4], hc = kInitA;
-    auto hashmix = [&](uint32_t v) {
-        v ^= hc;
-        hc *= kMultA;
-        v *= hc;
-        v ^= v >> 16;
-        return v;
-    };
-    auto mix = [](uint32_t x, uint32_t y) {
-        uint32_t r = kMixL * x - kMixR * y;
-        r ^= r >> 16;
-        return r;
-    };
-    for (size_t i = 0; i < 4; i++) pool[i] = hashmix(i < ent.size() ? ent[i] : 0);
-    for (int s = 0; s < 4; s++)
-        for (int d = 0; d < 4; d++)
-            if (s != d) pool[d] = mix(pool[d], hashmix(pool[s]));
-    for (size_t s = 4; s < ent.size(); s++)
-        for (int d = 0; d < 4; d++) pool[d] = mix(pool[d], hashmix(ent[s]));
-    uint32_t hb = kInitB, w[8];
-    for (int i = 0; i < 8; i++) {
-        uint32_t v = pool[i % 4];
-        v ^= hb;
-        hb *= kMultB;
-        v *= hb;
-        v ^= v >> 16;
-        w[i] = v;
-    }
-    uint64_t u64[4];
-    for (int i = 0; i < 4; i++) u64[i] = uint64_t(w[2 * i]) | (uint64_t(w[2 * i + 1]) << 32);
-    const unsigned __int128 s = (static_cast<unsigned __int128>(u64[0]) << 64) | u64[1];
-    const unsigned __int128 inc = (static_cast<unsigned __int128>(u64[2]) << 64) | u64[3];
-    const unsigned __int128 mult = (static_cast<unsigned __int128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
-    state_ = 0;
-    inc_ = (inc << 1) | 1;
-    state_ = state_ * mult + inc_;
-    state_ += s;
-    state_ = state_ * mult + inc_;
-}
-
-uint64_t Pcg64::next64() {
-    const unsigned __int128 mult = (static_cast<unsigned __int128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
-    state_ = state_ * mult + inc_;
-    const uint64_t x = uint64_t(state_ >> 64) ^ uint64_t(state_);
-    const unsigned r = unsigned(state_ >> 122);
-    return (x >> r) | (x << ((64 - r) & 63));
-}
-
 std::vector<Pt> seed_points(Pt lo, Pt hi, int count, uint64_t rng_seed) {
-    Pcg64 rng(rng_seed);
+    NumpyRng rng(rng_seed);
     const int64_t c = count;
     std::vector<double> jit(size_t(2 * c * c));
     for (auto& j : jit) j = rng.uniform(-0.25, 0.25) / double(c);
@@ -1981,7 +1904,7 @@ std::string particles_why(const OutputSet& o) {
     return "";
 }
 
-Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& snaps, const Cosmology& c, int axis,
+Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& snaps, const theory::Cosmo& c, int axis,
                      std::array<int, 2> rest, double position, double half_width, std::array<double, 2> lo,
                      std::array<double, 2> hi, int count, Progress* prog, int64_t chunk, bool uniform) {
     if (shown.dim != 3) throw std::invalid_argument("particle paths need a 3D output");
@@ -2429,6 +2352,8 @@ static Result made(const Request& req) {
         const Outputs run = between(req.chain, z_now, z_other);
         if (run.size() < 2) throw std::invalid_argument("no grids at another redshift");
         const double a_now = 1.0 / (1.0 + z_now), a_other = 1.0 / (1.0 + z_other);
+        const theory::FoundCosmo cosmo = cosmology(*o);
+        res.note = cosmology_note(cosmo);
         Paths ends;
         if (req.mode == "particles") {
             // the snapshots' own particles: every snapshot between with a particle file (both ends must have one)
@@ -2442,8 +2367,7 @@ static Result made(const Request& req) {
                     throw std::invalid_argument((why.empty() ? std::string("no snapshot file") : why) + " at z = " +
                                                 fixed2(*b->redshift));
             }
-            const Cosmology c = cosmology(*o);
-            ends = particle_paths(*o, snaps, c, req.axis, req.rest, req.position, req.half_width,
+            ends = particle_paths(*o, snaps, cosmo.c, req.axis, req.rest, req.position, req.half_width,
                                   req.lo, req.hi, req.count, prog, 0, !by_mass);
             for (const auto& sn : snaps) res.grids.push_back(file_name(sn.file));
             res.snapshots = int(snaps.size());
@@ -2485,7 +2409,7 @@ static Result made(const Request& req) {
                 if (lazy) grids.clear();
             }
             if (!lazy) {
-                flow_p = std::make_unique<Flow>(grids, cosmology(*o));
+                flow_p = std::make_unique<Flow>(grids, cosmo.c);
                 // the snapshot the seeds sit in: the one shown
                 seed_grid = grids[0];
                 for (const auto& g : grids)
@@ -2508,7 +2432,7 @@ static Result made(const Request& req) {
                     check(prog);
                 }
                 auto count = std::make_shared<int>(0);
-                flow_p = std::make_unique<Flow>(run, vm, N, cosmology(*o),
+                flow_p = std::make_unique<Flow>(run, vm, N, cosmo.c,
                                                 [prog, N, ns, count](const std::shared_ptr<const OutputSet>& b) {
                                                     say(prog, "following the flow: " + at_snapshot(*b, size_t(++*count), ns));
                                                     auto g = flow_grid(b, prog, N);

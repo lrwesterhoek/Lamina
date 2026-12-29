@@ -103,7 +103,7 @@ Steepest steepest_point(const std::vector<double>& lnx, const std::vector<double
 double cosmic_time_gyr(double a, const theory::Cosmo& c) {
     // t = (1 / H0) int_0^a da' / (a' E(a')) = (1 / H0) int ln a' from -inf: Simpson on ln a from a = 1e-8
     if (!(a > 0)) return 0.0;
-    const double hubble_time = 977.792221 / (100.0 * c.h);   // Gyr
+    const double hubble_time = kGyrPerMpcKms / (100.0 * c.h);   // Gyr
     const int n = 4000;
     const double lo = std::log(1e-8), hi = std::log(a), h = (hi - lo) / n;
     auto f = [&](double lna) {
@@ -118,7 +118,7 @@ double cosmic_time_gyr(double a, const theory::Cosmo& c) {
 }
 
 double crossing_time_gyr(double z, const theory::Cosmo& c) {
-    const double hubble_time = 977.792221 / (100.0 * c.h * std::sqrt(theory::e2_of_z(z, c)));
+    const double hubble_time = kGyrPerMpcKms / (100.0 * c.h * std::sqrt(theory::e2_of_z(z, c)));
     return std::pow(2.0, 1.5) * hubble_time / std::sqrt(200.0 * theory::omega_m_of_z(z, c));
 }
 
@@ -136,8 +136,7 @@ double dlna_crossing(double z0, const theory::Cosmo& c) {
 }
 
 std::vector<double> peak_heights(const std::vector<double>& m200m_msun, double z, const theory::Cosmo& c) {
-    constexpr double kDeltaCollapse = 1.68647;
-    const double rho_m0 = c.omega_m * 2.77536627e11 * c.h * c.h;   // Msun / Mpc^3
+    const double rho_m0 = c.omega_m * kRhoCrit * c.h * c.h;   // Msun / Mpc^3
     std::vector<double> r(m200m_msun.size(), 1.0);
     std::vector<size_t> ok;
     for (size_t i = 0; i < r.size(); i++)

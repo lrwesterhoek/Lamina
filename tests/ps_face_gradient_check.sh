@@ -9,16 +9,13 @@ cd "$ROOT" || exit 1
 source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 # the gradient route's environment pin: the runs below name their route by flag, and P14 checks the binary's default
 unset LAMINA_FACE_GRADIENT
-# the tetrahedron-by-tetrahedron engine (windows, the GPU, '--per-tet-gradient'), so that every route's bytes can be compared;
-# P21 holds the shared-face engine, the default of an Exact run on the CPU, to it
+# the tetrahedron-by-tetrahedron engine (windows, '--per-tet-gradient'), so that every route's bytes can be compared;
+# P21 holds the shared-face engine, the default of an Exact run, to it
 export LAMINA_MESH_DEPOSIT=0
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
 TMP="${LAMINA_TEST_TMP}/ps_face_gradient_check"
 rm -rf "$TMP"; mkdir -p "$TMP"
-OBJ="$PS_OBJ"
-GPU=0
-[ -n "$(gpu_backend_of "$OBJ")" ] && GPU=1
 # pass / fail (FAIL=1 on a failure): tests/lib.sh
 
 for amp in 0.6 2.0; do
@@ -448,51 +445,7 @@ if [ "$p19" = 1 ] && [ -e "$TMP/i2.0.a_den" ] && [ -n "$(gline d2.0)" ] && [ "$(
     pass "P19 --interlace: the same gradient route and every file but '.a_den' byte for byte as without it"
 else fail "P19 --interlace changes the gradient route or a grid other than the density (see $TMP/i2.0.log)"; fi
 
-if [ "$GPU" = "1" ]; then
-    echo ">> the GPU exact deposit with the face sums from the CPU walk beside it (--gpu --face-gradient)"
-    run gpu pan_2.0 OMP_NUM_THREADS=1 -- --face-gradient --gpu
-    if ! grep -q " GPU (" "$TMP/gpu.log" || grep -q "using the CPU deposit" "$TMP/gpu.log"; then
-        fail "P11 the --gpu run did not deposit on the GPU (see $TMP/gpu.log)"
-    elif ! grep -q "face sums (--face-gradient) of the GPU-deposited" "$TMP/gpu.log"; then
-        fail "P11 the --gpu run did not run the face walk (see $TMP/gpu.log)"
-    else
-        "$PY" - "$TMP" "$LAMINA_TEST_REAL" <<'EOF' || FAIL=1
-import numpy as np, sys
-tmp, dt = sys.argv[1], np.dtype(sys.argv[2])
-rd = lambda name: np.fromfile(f"{tmp}/{name}", dtype=dt).astype(np.float64)
-ok = True
-for suf, tol, what in (("a_velDiv", 0.0, "the mean flow's divergence"), ("a_massFluxDiv", 0.0, "the mass flux divergence")):
-    c, g = rd(f"f2.0.{suf}"), rd(f"gpu.{suf}")
-    r = np.sqrt((c ** 2).mean()) or 1.0
-    d = float(np.abs(c - g).max()) / r
-    if d <= tol: print(f"   PASS  P11 {what}: GPU exact + face walk == CPU exact + face ({d:.1e} of the rms; byte-identical)")
-    else: print(f"   FAIL  P11 {what}: GPU exact + face walk differs from the CPU run by {d:.3g} of the rms"); ok = False
-c, g = rd("f2.0.a_den"), rd("gpu.a_den")
-scale = float(np.abs(c).max()) or 1.0
-mean_rel, peak = abs(float(c.mean()) - float(g.mean())) / scale, float(np.abs(c - g).max()) / scale
-if mean_rel <= 1e-5 and peak <= 5e-2: print(f"   PASS  P11 density: GPU exact vs CPU exact mean-rel {mean_rel:.1e}, peak-rel {peak:.1e}")
-else: print(f"   FAIL  P11 density: GPU exact vs CPU exact mean-rel {mean_rel:.1e}, peak-rel {peak:.1e}"); ok = False
-c, g = rd("f2.0.a_velDivStreams"), rd("gpu.a_velDivStreams")
-r = np.sqrt((c ** 2).mean()) or 1.0
-d = float(np.abs(c - g).max()) / r
-if d <= 5e-2: print(f"   PASS  P11 the stream average's divergence (the device's float gradient): {d:.1e} of the rms")
-else: print(f"   FAIL  P11 the stream average's divergence differs by {d:.3g} of the rms"); ok = False
-# P15 the regular part's twins: the device's float per-stream gradient, on one scale (the gradient twin's rms)
-r = np.sqrt((rd("f2.0.a_velGradStreams") ** 2).mean()) or 1.0
-for suf in ("a_velGradStreams", "a_velShearStreams", "a_velVortStreams"):
-    d = float(np.abs(rd(f"f2.0.{suf}") - rd(f"gpu.{suf}")).max()) / r
-    if d <= 5e-2: print(f"   PASS  P15 GPU {suf} (the device's float gradient): {d:.1e} of the gradient twin's rms")
-    else: print(f"   FAIL  P15 GPU {suf} differs from the CPU's by {d:.3g} of the gradient twin's rms"); ok = False
-gg = np.fromfile(f"{tmp}/gpu.a_velGradStreams", dtype=dt).reshape(-1, 9)
-if np.array_equal((gg[:, 0] + gg[:, 4]) + gg[:, 8], np.fromfile(f"{tmp}/gpu.a_velDivStreams", dtype=dt)):
-    print("   PASS  P15 GPU: the trace of the gradient twin is its divergence twin (byte-identical)")
-else: print("   FAIL  P15 GPU: the trace of the gradient twin differs from '.a_velDivStreams'"); ok = False
-sys.exit(0 if ok else 1)
-EOF
-    fi
-else echo "   (P11's --gpu case: not a GPU build)"; fi
-
-echo ">> a lattice particle plane as a non-periodic box's upper x face (CPU, every build): one domain, a 2^3 split"
+echo ">> a lattice particle plane as a non-periodic box's upper x face: one domain, a 2^3 split"
 "$PY" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "$TMP/lat.hdf5" --n 32 --box 100 \
     --amplitude-factor 2.0 --jitter-frac 0 > "$TMP/gen_lat.log" 2>&1 \
     || { echo "FAIL: generate_ps_test_data.py (see $TMP/gen_lat.log)"; exit 1; }
@@ -512,8 +465,7 @@ read -r XLO XHI < <(tr -d '\r' < "$TMP/edge.txt")   # (Windows: Python ends its 
 B=(--grid 32 --input-format 105 --mpc-unit 1 --field density_a velocity_a divergence_a shear_a --exact
    --face-gradient)
 runb() { local C=("${B[@]}"); run "$@"; }   # 'run' without --periodic
-# one domain for lc and its GPU twin lg (P12): the two devices cannot plan different splits. P13 splits the same box
-# 2^3 (its own option list: one '--partition' per command line)
+# lc: one domain (P12). lc8 (P13): the same box split 2^3 (its own option list: one '--partition' per command line)
 LBOX=(--box "$XLO" "$XHI" 30 70 30 70)
 LB=("${LBOX[@]}" --partition 1 1 1)
 runb lc  lat OMP_NUM_THREADS=1 -- "${LB[@]}"
@@ -561,168 +513,6 @@ for suf, nc in (("a_massFluxDiv", 1), ("a_velDiv", 1), ("a_velShear", 5)):
               f"({len(bad)} of {n}; the last x layer: {dev[n - 1]:.3g})"); ok = False
 sys.exit(0 if ok else 1)
 EOF
-
-if [ "$GPU" = "1" ]; then
-    echo ">> the face walk's filter against the deposit loop's (--gpu): a window, non-periodic boxes, the NaN hook"
-    JB=(--box 35.9375 64.0625 35.9375 64.0625 35.9375 64.0625)
-    run  gwin pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_FX_BOUNDS=1 -- --face-gradient \
-        --grid-window 0.01 99.99 0.01 99.99 50.1 53.0 --gpu
-    runb jc pan_2.0 OMP_NUM_THREADS=1 -- "${JB[@]}"
-    runb jg pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_FX_BOUNDS=1 -- "${JB[@]}" --gpu
-    runb lg lat     OMP_NUM_THREADS=1 LAMINA_TEST_FX_BOUNDS=1 -- "${LB[@]}" --gpu
-    gpu_walked() {   # the run deposited on the GPU and ran the face walk beside it
-        grep -q " GPU (" "$TMP/$1.log" && ! grep -q "using the CPU deposit" "$TMP/$1.log" \
-            && grep -q "face sums (--face-gradient) of the GPU-deposited" "$TMP/$1.log"
-    }
-    bounds_ok() {    # single build: the extraction's bounds were taken over and equal the bound walk's
-        precision_double || grep -q "13 bounds of the GPU extraction checked against the bound walk, 0 differ" "$TMP/$1.log"
-    }
-    gpu_run_ok() {   # gpu_run_ok <gpu run> <what>: says what is wrong with the run, if anything
-        if ! gpu_walked "$1"; then
-            fail "P12 $2: the --gpu run did not deposit on the GPU or skipped the face walk (see $TMP/$1.log)"; return 1
-        elif ! bounds_ok "$1"; then
-            fail "P12 $2: no bounds check line of LAMINA_TEST_FX_BOUNDS (see $TMP/$1.log)"; return 1
-        fi
-    }
-    pair() {         # pair <cpu run> <gpu run> <what>
-        gpu_run_ok "$2" "$3" || return 0
-        if meanflow "$1" "$2"; then pass "P12 $3: the mean flow's grids and the mass flux divergence, GPU == CPU byte for byte"
-        else fail "P12 $3: the GPU run's mean flow grids differ from the CPU run's"; fi
-    }
-    pair win gwin "a one-cell --grid-window"
-    pair jc  jg   "a non-periodic --box"
-    if gpu_run_ok lg "a particle plane as the box face"; then
-        "$PY" - "$TMP" "$LAMINA_TEST_REAL" <<'EOF' || FAIL=1
-import numpy as np, sys
-tmp, dt = sys.argv[1], np.dtype(sys.argv[2])
-n, ok = 32, True
-# both devices deposit the section of the tetrahedra resting on the box face from outside (psOwnsUpperBoundarySection):
-# the face-derived grids byte for byte in EVERY layer, the last x layer included
-for suf, nc in (("a_massFluxDiv", 1), ("a_velDiv", 1), ("a_velShear", 5)):
-    c, g = (np.fromfile(f"{tmp}/{k}.{suf}", dtype=dt).reshape(n, n, n, nc) for k in ("lc", "lg"))
-    r = float(np.sqrt((c.astype(np.float64) ** 2).mean()))
-    if r > 0 and np.array_equal(c, g):
-        print(f"   PASS  P12 a particle plane as the box face: {suf}, GPU == CPU byte for byte in every x layer")
-    else:
-        bad = [i for i in range(n) if not np.array_equal(c[i], g[i])]
-        d = float(np.abs(c.astype(np.float64) - g).max()) / (r or 1.0)
-        print(f"   FAIL  P12 a particle plane as the box face: {suf} differs by {d:.3g} of the rms "
-              f"in x layers {bad[:4]} ({len(bad)} of {n})"); ok = False
-# (the CPU run lc alone shows that the last x layer upper face carries the section: P12 above, on every build)
-sys.exit(0 if ok else 1)
-EOF
-    fi
-    if ! precision_double; then   # the hook's shares are fixed-point words: the single build (ps_fixed_moments_check.sh F5)
-        run nc pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_NAN_SHARE=50 -- --face-gradient
-        run ng pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_NAN_SHARE=50 -- --face-gradient --gpu
-        drops() { sed -n 's/.*face mass flux (--face-gradient[^)]*) grid \([0-9][0-9]*\).*/\1/p' "$TMP/$1.log" | head -1; }
-        dc="$(drops nc)"; dg="$(drops ng)"
-        if ! gpu_walked ng; then
-            fail "P12 the NaN hook: the --gpu run did not deposit on the GPU or skipped the face walk (see $TMP/ng.log)"
-        elif [ -n "$dc" ] && [ "$dc" -gt 0 ] && [ "$dc" = "$dg" ] && meanflow nc ng; then
-            pass "P12 the NaN hook: $dc face shares left out on both devices, the mean flow's grids byte for byte"
-        else
-            fail "P12 the NaN hook: face shares left out CPU '${dc}' / GPU '${dg}', or the grids differ (see $TMP/ng.log)"
-        fi
-        # a real NaN vertex mass (--mean-density keeps rho_bar finite): the walk keeps the NaN as the loop does,
-        # so both devices leave out, and count, the same face shares
-        "$PY" - "$TMP/pan_2.0.hdf5" "$TMP/pan_nanm.hdf5" > "$TMP/gen_nanm.log" 2>&1 <<'EOF' \
-            || { echo "FAIL: the NaN-mass snapshot (see $TMP/gen_nanm.log)"; exit 1; }
-import shutil, sys
-import h5py
-import numpy as np
-src, dst = sys.argv[1], sys.argv[2]
-shutil.copyfile(src, dst)
-with h5py.File(dst, "r+") as f:
-    mt = np.array(f["Header"].attrs["MassTable"], dtype=np.float64)
-    n = int(f["Header"].attrs["NumPart_ThisFile"][1])
-    m = np.full(n, mt[1], dtype=np.float32)
-    m[n // 3] = np.nan
-    mt[1] = 0.0                        # per-particle masses: the reader takes the 'Masses' dataset
-    f["Header"].attrs["MassTable"] = mt
-    f["PartType1"].create_dataset("Masses", data=m)
-EOF
-        NM=(--face-gradient --ps-vertex-mass --mean-density 0.032768)   # 32^3 x mass 1 / 100^3
-        run nmc pan_nanm OMP_NUM_THREADS=1 -- "${NM[@]}"
-        run nmg pan_nanm OMP_NUM_THREADS=1 -- "${NM[@]}" --gpu
-        dc="$(drops nmc)"; dg="$(drops nmg)"
-        if ! gpu_walked nmg; then
-            fail "P12 a NaN mass: the --gpu run did not deposit on the GPU or skipped the face walk (see $TMP/nmg.log)"
-        elif [ -n "$dc" ] && [ "$dc" -gt 0 ] && [ "$dc" = "$dg" ] && meanflow nmc nmg; then
-            pass "P12 a NaN mass: $dc face shares left out on both devices, the mean flow's grids byte for byte"
-        else
-            fail "P12 a NaN mass: face shares left out CPU '${dc}' / GPU '${dg}', or grids differ (see $TMP/nmg.log)"
-        fi
-    fi
-else echo "   (P12's --gpu cases: not a GPU build)"; fi
-
-if [ "$GPU" = "1" ]; then
-    echo ">> the face walk beside the device call: one domain, a window, splits, faults, NaN masses"
-    FAULT=LAMINA_GPU_FAULT_AT=1:persist     # every command buffer fails: the CPU deposits (tests/gpu_retry_check.sh R4)
-    beside() { grep -q "of the GPU-deposited tetrahedra on the CPU in .*(beside the GPU deposit)" "$TMP/$1.log"; }
-    fell_back() {    # the run's device call failed and the CPU deposit made the face sums
-        grep -q "using the CPU deposit\|ran on the CPU instead" "$TMP/$1.log" \
-            && ! grep -q "face sums (--face-gradient) of the GPU-deposited" "$TMP/$1.log"
-    }
-    # the partition loop's closing line (src/DTFE.cpp): '<walks kept> <walks thrown away>' (empty without one)
-    wre='s/.* of \([0-9]*\) pass(es) were walked beside the GPU deposit.*; \([0-9]*\) walk(s) thrown away.*/\1 \2/p'
-    walks() { sed -n "$wre" "$TMP/$1.log" | head -1; }
-    # what two '--gpu' runs share byte for byte: the face-derived grids and the exact fixed-point sums
-    grids_same() {
-        meanflow "$1" "$2" && cmp -s "$TMP/$1.a_den" "$TMP/$2.a_den" && cmp -s "$TMP/$1.a_vel" "$TMP/$2.a_vel"
-    }
-    PG=(--face-gradient --partition 2 2 2 --max-concurrent 4 --gpu)
-    # (P11's run gpu with 4 deposit threads)
-    run gpu4 pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=4 -- --face-gradient --gpu
-    if precision_double; then
-        if gpu_walked gpu4 && ! beside gpu4 && ! beside gpu && grids_same gpu gpu4; then
-            pass "P16 the double build: the walk stays after the deposit (4 deposit threads: the same grids)"
-        else fail "P16 the double build: a walk beside the device call, or a grid differs (see $TMP/gpu4.log)"; fi
-    else
-        run gp8  pan_2.0 OMP_NUM_THREADS=4 -- "${PG[@]}"
-        run gf   pan_2.0 OMP_NUM_THREADS=1 "$FAULT" -- --face-gradient --gpu
-        run gp8f pan_2.0 OMP_NUM_THREADS=4 "$FAULT" -- "${PG[@]}"
-        if ! gpu_walked gpu4 || ! beside gpu4 || ! beside gpu; then
-            fail "P16 one domain: no face walk beside the device call (see $TMP/gpu4.log)"
-        elif grids_same gpu gpu4; then
-            pass "P16 one domain: the face sums beside the device call, 4 deposit threads the grids of P11's run"
-        else fail "P16 one domain: 4 deposit threads change a grid of the walk beside the call (see $TMP/gpu4.log)"; fi
-        if gpu_walked gwin && beside gwin && meanflow win gwin; then
-            pass "P16 a one-cell --grid-window: the face sums beside the device call, the CPU run's mean flow"
-        else fail "P16 a one-cell --grid-window: no face walk beside the device call, or another mean flow"; fi
-        w8="$(walks gp8)"
-        if [ "$w8" = "8 0" ]; then
-            pass "P16 a 2^3 split, 4 in flight: 8 walks beside their device calls, all kept, none thrown away"
-        else fail "P16 a 2^3 split, 4 in flight: '${w8}' walks kept / thrown away, want '8 0' (see $TMP/gp8.log)"; fi
-        if ! fell_back gf; then
-            fail "P16 a failed device call: the run did not fall back to the CPU deposit (see $TMP/gf.log)"
-        elif meanflow f2.0 gf; then
-            pass "P16 a failed device call: the walk's sums thrown away, the CPU deposit's give the CPU run's mean flow"
-        else fail "P16 a failed device call: the mean flow differs from the CPU run's ($TMP/gf.log)"; fi
-        wf="$(walks gp8f)"
-        if [ "${wf}" = "0 8" ] && meanflow gp8 gp8f; then
-            pass "P16 a 2^3 split, every device call failing: 8 walks thrown away, none kept, the same mean flow"
-        else
-            fail "P16 a 2^3 split, every device call failing: '${wf}' kept / thrown away, not '0 8' ($TMP/gp8f.log)"
-        fi
-        # a NaN vertex mass (P12's snapshot): the shares the walk leaves out are counted once, with either outcome
-        run nmg4 pan_nanm OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=4 -- "${NM[@]}" --gpu
-        run nmf  pan_nanm OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=4 "$FAULT" -- "${NM[@]}" --gpu
-        dc="$(drops nmc)"; dg="$(drops nmg4)"; df="$(drops nmf)"
-        if ! gpu_walked nmg4 || ! beside nmg4 || ! fell_back nmf; then
-            fail "P16 a NaN mass: no walk beside the call, or no fallback (see $TMP/nmg4.log)"
-        elif [ -n "$dc" ] && [ "$dc" -gt 0 ] && [ "$dc" = "$dg" ] && [ "$dc" = "$df" ] \
-             && meanflow nmc nmg4 && meanflow nmc nmf; then
-            pass "P16 a NaN mass: $dc face shares left out beside a device call that succeeds and one that fails"
-        else
-            fail "P16 a NaN mass: shares left out CPU '${dc}' / beside '${dg}' / a failed call '${df}'"
-        fi
-        # the NaN test hook (P12's run ng): its bounds are not the extraction's, so the walk stays after the deposit
-        if gpu_walked ng && ! beside ng; then
-            pass "P16 the NaN hook: the walk stays after the deposit"
-        else fail "P16 the NaN hook: a walk beside the device call (see $TMP/ng.log)"; fi
-    fi
-else echo "   (P16's --gpu cases: not a GPU build)"; fi
 
 echo ">> dtfelib reads the stored mean-flow grids"
 for k in f2.0 b2.0; do

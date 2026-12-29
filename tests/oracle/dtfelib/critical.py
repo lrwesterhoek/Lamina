@@ -6,7 +6,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import config
-from . import fields as dtfe
+from . import gridtools as dtfe
 
 
 def eigh_at_coords(hessian: dict, coords) -> tuple[np.ndarray, np.ndarray]:

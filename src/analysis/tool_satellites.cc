@@ -44,11 +44,13 @@
 #include <omp.h>
 
 #include "cli.h"
+#include "figstats.h"
 #include "grid_input.h"
 #include "groupcat.h"
 #include "h5util.h"
 #include "halo_env.h"
 #include "npstats.h"
+#include "sample_stats.h"
 #include "spectral.h"
 #include "sublink.h"
 #include "table_io.h"
@@ -68,7 +70,6 @@ void say(const std::string& s) { std::cerr << s << std::endl; }
 
 const double kNan = std::numeric_limits<double>::quiet_NaN();
 constexpr double kG = 4.30091727e-9;            // Mpc (km/s)^2 / Msun
-constexpr double kGyrPerMpcKms = 977.792221;    // Mpc / (km/s) in Gyr
 // Boylan-Kolchin, Ma & Quataert (2008, MNRAS 383, 93), eq. 6
 constexpr double kBkA = 0.216, kBkB = 1.3, kBkC = 1.9, kBkD = 1.0;
 constexpr int kClasses = 4;
@@ -78,13 +79,6 @@ constexpr double kPsVmax = 3.0;                 // its v_r / V200 range: -3 .. 3
 constexpr int kPeriHist = 20, kNPeriBins = 7, kCosBins = 10;
 constexpr int64_t kPsMinCell = 3;               // satellites a cell needs for its median time since infall
 const double kApoPercentiles[3] = {50.0, 75.0, 87.0};
-
-bool increasing(const std::vector<double>& v, size_t at_least) {
-    if (v.size() < at_least) return false;
-    for (size_t i = 1; i < v.size(); i++)
-        if (!(v[i] > v[i - 1])) return false;
-    return true;
-}
 
 // One node of a branch, in raw TNG units (ckpc/h, 1e10 Msun/h, km/s).
 struct Pt {
@@ -301,41 +295,6 @@ Orbit orbit_of(const Track& sat, const HostTrack& host, const Ctx& c, std::vecto
     return o;
 }
 
-// 16/84% of the finite values (NaN when fewer than two)
-std::array<double, 2> band(std::vector<double> v) {
-    v.erase(std::remove_if(v.begin(), v.end(), [](double x) { return !std::isfinite(x); }), v.end());
-    if (v.size() < 2) return {kNan, kNan};
-    const std::vector<double> q = np_percentiles(v, {16.0, 84.0});
-    return {q[0], q[1]};
-}
-
-double median_of(std::vector<double>& v) { return v.empty() ? kNan : np_median(v); }
-
-// a normalised histogram (density) of the finite values in 'edges'
-std::vector<double> histogram(const std::vector<double>& v, const std::vector<double>& edges) {
-    const size_t nb = edges.size() - 1;
-    std::vector<double> h(nb, 0.0);
-    int64_t n = 0;
-    for (double x : v) {
-        if (!std::isfinite(x)) continue;
-        n++;
-        if (x < edges.front() || x > edges.back()) continue;
-        size_t b = size_t(std::upper_bound(edges.begin(), edges.end(), x) - edges.begin());
-        b = b == 0 ? 0 : std::min(b - 1, nb - 1);
-        h[b] += 1.0;
-    }
-    if (n)
-        for (size_t b = 0; b < nb; b++) h[b] /= double(n) * (edges[b + 1] - edges[b]);
-    return h;
-}
-
-std::vector<double> linspace(double lo, double hi, int n) {
-    std::vector<double> e(size_t(n) + 1);
-    for (int i = 0; i <= n; i++) e[size_t(i)] = lo + (hi - lo) * double(i) / double(n);
-    e.back() = hi;
-    return e;
-}
-
 // the bin of x in closed-open bins [e_i, e_i+1), the last one closed; -1 outside
 int64_t bin_of(const std::vector<double>& e, double x) {
     if (!std::isfinite(x) || x < e.front() || x > e.back()) return -1;
@@ -446,11 +405,11 @@ void row_stats(const SatValues& v, const Layout& L, const StatParams& P, const s
     for (size_t b = 0; b < L.nt; b++) {
         cnt[L.mloss() + b] = double(ml[b].size());
         cnt[L.vloss() + b] = double(vl[b].size());
-        val[L.mloss() + b] = median_of(ml[b]);
-        val[L.vloss() + b] = median_of(vl[b]);
+        val[L.mloss() + b] = np_median(ml[b]);
+        val[L.vloss() + b] = np_median(vl[b]);
     }
     cnt[L.xperi()] = double(xp.size());
-    val[L.xperi()] = median_of(xp);
+    val[L.xperi()] = np_median(xp);
     for (int k = 0; k < 3; k++) cnt[L.apo() + size_t(k)] = double(apo.size());
     if (!apo.empty()) {
         const std::vector<double> pc = np_percentiles(apo, {kApoPercentiles[0], kApoPercentiles[1], kApoPercentiles[2]});
@@ -463,18 +422,18 @@ void row_stats(const SatValues& v, const Layout& L, const StatParams& P, const s
             val[L.fpred() + b] = n_pred[b] / n_mu[b];
         }
         cnt[L.tau() + b] = double(taus[b].size());
-        val[L.tau() + b] = median_of(taus[b]);
+        val[L.tau() + b] = np_median(taus[b]);
     }
     for (int k = 0; k < 3; k++) {
         cnt[L.tsince() + size_t(k)] = double(ts[k].size());
-        val[L.tsince() + size_t(k)] = median_of(ts[k]);
+        val[L.tsince() + size_t(k)] = np_median(ts[k]);
     }
     cnt[L.pre()] = n_pre_known;
     if (n_pre_known > 0) val[L.pre()] = n_pre / n_pre_known;
     cnt[L.cosv()] = double(c1.size());
     cnt[L.cosv() + 1] = double(c3.size());
-    val[L.cosv()] = median_of(c1);
-    val[L.cosv() + 1] = median_of(c3);
+    val[L.cosv()] = np_median(c1);
+    val[L.cosv() + 1] = np_median(c3);
 }
 
 }  // namespace
@@ -496,31 +455,33 @@ int run_satellites(int argc, char** argv) {
         "Options");
     opts.add_options()
         ("help,h", "this help")
-        ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("radius", po::value(&radius), "the host radius and mass: m200m (default: R200m, M200m) or m200c")
-        ("host-min-particles", po::value(&host_min_particles), "hosts: FoF centrals of at least this many particles (default "
-                                                               "1000)")
-        ("min-particles", po::value(&min_particles), "satellites of at least this many particles (default 100; see --select)")
-        ("select", po::value(&select), "cut the satellites on their peak mass (default) or their mass now")
-        ("x-max", po::value(&x_max), "satellites too: halos within this many R200 of a more massive host (default 3)")
-        ("no-merged", po::bool_switch(&no_merged), "leave out the satellites that merged into the hosts (their secondary progenitors)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the host-mass bins in Msun, the last open "
-                                                             "(default: 1, 10, 100 x --host-min-particles)")
-        ("x-edges", po::value(&x_edges)->multitoken(), "edges of the r / R200 bins (default 0 0.25 0.5 0.75 1 1.25 1.5 2 2.5 3)")
-        ("t-edges", po::value(&t_edges)->multitoken(), "edges of the time-since-infall bins in Gyr (default 0 1 2 3 4 6 8 10 14)")
-        ("mu-edges", po::value(&mu_edges)->multitoken(), "edges of the infall mass-ratio bins (default 0.003 0.01 0.03 0.1 0.3 "
-                                                         "1)")
-        ("splash-mu-max", po::value(&splash_mu_max), "first apocentres of satellites below this infall mass ratio (default 0.03)")
-        ("web", po::value(&web), "infall directions against the tidal axes: auto (default: with a density grid), tidal or none")
-        ("web-smooth-mpc", po::value(&web_smooth_mpc), "the tidal tensor's Gaussian smoothing in Mpc (default 3)")
-        ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
-        ("memory-gb", po::value(&memory_gb), "the memory the tidal tensor may use (default: 60% of the RAM)")
-        ("trees-dir", po::value(&trees_dir), "the merger-tree folder (default: the simulation's)")
-        ("n-examples", po::value(&n_examples), "example orbits about the most massive host (default 8)")
-        ("n-boot", po::value(&n_boot), "bootstrap resamples over the hosts (default 200)")
-        ("seed", po::value(&seed), "the bootstrap's random seed (default 0)")
-        ("min-count", po::value(&min_count), "satellites a statistic needs (default 10)")
-        ("threads", po::value(&threads), "threads (default: all cores)");
+        ("out,o", with_default(out), "the table to write (HDF5)")
+        ("radius", choice_of(radius, {"m200m", "m200c"}), "the host radius and mass: m200m (default: R200m, M200m) or m200c")
+        ("host-min-particles", with_default(host_min_particles), "hosts: FoF centrals of at least this many particles "
+                                                                 "(default 1000)")
+        ("min-particles", with_default(min_particles), "satellites of at least this many particles (default 100; see --select)")
+        ("select", choice_of(select, {"peak", "now"}), "cut the satellites on their peak mass (default) or their mass now")
+        ("x-max", with_default(x_max), "satellites too: halos within this many R200 of a more massive host (default 3)")
+        ("no-merged", po::bool_switch(&no_merged), "leave out the satellites that merged into the hosts (their secondary "
+                                                   "progenitors)")
+        ("mass-edges", with_default(mass_edges), "lower edges of the host-mass bins in Msun, the last open (default: 1, 10, "
+                                                 "100 x --host-min-particles)")
+        ("x-edges", with_default(x_edges), "edges of the r / R200 bins (default 0 0.25 0.5 0.75 1 1.25 1.5 2 2.5 3)")
+        ("t-edges", with_default(t_edges), "edges of the time-since-infall bins in Gyr (default 0 1 2 3 4 6 8 10 14)")
+        ("mu-edges", with_default(mu_edges), "edges of the infall mass-ratio bins (default 0.003 0.01 0.03 0.1 0.3 1)")
+        ("splash-mu-max", with_default(splash_mu_max), "first apocentres of satellites below this infall mass ratio (default "
+                                                       "0.03)")
+        ("web", choice_of(web, {"auto", "tidal", "none"}), "infall directions against the tidal axes: auto (default: with a "
+                                                           "density grid), tidal or none")
+        ("web-smooth-mpc", with_default(web_smooth_mpc), "the tidal tensor's Gaussian smoothing in Mpc (default 3)")
+        ("estimator", with_default(estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
+        ("memory-gb", with_default(memory_gb), "the memory the tidal tensor may use (default: 60% of the RAM)")
+        ("trees-dir", with_default(trees_dir), "the merger-tree folder (default: the simulation's)")
+        ("n-examples", with_default(n_examples), "example orbits about the most massive host (default 8)")
+        ("n-boot", with_default(n_boot), "bootstrap resamples over the hosts (default 200)")
+        ("seed", with_default(seed), "the bootstrap's random seed (default 0)")
+        ("min-count", with_default(min_count), "satellites a statistic needs (default 10)")
+        ("threads", with_default(threads), "threads (default: all cores)");
     po::options_description hidden;
     hidden.add_options()("path", po::value(&path));
     po::positional_options_description pos;
@@ -538,9 +499,6 @@ int run_satellites(int argc, char** argv) {
         return 2;
     };
     if (path.empty() || out.empty()) return refuse("give the output and -o <table.h5> ('lamina satellites --help')");
-    if (radius != "m200m" && radius != "m200c") return refuse("--radius must be m200m or m200c");
-    if (select != "peak" && select != "now") return refuse("--select must be peak or now");
-    if (web != "auto" && web != "tidal" && web != "none") return refuse("--web must be auto, tidal or none");
     if (host_min_particles < 1 || min_particles < 1) return refuse("--host-min-particles and --min-particles must be at least 1");
     if (!(x_max >= 1.0)) return refuse("--x-max must be at least 1");
     if (!(web_smooth_mpc >= 0)) return refuse("--web-smooth-mpc must be at least 0");
@@ -571,7 +529,7 @@ int run_satellites(int argc, char** argv) {
         fs::path snapdir, sim_root;
         int64_t snap = -1;
         if (have_grids) {
-            const SnapshotOf so = snapshot_of(in, "lamina satellites");
+            const SnapshotOf so = snapshot_of(in);
             snapdir = so.snapdir;
             sim_root = so.sim_root;
             snap = so.snap;
@@ -1000,13 +958,10 @@ int run_satellites(int argc, char** argv) {
         }
 
         // ---- the stacks: host-mass bins and all
-        if (mass_edges.empty())
-            for (double f : {1.0, 10.0, 100.0}) mass_edges.push_back(f * double(host_min_particles) * mp);
+        if (mass_edges.empty()) mass_edges = mass_decades(host_min_particles, mp);
         const size_t nmb = mass_edges.size(), NM = nmb + 1;
         std::vector<int64_t> hbin(nh, -1);
-        for (size_t k = 0; k < nh; k++)
-            if (hmass[k] >= mass_edges[0])
-                hbin[k] = int64_t(std::upper_bound(mass_edges.begin(), mass_edges.end(), hmass[k]) - mass_edges.begin()) - 1;
+        for (size_t k = 0; k < nh; k++) hbin[k] = open_bin(mass_edges, hmass[k]);
         const StatParams P{x_edges, t_edges, mu_edges, splash_mu_max};
         const Layout L{x_edges.size() - 1, t_edges.size() - 1, mu_edges.size() - 1};
         const SatValues sv{&s_x,   &s_tsince, &s_mratio, &s_vratio, &s_xperi, &s_xapo, &s_mu,   &s_tbk,  &s_tinf,
@@ -1017,7 +972,13 @@ int run_satellites(int argc, char** argv) {
             count_nperi(NM * kNPeriBins, 0), ps_count(NM * kClasses * kPsX * kPsV, 0);
         std::vector<double> stat(NM * NS * 3, kNan), stat_n(NM * NS, 0.0), hist_xperi(NM * kPeriHist, kNan),
             hist_cos(NM * 2 * kCosBins, kNan), ps_tsince(NM * kPsX * kPsV, kNan);
-        const std::vector<double> peri_edges = linspace(0.0, 1.0, kPeriHist), cos_edges = linspace(0.0, 1.0, kCosBins);
+        const std::vector<double> peri_edges = even_edges(0.0, 1.0, kPeriHist), cos_edges = even_edges(0.0, 1.0, kCosBins);
+        auto satellites_of = [&](const std::vector<size_t>& hosts, std::vector<size_t>& surviving, std::vector<size_t>& merged) {
+            for (size_t k : hosts) {
+                surviving.insert(surviving.end(), host_sats[k].begin(), host_sats[k].end());
+                merged.insert(merged.end(), host_merged[k].begin(), host_merged[k].end());
+            }
+        };
         NumpyRng rng(seed);
         for (size_t row = 0; row < NM; row++) {
             std::vector<size_t> hs;
@@ -1025,10 +986,7 @@ int run_satellites(int argc, char** argv) {
                 if (host_found[k] && (row == nmb || hbin[k] == int64_t(row))) hs.push_back(k);
             count_hosts[row] = int64_t(hs.size());
             std::vector<size_t> S, M;
-            for (size_t k : hs) {
-                S.insert(S.end(), host_sats[k].begin(), host_sats[k].end());
-                M.insert(M.end(), host_merged[k].begin(), host_merged[k].end());
-            }
+            satellites_of(hs, S, M);
             count_sats[row] = int64_t(S.size());
             count_merged[row] = int64_t(M.size());
             for (size_t i : S) {
@@ -1038,30 +996,17 @@ int run_satellites(int argc, char** argv) {
             if (hs.empty()) continue;
             std::vector<double> full, fcnt;
             row_stats(sv, L, P, S, M, full, fcnt);
-            const int64_t n = int64_t(hs.size());
-            std::vector<int64_t> draws;
-            rng.below(n, int64_t(n_boot) * n, draws);
-            std::vector<std::vector<double>> boots(static_cast<size_t>(n_boot));
-#pragma omp parallel for schedule(dynamic, 4)
-            for (int b = 0; b < n_boot; b++) {
+            const std::vector<std::vector<double>> boots = bootstrap(hs, n_boot, rng, [&](const std::vector<size_t>& hosts) {
                 std::vector<size_t> bs, bm;
-                for (int64_t q = 0; q < n; q++) {
-                    const size_t k = hs[size_t(draws[size_t(int64_t(b) * n + q)])];
-                    bs.insert(bs.end(), host_sats[k].begin(), host_sats[k].end());
-                    bm.insert(bm.end(), host_merged[k].begin(), host_merged[k].end());
-                }
-                std::vector<double> c;
-                row_stats(sv, L, P, bs, bm, boots[size_t(b)], c);
-            }
+                satellites_of(hosts, bs, bm);
+                std::vector<double> v, c;
+                row_stats(sv, L, P, bs, bm, v, c);
+                return v;
+            });
             for (size_t j = 0; j < NS; j++) {
                 stat_n[row * NS + j] = fcnt[j];
-                if (fcnt[j] < double(min_count)) continue;
-                std::vector<double> v(static_cast<size_t>(n_boot));
-                for (int b = 0; b < n_boot; b++) v[size_t(b)] = boots[size_t(b)][j];
-                const auto bd = band(v);
-                stat[(row * NS + j) * 3] = full[j];
-                stat[(row * NS + j) * 3 + 1] = bd[0];
-                stat[(row * NS + j) * 3 + 2] = bd[1];
+                if (fcnt[j] >= double(min_count))
+                    put_with_band(&stat[(row * NS + j) * 3], full, boots, [j](const std::vector<double>& v) { return v[j]; });
             }
             // the distributions (all of the row's satellites)
             std::vector<double> xp, c1, c3;
@@ -1074,7 +1019,8 @@ int run_satellites(int argc, char** argv) {
                 c1.push_back(m_c1[i]);
                 c3.push_back(m_c3[i]);
             }
-            const auto hx = histogram(xp, peri_edges), h1 = histogram(c1, cos_edges), h3 = histogram(c3, cos_edges);
+            const auto hx = figstats::histogram_share(xp, peri_edges), h1 = figstats::histogram_share(c1, cos_edges),
+                       h3 = figstats::histogram_share(c3, cos_edges);
             std::copy(hx.begin(), hx.end(), hist_xperi.begin() + long(row * kPeriHist));
             std::copy(h1.begin(), h1.end(), hist_cos.begin() + long(row * 2 * kCosBins));
             std::copy(h3.begin(), h3.end(), hist_cos.begin() + long((row * 2 + 1) * kCosBins));

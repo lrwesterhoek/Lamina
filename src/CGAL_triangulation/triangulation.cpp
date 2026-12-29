@@ -404,9 +404,7 @@ void DTFE_interpolation(vector<Particle_data> *p,
 
     Timer t;
 #ifdef PHASE_SPACE
-    if ( not userOptions.psTessellationPrebuilt and not userOptions.psFlat )   // the partition look-ahead built it already (below)
-#else
-    if ( not userOptions.stdTessellationPrebuilt )  // the standard loop's look-ahead built it already (below)
+    if ( not userOptions.psFlat )   // (a flat partition: dt is empty)
 #endif
     buildTessellation( p, userOptions, dt );
 #ifdef PHASE_SPACE
@@ -561,66 +559,6 @@ void DTFE_interpolation(vector<Particle_data> *p,
     TessellationCache::forgetWindowLoad( dt );   // (dt goes with this scope)
 #endif
 }
-
-
-
-
-#ifdef PHASE_SPACE
-// The partition look-ahead (DTFE.cpp): partition k+1's tessellation and vertex densities are built
-// here on a CPU thread while partition k deposits, and handed back as an opaque handle (DTFE.cpp does not see
-// CGAL). buildTessellation is the very call DTFE_interpolation makes, so the tessellation is the same.
-std::shared_ptr<void> psPrebuildTessellation(vector<Particle_data> *p, User_options &userOptions)
-{
-    std::shared_ptr<DT> dt = std::make_shared<DT>();
-    buildTessellation( p, userOptions, *dt );
-    // its occupancy map here too, beside the deposit of the partition before it (DTFE_interpolation's call then finds the
-    // map written and the crop set: nothing left to do)
-    if ( userOptions.psUseSubgrid and not userOptions.psServe
-         and ( not userOptions.tessellationCacheDir.empty() or userOptions.psWindowCropLate ) )
-        psOccupancyAfterBuild( *dt, userOptions );
-    return dt;
-}
-
-// ... and its grid passes, exactly as the owning DTFE_interpolation overload runs them; frees the tessellation
-void psInterpolatePrebuilt(std::shared_ptr<void> &tessellation, vector<Sample_point> &samples,
-                           User_options &userOptions, Quantities *uQuantities, Quantities *aQuantities)
-{
-    DT &dt = *static_cast<DT*>( tessellation.get() );
-    vector<Particle_data> none;
-    userOptions.psMayClearDT = true;            // owned here, like the convenience overload's
-    userOptions.psTessellationPrebuilt = true;
-    DTFE_interpolation( &none, samples, userOptions, uQuantities, aQuantities, dt );
-    userOptions.psTessellationPrebuilt = false;
-#if NO_DIM == 3
-    TessellationCache::forgetWindowLoad( dt );   // (dt goes with the handle)
-#endif
-    tessellation.reset();
-}
-#endif
-#ifndef PHASE_SPACE
-// The standard partition loop's look-ahead (DTFE.cpp): the same pair for one THREAD SUB-DOMAIN of the
-// next partition (a standard partition is split into the threads' sub-boxes, each its own tessellation; under
-// '--sample-points' or on one thread it is one). buildTessellation is the very call DTFE_interpolation makes, cache
-// included, so the tessellation and its vertex densities are the ones it would have built.
-std::shared_ptr<void> dtfePrebuildTessellation(vector<Particle_data> *p, User_options &userOptions)
-{
-    std::shared_ptr<DT> dt = std::make_shared<DT>();
-    buildTessellation( p, userOptions, *dt );
-    return dt;
-}
-
-// ... and its interpolation, exactly as the owning DTFE_interpolation overload runs it; frees the tessellation
-void dtfeInterpolatePrebuilt(std::shared_ptr<void> &tessellation, vector<Sample_point> &samples,
-                             User_options &userOptions, Quantities *uQuantities, Quantities *aQuantities)
-{
-    DT &dt = *static_cast<DT*>( tessellation.get() );
-    vector<Particle_data> none;
-    userOptions.stdTessellationPrebuilt = true;
-    DTFE_interpolation( &none, samples, userOptions, uQuantities, aQuantities, dt );
-    userOptions.stdTessellationPrebuilt = false;
-    tessellation.reset();
-}
-#endif
 
 
 // How many tessellations a partition loop builds at once, and how many it has left (DTFE.cpp sets both before the

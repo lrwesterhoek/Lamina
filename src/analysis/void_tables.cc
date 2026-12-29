@@ -166,7 +166,7 @@ std::string tree_file(const std::string& density, double sigma, int m) {
 std::string fates_file(const std::vector<std::string>& densities, double sigma, int m) {
     std::vector<std::string> files = densities;
     for (const std::string& d : densities) files.push_back(particles_file(d));
-    return file_of("fates", densities.at(0), files, sigma, std::to_string(m));
+    return file_of("fates", densities.at(0), files, sigma, std::to_string(m) + "|cells");   // (its radii from every cell)
 }
 bool kept(const std::string& file) { return file_stamp(file).ok(); }
 
@@ -195,12 +195,24 @@ std::shared_ptr<const Fates> read_fates(const std::string& file) { return throug
 
 void prune(const std::string& keep) { prune_kept(keep, kDiskCap); }
 
-int64_t drop() {
-    std::lock_guard<std::mutex> l(g_lock);
+namespace {
+int64_t held_locked() {
     int64_t b = 0;
     auto of = [](const Cells& c) { return int64_t(c.label.size() * sizeof(int32_t) + c.delta.size() * sizeof(float)); };
     for (const auto& [k, t] : g_trees) b += of(t->cells) + int64_t(t->size() * 14 * sizeof(double));
     for (const auto& [k, t] : g_fates) b += of(t->cells) + int64_t(t->size() * (5 + 9 * t->at.size()) * sizeof(double));
+    return b;
+}
+}  // namespace
+
+int64_t held() {
+    std::lock_guard<std::mutex> l(g_lock);
+    return held_locked();
+}
+
+int64_t drop() {
+    std::lock_guard<std::mutex> l(g_lock);
+    const int64_t b = held_locked();
     g_trees.clear(), g_fates.clear();
     return b;
 }

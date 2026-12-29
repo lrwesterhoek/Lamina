@@ -17,7 +17,6 @@ SNAP="$ROOT/demo/z0_64.gadget"
 TMP="${LAMINA_TEST_TMP}/dtfe_resume_check"
 rm -rf "$TMP"; mkdir -p "$TMP"
 TMP="$(cd "$TMP" && pwd -P)"
-OBJ="$DTFE_OBJ"
 # check / check_result, same, merged_count, points_list, merged_list: tests/lib.sh
 C=(--grid 40 --periodic --padding 5 --field density velocity density_a velocity_a gradient_a divergence_a
    shear_a vorticity_a --verbose 2 --partition 3 3 3)
@@ -217,40 +216,6 @@ rc=$(drive "$TMP/d_scr.log" SCRATCH_DIR="$DSCR")
 [ "$rc" = 0 ] && grep -aqE '^RUNNING: .*--resume' "$TMP/d_scr.log"
 check "D11 SCRATCH_DIR: the checkpoint in the scratch folder makes the run pass --resume (exit $rc)" $?
 
-echo ">> D12: a killed --gpu --exact run"
-GPU=0
-[ -n "$(gpu_backend_of "$OBJ")" ] && GPU=1
-if [ "$GPU" != 1 ]; then
-    echo "  SKIP D12: $OBJ carries no GPU stamp (a METAL=1 build runs it)"
-else
-    G=("${C[@]}" "${MC[@]}" --gpu --exact)
-    "${RUN[@]}" "$TMP/gref" "${G[@]}" > "$TMP/gref.log" 2>&1 || { echo "FAIL: gref (see $TMP/gref.log)"; exit 1; }
-    LAMINA_TEST_EXIT_AFTER_PARTITIONS=12 "${RUN[@]}" "$TMP/g" "${G[@]}" > "$TMP/g1.log" 2>&1; rc1=$?
-    "${RUN[@]}" "$TMP/g" "${G[@]}" --resume > "$TMP/g2.log" 2>&1; rc2=$?
-    [ "$rc1" = 137 ] && [ "$rc2" = 0 ] && grep -q -- "--resume: 12 of 27" "$TMP/g2.log" && grep -q " GPU (" "$TMP/g2.log" \
-        && ! grep -q "using the CPU interpolation" "$TMP/gref.log" "$TMP/g1.log" "$TMP/g2.log" && [ ! -e "$TMP/g.runlog.checkpoint" ]
-    check "D12 killed after 12 GPU partitions, resumed the other 15 on the GPU (no CPU fallback)" $?
-    cmp -s "$TMP/gref.den" "$TMP/g.den" && cmp -s "$TMP/gref.vel" "$TMP/g.vel"
-    check "D12 the unaveraged (CPU) grids byte-identical" $?
-    "$PY" - "$TMP/gref" "$TMP/g" <<'PYEOF'
-import numpy as np, os, sys
-REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))
-worst = 0.
-for e in ("a_den", "a_vel", "a_velGrad"):
-    a, b = (np.fromfile(f"{p}.{e}", dtype=REAL).astype(np.float64) for p in sys.argv[1:3])
-    if a.size != b.size or not a.size: sys.exit(1)
-    d = float(np.abs(a - b).max() / max(np.abs(a).max(), 1e-300))
-    worst = max(worst, d)
-    print(f"    .{e}: peak-relative difference {d:.1e}")
-sys.exit(0 if worst < 1e-5 else 1)
-PYEOF
-    check "D12 the '_a' grids within 1e-5 of their peak" $?
-    # the exact GPU sums: a resumed GPU run is byte-identical as a CPU one is
-    cmp -s "$TMP/gref.a_den" "$TMP/g.a_den" && cmp -s "$TMP/gref.a_vel" "$TMP/g.a_vel" \
-        && cmp -s "$TMP/gref.a_velGrad" "$TMP/g.a_velGrad"
-    check "D12 the '_a' grids byte-identical (exact GPU sums)" $?
-fi
-
 echo ">> D13: a killed --sample-points plane resumes (its point answers checkpointed per partition)"
 "$PY" - "$TMP" <<'PYEOF' || { echo "FAIL: D13 points"; exit 1; }
 import sys, numpy as np
@@ -286,57 +251,14 @@ check "D13 --resume with another point file under the same name refuses, naming 
 check "D13 the resume read the 10 partitions' answers back and computed the other 17 (exit $rc); checkpoint removed" $?
 same "$TMP/pref" "$TMP/p"; check "D13 every output (.pts_* and grids) byte-identical to the uninterrupted plane run" $?
 
-echo ">> D14: the look-ahead (partition k+1 prepared while partition k is interpolated)"
-# (LAMINA_FREE_GB: the free-memory check before each look-ahead reads a roomy machine, whatever else runs beside the test)
-LA=(env OMP_NUM_THREADS=2 LAMINA_OVERLAP=1 LAMINA_FREE_GB=1000 "$BIN" "$SNAP")
-"${LA[@]}" "$TMP/la" "${C[@]}" "${MC[@]}" > "$TMP/la.log" 2>&1 || { echo "FAIL: la (see $TMP/la.log)"; exit 1; }
-"${LA[@]}" "$TMP/lb" "${C[@]}" "${MC[@]}" --no-overlap > "$TMP/lb.log" 2>&1 || { echo "FAIL: lb (see $TMP/lb.log)"; exit 1; }
-grep -q "DTFE: look-ahead on" "$TMP/la.log" && [ "$(grep -c 'look-ahead: partition [0-9]* prepared' "$TMP/la.log")" = 26 ] \
-    && ! grep -q "look-ahead on" "$TMP/lb.log"
-check "D14 the look-ahead ran for partitions 2..27 (LAMINA_OVERLAP=1), and not with --no-overlap" $?
-same "$TMP/ref" "$TMP/la"; check "D14 every output (the derived fields included) byte-identical to the run without the look-ahead" $?
-env OMP_NUM_THREADS=2 LAMINA_OVERLAP=1 LAMINA_FREE_GB=1 "$BIN" "$SNAP" "$TMP/lf" "${C[@]}" "${MC[@]}" > "$TMP/lf.log" 2>&1 \
-    || { echo "FAIL: lf (see $TMP/lf.log)"; exit 1; }
-grep -q "look-ahead paused: 1 GB free" "$TMP/lf.log" && ! grep -q "look-ahead: partition [0-9]* prepared" "$TMP/lf.log" \
-    && same "$TMP/ref" "$TMP/lf"
-check "D14 1 GB free (LAMINA_FREE_GB=1): the look-ahead pauses, says so, and every output is the same" $?
-LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "${LA[@]}" "$TMP/lk" "${C[@]}" "${MC[@]}" > "$TMP/lk1.log" 2>&1; rc1=$?
-# '--no-overlap' is left out of the settings key: a resume that adds it is accepted (and then runs without the look-ahead)
-LAMINA_TEST_EXIT_AFTER_PARTITIONS=2 "${LA[@]}" "$TMP/lk" "${C[@]}" "${MC[@]}" --no-overlap --resume > "$TMP/lk15.log" 2>&1; rc15=$?
-"${LA[@]}" "$TMP/lk" "${C[@]}" "${MC[@]}" --resume > "$TMP/lk2.log" 2>&1; rc2=$?
-[ "$rc1" = 137 ] && [ "$rc15" = 137 ] && ! grep -q "refused\|look-ahead on" "$TMP/lk15.log" && [ "$rc2" = 0 ] \
-    && grep -q -- "--resume: 12 of 27" "$TMP/lk2.log" \
-    && grep -q "look-ahead: partition 14 prepared" "$TMP/lk2.log" && ! grep -q "look-ahead: partition [1-9] prepared\|look-ahead: partition 1[0-3] prepared" "$TMP/lk2.log" \
-    && same "$TMP/ref" "$TMP/lk"
-check "D14 killed after 10 partitions with the look-ahead (exit $rc1), 2 more with '--no-overlap --resume' (accepted, exit $rc15), resumed with it from partition 13: byte-identical" $?
-"${LA[@]}" "$TMP/lp" "${P[@]}" > "$TMP/lp.log" 2>&1 || { echo "FAIL: lp (see $TMP/lp.log)"; exit 1; }
-grep -q "DTFE: look-ahead on" "$TMP/lp.log" && same "$TMP/pref" "$TMP/lp"
-check "D14 the plane (one tessellation per partition) with the look-ahead: every output byte-identical" $?
+echo ">> D14: --tessellation-cache, cold and warm"
 mkdir -p "$TMP/ltc"
-"${LA[@]}" "$TMP/lc1" "${C[@]}" "${MC[@]}" --tessellation-cache "$TMP/ltc" > "$TMP/lc1.log" 2>&1 || { echo "FAIL: lc1"; exit 1; }
+"${RUN[@]}" "$TMP/lc1" "${C[@]}" "${MC[@]}" --tessellation-cache "$TMP/ltc" > "$TMP/lc1.log" 2>&1 || { echo "FAIL: lc1"; exit 1; }
 before="$(ls -li "$TMP/ltc")"
-"${LA[@]}" "$TMP/lc2" "${C[@]}" "${MC[@]}" --tessellation-cache "$TMP/ltc" > "$TMP/lc2.log" 2>&1 || { echo "FAIL: lc2"; exit 1; }
+"${RUN[@]}" "$TMP/lc2" "${C[@]}" "${MC[@]}" --tessellation-cache "$TMP/ltc" > "$TMP/lc2.log" 2>&1 || { echo "FAIL: lc2"; exit 1; }
 [ "$(ls "$TMP/ltc" | grep -c '\.tess$')" -ge 27 ] && [ "$before" = "$(ls -li "$TMP/ltc")" ] \
     && same "$TMP/ref" "$TMP/lc1" && same "$TMP/ref" "$TMP/lc2"
-check "D14 --tessellation-cache under the look-ahead: cold and warm runs byte-identical, the warm one loaded every sub-domain" $?
-if [ "$GPU" = 1 ]; then
-    "${RUN[@]}" "$TMP/gn" "${G[@]}" --no-overlap > "$TMP/gn.log" 2>&1 || { echo "FAIL: gn (see $TMP/gn.log)"; exit 1; }
-    grep -q "look-ahead on: .* on the GPU" "$TMP/gref.log" && ! grep -q "look-ahead on" "$TMP/gn.log" \
-        && ! grep -q "using the CPU interpolation" "$TMP/gref.log" "$TMP/gn.log"
-    check "D14 --gpu: the look-ahead is on by default (D12's reference) and off with --no-overlap" $?
-    same "$TMP/gref" "$TMP/gn"; check "D14 --gpu --exact with and without the look-ahead: every output byte-identical" $?
-    # the GPU's Monte-Carlo average ('--sampled'; the production default until 2026-11-09) too, the look-ahead made
-    # to run (LAMINA_FREE_GB)
-    env OMP_NUM_THREADS=2 LAMINA_FREE_GB=1000 "$BIN" "$SNAP" "$TMP/gm" "${C[@]}" "${MC[@]}" --gpu --sampled > "$TMP/gm.log" 2>&1 \
-        || { echo "FAIL: gm (see $TMP/gm.log)"; exit 1; }
-    env OMP_NUM_THREADS=2 LAMINA_FREE_GB=1000 "$BIN" "$SNAP" "$TMP/gmn" "${C[@]}" "${MC[@]}" --gpu --sampled --no-overlap \
-        > "$TMP/gmn.log" 2>&1 || { echo "FAIL: gmn (see $TMP/gmn.log)"; exit 1; }
-    [ "$(grep -c 'look-ahead: partition [0-9]* prepared' "$TMP/gm.log")" = 26 ] && ! grep -q "look-ahead on" "$TMP/gmn.log" \
-        && ! grep -q "using the CPU interpolation" "$TMP/gm.log" "$TMP/gmn.log" && same "$TMP/gm" "$TMP/gmn"
-    check "D14 --gpu (Monte-Carlo average) with the look-ahead for partitions 2..27 and without it: every output byte-identical" $?
-else
-    echo "  SKIP D14 GPU: $OBJ carries no GPU stamp"
-fi
+check "D14 cold and warm runs byte-identical, the warm one loaded every sub-domain" $?
 
 echo ">> D15: a resume across LAMINA_TEST_RUN_UNIT_SHIFT is refused (the 'units=' key line)"
 unset LAMINA_TEST_RUN_UNIT_SHIFT   # (the caller's shell: the runs below set their own)

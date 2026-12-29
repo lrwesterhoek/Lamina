@@ -9,6 +9,8 @@
 #include <numeric>
 #include <stdexcept>
 
+#include "json_get.h"
+#include "npstats.h"
 #include "util.h"
 #include "voids.h"
 
@@ -22,21 +24,16 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 double num_or_nan(const json::value& v) { return v.is_number() ? v.to_number<double>() : kNaN; }
 
-const json::array* arr(const json::object& o, const char* k) {
-    const json::value* v = o.if_contains(k);
-    return v && v->is_array() ? &v->as_array() : nullptr;
-}
-
 std::vector<double> nums(const json::object& o, const char* k, size_t n) {
     std::vector<double> out(n, kNaN);
-    if (const json::array* a = arr(o, k))
+    if (const json::array* a = jget::arr(o, k))
         for (size_t i = 0; i < n && i < a->size(); i++) out[i] = num_or_nan((*a)[i]);
     return out;
 }
 
 std::vector<bool> bools(const json::object& o, const char* k, size_t n, bool* present = nullptr) {
     std::vector<bool> out(n, false);
-    const json::array* a = arr(o, k);
+    const json::array* a = jget::arr(o, k);
     if (present) *present = a != nullptr;
     if (a)
         for (size_t i = 0; i < n && i < a->size(); i++) {
@@ -51,7 +48,7 @@ template <size_t W>
 std::vector<std::array<double, W>> rows_array(const json::object& o, const char* k, size_t n) {
     std::vector<std::array<double, W>> out(n);
     for (auto& r : out) r.fill(kNaN);
-    const json::array* a = arr(o, k);
+    const json::array* a = jget::arr(o, k);
     if (!a) return out;
     for (size_t i = 0; i < n && i < a->size(); i++) {
         const json::value& v = (*a)[i];
@@ -67,11 +64,6 @@ std::vector<std::array<double, W>> rows_array(const json::object& o, const char*
         std::copy(flat.begin(), flat.end(), out[i].begin());
     }
     return out;
-}
-
-double json_num(const json::object& o, const char* k, double dflt = kNaN) {
-    const json::value* v = o.if_contains(k);
-    return v && v->is_number() ? v->to_number<double>() : dflt;
 }
 
 double py_round_half_even(double x) { return std::nearbyint(x); }   // numpy's round (the default rounding mode)
@@ -113,10 +105,10 @@ void eigh2(double a, double b, double c, double w[2], double V[4]) {
 
 // ------------------------------------------------------------------------------------------------ catalogue
 DrawnEllipsoids drawn_ellipsoids(const json::object& res) {
-    const json::array* cs = arr(res, "centres_mpc");
+    const json::array* cs = jget::arr(res, "centres_mpc");
     const size_t n = cs ? cs->size() : 0;
-    double cell = json_num(res, "cell_mpc", 0.0);
-    if (!(cell != 0.0) || std::isnan(cell)) cell = json_num(res, "box_mpc") / json_num(res, "n_grid");
+    double cell = jget::num(res, "cell_mpc", 0.0);
+    if (!(cell != 0.0) || std::isnan(cell)) cell = jget::num(res, "box_mpc", kNaN) / jget::num(res, "n_grid", kNaN);
     const auto delta = nums(res, "delta", n);
     const auto semi_cat = rows_array<3>(res, "semi_axes_mpc", n);
     const auto dirs = rows_array<9>(res, "ellipsoid_axes", n);
@@ -153,35 +145,6 @@ DrawnEllipsoids drawn_ellipsoids(const json::object& res) {
     return d;
 }
 
-namespace {
-// x = M^-1 b by Gaussian elimination with partial pivoting (LAPACK gesv's rule); false when singular
-bool solve3(const Mat3& M, const double b[3], double x[3]) {
-    double A[3][4];
-    for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 3; c++) A[r][c] = M[size_t(r * 3 + c)];
-        A[r][3] = b[r];
-    }
-    for (int c = 0; c < 3; c++) {
-        int p = c;
-        for (int r = c + 1; r < 3; r++)
-            if (std::fabs(A[r][c]) > std::fabs(A[p][c])) p = r;
-        if (A[p][c] == 0.0) return false;
-        if (p != c)
-            for (int k = 0; k < 4; k++) std::swap(A[p][k], A[c][k]);
-        for (int r = c + 1; r < 3; r++) {
-            const double f = A[r][c] / A[c][c];
-            for (int k = c; k < 4; k++) A[r][k] -= f * A[c][k];
-        }
-    }
-    for (int r = 2; r >= 0; r--) {
-        double s = A[r][3];
-        for (int k = r + 1; k < 3; k++) s -= A[r][k] * x[k];
-        x[r] = s / A[r][r];
-    }
-    return true;
-}
-}  // namespace
-
 std::vector<bool> ellipsoid_sample(const json::object& res, const DrawnEllipsoids& d) {
     const size_t n = d.ok.size();
     bool has_deep = false;
@@ -194,12 +157,12 @@ std::vector<bool> ellipsoid_sample(const json::object& res, const DrawnEllipsoid
     }
     const auto delta = nums(res, "delta", n);
     std::vector<Vec3> c(n);
-    if (const json::array* a = arr(res, "centres_mpc"))
+    if (const json::array* a = jget::arr(res, "centres_mpc"))
         for (size_t i = 0; i < n; i++) {
             const auto& row = (*a)[i].as_array();
             for (int k = 0; k < 3; k++) c[i][size_t(k)] = k < int(row.size()) ? num_or_nan(row[size_t(k)]) : 0.0;
         }
-    const double box = json_num(res, "box_mpc");
+    const double box = jget::num(res, "box_mpc", kNaN);
     const json::value* pv = res.if_contains("periodic");
     const bool periodic = !pv || !pv->is_bool() || pv->as_bool();
     std::vector<bool> out(n, false), inside(n, false);
@@ -221,7 +184,7 @@ std::vector<bool> ellipsoid_sample(const json::object& res, const DrawnEllipsoid
             }
             if (std::sqrt(r2) > reach) continue;    // the ball the tree is asked for
             double u[3];
-            if (!solve3(d.M[size_t(k)], dx, u)) continue;
+            if (!solve3(d.M[size_t(k)], {dx[0], dx[1], dx[2]}, u)) continue;
             if (u[0] * u[0] + u[1] * u[1] + u[2] * u[2] < 1.0) inside[size_t(j)] = true;
         }
     }
@@ -231,7 +194,7 @@ std::vector<bool> ellipsoid_sample(const json::object& res, const DrawnEllipsoid
 VoidCatalogue read_catalogue(const json::object& j) {
     VoidCatalogue c;
     c.raw = j;
-    const json::array* cs = arr(j, "centres_mpc");
+    const json::array* cs = jget::arr(j, "centres_mpc");
     if (!cs) throw std::invalid_argument(kUnreadable);
     for (const char* k : {"r_v_mpc", "r_eff_mpc", "distinct", "box_mpc", "n_grid", "delta"})
         if (!j.contains(k)) throw std::invalid_argument(kUnreadable);
@@ -248,15 +211,15 @@ VoidCatalogue read_catalogue(const json::object& j) {
     c.resolved = bools(j, "resolved", n);
     c.distinct = bools(j, "distinct", n);
     c.deep = bools(j, "deep", n);
-    c.box = json_num(j, "box_mpc");
-    c.n_grid = int64_t(json_num(j, "n_grid", 0));
-    c.cell = json_num(j, "cell_mpc", 0.0);
+    c.box = jget::num(j, "box_mpc", kNaN);
+    c.n_grid = int64_t(jget::num(j, "n_grid", 0));
+    c.cell = jget::num(j, "cell_mpc", 0.0);
     if (!(c.cell != 0.0) || std::isnan(c.cell)) c.cell = c.box / double(c.n_grid);
-    c.sigma = json_num(j, "sigma_mpc", 0.0);
-    c.coarsened = int64_t(json_num(j, "coarsened", 1));
+    c.sigma = jget::num(j, "sigma_mpc", 0.0);
+    c.coarsened = int64_t(jget::num(j, "coarsened", 1));
     const json::value* pv = j.if_contains("periodic");
     c.periodic = !pv || !pv->is_bool() || pv->as_bool();
-    c.lo = nums(j, "lo_mpc", arr(j, "lo_mpc") ? arr(j, "lo_mpc")->size() : 0);
+    c.lo = nums(j, "lo_mpc", jget::arr(j, "lo_mpc") ? jget::arr(j, "lo_mpc")->size() : 0);
     c.drawn = drawn_ellipsoids(j);
     c.shown = c.distinct;
     c.shown_ell = ellipsoid_sample(j, c.drawn);
@@ -562,7 +525,7 @@ std::optional<ExtremaItems> extrema_items(const VoidCatalogue& c, const std::str
     if (!ex || !ex->is_object()) return std::nullopt;
     const json::value* e = ex->as_object().if_contains(kind);
     if (!e || !e->is_object()) return std::nullopt;
-    const json::array* cs = arr(e->as_object(), "centres_mpc");
+    const json::array* cs = jget::arr(e->as_object(), "centres_mpc");
     if (!cs || cs->empty()) return std::nullopt;
     std::vector<Vec3> centres(cs->size());
     for (size_t i = 0; i < cs->size(); i++) {
@@ -607,7 +570,7 @@ std::string void_info(const VoidCatalogue& c, int64_t k, bool short_text) {
             if (kv.value().is_array() && i < kv.value().as_array().size()) v = num_or_nan(kv.value().as_array()[i]);
             if (!std::isnan(v)) radii += " · " + mpc(v) + " (" + (d == "delta08" ? "δ = −0.8" : d) + ")";
         }
-    if (const json::array* raw = arr(c.raw, "raw08_mpc"); raw && i < raw->size())      // (the circles of the presets)
+    if (const json::array* raw = jget::arr(c.raw, "raw08_mpc"); raw && i < raw->size())      // (the circles of the presets)
         if (const double v = num_or_nan((*raw)[i]); !std::isnan(v)) radii += " · " + mpc(v) + " (δ = −0.8, unsmoothed density)";
     const std::string ell = ellipsoid_text(c, k);
     return "<b>void " + std::to_string(k) + "</b> · centre (" + centre + ") Mpc · " + depth + "<br>" + radii + "<br>" +

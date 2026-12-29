@@ -10,8 +10,8 @@ screen, and a second state of a screen holds only the lines in which it differs 
 
 Review the diff of a written file: it is the list of what the owner sees changed.
 
-Nothing of the machine may be in a file: the app runs in plain_env() (an empty home folder, a repository without a GPU
-build, a job of 6 GB and 4 cores, 1000 GB of memory and 2000 GB of disk free), and the temporary folder, the repository, the home folder and
+Nothing of the machine may be in a file: the app runs in plain_env() (an empty home folder, a job of 6 GB and 4 cores,
+1000 GB of memory and 2000 GB of disk free), and the temporary folder, the repository, the home folder and
 Python are written as <TMP>, <REPO>, ~ and <PYTHON>."""
 import difflib
 import json
@@ -33,7 +33,7 @@ SYSTEMS = (("Show in Finder", "Show folder"),
            ("See the log.", "Give Lamina Full Disk Access in System Settings > Privacy & Security."))
 PROGRAMS = ("DTFE", "PS-DTFE")
 # what the programs' own logs say of the machine
-LOGS = ((r"(PS deposit\s+: CPU) \([^\n]*\)", r"\1"), (r" \(limited: this job's [^()]*\)", ""))
+LOGS = ((r" \(limited: this job's [^()]*\)", ""),)
 
 
 class AppGolden:
@@ -183,7 +183,7 @@ def _plain_bin(tmp, pids):
 
 
 def plain_repo(tmp):
-    """This repository as on a machine without a GPU: links to all of it but the object folders, every program there."""
+    """This repository: links to all of it but the object folders, every program there."""
     repo = REPO if sys.platform == "win32" else Path(tmp) / "plain repo"
     if repo.is_dir():
         return repo
@@ -198,9 +198,7 @@ def plain_repo(tmp):
                 (repo / (name + tail)).symlink_to(REPO / name)
             else:
                 (repo / (name + tail)).touch()
-            folder = Path(str(obj) + sub)
-            folder.mkdir()
-            (folder / ".gpu_mode_off").touch()
+            Path(str(obj) + sub).mkdir()
     return repo
 
 

@@ -38,12 +38,6 @@ namespace {
 using V3 = std::array<double, 3>;
 using Output = std::shared_ptr<const ex::OutputSet>;
 
-template <class... A>
-std::string fmt(const char* f, A... a) {
-    char b[256];
-    std::snprintf(b, sizeof b, f, a...);
-    return b;
-}
 // a number to two decimals, without the zeros at its end
 std::string short_number(double x) {
     std::string s = fmt("%.2f", x);
@@ -216,8 +210,9 @@ constexpr std::array<const char*, 6> kSixTitles{"Density ρ/ρ̄", "Stream count
 
 std::optional<double> emptied_divergence(const ex::OutputSet& o) {
     if (!o.redshift) return std::nullopt;
-    const ex::flow::Cosmology c = ex::flow::cosmology(o);
-    const double a = scale_factor(o), growth = growth_gp(a, c.Om, c.OL, c.de) / (a * a * expansion_e(a, c.Om, c.OL, c.de) * growth_d(a, c.Om, c.OL, c.de));
+    const theory::Cosmo c = ex::cosmology(o).c;
+    const double a = scale_factor(o), om = c.omega_m, ol = c.omega_l;
+    const double growth = growth_gp(a, om, ol, c.de) / (a * a * expansion_e(a, om, ol, c.de) * growth_d(a, om, ol, c.de));
     return 1.5 * growth * a * ex::flow::hubble_rate(a, c);
 }
 

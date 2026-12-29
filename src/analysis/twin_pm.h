@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "constants.h"
 #include "expansion.h"
 #include "run_lines.h"
 
@@ -20,7 +21,7 @@ struct PmRun {
     std::filesystem::path outdir;   // writes snapshot_NNN.hdf5 (Gadget-4's layout: Mpc/h, velocities v / sqrt(a))
     bool compact = true;            // ... positions rounded to a thousandth of the particle spacing, velocities to 1/16
                                     // km/s, and compressed (HDF5's shuffle and deflate): ~12 bytes a particle, not 28
-    double omega_m = 0.3089, omega_l = 0.6911;   // omega_l = 0: no dark energy, and no curvature for it
+    double omega_m = kTngOmegaM, omega_l = kTngOmegaL;   // omega_l = 0: no dark energy, and no curvature for it
     DarkEnergy de;                  // the dark energy's equation of state (expansion.h)
     double sigma8 = 0.;             // the run's own sigma_8 today, for the snapshot headers (0: not written)
     int mesh = 0;                   // PM mesh cells per axis (a whole number per particle spacing)
@@ -48,7 +49,7 @@ struct PmRestart {
     double box = 0., a = 0., a_lin = 0., a_filter = 0., offset = 0.;   // a: the scale factor reached
     double a_start = 0., a_ics = 0.;  // the run's own start (its ICs, or the snapshot it went on from), and the ICs'
     int first_output = 0;             // > 0: it went on from output/snapshot_NNN, NNN one less
-    double omega_m = 0.3089, omega_l = 0.6911;
+    double omega_m = kTngOmegaM, omega_l = kTngOmegaL;
     DarkEnergy de;
     std::vector<double> out_a;
 };

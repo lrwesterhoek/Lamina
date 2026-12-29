@@ -7,10 +7,9 @@
 // twice); the merged partitions' 'points.<i>' and 'streams.<i>' files are written before the rename.
 
 // SETTINGS KEY: the build and binary, the command line less the options that cannot change a grid (--resume, --ps-merge,
-// --no-overlap, --verbose, --max-concurrent, --run-mode, --scratch-dir, --particle-store, --tessellation-cache, --flat-mesh;
-// --gpu-share has its own line), the inputs' size and mtime, the resolved average, gradient route and device, the
-// fixed-point units, the split, the grid and the sample-point file. '--resume' refuses on any difference, naming the
-// lines: it over-refuses.
+// --verbose, --max-concurrent, --run-mode, --scratch-dir, --particle-store, --tessellation-cache, --flat-mesh),
+// the inputs' size and mtime, the resolved average and gradient route, the fixed-point units, the split, the grid and the
+// sample-point file. '--resume' refuses on any difference, naming the lines: it over-refuses.
 
 // MERGE ORDER: the merged partitions are a set, so a completion-order run can resume; the resume merges in index order,
 // byte-identical to an uninterrupted ordered run at the same --max-concurrent and thread count.
@@ -131,12 +130,11 @@ inline std::string commandKeyLines(std::vector<std::string> const &tokens)
 {
     // '--ps-merge': the index and the completion order move the grids at float rounding only, and a run killed
     // under one order must resume under the other (--resume merges in index order). '--run-mode': like
-    // '--max-concurrent' it changes no PS-DTFE single-precision byte but through the GPU share, and a run killed in
-    // one mode must resume in another (a balanced run of the day overnight in performance). '--gpu-share': the key's
-    // own 'gpu-share=' line carries the resolved share
+    // '--max-concurrent' it changes no PS-DTFE single-precision byte, and a run killed in one mode must resume in
+    // another (a balanced run of the day overnight in performance)
     // '--flat-mesh': rounding only too, and 'lamina run' gives it by the room on the disk, which changes between two runs.
-    // '--coarse-copies', '--fast-read-copies': files beside the grids
-    static char const *const dropFlag[]  = { "--resume", "--no-overlap", "--flat-mesh" };  // ('--no-overlap': both binaries' look-ahead)
+    // '--coarse-copies', '--fast-read-copies': files beside the grids. '--gpu', '--gpu-share', '--no-overlap': ignored
+    static char const *const dropFlag[]  = { "--resume", "--gpu", "--no-overlap", "--flat-mesh" };
     static char const *const dropValue[] = { "--verbose", "-v", "--max-concurrent", "--scratch-dir", "--particle-store", "--tessellation-cache",
                                              "--ps-merge", "--run-mode", "--gpu-share", "--coarse-copies", "--fast-read-copies", "--keep-free-gb" };
     auto isOption = [](std::string const &t)
@@ -200,53 +198,13 @@ inline std::string settingsKey(User_options const &u)
     k << "average=" << ( u.exactAverage ? "exact" : "sampled" ) << '\n';
 #endif
     k << "gradient=" << ( u.faceGradient ? "face" : "per-tet" ) << '\n';
-    // the resolved device (User_options::checkGpuOptions): LAMINA_GPU or the program's pick changes it without changing
-    // the command line. Always written, as the two lines above
-#ifdef PHASE_SPACE
-    k << "device=" << ( u.psUseMetal ? "gpu" : "cpu" ) << '\n';
-#else
-    k << "device=" << ( u.useMetal ? "gpu" : "cpu" ) << '\n';
-#endif
-#ifdef PHASE_SPACE
-    // the resolved share of a mixed GPU run (DTFE.cpp psResolveGpuShare): which partitions deposit on the GPU, a
-    // rule of their index; an all-GPU run writes no line. A live split ('live': the timing decides, so any split resumes
-    // it) and a listed one ('list:I,J,...') say so instead
-    if ( u.psGpuLive ) k << "gpu-share=live\n";
-    else if ( u.psGpuListSet )
-    {
-        k << "gpu-share=list:";
-        for ( size_t i = 0; i < u.psGpuList.size(); ++i ) k << ( i ? "," : "" ) << u.psGpuList[i];
-        k << '\n';
-    }
-    else if ( u.psGpuShareMille < 1000 ) k << "gpu-share=" << u.psGpuShareMille << '\n';
-#endif
+    k << "device=cpu\n";   // (the checkpoints of the removed GPU deposit had 'gpu')
     k << "partition=";
     for ( size_t p : u.partition ) k << p << ',';
     k << "\ngrid=";
     for ( int d = 0; d < NO_DIM; ++d ) k << u.gridSize[d] << ',';
     k << '\n';
     return k.str();
-}
-
-// the value of a settings key's 'gpu-share=' line ('600', 'live', 'list:0,2'), empty without one (an all-GPU or a CPU run)
-inline std::string keyGpuShareText(std::string const &key)
-{
-    std::istringstream is( key );
-    std::string l;
-    while ( std::getline( is, l ) )
-        if ( l.rfind( "gpu-share=", 0 ) == 0 ) return l.substr( 10 );
-    return std::string();
-}
-
-// the GPU share (per mille) a settings key holds: its 'gpu-share=' line, else 1000 (an all-GPU or a CPU run); -1 for a
-// live or listed split (keyGpuShareText says which). '--resume' with '--gpu-share auto' or 'mixed' adopts it (DTFE.cpp
-// psResolveGpuShare)
-inline long keyGpuShareMille(std::string const &key)
-{
-    std::string const t = keyGpuShareText( key );
-    if ( t.empty() ) return 1000;
-    if ( t.find_first_not_of( "0123456789" ) != std::string::npos ) return -1;
-    return std::stol( t );
 }
 
 // The manifest: the text header of the checkpoint file

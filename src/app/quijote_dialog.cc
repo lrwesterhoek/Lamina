@@ -26,6 +26,7 @@
 
 #include "../analysis/jobqueue.h"
 #include "../analysis/jobs.h"
+#include "../analysis/json_get.h"
 #include "../analysis/run_plan.h"
 #include "../analysis/runlog.h"
 #include "../analysis/util.h"
@@ -188,9 +189,7 @@ void QuijoteDialog::ask_memory(int n) {
     steps[0].env.set("LAMINA_FREE_GB", std::to_string(physical_memory_bytes() / gb::kMemory));
     if (const std::string root = runlog::expand_user(data_root_); jobs::root_ok(root)) steps[0].env.set("TMPDIR", root);
     ask_->start(steps[0], [this, n](int, const std::string& out, const QString&) {
-        const json::object plan = jobs::plan_answer(out, jobs::kBoxSnap);
-        const json::value* gb = plan.if_contains("predicted_gb");
-        memory_[n] = gb && gb->is_number() ? gb->to_number<double>() : 0;
+        memory_[n] = jget::num(jobs::plan_answer(out, jobs::kBoxSnap), "predicted_gb");
         asked_ = 0;
         plan_files_.reset();
         refresh();

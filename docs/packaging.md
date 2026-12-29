@@ -10,9 +10,9 @@ Actions > release > Run workflow builds the same files without a release (they a
 
 | Script | Makes |
 |---|---|
-| `scripts/package/linux_appimage.sh` | `dist/Lamina-<version>-x86_64.AppImage` (Ubuntu 24.04 runner: glibc 2.39 and newer, x86-64-v3; conda-forge's Qt 6.10 through `LAMINA_QT_PREFIX`, so the GPU work runs on Vulkan) |
+| `scripts/package/linux_appimage.sh` | `dist/Lamina-<version>-x86_64.AppImage` (Ubuntu 24.04 runner: glibc 2.39 and newer, x86-64-v3; conda-forge's Qt 6.10 through `LAMINA_QT_PREFIX`, so the 3D view runs on Vulkan) |
 | `scripts/package/macos_pkg.sh` | `dist/Lamina-<version>-macOS-<arch>.pkg` (Homebrew's libraries, Qt by macdeployqt; Metal on arm64) |
-| `scripts/package/windows_zip.sh` | `dist/Lamina-<version>-windows-x86_64.zip` (MSYS2 UCRT64 on the Windows runner; DLLs by ldd, Qt by windeployqt; Direct3D 11 for the GPU work) |
+| `scripts/package/windows_zip.sh` | `dist/Lamina-<version>-windows-x86_64.zip` (MSYS2 UCRT64 on the Windows runner; DLLs by ldd, Qt by windeployqt; Direct3D 11 for the 3D view) |
 | `scripts/package/bundle_python.sh DIR` | a relocatable Python with numpy, scipy, h5py, matplotlib, psutil (uv, python-build-standalone) |
 | `scripts/package/stage_tree.sh DIR` | the repository-shaped tree the app runs from, shared by all three |
 

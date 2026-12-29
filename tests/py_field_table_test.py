@@ -2,8 +2,8 @@
 """The field table (src/field_table.h) is the one list of the grid files an output holds; everything else reads it:
   * python/dtfelib/field_table.json is exactly 'lamina field-table --json' (regenerate it with that command after a
     change to the table);
-  * dtfelib.io's tables (FIELDS, MEAN_FIELD_FILES, EXTRA_FIELDS, EXTRA_OPTIONS, COARSE_*, _VELOCITY_SCALE_EXP) are
-    views of it;
+  * dtfelib.io's tables (FIELDS, MEAN_FIELD_FILES, EXTRA_FIELDS, _VELOCITY_SCALE_EXP) and the tests' reference's (dtfelib.records.COARSE_*)
+    are views of it;
   * the rows are consistent (one file per suffix, the extras' words are the options, u-units carry km/s);
   * Explore (src/analysis/explore_data.cc) takes its labels, units, 2D components and colour hints from it, and its
     menu lists every run, auxiliary and extra field.
@@ -18,9 +18,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from _harness import REPO, Skip, check, summary
+from _harness import REPO, Skip, check, setup, summary
 
-sys.path.insert(0, str(REPO / "python"))
+setup("field_table_", paths=("python",), mpl_agg=False)
 JSON = REPO / "python" / "dtfelib" / "field_table.json"
 
 
@@ -40,7 +40,7 @@ def t_json_is_lamina_s():
 
 
 def t_io_views():
-    from dtfelib import io
+    from dtfelib import io, records
     rows = json.loads(JSON.read_text(encoding="utf-8"))["fields"]
     grid = [r for r in rows if r["group"] == "grid"]
     assert list(io.FIELDS) == [r["name"] for r in grid]
@@ -49,9 +49,9 @@ def t_io_views():
                                    "gradient": "GradMean"}, io.MEAN_FIELD_FILES
     assert list(io.EXTRA_FIELDS) == [r["name"] for r in rows if r["group"] == "extra"]
     assert io.EXTRA_FIELDS["potential"] == ("phi", 1, True) and io.EXTRA_FIELDS["qcriterion"] == ("velQ", 1, False)
-    assert io.EXTRA_OPTIONS["helmholtz"] == ("velocity_curl_free", "velocity_rotational"), io.EXTRA_OPTIONS
-    assert io.COARSE_LEVELS == (512, 256) and io.COARSE_OR == ("hidden_streams", "caustic", "causticClass")
-    assert io.COARSE_MASS == ("velDisp", "velDispTensor")
+    assert io.FIELD_TABLE["extra_options"]["helmholtz"] == ["velocity_curl_free", "velocity_rotational"]
+    assert records.COARSE_LEVELS == (512, 256) and records.COARSE_OR == ("hidden_streams", "caustic", "causticClass")
+    assert records.COARSE_MASS == ("velDisp", "velDispTensor")
     assert io._VELOCITY_SCALE_EXP["velocity"] == 0.5 and io._VELOCITY_SCALE_EXP["dispersion"] == 1.0
     assert "potential" not in io._VELOCITY_SCALE_EXP and "density" not in io._VELOCITY_SCALE_EXP
     assert all(isinstance(v, float) for v in io._VELOCITY_SCALE_EXP.values())

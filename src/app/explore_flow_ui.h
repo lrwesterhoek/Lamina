@@ -7,14 +7,12 @@
 #pragma once
 #include <QObject>
 
-#include <condition_variable>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <boost/json.hpp>
@@ -22,6 +20,7 @@
 #include "../analysis/explore_flow.h"
 #include "explore_canvas.h"
 #include "explore_voids_ui.h"
+#include "worker.h"
 
 class QComboBox;
 class QFormLayout;
@@ -60,10 +59,10 @@ public:
 private:
     struct Job;
     std::shared_ptr<Job> request() const;
-    void ask(std::shared_ptr<Job> j);                          // of the worker, after the one in flight (stopped)
-    void start(std::shared_ptr<Job> j);
-    void loop();
-    void finished(std::shared_ptr<Job> j, std::string error);
+    void ask(std::shared_ptr<Job> j);                          // of the worker
+    void leave();                                              // nobody waits for the lines being made any more
+    static std::string lines_of(Job& j, const std::atomic<bool>& halt);
+    void finished(std::shared_ptr<Job> j, const std::string& error);
     void show(std::shared_ptr<Job> j);                         // its lines are the ones on screen from now on
     void ahead(const std::function<std::optional<double>(int)>& slice);
     void sync();
@@ -96,8 +95,8 @@ private:
     std::optional<double> z_pref_;
     std::optional<SliceGeom> geom_;
 
-    // the worker: the request it makes (job_), the latest one waiting (next_), the lines on screen (key_, res_, res_job_)
-    std::shared_ptr<Job> job_, next_;
+    // the request being made (job_), the lines on screen (key_, res_, res_job_)
+    std::shared_ptr<Job> job_;
     std::string key_;
     std::shared_ptr<const explore::flow::Result> res_;
     std::shared_ptr<Job> res_job_;
@@ -106,11 +105,7 @@ private:
     double made_s_ = 0;                       // (what the last lines made took)
     std::optional<std::pair<std::string, double>> last_slice_;
     std::vector<std::string> ahead_;
-    std::mutex m_;
-    std::condition_variable cv_;
-    std::shared_ptr<Job> pending_;
-    bool stop_ = false;
-    std::thread thread_;
+    Worker<std::shared_ptr<Job>, std::string> worker_;         // (what it makes: why there are no lines)
 };
 
 }  // namespace lamina::app

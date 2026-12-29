@@ -11,6 +11,7 @@
 #include <gsl/gsl_matrix.h>
 #include <gsl/gsl_vector.h>
 
+#include "ball_mean.h"
 #include "local_extrema.h"
 #include "ndfilter.h"
 #include "numpy_ops.h"
@@ -371,12 +372,13 @@ VoidSettings python_settings() {
     s.ridge_rule = "global";
     s.hessian = "float";
     s.smoothing = "real";
+    s.raw_algorithm = 1;
     return s;
 }
 
 bool python_rules(const VoidSettings& s) {
     return s.size_rule == "curvature" && s.gate_rule == "curvature" && !s.underdense_only && s.ridge_rule == "global" &&
-           s.hessian == "float" && s.smoothing == "real";
+           s.hessian == "float" && s.smoothing == "real" && s.raw_algorithm == 1;
 }
 
 int footprint_for(double sigma_cells) {
@@ -550,7 +552,8 @@ void void_radii(const Grid<float>& delta_s, const Frame& fr, const VoidSettings&
     }
 }
 
-RawRadii raw_radii(const Grid<float>& rho, const std::vector<Cell>& cells, const Frame& fr, const VoidSettings& s) {
+// raw_algorithm 1, Python's: the enclosed mean from shells sampled in raw_dirs directions.
+static RawRadii raw_radii_sampled(const Grid<float>& rho, const std::vector<Cell>& cells, const Frame& fr, const VoidSettings& s) {
     const size_t nv = cells.size();
     RawRadii out;
     out.r_cells.assign(nv, kNaN);
@@ -632,6 +635,60 @@ RawRadii raw_radii(const Grid<float>& rho, const std::vector<Cell>& cells, const
             const bool rest = !std::isfinite(found);
             out.never_below[v] = rest && !(mind < level);
             out.capped[v] = rest && (mind < level);
+        }
+    }
+    return out;
+}
+
+RawRadii raw_radii(const Grid<float>& rho, const std::vector<Cell>& cells, const Frame& fr, const VoidSettings& s) {
+    if (s.raw_algorithm == 1) return raw_radii_sampled(rho, cells, fr, s);
+    BallMean balls(rho, fr.periodic);
+    return raw_radii(balls, cells, fr, s);
+}
+
+RawRadii raw_radii(BallMean& balls, const std::vector<Cell>& cells, const Frame& fr, const VoidSettings& s) {
+    if (s.raw_algorithm != 2) throw std::invalid_argument("unknown raw radius algorithm " + std::to_string(s.raw_algorithm));
+    const size_t nv = cells.size();
+    RawRadii out;
+    out.r_cells.assign(nv, kNaN);
+    out.min_enclosed.assign(nv, kNaN);
+    out.never_below.assign(nv, 0);
+    out.capped.assign(nv, 0);
+    const double step = s.raw_step_cells, level = s.raw_level;
+    const int64_t nr = int64_t(std::floor(s.raw_reach_frac * double(fr.n) / step + 1e-9));
+    if (nv && nr > 0) balls.prepare(double(nr) * step);
+#pragma omp parallel
+    {
+        BallMean::Work work;
+#pragma omp for schedule(dynamic, 1)
+        for (size_t v = 0; v < nv; v++) {
+            int64_t last = nr;
+            if (!fr.periodic) {                          // a region: only the spheres inside it
+                const double lim = inner_reach(cells[v], fr);
+                while (last > 0 && double(last) * step > lim) last--;
+            }
+            double before = double(balls.at(cells[v])) - 1.0, least = before, found = kNaN;
+            // spheres of 8, 16, 32, ... cells, until the radius lies in one
+            int64_t j = 1;
+            for (double wide = 8; j <= last && !std::isfinite(found); wide *= 2) {
+                const int64_t to = std::min(last, int64_t(wide / step));
+                if (to < j) continue;
+                balls.gather(cells[v], double(to) * step, work);
+                for (; j <= to; j++) {
+                    const double r = double(j) * step, now = balls.mean(work, r) - 1.0;
+                    least = std::min(least, now);
+                    if (before < level && now >= level) {
+                        found = r - step + step * (level - before) / (now - before);
+                        break;
+                    }
+                    before = now;
+                }
+            }
+            out.r_cells[v] = found;
+            out.min_enclosed[v] = least;
+            const bool rest = !std::isfinite(found);
+            out.never_below[v] = rest && !(least < level);
+            out.capped[v] = rest && least < level;
         }
     }
     return out;
@@ -924,7 +981,11 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
             }
             std::vector<Cell> cells;
             for (size_t i : rows) cells.push_back(cat.coords[i]);
-            const RawRadii base = raw_radii(raw, cells, fr, s);
+            BallMean balls(raw, fr.periodic);
+            const auto radii_of = [&](const std::vector<Cell>& at) {
+                return s.raw_algorithm == 1 ? raw_radii_sampled(raw, at, fr, s) : raw_radii(balls, at, fr, s);
+            };
+            const RawRadii base = radii_of(cells);
             clock.mark("raw_radii");
             for (size_t t = 0; t < rows.size(); t++) {
                 const size_t i = rows[t];
@@ -973,7 +1034,7 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
                     active = moved;
                     if (active.empty()) break;
                     for (size_t u = 0; u < active.size(); u++) cur[active[u]] = mc[u];
-                    const RawRadii again = raw_radii(raw, mc, fr, s);
+                    const RawRadii again = radii_of(mc);
                     for (size_t u = 0; u < active.size(); u++) {
                         const size_t t = active[u];
                         if (std::isfinite(again.r_cells[u])) search[t] = s.rc_search_frac * again.r_cells[u];

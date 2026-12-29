@@ -4,10 +4,9 @@
 # On demo/z0_64.gadget at 64^3, --periodic --padding 12, density_a divergence_a shear_a.
 #   G1  LAMINA_FACE_CHECK=1: the face integrals equal the exact average
 #   G2  the deposit threads, one domain (LAMINA_DEPOSIT_THREADS 1, 3, 10)
-#   G3  the face gradient does not depend on the deposit (Monte-Carlo average, --gpu)
+#   G3  the face gradient does not depend on the deposit (Monte-Carlo average)
 #   G4  the final grids: face vs per-tetrahedron divergence and shear within 1e-4 of their rms
 #   G5  '--face-gradient' with '--cic' stops at option parsing with exit 1 and the error naming the DTFE method
-#   G6  (a GPU build) the GPU exact average on '--partition 3 3 3' against one domain
 #   G7  (the single build) the order of the work does not reach the grids
 #   G8  '--interlace' takes the face gradient; every output but '.a_den' is byte-identical to the run without it
 # Usage: tests/dtfe_face_gradient_check.sh [--no-build]   (--no-build is accepted and ignored: nothing is built)
@@ -22,9 +21,6 @@ SNAP="demo/z0_64.gadget"
 [ -f "$SNAP" ] || { echo "FAIL: $SNAP is missing (it is tracked in the repository)"; exit 1; }
 TMP="${LAMINA_TEST_TMP}/dtfe_face_gradient_check"
 rm -rf "$TMP"; mkdir -p "$TMP"
-OBJ="$DTFE_OBJ"
-GPU=0
-[ -n "$(gpu_backend_of "$OBJ")" ] && GPU=1
 export LAMINA_STD_SWEEP=0    # the partitioned way's face gradient (the sweep's own suite: tests/dtfe_sweep_test.py)
 # pass / fail (FAIL=1 on a failure): tests/lib.sh
 
@@ -71,7 +67,7 @@ else
     fail "G1 face integrals vs the per-tetrahedron gradient (${line:-no FACE-CHECK line})"
 fi
 
-echo ">> deposit threads 3 and 10 (one domain); the Monte-Carlo average; the GPU"
+echo ">> deposit threads 3 and 10 (one domain); the Monte-Carlo average"
 run f3  OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=3  -- --exact --face-gradient
 run f10 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=10 -- --exact --face-gradient
 if same_div_shear f f3 && same_div_shear f f10; then pass "G2 1, 3 and 10 deposit threads: byte-identical divergence and shear"
@@ -79,14 +75,6 @@ else fail "G2 the deposit threads change the face gradient"; fi
 run m  OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 -- --sampled --face-gradient   # (the exact average is the default)
 if same_div_shear f m; then pass "G3 the Monte-Carlo average's face gradient == the exact average's (byte-identical)"
 else fail "G3 the Monte-Carlo average changes the face gradient"; fi
-if [ "$GPU" = "1" ]; then
-    run g OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 -- --exact --face-gradient --gpu
-    if grep -q "using the CPU interpolation" "$TMP/g.log"; then fail "G3 the --gpu run fell back to the CPU (see $TMP/g.log)"
-    elif same_div_shear f g; then pass "G3 the GPU deposit's face gradient == the CPU's (byte-identical)"
-    else fail "G3 the GPU deposit changes the face gradient"; fi
-else
-    echo "   (G3's GPU half: not a GPU build)"
-fi
 
 echo ">> --partition 2 2 2 (each sub-domain checked)"
 run p LAMINA_FACE_CHECK=1 -- --exact --face-gradient --partition 2 2 2 --max-concurrent 1
@@ -115,40 +103,6 @@ for good, what in ((d_fe <= 1e-4 and s_fe <= 1e-4,
     ok = ok and good
 sys.exit(0 if ok else 1)
 PY
-
-echo ">> the GPU exact average on a 3^3 split against one domain (the deposit's grid frame)"
-if [ "$GPU" = "1" ]; then
-    run g3 LAMINA_FACE_CHECK=1 -- --exact --face-gradient --gpu --partition 3 3 3 --max-concurrent 1
-    if grep -q "using the CPU interpolation" "$TMP/g3.log"; then fail "G6 the --gpu 3^3 run fell back to the CPU (see $TMP/g3.log)"
-    elif ! precision_double; then
-        # every output: the deposit's shares in the run's fixed-point unit, the face fluxes in the face pass's words
-        differ="$(differing g g3)"
-        if [ -z "$differ" ]; then
-            pass "G6 GPU exact average, --partition 3 3 3 == one domain: every output byte-identical"
-        else fail "G6 the 3^3 split moves the GPU exact average:$differ differ from the one-domain run"; fi
-    # the double build keeps its double face sums (walk order: the run-wide words serve the single build), so their
-    # order shows in the divergence and the shear; there every grid is compared within 1e-7 of its rms instead
-    elif "$PY" -c "
-import sys, numpy as np
-ok = True
-for f in ('a_den', 'a_velDiv', 'a_velShear'):
-    a = np.fromfile('$TMP/g.' + f, dtype='${LAMINA_TEST_REAL}').astype(np.float64)
-    b = np.fromfile('$TMP/g3.' + f, dtype='${LAMINA_TEST_REAL}').astype(np.float64)
-    r = np.abs(a - b).max() / np.sqrt((a**2).mean())
-    print('   (G6 %s: 3^3 split vs one domain %.2g of its rms)' % (f, r)); ok = ok and r <= 1e-7
-sys.exit(0 if ok else 1)"; then
-        pass "G6 GPU exact average, --partition 3 3 3 == one domain within 1e-7 of each grid's rms (double build)"
-    else fail "G6 the 3^3 split moves the GPU exact average (a grid differs by over 1e-7 of its rms)"; fi
-    read -r nchk6 worst6 pooled6 <<< "$(grep -a 'FACE-CHECK' "$TMP/g3.log" | sed 's/.*FACE-CHECK/FACE-CHECK/' \
-        | awk '{for (i=1;i<=NF;i++) { if ($i=="rms_rel" && $(i+1)+0 > w) w=$(i+1)+0; if ($i=="above_1e-4") a+=$(i+1); if ($i=="compared") c+=$(i+1) }; n++} END {printf "%d %.3g %.3g", n, w, (c>0 ? a/c : 1)}')"
-    if [ "${nchk6:-0}" -ge 27 ] && "$PY" -c "import sys; sys.exit(0 if float('$worst6') <= 3e-6 and float('$pooled6') <= 1e-5 else 1)"; then
-        pass "G6 FACE-CHECK against the GPU deposit on the 3^3 split: $nchk6 records, worst rms_rel $worst6, $pooled6 of the cells above 1e-4"
-    else
-        fail "G6 FACE-CHECK against the GPU deposit on the 3^3 split: $nchk6 records, worst rms_rel $worst6, $pooled6 of the cells above 1e-4 (bound 3e-6, 1e-5)"
-    fi
-else
-    echo "   (G6: not a GPU build)"
-fi
 
 echo ">> --interlace: every grid but the density is the first pass's, the face gradient's among them"
 # G8: G1's face run with '--interlace' -- the second pass, on the particles moved by half a cell, gives the density
@@ -180,26 +134,15 @@ else
     run t1 OMP_NUM_THREADS=2 LAMINA_TRIANGULATION_THREADS=1 -- "${T7[@]}"
     run t2 OMP_NUM_THREADS=2 LAMINA_TRIANGULATION_THREADS=2 -- "${T7[@]}"
     d="$(differing f3 t1)"
-    if [ -z "$d" ]; then pass "G7 CPU exact average, a team of 2 sub-domains == one domain: every output byte-identical"
-    else fail "G7 the team of 2 sub-domains moves the CPU exact average:$d differ from the one-domain run"; fi
+    if [ -z "$d" ]; then pass "G7 the exact average, a team of 2 sub-domains == one domain: every output byte-identical"
+    else fail "G7 the team of 2 sub-domains moves the exact average:$d differ from the one-domain run"; fi
     if ! grep -qF "(parallel, TBB, 2 threads)" "$TMP/t2.log"; then
         echo "   (G7 parallel insert: no '(parallel, TBB, 2 threads)' line in $TMP/t2.log -- a build without the"
         echo "    parallel insert, or fewer than 4 threads: SKIP)"
     else
         d="$(differing t1 t2)"
-        if [ -z "$d" ]; then pass "G7 CPU exact average, the parallel insert == the sequential one: outputs identical"
-        else fail "G7 the parallel insert moves the CPU exact average:$d differ from the sequential insert"; fi
-        if [ "$GPU" = "1" ]; then
-            run tg2 OMP_NUM_THREADS=2 LAMINA_TRIANGULATION_THREADS=2 -- "${T7[@]}" --gpu
-            d="$(differing g tg2)"
-            if grep -q "using the CPU interpolation" "$TMP/tg2.log"; then
-                fail "G7 the --gpu team run fell back to the CPU (see $TMP/tg2.log)"
-            elif [ -z "$d" ]; then
-                pass "G7 GPU exact average, the parallel insert in a team of 2 == one domain: every output identical"
-            else fail "G7 the parallel insert in a team of 2 moves the GPU exact average:$d differ from one domain"; fi
-        else
-            echo "   (G7's GPU half: not a GPU build)"
-        fi
+        if [ -z "$d" ]; then pass "G7 the exact average, the parallel insert == the sequential one: outputs identical"
+        else fail "G7 the parallel insert moves the exact average:$d differ from the sequential insert"; fi
     fi
 fi
 

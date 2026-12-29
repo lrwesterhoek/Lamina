@@ -59,7 +59,6 @@ namespace fs = std::filesystem;
 namespace po = boost::program_options;
 const RunLines say;
 
-constexpr double kH = 0.6774;               // lamina twin's cosmology (TNG's, Planck 2015)
 constexpr double kSmoothMpc = 5.91;         // 10 cells of a 512^3 grid of TNG300, the void work's usual smoothing
 constexpr int kExitTimeLimit = 75;          // lamina twin stopped at a batch job's time limit, with a restart file
 const std::vector<std::string> kKeep = {"tables", "snapshots", "grids", "all"};
@@ -99,7 +98,7 @@ struct Setup {
     double streams_mpc = 0;               // 'lamina multistream --spacing': the particles whose sheet is counted (0: not counted)
     SetModel model;                       // its universe
 
-    double box_mpc() const { return box / kH; }
+    double box_mpc() const { return box / kTngH; }
     json::object to_json() const {
         json::object o{{"made_by", "lamina box-set"}, {"sim", sim}, {"box_mpc_h", box}, {"box_mpc", box_mpc()},
                        {"particles", particles}, {"pm_steps", pm_steps}, {"pm_factor", pm_factor},
@@ -391,7 +390,7 @@ private:
     runs::Run layout() const {
         runs::Run r;
         r.folder = dir_.generic_string();
-        r.box = s_.box_mpc(), r.h = kH, r.particles = s_.particles;
+        r.box = s_.box_mpc(), r.h = kTngH, r.particles = s_.particles;
         r.redshifts = s_.redshifts;
         return r;
     }

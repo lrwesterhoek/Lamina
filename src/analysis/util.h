@@ -5,6 +5,7 @@
 #include <any>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -159,6 +160,21 @@ std::string now_text();                                  // 2026-12-15 01:02:03 
 // (free_memory.h; sizes in words: gb::memory and gb::disk of gb_units.h)
 double available_memory_bytes();                         // what the other programs leave free now (0: unknown)
 double physical_memory_bytes();                          // physical memory, or a batch job's or container's smaller limit
+// What a tool holds in memory of a grid of n^dim cells, asked before it reads the grid
+struct GridPlan {
+    std::string what;               // for the refusal: 'the power spectrum needs'
+    int64_t n = 0;
+    double per_cell = 0;            // bytes for each cell, at the most
+    double beside = 0;              // bytes whatever the cells
+    int dim = 3;
+};
+// The smallest block size k of 1, 2, 4, 8 (dividing n, at most 'most') whose averages, (n / k)^dim cells, fit in 'room' bytes;
+// 0 when none does
+int blocks_that_fit(const GridPlan& p, double room, int most = 8);
+// The same for a tool that has no other way: refuses (std::runtime_error) with the memory needed and available, and 'instead',
+// what can be done about it. A tool whose numbers are the grid's own takes no averages (most: 1).
+int blocks_or_refuse(const GridPlan& p, double room, int most = 1, const std::string& instead = "");
+double free_memory_room();                               // available_memory_bytes(), without a limit when it is unknown
 int usable_threads();   // the hardware threads, at most the CPUs a batch job or container allows (machine_limits.h)
 double disk_free_bytes(const std::string& path);         // free bytes of the file system holding 'path'
 // what a run's optional files (the fast-read copies, a kept tessellation) leave free of their disk: this many bytes, no
@@ -188,9 +204,21 @@ struct H5Quiet {
 
 // A path as Python's str(pathlib.Path(p)) writes it: repeated '/' and '.' parts dropped, no trailing '/', '.' for ''.
 std::string py_path(const std::string& p);
+// Path(p).name: the last part, of a folder's path 'a/b/' too ('' of '/' and '.').
+std::string name_of(const std::string& p);
+// A snapshot's number as folders and files are named after it ('050'), -1 when it is none.
+int64_t snap_number(const std::string& s);
+// What is there, links followed (false too where the look fails).
+bool is_file(const std::filesystem::path& p);
+bool is_dir(const std::filesystem::path& p);
+// A program's file: is_file, and on Windows a program named as on Unix ('DTFE') is its .exe.
+bool is_program(const std::string& p);
+// The names in a folder in the order the file system lists them (os.scandir), without '.' and '..'; none where it cannot be read.
+std::vector<std::string> list_dir(const std::string& folder);
 
 bool ends_with(const std::string& s, const std::string& tail);
 bool starts_with(const std::string& s, const std::string& head);
+std::string joined(const std::vector<std::string>& v, const std::string& between);
 
 // LAMINA_TIMING=1: each mark() prints the seconds since the last mark to stderr ("timing <what> <s>")
 class StageClock {

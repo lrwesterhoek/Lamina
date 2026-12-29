@@ -20,44 +20,19 @@ inline double near(double d, double box) { return d - box * std::nearbyint(d / b
 }  // namespace
 
 double SoSnapshot::rho_crit() const {
-    const double e = expansion_e(a, omega_m, omega_l, de);
+    const double e = expansion_e(a, c.omega_m, c.omega_l, c.de);
     return kRhoCrit10 * e * e * a * a * a;
 }
 
-SoSnapshot read_so_header(const fs::path& file, const fs::path& cosmology) {
+SoSnapshot read_so_snapshot(const fs::path& file, const theory::Cosmo& c) {
     SoSnapshot s;
-    s.file = file;
+    s.file = file, s.c = c;
     h5::Id f = h5::open_file(file.string());
     h5::Id hdr = h5::open_group(f, "Header");
     s.box = h5::attr_doubles(hdr, "BoxSize").at(0);
-    if (const auto a = h5::swift_header_value(f, "Time")) {     // SWIFT's: its Time is the cosmic time
-        s.a = *a;
-        s.omega_m = h5::swift_header_value(f, "Omega0").value_or(0.), s.omega_l = h5::swift_header_value(f, "OmegaLambda").value_or(0.);
-        h5::Id g = h5::open_group(f, "Cosmology");
-        if (h5::has_attr(g, "w_0")) s.de.w0 = h5::attr_doubles(g, "w_0").at(0);
-        if (h5::has_attr(g, "w_a")) s.de.wa = h5::attr_doubles(g, "w_a").at(0);
-        return s;
-    }
-    s.a = h5::attr_doubles(hdr, "Time").at(0);
-    const auto omegas = [&](hid_t g) {
-        s.omega_m = h5::attr_doubles(g, "Omega0").at(0);
-        s.omega_l = h5::attr_doubles(g, "OmegaLambda").at(0);
-    };
-    if (h5::has_attr(hdr, "Omega0") && h5::has_attr(hdr, "OmegaLambda")) {
-        omegas(hdr);
-    } else {
-        h5::Id g = h5::open_file(cosmology.string());
-        omegas(h5::open_group(g, "Header"));
-    }
-    if (h5::has_attr(hdr, "DarkEnergyW0")) s.de.w0 = h5::attr_doubles(hdr, "DarkEnergyW0").at(0);
-    if (h5::has_attr(hdr, "DarkEnergyWa")) s.de.wa = h5::attr_doubles(hdr, "DarkEnergyWa").at(0);
-    return s;
-}
-
-SoSnapshot read_so_snapshot(const fs::path& file, const fs::path& cosmology) {
-    SoSnapshot s = read_so_header(file, cosmology);
-    h5::Id f = h5::open_file(file.string());
-    h5::Id hdr = h5::open_group(f, "Header");
+    const auto a = h5::header_value(f, "Time");
+    if (!a) throw std::runtime_error(file.string() + ": no Header/Time");
+    s.a = *a;
     const std::vector<double> table = h5::has_attr(hdr, "MassTable") ? h5::attr_doubles(hdr, "MassTable") : std::vector<double>(6, 0.);
     for (int t = 0; t < 6; ++t) {
         s.first[size_t(t) + 1] = s.first[size_t(t)];

@@ -51,7 +51,7 @@ static void dtfeServeComposite(DTFE_State &state, User_options &userOptions, int
 }
 #endif
 
-// Standard DTFE --partition: the spatial partitions interpolated in turn (with the look-ahead) into the full grids.
+// Standard DTFE --partition: the spatial partitions interpolated in turn into the full grids.
 static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples, User_options &userOptions,
                                Quantities *uQuantities, Quantities *aQuantities)
 {
@@ -82,7 +82,7 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
        checkpointed (unless the last write took more than 5% of the time since it) with the list of the partitions in them, to
        '<output>.runlog.checkpoint' or under '--scratch-dir'; '--resume' loads them and computes only the partitions the list lacks. That
        is the whole state: each partition ASSIGNS its own disjoint sub-grid and the split is a function of the particles and options, so a
-       resumed run's outputs ('--gpu' too: its sums are exact) are byte-identical to an uninterrupted one's at the same thread count. */
+       resumed run's outputs are byte-identical to an uninterrupted one's at the same thread count. */
     PartitionCheckpoint::Checkpointer &checkpoint = PartitionCheckpoint::state();
     int const nRestored = PartitionCheckpoint::beginLoop( state.options, totalPartitions, *uQuantities, *aQuantities,
                                                           psPointEvalActive(), userOptions.verboseLevel );
@@ -99,52 +99,22 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
                 << "tetrahedra whose centroid lies in its sub-box.\n" << MESSAGE::Flush;
 
     auto const partLoopStart = std::chrono::steady_clock::now();
-    // what the copies into the full grids and their checkpoints took (the 'merge time:' line after the loop; the
-    // deposit stage below runs on this thread only)
+    // what the copies into the full grids and their checkpoints took (the 'merge time:' line after the loop)
     double copySec = 0., copyCheckpointSec = 0.;
 
-    // One partition's work in two stages (as the PS loop's): PREPARE selects its particles (its padded
-    // box, periodic images included) and, for the look-ahead, splits it into DTFE_parallel's thread sub-domains and
-    // builds their tessellations; DEPOSIT interpolates (building the tessellations in place when nothing was
-    // prepared), copies the partition's sub-grid into the full grids, checkpoints and reports. Without the
-    // look-ahead each partition runs prepare + deposit in turn.
-    struct StdPrepared
+    // the partitions in index order (a resumed run's restored ones are in the grids already)
+    for (int i=0; i<totalPartitions; ++i)
     {
-        User_options opt;              // the partition's options (its sub-grid, region and padded box)
-        vector<Particle_data> part;    // its particles (none once the look-ahead has built from them)
-        bool built = false;            // the look-ahead built its sub-domains (sub)
-        DTFEPrepared sub;
-        double seconds = 0.;           // the look-ahead's time for it
-        bool emptyPartition = false;   // (runLookAhead's: never set here, every 'prepared in' line is said)
-    };
-    int const parallelThreads = dtfeParallelThreads( state.options );   // DTFE_parallel's, read on THIS thread
-    auto prepare = [&](int const i, bool const build, StdPrepared &P)
-    {
-        auto const t0 = std::chrono::steady_clock::now();
-        P.opt = state.options;
-        P.opt.partNo = i;
-        copySubgridInformation( &P.opt, subgridList, subgridCoords );
-
-        P.opt.paddedBox = P.opt.region;
-        P.opt.paddedBox.addPadding( P.opt.paddingLength );
-
-        findParticlesInBox( state.particles, &P.part, P.opt );
-        P.opt.periodic = false;
-#ifndef PHASE_SPACE
-        if ( build )
-        {
-            dtfePrepareSubdomains( &P.part, samples, P.opt, parallelThreads, P.sub );
-            P.built = true;
-        }
-#else
-        (void)build;
-#endif
-        P.seconds = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
-    };
-    auto deposit = [&](int const i, StdPrepared &P)
-    {
+        if ( checkpoint.merged[size_t(i)] ) continue;
+        User_options tempOpt = state.options;   // its sub-grid, region and padded box
+        tempOpt.partNo = i;
+        copySubgridInformation( &tempOpt, subgridList, subgridCoords );
+        tempOpt.paddedBox = tempOpt.region;
+        tempOpt.paddedBox.addPadding( tempOpt.paddingLength );
+        vector<Particle_data> particles;        // those in it, the periodic images included
+        findParticlesInBox( state.particles, &particles, tempOpt );
+        tempOpt.periodic = false;
         message << MESSAGE::cBold() << "\n<<< Interpolating the fields for partition " << i+1 << "/" << totalPartitions << " ...\n" << MESSAGE::cReset();
-        User_options &tempOpt = P.opt;
 
         if ( psPointEvalActive() )   // this partition's ownership (above); the loop is serial
         {
@@ -156,14 +126,13 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
         // '--sample-points': tag this partition's point records, as the PS loop does, so the checkpoint saves them per partition
         // ('points.<i>') and '--resume' reads them back. The tag is thread-local; under point evaluation DTFE_parallel triangulates the
         // partition ON THIS THREAD and the point walk copies the tag into its sinks before it starts its own threads (ps_point_eval.cc
-        // forEachCellParallel). A no-op without '--sample-points'. (The look-ahead only BUILDS on its own thread.)
+        // forEachCellParallel). A no-op without '--sample-points'.
         psPointEvalSetPartition( i );
-        DTFE_parallelImpl( &P.part, samples, tempOpt, &temp_uQuantities, &temp_aQuantities, P.built ? &P.sub : nullptr );
+        DTFE_parallel( &particles, samples, tempOpt, &temp_uQuantities, &temp_aQuantities );
         psPointEvalSetPartition( -1 );
 #ifndef PHASE_SPACE
         // this partition's tessellations are done with: released, and the TBB allocator's kept blocks handed back, so
         // the next partition starts from the live memory the auto-tuner books (triangulation.cpp)
-        P.sub = DTFEPrepared();
         dtfeReleaseTessellationMemory();
 #endif
 
@@ -189,94 +158,7 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
         runProgressPhase( "partitions", done, totalPartitions, eta );
         partitionProgress( userOptions.verboseLevel, done, totalPartitions, int(100.*done/double(totalPartitions) + 0.5),
                            elapsed, eta );
-    };
-
-    // the partitions this process computes, in index order (a resumed run's restored ones are in the grids already)
-    std::vector<int> toCompute;
-    for (int i=0; i<totalPartitions; ++i)
-        if ( not checkpoint.merged[size_t(i)] ) toCompute.push_back( i );
-
-    /* The LOOK-AHEAD (the PS loop's, ps_partition_loop.cc). Without it, with '--gpu' every partition's volume-averaged pass waits for its
-       particle selection and the triangulations of all its thread sub-boxes while the GPU idles. So partition k+1 is prepared on a team of
-       CPU threads while k is interpolated, at most one ahead, built exactly as without it (dtfePrepareSubdomains) and merged in index order:
-       every output is byte-identical (tests/dtfe_resume_check.sh D14). The free memory less 4 GB is checked against the auto-tuner's booked
-       figure (without a plan, stdLookAheadBytes), else the partition is prepared in turn. '--no-overlap' off; LAMINA_OVERLAP=1 forces it on a CPU run. */
-    bool gpuDeposit = false;
-#if defined(DTFE_GPU) && NO_DIM==3 && !defined(PHASE_SPACE)
-    gpuDeposit = state.options.useMetal and state.options.method==1 and state.options.aField.selected()
-                 and not state.options.redshiftConeOn and not state.options.userDefinedSampling;
-#endif
-    bool overlap = false;
-    double aheadBytesMax = 0.;
-    std::function<double(int)> aheadBytes = [](int) { return 0.; };
-#ifndef PHASE_SPACE
-    {
-        int const overlapEnv = Env::tristate( "LAMINA_OVERLAP" );   // 1 forces the look-ahead, 0 bans it
-        bool const overlapForced = overlapEnv == 1;
-        bool const overlapBanned = overlapEnv == 0;
-        overlap = toCompute.size() > 1 and state.options.DTFE and not state.options.stdNoOverlap
-                  and not state.options.stdLookAheadOffBudget and not overlapBanned and ( gpuDeposit or overlapForced );
     }
-    // what one partition's look-ahead holds: the builds of its sub-domains and a team's padded particle copy (auto_tune.h). Where the
-    // auto-tuner planned, its booked figure: the partition that needs the most (auto_tune.cc reportSplit). Else the uniform count of the
-    // partition's geometry, which misjudges a clustered run both ways: a dense partition's padding shells hold more than it, and a small
-    // partition's box is padded far beyond its particles' share.
-    aheadBytes = [&](int const i) -> double
-    {
-        if ( state.options.stdLookAheadCounted > 0. )
-            return state.options.stdLookAheadCounted;
-        User_options o = state.options;
-        o.partNo = i;
-        copySubgridInformation( &o, subgridList, subgridCoords );
-        o.verboseLevel = 0;
-        size_t tGrid[NO_DIM];
-        for (int d=0; d<NO_DIM; ++d) tGrid[d] = 1;
-        if ( not dtfeParallelSingle( o, samples, parallelThreads ) )
-            parallelGrid( parallelThreads, o, tGrid );
-        double len[NO_DIM], pad[NO_DIM];
-        for (int d=0; d<NO_DIM; ++d)
-        {
-            len[d] = double( o.region[2*d+1] - o.region[2*d] );
-            pad[d] = double( o.paddingLength[2*d] + o.paddingLength[2*d+1] ) / 2.;
-        }
-        return stdLookAheadBytes( state.options, double( state.particles.size() ) / double( totalPartitions ),
-                                  len, pad, tGrid );
-    };
-    if ( overlap )
-    {
-        for (int i : toCompute) aheadBytesMax = std::max( aheadBytesMax, aheadBytes( i ) );
-        // the memory budget too, not only the free memory: what it leaves beside the grids, the particles and one
-        // partition must hold the look-ahead, or the run has none (the same for every partition, decided once)
-        if ( aheadBytesMax > state.options.stdLookAheadRoom )
-        {
-            overlap = false;
-            message << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " look-ahead off: the ~"
-                    << std::round( 100. * aheadBytesMax / gb::kMemory ) / 100. << " GB it holds is more than the ~"
-                    << std::round( 100. * std::max( 0., state.options.stdLookAheadRoom ) / gb::kMemory ) / 100. << " GB the memory "
-                    << "budget leaves beside one partition; partitions are prepared in turn.\n" << MESSAGE::Flush;
-        }
-    }
-#endif
-    if ( overlap )
-    {
-        message << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " look-ahead on: partition k+1 is "
-                << "triangulated on CPU threads while partition k is interpolated"
-                << ( gpuDeposit ? " on the GPU" : " (LAMINA_OVERLAP=1)" ) << " (~" << std::round( 100. * aheadBytesMax / gb::kMemory ) / 100.
-                << " GB more in memory; '--no-overlap' switches it off).\n" << MESSAGE::Flush;
-
-        // the partitions this process computes, each next one prepared ahead when the memory holds its own count;
-        // the line names it by its 1-based number ('during this one')
-        runLookAhead<NoLookAheadScope, StdPrepared>( toCompute, aheadBytes, prepare, deposit,
-                                                    [](int) { return true; }, LookAheadLabel{ 1, "this one" },
-                                                    userOptions.verboseLevel );
-    }
-    else
-        for (int i : toCompute)
-        {
-            StdPrepared P;
-            prepare( i, false, P );
-            deposit( i, P );
-        }
     PartitionCheckpoint::reportWrites( std::chrono::duration<double>( std::chrono::steady_clock::now() - partLoopStart ).count(),
                                        userOptions.verboseLevel );
     {   // the serial merge: each partition assigns its own sub-grid, in index order (the PS loop's line has its waits)

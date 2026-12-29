@@ -410,27 +410,56 @@ void copy_attrs(hid_t src, hid_t dst) {
     for (const auto& n : attr_names(src)) copy_attr(src, n, dst);
 }
 
-std::optional<double> swift_header_value(hid_t file, const std::string& name) {
+namespace {
+constexpr std::pair<const char*, const char*> kCosmology[] = {       // Gadget's name, SWIFT's
+    {"HubbleParam", "h"}, {"Omega0", "Omega_m"}, {"OmegaLambda", "Omega_lambda"}, {"OmegaBaryon", "Omega_b"}, {"DarkEnergyW0", "w_0"}, {"DarkEnergyWa", "w_a"}};
+
+std::optional<double> first_value(hid_t file, const char* group, const std::string& name) {
     const Gate gate;
-    static const std::pair<const char*, const char*> kCosmology[] = {
-        {"HubbleParam", "h"}, {"Omega0", "Omega_m"}, {"OmegaLambda", "Omega_lambda"}};
     try {
-        if (!is_group(file, "Header") || !is_group(file, "Cosmology")) return std::nullopt;
-        const Id hdr = open_group(file, "Header");
-        if (!has_attr(hdr, "Scale-factor")) return std::nullopt;
-        auto first = [](hid_t obj, const std::string& n) -> std::optional<double> {
-            if (!has_attr(obj, n)) return std::nullopt;
-            const auto v = attr_doubles(obj, n);
-            return v.empty() ? std::nullopt : std::optional<double>(v[0]);
-        };
-        if (name == "Time") return first(hdr, "Scale-factor");
-        if (name == "BoxSize") return first(hdr, "BoxSize");
-        for (const auto& [gadget, swift] : kCosmology)
-            if (name == gadget) return first(open_group(file, "Cosmology"), swift);
+        if (!is_group(file, group)) return std::nullopt;
+        const Id g = open_group(file, group);
+        if (!has_attr(g, name)) return std::nullopt;
+        const auto v = attr_doubles(g, name);
+        if (!v.empty()) return v[0];
     } catch (const std::exception&) {
         H5Eclear2(H5E_DEFAULT);
     }
     return std::nullopt;
+}
+}  // namespace
+
+bool cosmology_name(const std::string& name) {
+    return std::any_of(std::begin(kCosmology), std::end(kCosmology), [&](const auto& k) { return name == k.first; });
+}
+
+bool is_swift(hid_t file) {
+    const Gate gate;
+    return is_group(file, "Cosmology") && first_value(file, "Header", "Scale-factor");
+}
+
+std::optional<double> header_value(hid_t file, const std::string& name) {
+    return first_value(file, "Header", name == "Time" && is_swift(file) ? "Scale-factor" : name);
+}
+
+std::optional<double> beside_header(hid_t file, const std::string& name) {
+    for (const auto& [gadget, swift] : kCosmology) {
+        if (name != gadget) continue;
+        const auto v = first_value(file, "Parameters", name);
+        return v ? v : first_value(file, "Cosmology", swift);
+    }
+    return std::nullopt;
+}
+
+std::optional<double> snapshot_value(hid_t file, const std::string& name) {
+    const auto v = header_value(file, name);
+    return v ? v : beside_header(file, name);
+}
+
+double need_value(hid_t file, const std::string& name) {
+    const auto v = snapshot_value(file, name);
+    if (!v) throw Error("no " + name + " in the header");
+    return *v;
 }
 
 }  // namespace lamina::h5

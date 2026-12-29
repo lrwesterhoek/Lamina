@@ -385,7 +385,7 @@ def t_refusals():
         raise Skip("lamina is not built")
     for args, word in ((["--halos", "subhalos", "--mass", "m200c"], "own mass"),
                        (["--halos", "groups", "--mass", "subhalo"], "groups have no subhalo mass"),
-                       (["--halo-source", "fof"], "halo source"),
+                       (["--halo-source", "fof"], "--halo-source must be auto, catalogue or trees"),
                        (["--census", "1", "0.5"], "--census"),
                        (["--mass-edges", "1e12", "1e11"], "--mass-edges"),
                        (["--x-bins", "0"], "--x-bins"),
@@ -398,6 +398,15 @@ def t_refusals():
     assert p.returncode == 1 and "no subhalos at snapshot 67" in p.stderr, p.stderr
     p = lamina("-o", TMP / "x.h5", "--halo-source", "catalogue", snap=67, check_rc=False)
     assert p.returncode == 1 and "no group catalogue of snapshot 067" in p.stderr, p.stderr
+    # grids outside a snapshot's folder: the program's name stands before the message once
+    bare = TMP / "bare"
+    bare.mkdir(exist_ok=True)
+    for f in (SIM / f"snapdir_{SNAP:03d}").glob("ps_output.*"):
+        (bare / f.name).symlink_to(f)
+    p = subprocess.run([str(LAMINA), "void-halos", str(bare / "ps_output"), "--box-mpc", str(BOX), "-o", str(TMP / "x.h5")],
+                       capture_output=True, text=True, timeout=900)
+    assert p.returncode == 1 and p.stderr == f"lamina void-halos: {bare}/ps_output: no snapshot number (a snapdir_NNN folder of a simulation)\n", \
+        (p.returncode, p.stderr)
     assert not (TMP / "x.h5").exists()
 
 

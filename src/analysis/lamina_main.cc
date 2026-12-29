@@ -3,7 +3,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <functional>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -43,47 +42,32 @@ namespace {
 void say(const std::string& s) { std::cerr << s << std::endl; }
 
 int run_voids(int argc, char** argv) {
-    std::string path, out, cache_dir, estimator;
-    double smooth_mpc = 0, smooth_cells = 0, box_mpc = 0, memory_gb = 0;
-    int coarsen = 0, footprint = 0, threads = 0, dim = 0;
+    std::string path, estimator;
+    double box_mpc = 0;
+    int threads = 0, dim = 0;
     std::vector<double> region;
-    bool json = false, force = false, python = false, sparse = false, no_raw = false, no_extrema = false, periodic = false, open = false;
-    bool status = false;
-    std::string gate, smoothing;
+    bool json = false, periodic = false, open = false;
+    CatalogueOptions o;
+    InputOverrides ov;
     po::options_description opts("lamina voids <output> [options]\n\n"
                                  "The void catalogue of one output: the minima of its smoothed density contrast with their "
                                  "radii, ellipsoids and shapes, and the extrema of its other fields. <output> is a grid set's "
                                  "root ('<folder>/<prefix>'), its density file, a snapshot folder or a stack's folder. The "
                                  "catalogue is kept and reused while the grid and the settings are the same.\n\n"
                                  "Options");
+    opts.add_options()("help,h", "this help");
+    add_catalogue_options(opts, o, ov, estimator, box_mpc);
     opts.add_options()
-        ("help,h", "this help")
-        ("smooth-mpc", po::value(&smooth_mpc), "the smoothing length in Mpc (default: 10 cells of a 512^3 grid of the box)")
-        ("smooth-cells", po::value(&smooth_cells), "the smoothing length in cells instead (the footprint stays 11; with --sparse the window follows the smoothing)")
-        ("footprint", po::value(&footprint), "the minima finder's box in cells, odd (default: about 1.1 smoothing lengths)")
-        ("coarsen", po::value(&coarsen), "first average blocks of this many cells a side (default: what fits in memory)")
-        ("memory-gb", po::value(&memory_gb), "the memory the build may use (default: 60% of the RAM)")
-        ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
-        ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
         ("region", po::value(&region)->multitoken(), "the grid's region in Mpc: x0 x1 y0 y1 [z0 z1]")
         ("periodic", po::bool_switch(&periodic), "treat the grid as periodic")
         ("open", po::bool_switch(&open), "treat the grid as a region with edges (not periodic)")
         ("dim", po::value(&dim), "2 or 3, when the file size leaves it open")
-        ("out,o", po::value(&out), "the catalogue file (default: next to the grids)")
-        ("cache-dir", po::value(&cache_dir), "write catalogues here (default: beside the grids when writable, else the cache)")
+        ("out,o", po::value(&o.out), "the catalogue file (default: next to the grids)")
         ("json", po::bool_switch(&json), "print the catalogue as one line of JSON")
-        ("force", po::bool_switch(&force), "build again even when the file matches")
-        ("status", po::bool_switch(&status), "build nothing: print the catalogue's state as JSON: cached, stale, absent or error")
-        ("python", po::bool_switch(&python), "the rules of the old Python pipeline (rebuilds its catalogues)")
-        ("gate", po::value(&gate), "none (default): voids of any size; ellipsoid: none with a semi-axis over 10 smoothing "
-                                   "lengths or half the box")
-        ("sparse", po::bool_switch(&sparse), "for halos and other sparse samples: a deeper void takes only those inside "
-                                             "the radius of half its depth; a minimum is the least within half a "
-                                             "smoothing length (file tag _sparse)")
-        ("smoothing", po::value(&smoothing), "a periodic grid's smoothing: real (default) or fourier (the same kernel; file tag "
-                                             "_fourier)")
-        ("no-raw", po::bool_switch(&no_raw), "skip the raw-density delta08 radii (the slowest part)")
-        ("no-extrema", po::bool_switch(&no_extrema), "skip the other fields' extrema")
+        ("force", po::bool_switch(&o.force), "build again even when the file matches")
+        ("status", po::bool_switch(&o.status_only), "build nothing: print the catalogue's state as JSON: cached, stale, absent or error")
+        ("no-raw", po::bool_switch(&o.no_raw), "skip the raw-density delta08 radii (the slowest part)")
+        ("no-extrema", po::bool_switch(&o.no_extrema), "skip the other fields' extrema")
         ("threads", po::value(&threads), "threads (default: all cores)");
     po::options_description hidden;
     hidden.add_options()("path", po::value(&path));
@@ -92,18 +76,12 @@ int run_voids(int argc, char** argv) {
     po::options_description all;
     all.add(opts).add(hidden);
     po::variables_map vm;
-    try {
-        po::store(po::command_line_parser(argc, argv).options(all).positional(pos).style(kCliStyle).run(), vm);
-        po::notify(vm);
-    } catch (const std::exception& e) {
-        say(std::string("lamina voids: ") + e.what());
-        return 2;
-    }
+    if (!cli_parse("voids", argc, argv, all, pos, vm)) return 2;
     if (vm.count("help") || path.empty()) {
         std::cout << opts << std::endl;
         return path.empty() && !vm.count("help") ? 2 : 0;
     }
-    if (smooth_mpc > 0 && smooth_cells > 0) {
+    if (o.smooth_mpc > 0 && o.smooth_cells > 0) {
         say("lamina voids: give --smooth-mpc or --smooth-cells, not both");
         return 2;
     }
@@ -115,10 +93,8 @@ int run_voids(int argc, char** argv) {
     fftw_threads(omp_get_max_threads());
 
     auto state_line = [](const std::string& state, const std::string& why, const std::string& file) {
-        boost::json::object o{{"state", state}, {"why", why}, {"file", file}};
-        std::cout << boost::json::serialize(o) << std::endl;
+        std::cout << boost::json::serialize(boost::json::object{{"state", state}, {"why", why}, {"file", file}}) << std::endl;
     };
-    InputOverrides ov;
     if (box_mpc > 0) ov.box_mpc = box_mpc;
     if (!region.empty()) ov.region = region;
     if (periodic) ov.periodic = true;
@@ -127,34 +103,20 @@ int run_voids(int argc, char** argv) {
     ov.estimator = estimator;
     try {
         const OutputInput in = find_output(path, ov);
-        CatalogueOptions o;
-        o.smooth_mpc = smooth_mpc;
-        o.smooth_cells = smooth_cells;
-        o.memory_gb = memory_gb;
-        o.coarsen = coarsen;
-        o.footprint = footprint;
-        o.python = python;
-        o.sparse = sparse;
-        o.no_raw = no_raw;
-        o.no_extrema = no_extrema;
-        o.force = force;
-        o.out = out;
-        o.cache_dir = cache_dir;
-        o.gate = gate;
-        o.smoothing = smoothing;
-        o.status_only = status;
         CatalogueResult r;
         try {
-            r = catalogue_for(in, o, "lamina voids", status ? std::function<void(const std::string&)>([](const std::string&) {}) : std::function<void(const std::string&)>(say));
+            r = catalogue_for(in, o, "lamina voids", [&](const std::string& line) {
+                if (!o.status_only) say(line);
+            });
         } catch (const CatalogueRefused& e) {
-            if (status) {
+            if (o.status_only) {
                 state_line("error", e.what(), "");
                 return 0;
             }
             say(std::string("lamina voids: ") + e.what());
             return 1;
         }
-        if (status) {
+        if (o.status_only) {
             state_line(r.cached ? "cached" : r.why == "no catalogue yet" ? "absent" : "stale", r.cached ? "" : r.why,
                        r.file);
             return 0;
@@ -162,7 +124,7 @@ int run_voids(int argc, char** argv) {
         if (json) std::cout << outlines_json(r.cat, r.src, r.extrema, r.production ? 0.0 : r.sigma_mpc) << "\n";
         return 0;
     } catch (const std::exception& e) {
-        if (status) {
+        if (o.status_only) {
             state_line("error", e.what(), "");
             return 0;
         }

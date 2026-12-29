@@ -57,11 +57,6 @@ std::string f(const char* format, double v) {
     return b;
 }
 
-int64_t snap_number(const std::string& s) {
-    if (s.empty() || !std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; })) return -1;
-    return std::stoll(s);
-}
-
 // np.mod(x, 1.0) (voids.wrap_frac) and x - np.rint(x) (voids.min_image)
 double wrap1(double a) {
     double m = std::fmod(a, 1.0);
@@ -229,19 +224,7 @@ Back main_progenitor(const std::vector<int64_t>& prog, const std::vector<int64_t
     return b;
 }
 
-// the followed voids of lagrangian.void_sample (lamina fate's): distinct, well resolved, with a crossing R_v
-std::vector<int64_t> followed_rows(const VoidCatalogue& cat) {
-    const std::vector<double> rv = r_v_mpc_of(cat, "crossing");
-    std::vector<uint8_t> sel(cat.size());
-    for (size_t i = 0; i < sel.size(); i++) sel[i] = cat.well_resolved[i] && std::isfinite(rv[i]);
-    const std::vector<uint8_t> keep = distinct_mask(cat, sel);
-    std::vector<int64_t> rows;
-    for (size_t i = 0; i < keep.size(); i++)
-        if (keep[i]) rows.push_back(int64_t(i));
-    return rows;
-}
-
-// the voids both links track: the deepest 'n' of the followed voids that are deep
+// the voids both links track: the deepest 'n' of the followed voids (distinct_rows, as lamina fate) that are deep
 std::vector<int64_t> tracked_rows(const VoidCatalogue& cat, size_t n, size_t* n_sample = nullptr);
 
 // the rows of 'pick' ordered by their central contrast (np.argsort's order)
@@ -255,7 +238,7 @@ std::vector<int64_t> deepest(const VoidCatalogue& cat, std::vector<int64_t> pick
 
 std::vector<int64_t> tracked_rows(const VoidCatalogue& cat, size_t n, size_t* n_sample) {
     std::vector<int64_t> rows;
-    for (int64_t r : followed_rows(cat))
+    for (int64_t r : distinct_rows(cat))
         if (cat.deep[size_t(r)]) rows.push_back(r);
     if (n_sample) *n_sample = rows.size();
     return deepest(cat, rows, n);
@@ -615,7 +598,7 @@ int run_track(int argc, char** argv) {
                     if (it == outs.end()) throw std::runtime_error("lamina fate linked an output not given: " + root);
                     vs.push_back(&*it);
                     rows.push_back(t.i64("snap" + std::to_string(j) + "_rows"));
-                    if (rows.back() != followed_rows(it->cat))
+                    if (rows.back() != distinct_rows(it->cat))
                         throw std::runtime_error("lamina fate followed other voids than the catalogue's at " + root);
                 }
                 for (int64_t i = 0; i + 1 < ns; i++) {
@@ -640,7 +623,7 @@ int run_track(int argc, char** argv) {
             }
         } else {
             vs.push_back(&ref);
-            rows.push_back(followed_rows(ref.cat));
+            rows.push_back(distinct_rows(ref.cat));
         }
         for (const Out* x : vs) linked.push_back(x->snap);
         const std::vector<int64_t>& rrows = rows.back();

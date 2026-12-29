@@ -277,6 +277,11 @@ def t_log():
     same(a, b)
     assert b["exact"] and b["gpu"] and b["partitions"] == 8 and b["merge"] == "completion-order", b
     assert b["fields"] == ["density", "velocity", "divergence"] and b["settings"]["alpha_shape"] == 1.5, b
+    # '--gpu' in the log of a version without the GPU deposit: a run of the CPU
+    now = TMP / "without" / "ps_output.runlog"
+    said = "the GPU deposit was removed: this runs on the CPU"
+    write(now, re.sub("(RUNNING: .*\n)", rf"\1{said}\n", log.read_text().replace("Metal GPU (--gpu)", ""), count=1))
+    assert not lamina_json("log", str(now), "--sim", "TNG100-3-Dark")["gpu"]
 
 
 DIAG = [

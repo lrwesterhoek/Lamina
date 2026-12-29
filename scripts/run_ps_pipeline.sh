@@ -9,11 +9,11 @@
 #   ./run_ps_pipeline.sh --help                     # this header, nothing run (--version: the revision)
 #
 # Resumable: a snapshot is skipped when its outputs are newer than its inputs and its run log shows the same settings
-# (not the device, run mode, GPU share, split or build); FORCE=1 recomputes everything. The plane file is made once
+# (not the run mode, split or build); FORCE=1 recomputes everything. The plane file is made once
 # per simulation and remade, making every snapshot stale, when its geometry changes. The .pts_* files stay on disk:
 # they are the input of every figure.
 # Knobs (environment; docs/tng.md's pipeline table): LAMINA_DATA_ROOT and SIMS (both required), SNAPS, NU, AXIS, CENTER,
-# PLANES, THICKNESS, SUPERSAMPLE, PLANE_WINDOW, PTS_VEL_GRAD, FORCE, PYTHON; the others (GRID_SIZE, FIELDS, LAMINA_GPU,
+# PLANES, THICKNESS, SUPERSAMPLE, PLANE_WINDOW, PTS_VEL_GRAD, FORCE, PYTHON; the others (GRID_SIZE, FIELDS,
 # LAMINA_EXACT_AVERAGE, LAMINA_RUN_MODE, ...) go on to run_ps_dtfe.sh.
 
 set -uo pipefail

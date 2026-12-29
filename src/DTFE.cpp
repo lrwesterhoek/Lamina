@@ -87,37 +87,8 @@ void DTFE_parallel(vector<Particle_data> *allParticles,
                    User_options & userOptions,
                    Quantities *uQuantities,
                    Quantities *aQuantities);
-#ifdef PHASE_SPACE
-// the partition look-ahead's two halves (triangulation.cpp): the tessellation + vertex densities of a
-// partition built ahead (an opaque handle: this file does not see CGAL), and its grid passes later
-std::shared_ptr<void> psPrebuildTessellation(vector<Particle_data> *p, User_options &userOptions);
-void psInterpolatePrebuilt(std::shared_ptr<void> &tessellation, vector<Sample_point> &samples,
-                           User_options &userOptions, Quantities *uQuantities, Quantities *aQuantities);
-#else
-// the standard partition loop's look-ahead (triangulation.cpp): one thread sub-domain's tessellation +
-// vertex densities built ahead (an opaque handle), and its interpolation later
-std::shared_ptr<void> dtfePrebuildTessellation(vector<Particle_data> *p, User_options &userOptions);
-void dtfeInterpolatePrebuilt(std::shared_ptr<void> &tessellation, vector<Sample_point> &samples,
-                             User_options &userOptions, Quantities *uQuantities, Quantities *aQuantities);
-#endif
 // the TBB allocator's kept tessellation blocks back to the system (triangulation.cpp)
 void dtfeReleaseTessellationMemory();
-// One standard partition's sub-domains as the look-ahead prepared them: DTFE_parallel's thread split of
-// the partition (or its single tessellation) and every sub-domain's tessellation, built; DTFE_parallelImpl then only
-// interpolates them. (Declared in both builds, used by the standard partition loop only.)
-struct DTFEPrepared
-{
-    bool single = true;                                // DTFE_parallel's single-tessellation branch
-    std::vector<size_t> pGrid;                         // else its thread grid, its split and the sub-domains' tessellations
-    std::vector< std::vector<size_t> > subgridList;
-    std::vector< Box > subgridCoords;
-    std::vector< std::shared_ptr<void> > tessellation; // [thread number]: the sub-domain DTFE_parallel's thread i takes
-    std::vector<size_t> nParticles;                    // [thread number]: its padded particles (the thread statistics)
-    size_t noTotalParticles = 0;
-};
-static void DTFE_parallelImpl(vector<Particle_data> *allParticles, vector<Sample_point> &samples,
-                              User_options &userOptions, Quantities *uQuantities, Quantities *aQuantities,
-                              DTFEPrepared *prepared);
 
 // Builds the velocity-space DTFE density g_i used by the approximate phase-space density (--approx-phase-space-density).
 #if defined(VELOCITY) && defined(SCALAR) && !defined(PHASE_SPACE)
@@ -147,87 +118,6 @@ struct ConcurrentTriangulationGuard
 {
     ~ConcurrentTriangulationGuard() { --dtfeTriangulationsRemaining; }
 };
-
-/* THE LOOK-AHEAD of both partition loops (psRunPartitionLoop, dtfePartitionedRun). The partitions in 'order' are deposited
-   in that order on this thread (deposit(i, P)), each prepared before (prepare(i, build, P)): every next one with its
-   tessellation built (build = true) on a thread of its own while the current one deposits, when the free memory less 4 GB
-   of headroom holds needBytes(next) and canPrefetch(next), else in turn (build = false). Only the preparation overlaps, so
-   the outputs are those of the loop without it. An exception of either stage is rethrown once the thread has joined. */
-struct LookAheadLabel
-{
-    int shownBase;          // added to a partition's index on the 'prepared in' line (PS-DTFE 0, standard DTFE 1)
-    char const *during;     // what the preparation overlapped ("this deposit", "this one")
-};
-struct NoLookAheadScope {};
-template <class Scope, class Prepared, class NeedBytes, class Prepare, class Deposit, class CanPrefetch>
-static void runLookAhead(std::vector<int> const &order, NeedBytes &&needBytes, Prepare &prepare, Deposit &&deposit,
-                         CanPrefetch &&canPrefetch, LookAheadLabel const &label, int const verboseLevel)
-{
-    Prepared cur;
-    prepare( order[0], false, cur );
-    bool saidNoRoom = false;
-    for (size_t k=0; k<order.size(); ++k)
-    {
-        Scope scope;
-        (void)scope;
-        int const i = order[k];
-        Prepared next;
-        std::thread ahead;
-        std::exception_ptr aheadError;
-        bool aheadRan = false;
-        if ( k + 1 < order.size() )
-        {
-            int const nextI = order[k+1];
-            double const need = needBytes( nextI );
-            double const freeNow = autoTuneSystemFree();
-            bool const room = freeNow < 0. or freeNow - 4.e9 >= need;
-            if ( room and canPrefetch( nextI ) )
-            {
-                aheadRan = true;
-                ahead = std::thread( [&, nextI]()
-                {
-                    // this thread's core counted in the core pool while it prepares: partition k's pooled loops and a
-                    // CPU-share deposit's team beside it then do not take it as free (thread_count.h CorePool::Hold)
-                    CorePool::Hold const hold( 1 );
-                    dtfeAdoptCoreBudget();   // a fresh thread has the OpenMP default: the run mode's budget too
-                    try { prepare( nextI, true, next ); }
-                    catch ( ... ) { aheadError = std::current_exception(); }
-                } );
-            }
-            else if ( not room and not saidNoRoom )
-            {
-                saidNoRoom = true;
-                MESSAGE::Message m( verboseLevel );
-                m << MESSAGE::cDim() << "  look-ahead paused: " << freeNow/gb::kMemory << " GB free, minus 4 GB headroom, "
-                  << "is below the ~" << need/gb::kMemory << " GB it holds; partitions are prepared in turn "
-                  << "until memory frees up\n" << MESSAGE::cReset() << MESSAGE::Flush;
-            }
-        }
-        try
-        {
-            deposit( i, cur );
-        }
-        catch ( ... )
-        {
-            if ( ahead.joinable() ) ahead.join();
-            throw;
-        }
-        if ( ahead.joinable() ) ahead.join();
-        if ( aheadError ) std::rethrow_exception( aheadError );
-        if ( aheadRan and verboseLevel > 0 and not next.emptyPartition )
-        {
-            MESSAGE::Message m( verboseLevel );
-            m << MESSAGE::cDim() << "  look-ahead: partition " << order[k+1] + label.shownBase << " prepared in "
-              << MESSAGE::formatDuration( next.seconds ) << " during " << label.during << "\n" << MESSAGE::cReset()
-              << MESSAGE::Flush;
-        }
-        if ( k + 1 < order.size() )
-        {
-            if ( not aheadRan ) prepare( order[k+1], false, next );
-            cur = std::move( next );
-        }
-    }
-}
 
 // The '[partitions k/N | p%]  elapsed ..., ETA ~...' line of both partition loops. The caller rounds the percentage:
 // the two loops form it in different orders (100*(k/N) and (100*k)/N), which round apart at exact halves (23 of 40),
@@ -334,31 +224,6 @@ static void dtfeFinishFields(DTFE_State &state, User_options &userOptions, Quant
     // sub-domains -- what each phase cost the machine
     PhaseTotals::report( userOptions.verboseLevel );
 
-#ifndef PHASE_SPACE
-    // a GPU run: the sub-domain deposits that fell back to the CPU (as the PS binary's partition count
-    // after its loop): each prints its reason as a warning of its own thread, and this line says how many there
-    // were. Once per DTFE() call.
-    if ( int const nFallback = dtfeGpuFallbacksTaken( true ) )
-    {
-        MESSAGE::Warning warning( userOptions.verboseLevel );
-        warning << nFallback << " sub-domain deposit(s) were meant for the GPU and ran on the CPU instead (the reasons "
-                << "are above); the grids are complete, the run only took longer.\n" << MESSAGE::EndWarning;
-    }
-#endif
-
-    // the failed GPU buffers / kernels of the run by cause, one line the launcher's Runs tab
-    // reads (the progress sidecar that carries the same counts is removed when the run succeeds). The counts
-    // are cumulative over the process, so '--interlace' (two DTFE() calls) prints the line twice and the last
-    // one holds the run's total. Both binaries (the standard GPU hosts count by the same causes); nothing is
-    // printed without a failed buffer, so a CPU run's log has no such line.
-    if ( int const nRetry = runProgressGpuRetries() )
-    {
-        MESSAGE::Message retries( MESSAGE::brief( userOptions.verboseLevel ) );
-        retries << "GPU deposit retries: " << nRetry << " (innocent " << runProgressGpuRetries( 0 ) << ", timeout "
-                << runProgressGpuRetries( 1 ) << ", oom " << runProgressGpuRetries( 2 ) << ", other "
-                << runProgressGpuRetries( 3 ) << ")\n" << MESSAGE::Flush;
-    }
-
     // the shares the non-finite guard of the exact sums dropped in this DTFE() call, by grid
     fixedShareDropsReact( userOptions );
 }
@@ -392,15 +257,6 @@ void DTFE(vector<Particle_data> *allParticles,
             readOpts.boxCoordinates = userOptions.psBoxAsGiven;
             readInputData( allParticles, &samples, &readOpts );
         }
-    }
-    if ( not userOptions.gpuGivenUp.empty() )   // the GPU after all: its lines replace the header's
-    {
-        userOptions.useMetal = userOptions.gpuPicked = true;
-        userOptions.deviceLine = std::move( userOptions.gpuGivenUp );
-        userOptions.gpuGivenUp.clear();
-        MESSAGE::Message corrected( MESSAGE::brief( userOptions.verboseLevel ) );
-        corrected << "The GPU takes the run after all; in place of the lines above:\n\t '_a' interpolation     : " << userOptions.deviceLine
-                  << "\n" << userOptions.runModeLine() << MESSAGE::Flush;
     }
 #endif
     bool sampled = false;                                      // the particles are the '--particle-fraction' already
@@ -584,52 +440,24 @@ void DTFE_parallel(vector<Particle_data> *allParticles,
                    Quantities *uQuantities,
                    Quantities *aQuantities)
 {
-    DTFE_parallelImpl( allParticles, samples, userOptions, uQuantities, aQuantities, nullptr );
-}
-
-// ... the body; 'prepared' (the standard partition loop's look-ahead) holds the split and the sub-domains'
-// tessellations already built from these options (dtfePrepareSubdomains), so only their interpolation is left
-static void DTFE_parallelImpl(vector<Particle_data> *allParticles,
-                              vector<Sample_point> &samples,
-                              User_options & userOptions,
-                              Quantities *uQuantities,
-                              Quantities *aQuantities,
-                              DTFEPrepared *prepared)
-{
-#ifndef PHASE_SPACE
-    // a prepared single tessellation (as the branches below, which interpolate() it)
-    auto interpolatePrepared = [&](size_t const sub, User_options &o, Quantities *u, Quantities *a)
-    {
-        if ( not userOptions.DTFE )
-            throwError( "internal: a look-ahead tessellation reached a non-DTFE interpolation." );
-        dtfeInterpolatePrebuilt( prepared->tessellation[sub], samples, o, u, a );
-    };
-#else
-    if ( prepared ) throwError( "internal: the standard look-ahead reached PS-DTFE's DTFE_parallel." );
-    auto interpolatePrepared = [&](size_t, User_options &, Quantities *, Quantities *) {};
-#endif
 #ifndef OPEN_MP
-    if ( prepared ) interpolatePrepared( 0, userOptions, uQuantities, aQuantities );
-    else interpolate( allParticles, samples, userOptions, uQuantities, aQuantities );  // deletes allParticles
-    return;
+    interpolate( allParticles, samples, userOptions, uQuantities, aQuantities );  // deletes allParticles
 #else
     // cap concurrent sub-triangulations to bound peak memory (--max-concurrent); 0 = all threads
     int const noAvailableProcessors = dtfeParallelThreads( userOptions );
 
     // fall back to a single triangulation when spatial partitioning does not apply (dtfeParallelSingle: 1 thread,
-    // user sampling, redshift cone, --sample-points point evaluation, PS-DTFE); a prepared partition decided it
-    if ( prepared ? prepared->single : dtfeParallelSingle( userOptions, samples, noAvailableProcessors ) )
+    // user sampling, redshift cone, --sample-points point evaluation, PS-DTFE)
+    if ( dtfeParallelSingle( userOptions, samples, noAvailableProcessors ) )
     {
-        if ( prepared ) interpolatePrepared( 0, userOptions, uQuantities, aQuantities );
-        else interpolate( allParticles, samples, userOptions, uQuantities, aQuantities );
+        interpolate( allParticles, samples, userOptions, uQuantities, aQuantities );
         return;
     }
 
 
     // more than 1 thread: split the data into spatial partitions, one per thread
     std::vector<size_t> pGrid(NO_DIM,0); // the parallel grid
-    if ( prepared ) pGrid = prepared->pGrid;
-    else parallelGrid( noAvailableProcessors, userOptions, &(pGrid[0]) );
+    parallelGrid( noAvailableProcessors, userOptions, &(pGrid[0]) );
     int noProcessors = 1;
     for (int d=0; d<NO_DIM; ++d) noProcessors *= pGrid[d];    //number of processors actually used (may differ from 'noAvailableProcessors')
 
@@ -639,19 +467,13 @@ static void DTFE_parallelImpl(vector<Particle_data> *allParticles,
     message << "From now on only the master thread will show messages on how the computation is going. Not all threads take the same execution time, so there may be a discrepancy between the messages displayed to the user and the computations across all threads.\n\n" << MESSAGE::Flush;
     std::vector<size_t> processorParticles(noProcessors);    // number of particles associated to each processor
     std::vector<Real> processorTime(noProcessors);           // the actual runtime of each thread
-    size_t const noTotalParticles = prepared ? prepared->noTotalParticles : allParticles->size();
+    size_t const noTotalParticles = allParticles->size();
     
 
     // choose the partition geometry that balances the particle load across threads
     std::vector< std::vector<size_t> > subgridList;
     std::vector< Box > subgridCoords;
-    if ( prepared )
-    {
-        subgridList = prepared->subgridList;
-        subgridCoords = prepared->subgridCoords;
-    }
-    else
-        optimalPartitionSplit( *allParticles, userOptions, pGrid, &subgridList, &subgridCoords );
+    optimalPartitionSplit( *allParticles, userOptions, pGrid, &subgridList, &subgridCoords );
 
 
     // the team's concurrency, for the parallel insertion's thread budget (triangulation.cpp divides the cores by it,
@@ -666,18 +488,10 @@ static void DTFE_parallelImpl(vector<Particle_data> *allParticles,
 
 
         Quantities temp_uQuantities, temp_aQuantities;
-        if ( prepared )   // the look-ahead built this sub-domain's tessellation from the same options and particles
-        {
-            processorParticles[ threadNo ] = prepared->nParticles[ size_t(threadNo) ];
-            interpolatePrepared( size_t(threadNo), tempOptions, &temp_uQuantities, &temp_aQuantities );
-        }
-        else
-        {
-            vector<Particle_data> particles;
-            findParticlesInBox( *allParticles, &particles, tempOptions );
-            processorParticles[ threadNo ] = particles.size();
-            interpolate( &particles, samples, tempOptions, &temp_uQuantities, &temp_aQuantities ); //this function deletes the vector 'particles'
-        }
+        vector<Particle_data> particles;
+        findParticlesInBox( *allParticles, &particles, tempOptions );
+        processorParticles[ threadNo ] = particles.size();
+        interpolate( &particles, samples, tempOptions, &temp_uQuantities, &temp_aQuantities ); //this function deletes the vector 'particles'
         processorTime[ threadNo ] = tempOptions.totalTime;
 
 

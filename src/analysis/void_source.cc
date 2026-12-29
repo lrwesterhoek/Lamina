@@ -1,6 +1,7 @@
 #include "void_source.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -9,6 +10,7 @@
 #include "../env_knobs.h"
 #include "../posix_compat.h"
 
+#include "cli.h"
 #include "extrema.h"
 #include "numpy_ops.h"
 #include "run_times.h"
@@ -26,55 +28,59 @@ constexpr double kProductionGrid = 512.0;
 constexpr double kCoarseMinSigma = 4.0;      // a block average keeps the smoothing over at least this many cells
 constexpr double kPlanPerCellPython = 17.0;  // kVoidPlanPerCell under --python (its transforms are in float32)
 
-std::string gfmt(double v, int digits = 6) {
-    char b[48];
-    std::snprintf(b, sizeof b, "%.*g", digits, v);
-    return b;
-}
-
 // sigma in cells of a grid of 'cell_mpc' for a smoothing of sigma_mpc (pipeline.set_smoothing: rounded to 1e-9).
 double sigma_cells_for(double sigma_mpc, double cell_mpc) { return py_round(sigma_mpc / cell_mpc, 9); }
 
 bool writable_dir(const fs::path& d) { return access(d.generic_string().c_str(), W_OK) == 0; }
 
 double build_memory(const CatalogueOptions& o) { return o.memory_gb > 0 ? o.memory_gb * gb::kMemory : void_plan_bytes(); }
-
-// the memory a catalogue on blocks of k is planned with
-double catalogue_bytes(const OutputInput& in, const CatalogueOptions& o, int k) {
-    double cells = 1;
-    for (int a = 0; a < in.dim; a++) cells *= double(in.n / k);
-    return (o.python ? kPlanPerCellPython : kVoidPlanPerCell) * cells;
+double plan_room(const CatalogueOptions& o) {
+    const double avail = build_memory(o);
+    return avail > 0 ? avail - kVoidPlanSpare : std::numeric_limits<double>::infinity();
 }
+
+// the bytes a cell a catalogue is planned with
+double plan_per_cell(const CatalogueOptions& o) { return o.python ? kPlanPerCellPython : kVoidPlanPerCell; }
 
 }  // namespace
 
+double smoothing_mpc(const OutputInput& in, const CatalogueOptions& o) {
+    return o.smooth_cells > 0 ? o.smooth_cells * in.frame.cell_mpc
+         : o.smooth_mpc > 0 ? o.smooth_mpc
+         : kProductionCells * (in.full_box_mpc / kProductionGrid);
+}
+
 int catalogue_blocks(const OutputInput& in, const CatalogueOptions& o, double sigma_mpc) {
-    const double avail = build_memory(o);
-    for (int k : {1, 2, 4, 8}) {
-        if (k > 1 && (in.n % k || sigma_cells_at(in, o, sigma_mpc, k) < kCoarseMinSigma)) break;
-        if (avail <= 0 || catalogue_bytes(in, o, k) <= avail - kVoidPlanSpare) return k;
-    }
-    return 0;
+    int most = 1;
+    while (most < 8 && sigma_cells_at(in, o, sigma_mpc, 2 * most) >= kCoarseMinSigma) most *= 2;
+    return blocks_that_fit({"", in.n, plan_per_cell(o), 0, in.dim}, plan_room(o), most);
+}
+
+CatalogueOptions with_blocks(const OutputInput& in, CatalogueOptions o) {
+    if (o.coarsen > 0) return o;
+    o.coarsen = catalogue_blocks(in, o, smoothing_mpc(in, o));
+    o.whole = o.coarsen == 0;
+    return o;
+}
+
+void need_whole_grid(const OutputInput& in, const CatalogueOptions& o, const std::string& what, double per_cell) {
+    if (!o.whole || o.coarsen > 0) return;
+    blocks_or_refuse({what, in.n, per_cell, 0, in.dim}, o.memory_gb > 0 ? o.memory_gb * gb::kMemory : free_memory_room(), 1,
+                     "--coarsen 2 averages blocks of 2 cells a side first, --coarsen 1 tries it all the same");
 }
 
 CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, const std::string& who,
                               const std::function<void(const std::string&)>& say) {
     CatalogueResult res;
     const double cell = in.frame.cell_mpc;
-    // the smoothing in Mpc (in cells when no box is known)
     res.production = !(o.smooth_mpc > 0) && !(o.smooth_cells > 0);
-    res.sigma_mpc = o.smooth_cells > 0 ? o.smooth_cells * cell
-                  : o.smooth_mpc > 0 ? o.smooth_mpc
-                  : kProductionCells * (in.full_box_mpc / kProductionGrid);
-    const double sigma_mpc = res.sigma_mpc;
+    const double sigma_mpc = res.sigma_mpc = smoothing_mpc(in, o);
     // the block size: given, else what fits in memory
-    int k = o.coarsen;
-    if (k <= 0) {
-        k = catalogue_blocks(in, o, sigma_mpc);
-        if (!k)
-            throw CatalogueRefused("too little memory for this grid (" + gb::memory(catalogue_bytes(in, o, 1)) +
-                                   "): choose a larger smoothing");
-    }
+    int k = o.coarsen > 0 ? o.coarsen : o.whole ? 1 : catalogue_blocks(in, o, sigma_mpc);
+    if (!k)
+        throw CatalogueRefused("too little memory for this grid (" +
+                               gb::memory(plan_per_cell(o) * std::pow(double(in.n), in.dim)) +
+                               "): choose a larger smoothing");
     if (in.n % k)
         throw CatalogueRefused("the grid's " + std::to_string(in.n) + " cells do not divide into blocks of " + std::to_string(k));
     res.k = k;
@@ -104,7 +110,7 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     if (gate == "none") s.max_axis_sigma = s.max_axis_box_frac = std::numeric_limits<double>::infinity();
     // the catalogue's file: next to the grids, tagged by a non-production smoothing and a block average
     std::string tag;
-    if (!res.production) tag += "_s" + gfmt(o.smooth_cells > 0 ? o.smooth_cells * cell : o.smooth_mpc) + "Mpc";
+    if (!res.production) tag += "_s" + fmt_g(o.smooth_cells > 0 ? o.smooth_cells * cell : o.smooth_mpc) + "Mpc";
     if (k > 1) tag += "_avg" + std::to_string(k);
     if (gate == "none") tag += "_gatenone";   // (always named: an untagged file holds the ellipsoid gate's voids)
     if (o.python) tag += "_py";
@@ -172,9 +178,11 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
         res.why = why.empty() ? "no catalogue yet" : why;
         return res;
     }
+    need_whole_grid(in, o, "the catalogue needs",
+                    o.python ? kPlanPerCellPython : void_build_bytes(double(in.n), s.sigma_cells) / std::pow(double(in.n), 3));
     say(who + ": " + in.root + ": " + std::to_string(fr.n) + "^" + std::to_string(in.dim) + " cells" +
-        (k > 1 ? " (blocks of " + std::to_string(k) + " averaged)" : "") + ", sigma " + gfmt(s.sigma_cells) +
-        " cells = " + gfmt(s.sigma_cells * fr.cell_mpc, 4) + " Mpc, " + (s.window_rule == "sigma" ? "window " + gfmt(window_half(s.sigma_cells)) + " cells each way"
+        (k > 1 ? " (blocks of " + std::to_string(k) + " averaged)" : "") + ", sigma " + fmt_g(s.sigma_cells) +
+        " cells = " + fmt_g(s.sigma_cells * fr.cell_mpc, 4) + " Mpc, " + (s.window_rule == "sigma" ? "window " + fmt_g(window_half(s.sigma_cells)) + " cells each way"
                                                                            : "footprint " + std::to_string(s.footprint)) +
         (in.box_known ? "" : " (no box found, cells of 1 Mpc: --box-mpc gives it)") +
         (fr.periodic ? "" : ", a region with edges") + (why == "no catalogue yet" || why.empty() ? "" : " (the file there was " + why + ")"));
@@ -215,7 +223,7 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     for (auto d : res.cat.distinct) distinct += d;
     if (!o.sparse && !o.python && res.cat.n_far_claimed >= 5 && 20 * size_t(res.cat.n_far_claimed) >= distinct)
         say(who + ": note: " + std::to_string(res.cat.n_far_claimed) + " of the voids that are not distinct lie past the half-depth radius of the deeper "
-            "void whose sphere takes them, " + std::to_string(res.cat.n_far_most) + " of them in one of " + gfmt(res.cat.far_most_cells * fr.cell_mpc, 3) +
+            "void whose sphere takes them, " + std::to_string(res.cat.n_far_most) + " of them in one of " + fmt_g(res.cat.far_most_cells * fr.cell_mpc, 3) +
             " Mpc (" + std::to_string(distinct) + " are distinct); in 'lamina voids --sparse' a void takes none past that radius");
     res.src = want;
     // (a search in the background, beside other work (LAMINA_BESIDE, set by 'lamina run'), or for the Python pipeline's own catalogue, takes longer than one asked for)
@@ -237,35 +245,32 @@ std::string plan_room_text(const CatalogueOptions& o) {
 }
 
 int blocks_that_fit(const OutputInput& in, const CatalogueOptions& o, double bytes_per_cell) {
-    const double avail = build_memory(o);
-    for (int c : {1, 2, 4, 8}) {
-        if (in.n % c) break;
-        double cells = 1;
-        for (int a = 0; a < in.dim; a++) cells *= double(in.n / c);
-        if (avail <= 0 || bytes_per_cell * cells <= avail - kVoidPlanSpare) return c;
-    }
-    return 0;
+    return blocks_that_fit({"", in.n, bytes_per_cell, 0, in.dim}, plan_room(o));
 }
 
 void add_catalogue_options(po::options_description& opts, CatalogueOptions& o, InputOverrides& ov,
                            std::string& estimator, double& box_mpc) {
     (void)ov;
     opts.add_options()
-        ("smooth-mpc", po::value(&o.smooth_mpc), "the catalogue's smoothing length in Mpc (default: 10 cells of a 512^3 grid of "
-                                                 "the box)")
-        ("smooth-cells", po::value(&o.smooth_cells), "the smoothing length in cells instead (the footprint stays 11; with --sparse the window follows the smoothing)")
-        ("footprint", po::value(&o.footprint), "the minima finder's box in cells, odd (default: about 1.1 smoothing lengths)")
-        ("coarsen", po::value(&o.coarsen), "first average blocks of this many cells a side (default: what fits in memory)")
-        ("memory-gb", po::value(&o.memory_gb), "the memory the build may use (default: 60% of the RAM)")
-        ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
-        ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
-        ("cache-dir", po::value(&o.cache_dir), "write catalogues here (default: beside the grids when writable, else the cache)")
-        ("python", po::bool_switch(&o.python), "the void catalogue under the Python pipeline's rules (lamina voids --python)")
-        ("sparse", po::bool_switch(&o.sparse), "the void catalogue for halos, galaxies and other sparse samples (lamina voids --sparse)")
-        ("smoothing", po::value(&o.smoothing), "how the catalogue smooths a periodic grid: real (default) or fourier (the same "
-                                               "kernel; file tag _fourier)")
-        ("gate", po::value(&o.gate), "none (default): voids of any size; ellipsoid: none with a semi-axis over 10 smoothing "
-                                     "lengths or half the box");
+        ("smooth-mpc", with_default(o.smooth_mpc), "the catalogue's smoothing length in Mpc (default: 10 cells of a 512^3 "
+                                                   "grid of the box)")
+        ("smooth-cells", with_default(o.smooth_cells), "the smoothing length in cells instead (the footprint stays 11; with "
+                                                       "--sparse the window follows the smoothing)")
+        ("footprint", with_default(o.footprint), "the minima finder's box in cells, odd (default: about 1.1 smoothing lengths)")
+        ("coarsen", with_default(o.coarsen), o.whole ? "first average blocks of this many cells a side (default: 1, the grid's own cells)"
+                                                      : "first average blocks of this many cells a side (default: what fits in memory)")
+        ("memory-gb", with_default(o.memory_gb), "the memory the build may use (default: 60% of the RAM)")
+        ("estimator", with_default(estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
+        ("box-mpc", with_default(box_mpc), "the box side in Mpc, when the output does not say it")
+        ("cache-dir", with_default(o.cache_dir), "write catalogues here (default: beside the grids when writable, else the "
+                                                 "cache)")
+        ("python", po::bool_switch(&o.python), "the void catalogue under the rules of the old Python pipeline (reproduces its catalogues)")
+        ("sparse", po::bool_switch(&o.sparse), "the voids of halos and other sparse samples: a deeper void takes only those inside "
+                                               "the radius of half its depth; a minimum is the least within half a smoothing length (file tag _sparse)")
+        ("smoothing", with_default(o.smoothing), "how the catalogue smooths a periodic grid: real (default) or fourier (the "
+                                                 "same kernel; file tag _fourier)")
+        ("gate", with_default(o.gate), "none (default): voids of any size; ellipsoid: none with a semi-axis over 10 "
+                                       "smoothing lengths or half the box");
 }
 
 }  // namespace lamina

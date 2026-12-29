@@ -7,6 +7,7 @@ snapshot header at z = 0.5; PS-DTFE grids and a perturbed DTFE density) with cat
   * the distinct rows, the void-by-void match (nearest, distance, mutual) and its summary (match, match_summary);
   * the stacked density and radial-velocity profiles at every grid (stacked_profile), the coarse velocity volume- or
     mass-weighted as the run log says (block_average_velocity, io.run_velocity_weighting);
+  * a grid that does not fit in memory: its 2^3 block averages take the first level's place;
   * --pair: PS-DTFE against DTFE at the same grid, as estimator_rows; two PS-DTFE outputs: the matched voids' shapes and
     their mean difference, the multi-stream shares of the box and inside R_v.
 Usage:  python3 tests/py_lamina_convergence_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
@@ -236,6 +237,46 @@ def t_coarse_catalogues():
     lamina(f"{root}f4", "-o", table, *args, "--no-velocity", "--factors", 2, "--points", 20, "--n-boot", 5)
     assert read_table(table)["@level1_catalogue"].endswith("_avg2_gatenone.h5"), read_table(table)["@level1_catalogue"]
     assert not list(root.parent.glob("*_light*")), sorted(x.name for x in root.parent.iterdir())
+
+
+def t_little_memory():
+    """A grid that does not fit in memory: the first level is its 2^3 block average, and the table that of an output which
+    holds this average; --coarsen 1 keeps the grid's own cells; a pair is matched in the blocks of the first output."""
+    averaged = SNAP.parent / "averaged"
+    averaged.mkdir()
+    half = np.float32(RHO.reshape(N // 2, 2, N // 2, 2, N // 2, 2).mean(axis=(1, 3, 5), dtype=np.float64))
+    half.tofile(averaged / "ps_output.a_den")
+    args = ("--box-mpc", repr(BOX), "--smooth-mpc", repr(8.5 * BOX / N), "--gate", "none", "--no-velocity", "--points", 20, "--n-boot", 5)
+
+    def run(out, free, *more, of=args):
+        os.environ["LAMINA_FREE_GB"] = free
+        try:
+            p = lamina(out, "-o", TMP / "little.h5", *of, *more)
+        finally:
+            del os.environ["LAMINA_FREE_GB"]
+        return read_table(TMP / "little.h5"), p.stderr
+    little = repr(4.01e9 / 2 ** 30)            # 29 bytes a cell beside 4e9 kept free: 48^3 cells fit, not 96^3
+    a, said = run(PS, little, "--factors", 2)
+    b, _ = run(averaged / "ps_output", "", "--factors", 2)
+    assert "blocks of 2 averaged" in said and a["@n_grid"] == N // 2 == a["@level0_n_grid"] and a["@level1_n_grid"] == N // 4, said
+    assert set(a) == set(b) and len(a["level0_r_v"]) > 0, set(a) ^ set(b)
+    for k in a:
+        if k.startswith("level1_"):            # (blocks of 4 of the grid, or of 2 of its float32 averages)
+            assert np.allclose(a[k], b[k], rtol=1e-5, atol=1e-6, equal_nan=True), k
+        elif not k.startswith("@"):
+            same(k, a[k], b[k])
+    in_cells = [{"--smooth-mpc": "--smooth-cells", args[3]: 8.5}.get(x, x) for x in args]
+    cells, _ = run(PS, little, "--factors", 2, of=in_cells)          # (8.5 of the stored grid's cells)
+    same("level1_r_v", cells["level1_r_v"], a["level1_r_v"])         # (the first level's own footprint is another)
+    whole, _ = run(PS, little, "--factors", 2, "--coarsen", 1)
+    assert whole["@n_grid"] == N and "_avg" not in whole["@catalogue"], whole["@catalogue"]
+    os.environ["LAMINA_FREE_GB"] = little
+    try:
+        lamina(PS, "--pair", DT, "-o", TMP / "little_pair.h5", *args[:6])
+    finally:
+        del os.environ["LAMINA_FREE_GB"]
+    t = read_table(TMP / "little_pair.h5")
+    assert t["@n_grid"] == N // 2 and "_avg2" in t["@catalogue"] and "_avg2" in t["@pair_catalogue"], (t["@catalogue"], t["@pair_catalogue"])
 
 
 def t_mass_weighted():
@@ -484,6 +525,7 @@ def main():
     check("block-averaged grids: catalogues, rows, matches, stacks", t_grid_levels)
     check("the coarse grids' light catalogues: the full ones' voids, never in their place", t_coarse_catalogues)
     check("the coarse velocity mass- or volume-weighted as the run log says", t_mass_weighted)
+    check("a grid that does not fit in memory: its block averages take the first level's place", t_little_memory)
     check("--pair: PS-DTFE against DTFE void by void", t_pair)
     check("--pair: two PS-DTFE outputs' shapes and multi-stream shares", t_pair_streams)
     check("plot_void_convergence's rows: the script's options reach lamina; its dicts are the table's", t_script_rows)

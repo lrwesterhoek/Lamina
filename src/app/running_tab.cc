@@ -1,11 +1,11 @@
 #include "running_tab.h"
 
 #include "../posix_compat.h"
+#include "off_window.h"
 #include "run_panel.h"
 
 #include <cerrno>
 #include <cstring>
-#include <thread>
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -13,7 +13,6 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QMessageBox>
-#include <QPointer>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTimer>
@@ -76,20 +75,8 @@ RunningTab::RunningTab(QWidget* parent) : QWidget(parent) {
 void RunningTab::poll() {
     if (busy_) return;
     busy_ = true;
-    QPointer<RunningTab> self(this);
-    std::thread([self] {
-        MachineReading res;
-        try {
-            res = read_machine();
-        } catch (const std::exception&) {     // a reading that fails shows as unknown, never ends the polling
-        }
-        QMetaObject::invokeMethod(
-            qApp,
-            [self, res = std::move(res)]() mutable {
-                if (self) self->known(std::move(res));
-            },
-            Qt::QueuedConnection);
-    }).detach();
+    // (a reading that fails shows as unknown, never ends the polling)
+    off_window(this, read_machine, [](RunningTab& x, MachineReading&& res) { x.known(std::move(res)); });
 }
 
 void RunningTab::poll_now() { known(read_machine()); }

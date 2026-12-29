@@ -579,12 +579,24 @@ std::string volume_key(const OutputSet& o, const std::string& name, const std::s
 void cap_volumes(bool on) { g_capped = on; }
 bool volumes_capped() { return g_capped; }
 
+namespace {
+int64_t held_locked() {
+    int64_t n = volumes_bytes_locked();
+    for (const auto& e : g_prepared) n += e.second->bytes();
+    return n;
+}
+}  // namespace
+
+int64_t volumes_held() {
+    std::scoped_lock l(g_cache, g_computed_lock);
+    return held_locked() + (g_computed.second ? int64_t(g_computed.second->size()) : 0);
+}
+
 int64_t drop_volumes() {
     int64_t n = 0;
     {
         std::lock_guard<std::mutex> l(g_cache);
-        n = volumes_bytes_locked();
-        for (const auto& e : g_prepared) n += e.second->bytes();
+        n = held_locked();
         free_later(g_volumes, g_prepared);
     }
     return n + drop_computed();   // ... and the computed field's whole grid (4 B a cell: 4.3 GB at 1024^3)
@@ -1946,7 +1958,6 @@ std::vector<float> raymarch_cpu(const uint8_t* q, const std::vector<uint8_t>& oc
             float acc[4] = {0, 0, 0, 0};
             bool have = false;                       // the last valid sample (a surface crossing's start)
             float lp = 0.0f, Pp[3] = {0, 0, 0};
-            int nDet = 0, nDrop = 0, nSmp = 0;       // p.debug's counts
             for (int n = n0; n <= n1; ++n) {
                 const float t = (float(n) + jit) * dt;
                 const float P[3] = {O[0] + t * D[0], O[1] + t * D[1], O[2] + t * D[2]};
@@ -1972,7 +1983,6 @@ std::vector<float> raymarch_cpu(const uint8_t* q, const std::vector<uint8_t>& oc
                 }
                 float g;
                 const float lv = mr.level(P, g);
-                nSmp++;
                 if (g <= 0.002f) {
                     have = false;
                     continue;
@@ -1991,7 +2001,6 @@ std::vector<float> raymarch_cpu(const uint8_t* q, const std::vector<uint8_t>& oc
                         }
                         if (bj < 0) break;
                         lastf = best;
-                        nDet++;
                         const float s0 = sl[bj];
                         float fa = 0.0f, fb = 1.0f, va = lp - s0, vb = lv - s0;
                         for (int r = 0; r < kBisect; r++) {
@@ -2010,10 +2019,7 @@ std::vector<float> raymarch_cpu(const uint8_t* q, const std::vector<uint8_t>& oc
                             int64_t rb[3];
                             for (int a = 0; a < 3; a++)
                                 rb[a] = std::clamp<int64_t>(int64_t(std::floor(Pc[a] / rf)), 0, p.region_nb[size_t(a)] - 1);
-                            if (!(*region)[size_t((rb[0] * p.region_nb[1] + rb[1]) * p.region_nb[2] + rb[2])]) {
-                                nDrop++;
-                                continue;
-                            }
+                            if (!(*region)[size_t((rb[0] * p.region_nb[1] + rb[1]) * p.region_nb[2] + rb[2])]) continue;
                         }
                         float gr[3], gg;
                         for (int ax = 0; ax < 3; ax++) {
@@ -2055,12 +2061,7 @@ std::vector<float> raymarch_cpu(const uint8_t* q, const std::vector<uint8_t>& oc
                 acc[3] += keep * (a * g);
                 if (acc[3] >= done) break;
             }
-            if (p.debug) {
-                px[0] = float(std::min(nDet, 255)) / 255.0f, px[1] = float(std::min(nDrop, 255)) / 255.0f;
-                px[2] = float(nSmp % 256) / 255.0f, px[3] = 1.0f;
-            } else {
-                for (int c = 0; c < 4; c++) px[c] = acc[c];
-            }
+            for (int c = 0; c < 4; c++) px[c] = acc[c];
         }
     }, progress, true);
     return out;

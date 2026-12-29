@@ -12,11 +12,12 @@ On a Zel'dovich pancake (tests/generate_ps_test_data.py, 16^3 particles, box 100
   * on an unperturbed lattice (uniform density, one stream) with a sine velocity, velRho is velocity_a and the
     divergence, shear and vorticity are the volume-weighted ones (velDiv_a, velShear_a, velVort_a);
   * refusals: standard DTFE, the sampled deposit, the derivatives without the face sums; '--exact-extras-cpu-only'
-    turns each into a note; a CPU build given LAMINA_GPU=1 keeps them on the CPU;
+    turns each into a note;
   * lamina run: PS_DENSITY_WEIGHTED adds the words to FIELDS with the flag, and the run writes the files.
 Usage:  python3 tests/py_density_weighted_test.py   (exit 0 = pass; needs make DTFE PS-DTFE lamina;
         LAMINA_TEST_PRECISION=double runs it on the double pair)"""
 
+import json
 import os
 import shutil
 import subprocess
@@ -33,7 +34,7 @@ DOUBLE = os.environ.get("LAMINA_TEST_PRECISION", "single") == "double"
 BINS = {"st": REPO / ("DTFE-double" if DOUBLE else "DTFE"), "ps": REPO / ("PS-DTFE-double" if DOUBLE else "PS-DTFE")}
 BOX = 100.0
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_"))}
-ENV.update({"OMP_NUM_THREADS": "2", "LAMINA_GPU": "0", "LC_ALL": "C", "LAMINA_PRECISION": "double" if DOUBLE else "single"})
+ENV.update({"OMP_NUM_THREADS": "2", "LC_ALL": "C", "LAMINA_PRECISION": "double" if DOUBLE else "single"})
 RHO = ("velocityRho_a", "divergenceRho_a", "shearRho_a", "vorticityRho_a")
 TOL = 1e-12 if DOUBLE else 1e-5
 
@@ -192,8 +193,6 @@ def t_refusals():
         assert not (TMP / f"ps_pt.{sfx}").exists(), sfx
     pr = run("ps", snap, "ps_bare", 16, fields=("velocityRho",), ok=False)
     assert pr.returncode != 0, pr.stdout[-1500:]
-    pr = run("ps", snap, "ps_gpu", 16, env={"LAMINA_GPU": "1"})
-    assert (TMP / "ps_gpu.a_velVortRho").exists(), pr.stdout[-1500:]
 
 
 SIM, SNAP = "PAR-1-Dark", "099"
@@ -226,9 +225,9 @@ def t_driver():
 
 
 def t_driver_left_out():
-    """A driver run on the GPU leaves the four out; the same command on the CPU makes them, once."""
+    """A run whose record lacks the four (an older version left them out on the GPU): the same command makes them, once."""
     need()
-    root = TMP / "drv_gpu"
+    root = TMP / "drv_without"
     d = root / SIM / f"snapdir_{SNAP}"
     d.mkdir(parents=True)
     subprocess.run([sys.executable, str(REPO / "tests" / "generate_ps_test_data.py"), "--out", str(d / f"combined_{SNAP}.hdf5"),
@@ -236,13 +235,20 @@ def t_driver_left_out():
     e = {**ENV, "LAMINA_DATA_ROOT": str(root), "THREADS": "2", "SPACE_CHECK": "0", "KEEP_TESSELLATION": "0", "VOIDS": "0",
          "BRICK_GRIDS": "0", "PS_DENSITY_WEIGHTED": "all", "LAMINA_CACHE_DIR": str(root / "cache")}
     there, ran = [], []
-    for gpu in ("1", "0", "0", "1"):
-        pr = subprocess.run([str(LAMINA), "run", "ps", "-s", SIM, "-g", "16", SNAP], cwd=REPO, env={**e, "LAMINA_GPU": gpu},
+    for k in range(3):
+        if k == 1:
+            path = d / "ps_output.manifest.json"
+            m = json.loads(path.read_text())
+            for sfx in ("a_velRho", "a_velDivRho", "a_velShearRho", "a_velVortRho"):
+                del m["run"]["files"][sfx]
+                (d / f"ps_output.{sfx}").unlink()
+            path.write_text(json.dumps(m))
+        pr = subprocess.run([str(LAMINA), "run", "ps", "-s", SIM, "-g", "16", SNAP], cwd=REPO, env=e,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
-        assert pr.returncode == 0, (gpu, pr.stdout[-3000:])
+        assert pr.returncode == 0, (k, pr.stdout[-3000:])
         ran.append("RUNNING:" in pr.stdout)
         there.append((d / "ps_output.a_velVortRho").is_file())
-    assert ran == [True, True, False, False] and there == [False, True, True, True], (ran, there)
+    assert ran == [True, True, False] and there == [True] * 3, (ran, there)
 
 
 check("velRho x density = the exact momentum", t_momentum)
@@ -252,5 +258,5 @@ check("a 2x2x2 split and each field alone give the single domain's grids", t_spl
 check("uniform density, one stream: velRho = velocity_a, the derivatives = the volume-weighted ones", t_uniform)
 check("refusals and --exact-extras-cpu-only's notes", t_refusals)
 check("lamina run: PS_DENSITY_WEIGHTED=all writes the four grids", t_driver)
-check("lamina run: the four that a run on the GPU left out are made by the same command on the CPU", t_driver_left_out)
+check("lamina run: the four that an older run left out are made by the same command", t_driver_left_out)
 raise SystemExit(summary())

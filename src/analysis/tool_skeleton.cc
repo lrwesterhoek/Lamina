@@ -608,20 +608,15 @@ int run_skeleton(int argc, char** argv) {
                     t.attr("filter_min_cells", int64_t(min_cells));
                     t.attr("filter_min_mass_fraction", min_mass);
                 }
-                // the sample: well resolved with a radius, distinct unless --keep-overlaps
-                const std::vector<double> r_all = radius == "r_v" ? r_v_mpc_of(cat, "crossing") : r_eff_mpc_of(cat);
-                std::vector<uint8_t> sel(cat.size());
-                for (size_t i = 0; i < cat.size(); i++) sel[i] = cat.well_resolved[i] && std::isfinite(r_all[i]);
-                if (!keep_overlaps) sel = distinct_mask(cat, sel);
+                const VoidSample voids = void_sample(cat, radius == "r_v" ? r_v_mpc_of(cat, "crossing") : r_eff_mpc_of(cat), false, keep_overlaps);
                 // centres and radii in the caustic grid's cells (the catalogue's own when it is that grid)
                 const float fcell = float(cell_c);
-                std::vector<int64_t> index;
+                const std::vector<int64_t>& index = voids.rows;
                 std::vector<std::array<double, 3>> centres;
                 std::vector<std::array<int64_t, 3>> ccells;
                 std::vector<double> r;
-                for (size_t i = 0; i < cat.size(); i++) {
-                    if (!sel[i]) continue;
-                    index.push_back(int64_t(i));
+                for (size_t v = 0; v < index.size(); v++) {
+                    const size_t i = size_t(index[v]);
                     std::array<double, 3> f{};
                     std::array<int64_t, 3> c{};
                     for (int a = 0; a < 3; a++) {
@@ -632,7 +627,7 @@ int run_skeleton(int argc, char** argv) {
                     centres.push_back(f);
                     ccells.push_back(c);
                     // r / cell: float32 for R_eff (a float32 column over a Python float), double for R_v
-                    double rc = radius == "r_eff" ? double(float(cat.r_eff_mpc[i]) / fcell) : r_all[i] / cell_c;
+                    double rc = radius == "r_eff" ? double(float(cat.r_eff_mpc[i]) / fcell) : voids.r[v] / cell_c;
                     if (nc != n) rc *= double(n) / double(nc);
                     r.push_back(rc);
                 }

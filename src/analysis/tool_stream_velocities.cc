@@ -136,7 +136,7 @@ int run_stream_velocities(int argc, char** argv) {
         require_inside(at, *plan.kw);
         fs::create_directories(plan.cache_dir);
         std::cerr << "loading the tessellation of " << plan.kw->snapshot << std::endl;
-        QueryServer server(plan.options());
+        QueryServer server(plan.opts);
         const PointFields f = server.evaluate(at);
         const size_t n = size_t(f.n);
         std::vector<double> mean(3 * n), sigma(n);

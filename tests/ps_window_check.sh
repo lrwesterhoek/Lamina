@@ -10,8 +10,6 @@ cd "$ROOT" || exit 1
 source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "$PS_BIN"
 [ -x "$PS_BIN" ] || { echo "FAIL: $PS_BIN is not built"; exit 1; }
-OBJ_PS="$PS_OBJ"     # the build whose GPU mode counts
-GPU=0; [ -d $OBJ_PS ] && [ ! -f $OBJ_PS/.gpu_mode_off ] && ls $OBJ_PS/.gpu_mode_* >/dev/null 2>&1 && GPU=1
 TMP="${LAMINA_TEST_TMP}/window_check"
 mkdir -p "$TMP"
 SNAP="$TMP/waves.hdf5"
@@ -42,20 +40,15 @@ for mode in sampled exact; do
     nrel=$(sed $'s/\x1b\[[0-9;]*m//g' "$TMP/${mode}_winhr.log" | grep -o 'released [0-9]* halo-interior' | awk '{s+=$2} END {print s+0}')
     [ "$nrel" -gt 0 ] && echo "  PASS $mode: the halo-release window run released $nrel tetrahedra" \
         || { echo "  FAIL $mode: the halo-release window run released none (the pair is not exercised)"; exit 1; }
-    if [ $GPU = 1 ]; then
-        run "$TMP/${mode}_wingpu" "$PS_BIN" "$SNAP" "$TMP/${mode}_wingpu" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WA[@]}" --gpu
-        grep -q "using the CPU deposit\|deposit unavailable" "$TMP/${mode}_wingpu.log" && { echo "FAIL: the GPU window run fell back to the CPU"; exit 1; }
-        run "$TMP/${mode}_seamgpu" "$PS_BIN" "$SNAP" "$TMP/${mode}_seamgpu" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WB[@]}" --gpu
-        run "$TMP/${mode}_winhrgpu" "$PS_BIN" "$SNAP" "$TMP/${mode}_winhrgpu" --grid $G "${BASE[@]}" "${EXTRA[@]}" --ps-halo-release 2 "${WA[@]}" --gpu
-        # --ps-vertex-mass on the GPU computes the vertex degrees lazily for the window's tetrahedra:
-        # the self-check compares every one with the full pass
-        LAMINA_TEST_DEGREES=1 "$PS_BIN" "$SNAP" "$TMP/${mode}_degchk" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WA[@]}" \
-            --gpu --ps-vertex-mass > "$TMP/${mode}_degchk.log" 2>&1 \
-            || { echo "FAIL: the lazy-degree self-check failed (see $TMP/${mode}_degchk.log)"; exit 1; }
-        nchk=$(grep -c "differ" "$TMP/${mode}_degchk.log"); nbad=$(grep "differ" "$TMP/${mode}_degchk.log" | grep -vc ", 0 differ")
-        [ "$nchk" -ge 1 ] && [ "$nbad" = 0 ] && echo "  PASS $mode: the GPU window's lazy vertex degrees equal the full pass ($nchk checks)" \
-            || { echo "  FAIL $mode: lazy vertex degrees ($nchk checks, $nbad differ)"; exit 1; }
-    fi
+    # --ps-vertex-mass computes the vertex degrees lazily for the window's tetrahedra (single build: its bound walk finds them):
+    # the self-check compares every one with the full pass
+    precision_double && continue
+    LAMINA_TEST_DEGREES=1 "$PS_BIN" "$SNAP" "$TMP/${mode}_degchk" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WA[@]}" \
+        --ps-vertex-mass > "$TMP/${mode}_degchk.log" 2>&1 \
+        || { echo "FAIL: the lazy-degree self-check failed (see $TMP/${mode}_degchk.log)"; exit 1; }
+    nchk=$(grep -c "differ" "$TMP/${mode}_degchk.log"); nbad=$(grep "differ" "$TMP/${mode}_degchk.log" | grep -vc ", 0 differ")
+    [ "$nchk" -ge 1 ] && [ "$nbad" = 0 ] && echo "  PASS $mode: the window's lazy vertex degrees equal the full pass ($nchk checks)" \
+        || { echo "  FAIL $mode: lazy vertex degrees ($nchk checks, $nbad differ)"; exit 1; }
 done
 echo ">> the text formats of a window run (112 with the grid index, 113 with the position): 4x5x20 cells, and across the box edge in x"
 TEXT=(--periodic --mpc-unit 1 --field density_a --exact --grid 20)
@@ -103,29 +96,16 @@ grep -q -- "--resume: 2 of " "$TMP/winres.log" && [ ! -e "$TMP/winres.runlog.che
 echo ">> the launcher's zoom shape: grid 256x256x16, exact deposit, window = cells [64,192)x[64,192)x[8,9) (one coarse slice)"
 run "$TMP/zoom_full" "$PS_BIN" "$SNAP" "$TMP/zoom_full" --grid 256 256 16 "${BASE[@]}" --exact --ps-tet-touch   # (as above: the window writes .tetTouch)
 run "$TMP/zoom_win"  "$PS_BIN" "$SNAP" "$TMP/zoom_win"  --grid 256 256 16 "${BASE[@]}" --exact --grid-window 25 75 25 75 50 56.25
-if [ $GPU = 1 ]; then
-    run "$TMP/zoom_wingpu" "$PS_BIN" "$SNAP" "$TMP/zoom_wingpu" --grid 256 256 16 "${BASE[@]}" --exact --grid-window 25 75 25 75 50 56.25 --gpu
-    # the units of a GPU and a CPU window pass: both must bound the same tets (the window's), else the units differ.
-    # Single build only (the double build's CPU sums are doubles)
-    precision_double && echo ">> GPU vs CPU window units: SKIP (the double build's CPU sums are doubles)"
-    precision_double || echo ">> GPU vs CPU window: the same fixed-point units per pass (--partition 2 2 2, --verbose 3)"
-    precision_double || for v in "sampled:--subsamples 2" "exact:--exact --ps-vertex-mass" "hr:--ps-halo-release 2"; do
-        tag="${v%%:*}"; read -r -a O <<< "${v#*:}"
-        for dev in cpu gpu; do
-            D=(); [ $dev = gpu ] && D=(--gpu)
-            # (the CPU skips a pass no tetrahedron reaches before its units; the GPU makes them: every pass on both here)
-            run "$TMP/units_${tag}_$dev" env LAMINA_TEST_NO_EMPTY_SKIP=1 "$PS_BIN" "$SNAP" "$TMP/units_${tag}_$dev" --grid $G \
-                "${BASE[@]}" "${O[@]}" --partition 2 2 2 --verbose 3 "${WA[@]}" ${D[@]+"${D[@]}"}
-            sed -n 's/^PS-DTFE fixed-point units ([CG]PU): //p' "$TMP/units_${tag}_$dev.log" > "$TMP/units_${tag}_$dev.txt"
-        done
-        grep -q "using the CPU deposit\|deposit unavailable" "$TMP/units_${tag}_gpu.log" && { echo "FAIL: the GPU units run fell back to the CPU"; exit 1; }
-        n=$(wc -l < "$TMP/units_${tag}_cpu.txt" | tr -d ' ')
-        if [ "$n" = 8 ] && cmp -s "$TMP/units_${tag}_cpu.txt" "$TMP/units_${tag}_gpu.txt" && grep -q "mass 2^" "$TMP/units_${tag}_cpu.txt"; then
-            echo "  PASS $tag: the GPU and the CPU window take the same units in all $n passes ($(grep -m1 'mass 2^' "$TMP/units_${tag}_cpu.txt"))"
-        else
-            echo "  FAIL $tag: the window passes' units differ ($n CPU lines; diff below)"; diff "$TMP/units_${tag}_cpu.txt" "$TMP/units_${tag}_gpu.txt" | head -8; exit 1
-        fi
-    done
+# a partition none of whose tetrahedra reach the window makes no grid (single build: the bound walk tells): the same bytes
+# as when each makes them (LAMINA_TEST_NO_EMPTY_SKIP=1)
+if ! precision_double; then
+    run "$TMP/exact_noskip" env LAMINA_TEST_NO_EMPTY_SKIP=1 "$PS_BIN" "$SNAP" "$TMP/exact_noskip" --grid $G "${BASE[@]}" --exact \
+        --ps-tet-touch --partition 2 2 2 "${WA[@]}"
+    empty() { sed -n 's/.*--grid-window: \([0-9]*\) deposit pass(es) reached by none.*/\1/p' "$1"; }
+    ne=$(empty "$TMP/exact_part.log"); ne=${ne:-0}
+    [ "$ne" -gt 0 ] && [ -z "$(empty "$TMP/exact_noskip.log")" ] && same "$TMP/exact_noskip" "$TMP/exact_part" \
+        && echo "  PASS exact, --partition 2 2 2: $ne partitions outside the window make no grids, the bytes of the run where each makes them" \
+        || { echo "  FAIL exact, --partition 2 2 2: the partitions outside the window ($ne skipped; see $TMP/exact_noskip.log)"; exit 1; }
 fi
 echo ">> the tessellation cache + occupancy maps: a window run skips the partitions that never reach the window"
 # the cache must live on a local, non-synced volume (the option refuses iCloud Drive)
@@ -219,45 +199,6 @@ for f in den vel streams caustic; do
     done
 done
 echo "  PASS ... with identical grids"
-# The GPU split (GPU builds): the extraction walk on 4 threads makes the 1 thread's records (LAMINA_TEST_WALK compares them byte
-# for byte) and grids; '--gpu-share live' gives the free device each partition and logs the 'list:' value that replays it byte
-# for byte; a live run killed after 2 partitions resumes with the checkpoint's live split
-if [ $GPU = 1 ]; then
-    SPLIT=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact "${PART[@]}" "${WA[@]}"
-           --gpu --run-mode performance)
-    run "$TMP/walk1" env LAMINA_WALK_THREADS=1 "$PS_BIN" "$SNAP" "$TMP/walk1" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
-    run "$TMP/walk4" env LAMINA_WALK_THREADS=4 LAMINA_TEST_WALK=1 "$PS_BIN" "$SNAP" "$TMP/walk4" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
-    grep -q "using the CPU deposit\|deposit unavailable" "$TMP/walk4.log" && { echo "  FAIL the walk check fell back to the CPU"; exit 1; }
-    nw=$(grep -c "LAMINA_TEST_WALK:" "$TMP/walk4.log"); nwb=$(grep "LAMINA_TEST_WALK:" "$TMP/walk4.log" | grep -vc ": 0 of 8")
-    [ "$nw" -ge 1 ] && [ "$nwb" = 0 ] && echo "  PASS the extraction walk on 4 threads makes the 1 thread's records ($nw partition passes checked)" \
-        || { echo "  FAIL the threaded walk's records ($nw checks, $nwb differ; see $TMP/walk4.log)"; exit 1; }
-    for f in den vel streams caustic; do
-        cmp -s "$TMP/walk1.$f" "$TMP/walk4.$f" || { echo "  FAIL .$f differs between the walk on 1 and on 4 threads"; exit 1; }
-    done
-    echo "  PASS ... with identical grids"
-    run "$TMP/live" "$PS_BIN" "$SNAP" "$TMP/live" "${SPLIT[@]}" --max-concurrent 3 --gpu-share live
-    L=$(sed $'s/\x1b\[[0-9;]*m//g' "$TMP/live.log" | sed -n "s/.*'--gpu-share \(list:[0-9,]*\)' replays it.*/\1/p" | head -1)
-    grep -q "partition deposit seconds" "$TMP/live.log" && [ -n "$L" ] \
-        && echo "  PASS the live split ran and logged its split ($L) and each partition's deposit seconds" \
-        || { echo "  FAIL the live run did not log its split (see $TMP/live.log)"; exit 1; }
-    run "$TMP/replay" "$PS_BIN" "$SNAP" "$TMP/replay" "${SPLIT[@]}" --max-concurrent 3 --gpu-share "$L"
-    for f in den vel streams caustic; do
-        cmp -s "$TMP/live.$f" "$TMP/replay.$f" || { echo "  FAIL .$f: '--gpu-share $L' did not replay the live run"; exit 1; }
-    done
-    echo "  PASS '--gpu-share $L' replays the live run byte for byte"
-    rm -rf "$TMP"/liveres.*
-    { env OMP_NUM_THREADS=2 LAMINA_TEST_EXIT_AFTER_PARTITIONS=2 "$PS_BIN" "$SNAP" "$TMP/liveres" "${SPLIT[@]}" --max-concurrent 2 \
-        --gpu-share live > "$TMP/liveres_killed.log" 2>&1; } 2>/dev/null
-    run "$TMP/liveres" env OMP_NUM_THREADS=2 "$PS_BIN" "$SNAP" "$TMP/liveres" "${SPLIT[@]}" --max-concurrent 2 --resume
-    grep -q "the GPU split (live) is the checkpoint's" "$TMP/liveres.log" && grep -q -- "--resume: 2 of " "$TMP/liveres.log" \
-        && [ ! -e "$TMP/liveres.runlog.checkpoint" ] \
-        && echo "  PASS a live run killed after 2 partitions resumes with the checkpoint's live split" \
-        || { echo "  FAIL the live resume (see $TMP/liveres.log)"; exit 1; }
-    "$PS_BIN" "$SNAP" "$TMP/badlist" "${SPLIT[@]}" --gpu-share list:1,,2 > "$TMP/badlist.log" 2>&1 \
-        && { echo "  FAIL '--gpu-share list:1,,2' was accepted"; exit 1; }
-    grep -q "Unknown value 'list:1,,2'" "$TMP/badlist.log" && echo "  PASS a malformed 'list:' value is refused with the reason" \
-        || { echo "  FAIL the malformed list's message (see $TMP/badlist.log)"; exit 1; }
-fi
 # the globals record without the tessellations: the run starts without the particles, finds the needed
 # partitions missing, reads them after all and rebuilds those partitions -- the same bytes
 LATE="$CACHE_ROOT/late"; mkdir -p "$LATE"; cp "$CACHE"/globals_*.txt "$CACHE"/*.occ "$LATE"/
@@ -297,31 +238,26 @@ P4=(--partition 4 4 4)
 cropped() { sed $'s/\x1b\[[0-9;]*m//g' "$1" | sed -n 's/.*--grid-window: \([0-9]*\) of \([0-9]*\) partitions cropped.*; \([0-9.]*\)% of the window.*/\1 of \2, \3%/p' | head -1; }
 run "$TMP/crop_build" "$PS_BIN" "$SNAP" "$TMP/crop_build" --grid $G "${BASE[@]}" --exact "${P4[@]}" --tessellation-cache "$CACHE4" \
     --grid-window 0 100 0 100 46.875 51.5625
-CROPDEV=(cpu); [ $GPU = 1 ] && CROPDEV=(cpu gpu)
-for dev in "${CROPDEV[@]}"; do
-    D=(); [ $dev = gpu ] && D=(--gpu)
-    for v in "exact_stack:--exact:0 100 0 100 46.875 51.5625" "sampled_stack:--subsamples 2:0 100 0 100 46.875 51.5625" \
-             "exact_seam:--exact --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375" \
-             "sampled_wrap:--subsamples 2 --ps-halo-release 2:87.5 112.5 0 100 90 110"; do
-        IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
-        t="crop_${tag}_$dev"
-        run "$TMP/${t}_on"  env LAMINA_TEST_CHECK_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_on" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
-            --tessellation-cache "$CACHE4" --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
-        run "$TMP/${t}_off" env LAMINA_TEST_NO_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_off" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
-            --tessellation-cache "$CACHE4" --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
-        [ $dev = gpu ] && grep -q "using the CPU deposit\|deposit unavailable" "$TMP/${t}_on.log" && { echo "FAIL: the GPU crop run fell back to the CPU"; exit 1; }
-        c=$(cropped "$TMP/${t}_on.log")
-        nchk=$(grep -ac "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log"); nbad=$(grep -a "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log" | grep -vc " 0 of them outside")
-        [ -n "$c" ] && [ "${c%% *}" -gt 0 ] && [ "$nchk" -gt 0 ] && [ "$nbad" = 0 ] \
-            || { echo "  FAIL $tag ($dev): crops '$c', $nchk self-checks, $nbad with tets outside the crop (see $TMP/${t}_on.log)"; exit 1; }
-        nf=0
-        for f in den vel velDisp velDispTensor velGrad streams hidden_streams caustic causticClass tetTouch; do
-            [ -e "$TMP/${t}_off.$f" ] || continue
-            nf=$((nf + 1))
-            cmp -s "$TMP/${t}_off.$f" "$TMP/${t}_on.$f" || { echo "  FAIL $tag ($dev): .$f differs between the cropped and the whole-window run"; exit 1; }
-        done
-        echo "  PASS $tag ($dev): $c of the window's cells, $nchk self-checks clean, $nf grids identical bytes to the whole window"
+for v in "exact_stack:--exact:0 100 0 100 46.875 51.5625" "sampled_stack:--subsamples 2:0 100 0 100 46.875 51.5625" \
+         "exact_seam:--exact --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375" \
+         "sampled_wrap:--subsamples 2 --ps-halo-release 2:87.5 112.5 0 100 90 110"; do
+    IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
+    t="crop_${tag}"
+    run "$TMP/${t}_on"  env LAMINA_TEST_CHECK_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_on" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
+        --tessellation-cache "$CACHE4" --grid-window "${WC[@]}"
+    run "$TMP/${t}_off" env LAMINA_TEST_NO_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_off" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
+        --tessellation-cache "$CACHE4" --grid-window "${WC[@]}"
+    c=$(cropped "$TMP/${t}_on.log")
+    nchk=$(grep -ac "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log"); nbad=$(grep -a "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log" | grep -vc " 0 of them outside")
+    [ -n "$c" ] && [ "${c%% *}" -gt 0 ] && [ "$nchk" -gt 0 ] && [ "$nbad" = 0 ] \
+        || { echo "  FAIL $tag: crops '$c', $nchk self-checks, $nbad with tets outside the crop (see $TMP/${t}_on.log)"; exit 1; }
+    nf=0
+    for f in den vel velDisp velDispTensor velGrad streams hidden_streams caustic causticClass tetTouch; do
+        [ -e "$TMP/${t}_off.$f" ] || continue
+        nf=$((nf + 1))
+        cmp -s "$TMP/${t}_off.$f" "$TMP/${t}_on.$f" || { echo "  FAIL $tag: .$f differs between the cropped and the whole-window run"; exit 1; }
     done
+    echo "  PASS $tag: $c of the window's cells, $nchk self-checks clean, $nf grids identical bytes to the whole window"
 done
 # ... and without a map to plan by (the run that builds the cache, or one without --tessellation-cache): the map each
 # partition's tessellation makes once built crops it (psOccupancyAfterBuild; LAMINA_TEST_LATE_CROP_ALL=1: also a window this
@@ -329,32 +265,29 @@ done
 echo ">> no occupancy map yet: the map a partition's tessellation makes crops its grid, the same bytes"
 lateCropped() { sed $'s/\x1b\[[0-9;]*m//g' "$1" | sed -n 's/.*partitions cropped.*(\([0-9]*\) by the map their tessellation made in this run.*/\1/p' | head -1; }
 lateNone() { sed $'s/\x1b\[[0-9;]*m//g' "$1" | sed -n 's/.*made in this run, \([0-9]*\) of them reaching no window cell.*/\1/p' | head -1; }
-for dev in "${CROPDEV[@]}"; do
-    D=(); [ $dev = gpu ] && D=(--gpu)
-    # the stack window reaches every partition; the seam window leaves some partitions with no window cell (cropped to one)
-    for v in "stack:--exact:0 100 0 100 46.875 51.5625" "seam:--exact --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375"; do
-        IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
-        ref="$TMP/crop_exact_${tag}_${dev}_off"
-        CACHEL="$CACHE_ROOT/p444_late_${tag}_$dev"; rm -rf "$CACHEL"; mkdir -p "$CACHEL"
-        for how in build nocache; do
-            t="late_${tag}_${how}_$dev"; C=(--tessellation-cache "$CACHEL"); [ $how = nocache ] && C=()
-            run "$TMP/$t" env LAMINA_TEST_CHECK_WINDOW_CROP=1 LAMINA_TEST_LATE_CROP_ALL=1 "$PS_BIN" "$SNAP" "$TMP/$t" --grid $G \
-                "${BASE[@]}" "${O[@]}" "${P4[@]}" ${C[@]+"${C[@]}"} --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
-            nl=$(lateCropped "$TMP/$t.log"); nn=$(lateNone "$TMP/$t.log"); nn=${nn:-0}
-            nchk=$(grep -ac "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/$t.log"); nbad=$(grep -a "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/$t.log" | grep -vc " 0 of them outside")
-            [ -n "$nl" ] && [ "$nl" -gt 0 ] && [ "$nchk" -gt 0 ] && [ "$nbad" = 0 ] \
-                || { echo "  FAIL $tag $how ($dev): '$nl' partitions cropped by their own map, $nchk self-checks, $nbad with tets outside (see $TMP/$t.log)"; exit 1; }
-            [ $tag = seam ] && [ "$nn" = 0 ] && { echo "  FAIL $tag $how ($dev): no partition was cropped to one cell for reaching no window cell (see $TMP/$t.log)"; exit 1; }
-            nf=0
-            for f in den vel velDisp velDispTensor velGrad streams hidden_streams caustic causticClass tetTouch; do
-                [ -e "$ref.$f" ] || continue
-                nf=$((nf + 1))
-                cmp -s "$ref.$f" "$TMP/$t.$f" || { echo "  FAIL $tag $how ($dev): .$f differs from the whole-window run"; exit 1; }
-            done
-            echo "  PASS $tag $how ($dev): $nl partitions cropped by the map their tessellation made ($nn of them reaching no window cell), $nchk self-checks clean, $nf grids identical"
+# the stack window reaches every partition; the seam window leaves some partitions with no window cell (cropped to one)
+for v in "stack:--exact:0 100 0 100 46.875 51.5625" "seam:--exact --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375"; do
+    IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
+    ref="$TMP/crop_exact_${tag}_off"
+    CACHEL="$CACHE_ROOT/p444_late_${tag}"; rm -rf "$CACHEL"; mkdir -p "$CACHEL"
+    for how in build nocache; do
+        t="late_${tag}_${how}"; C=(--tessellation-cache "$CACHEL"); [ $how = nocache ] && C=()
+        run "$TMP/$t" env LAMINA_TEST_CHECK_WINDOW_CROP=1 LAMINA_TEST_LATE_CROP_ALL=1 "$PS_BIN" "$SNAP" "$TMP/$t" --grid $G \
+            "${BASE[@]}" "${O[@]}" "${P4[@]}" ${C[@]+"${C[@]}"} --grid-window "${WC[@]}"
+        nl=$(lateCropped "$TMP/$t.log"); nn=$(lateNone "$TMP/$t.log"); nn=${nn:-0}
+        nchk=$(grep -ac "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/$t.log"); nbad=$(grep -a "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/$t.log" | grep -vc " 0 of them outside")
+        [ -n "$nl" ] && [ "$nl" -gt 0 ] && [ "$nchk" -gt 0 ] && [ "$nbad" = 0 ] \
+            || { echo "  FAIL $tag $how: '$nl' partitions cropped by their own map, $nchk self-checks, $nbad with tets outside (see $TMP/$t.log)"; exit 1; }
+        [ $tag = seam ] && [ "$nn" = 0 ] && { echo "  FAIL $tag $how: no partition was cropped to one cell for reaching no window cell (see $TMP/$t.log)"; exit 1; }
+        nf=0
+        for f in den vel velDisp velDispTensor velGrad streams hidden_streams caustic causticClass tetTouch; do
+            [ -e "$ref.$f" ] || continue
+            nf=$((nf + 1))
+            cmp -s "$ref.$f" "$TMP/$t.$f" || { echo "  FAIL $tag $how: .$f differs from the whole-window run"; exit 1; }
         done
-        [ "$(ls "$CACHEL" | grep -c '\.occ$')" -gt 0 ] || { echo "  FAIL the cache-building run left no occupancy maps in $CACHEL"; exit 1; }
+        echo "  PASS $tag $how: $nl partitions cropped by the map their tessellation made ($nn of them reaching no window cell), $nchk self-checks clean, $nf grids identical"
     done
+    [ "$(ls "$CACHEL" | grep -c '\.occ$')" -gt 0 ] || { echo "  FAIL the cache-building run left no occupancy maps in $CACHEL"; exit 1; }
 done
 echo ">> the auto-tuner sizes a window run by its window: a 65536x65536x64 virtual grid, one 128^2 window"
 run "$TMP/huge" "$PS_BIN" "$SNAP" "$TMP/huge" --grid 65536 65536 64 "${BASE[@]}" --exact "${PART[@]}" \
@@ -363,35 +296,15 @@ if grep -q "does not fit in memory" "$TMP/huge.log"; then echo "  FAIL the auto-
 [ "$(wc -c < "$TMP/huge.den" | tr -d ' ')" = $((128*128*REAL_BYTES)) ] && echo "  PASS ran within budget and wrote the 128^2 window" \
     || { echo "  FAIL the huge-grid window's density has the wrong size"; exit 1; }
 
-if [ $GPU = 1 ]; then
-    echo ">> the GPU exact deposit on a fine virtual grid (32768^2 x 64: 3 kpc cells) agrees with the CPU"
-    # the GPU clips each piece in a frame near the piece (exact_clip.metal.inc); in the tetrahedron's
-    # vertex-0 frame a 3 kpc piece Mpc away would lose its volume to float cancellation (20% per cell here)
-    FW=(--grid 32768 32768 64 "${BASE[@]}" --exact "${PART[@]}" --grid-window 40 40.390625 40 40.390625 50 51.5625)
-    run "$TMP/fine_cpu" "$PS_BIN" "$SNAP" "$TMP/fine_cpu" "${FW[@]}"
-    run "$TMP/fine_gpu" "$PS_BIN" "$SNAP" "$TMP/fine_gpu" "${FW[@]}" --gpu
-    "$PY" - "$TMP" <<'PYEOF2' || exit 1
-import numpy as np, sys
-import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
-t = sys.argv[1]; bad = 0
-for f in ("den", "vel", "velDisp"):
-    a = np.fromfile(f"{t}/fine_cpu.{f}", REAL).astype(float); b = np.fromfile(f"{t}/fine_gpu.{f}", REAL).astype(float)
-    p = float(np.abs(a - b).max() / np.abs(a).max())
-    print(f"  {'PASS' if p < 1e-4 else 'FAIL'} fine-grid GPU {f:8s} peak-rel={p:.2e} (< 1e-4)"); bad += p >= 1e-4
-sys.exit(1 if bad else 0)
-PYEOF2
-fi
-
-"$PY" - "$TMP" "$G" "$GPU" <<'PYEOF'
+"$PY" - "$TMP" "$G" <<'PYEOF'
 import numpy as np, sys
 import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 from pathlib import Path
-tmp = Path(sys.argv[1]); G = int(sys.argv[2]); gpu = sys.argv[3] == "1"
+tmp = Path(sys.argv[1]); G = int(sys.argv[2])
 fails = 0
 FIELDS = (("den", 1), ("vel", 3), ("velDisp", 1), ("velDispTensor", 6), ("velGrad", 9), ("streams", 1),
           ("hidden_streams", 1), ("caustic", 1), ("causticClass", 1))
-EXACT_ONLY = ("streams", "hidden_streams", "caustic", "causticClass", "tetTouch")   # identical bytes on the CPU; the GPU's
-# exact multiplicity ('.streams', a float volume share) takes the parity class and its '.tetTouch' is not compared
+EXACT_ONLY = ("streams", "hidden_streams", "caustic", "causticClass", "tetTouch")   # identical bytes
 def cube(prefix, name, ncomp, shape):
     p = tmp / f"{prefix}.{name}"
     n = int(np.prod(shape)) * ncomp
@@ -403,8 +316,8 @@ def window_of(full, lo, dims):
     idx = [np.arange(lo[d], lo[d] + dims[d]) % full.shape[d] for d in range(3)]
     return full[np.ix_(*idx)]
 def compare(tag, fullp, winp, lo, dims, shape, cls):
-    """cls: 'window' (the sampled CPU window: counts and masks identical, summed grids to the rounding of the pass's
-    own units or of the double sums), 'tight' (exact CPU: moments to float rounding), 'gpu' (the parity class)"""
+    """cls: 'window' (the sampled window: counts and masks identical, summed grids to the rounding of the pass's
+    own units or of the double sums), 'tight' (exact: moments to float rounding)"""
     global fails
     fields = FIELDS + ((("tetTouch", 1),) if "exact" in tag or "zoom" in tag else ())
     for name, nc in fields:
@@ -413,21 +326,15 @@ def compare(tag, fullp, winp, lo, dims, shape, cls):
         if full is None or b is None:
             print(f"  FAIL {tag} {name}: missing or wrongly sized ({'full' if full is None else 'window'})"); fails += 1; continue
         a = window_of(full, lo, dims)
-        if cls == "gpu" and name == "tetTouch":
-            continue            # the raw tet-touch count: a float clip can find or lose a sliver piece
-        if name in EXACT_ONLY and not (cls == "gpu" and name == "streams"):
+        if name in EXACT_ONLY:
             ok = np.array_equal(a, b)
             print(f"  {'PASS' if ok else 'FAIL'} {tag} {name:15s} identical bytes" + ("" if ok else f" (max |diff| {np.abs(a-b).max():.3e})"))
         else:
             sc = max(float(np.abs(a).max()), 1e-30); d = np.abs(a - b)
-            p = d.max() / sc; fr = float(np.mean(d > 1e-3 * sc))
-            if cls in ("tight", "window"):
-                tol = 1e-8 if cls == "window" else 1e-3 if name in ("velDisp", "velDispTensor") else 1e-5   # the dispersion cancels E[v^2]-E[v]^2
-                ok = p < tol
-                print(f"  {'PASS' if ok else 'FAIL'} {tag} {name:15s} peak-rel={p:.2e} (< {tol:g})")
-            else:
-                ok = p < 5e-2 or fr < (2e-3 if name == "velGrad" else 1e-3)
-                print(f"  {'PASS' if ok else 'FAIL'} {tag} {name:15s} peak-rel={p:.2e} frac>1e-3={fr:.2e}")
+            p = d.max() / sc
+            tol = 1e-8 if cls == "window" else 1e-3 if name in ("velDisp", "velDispTensor") else 1e-5   # the dispersion cancels E[v^2]-E[v]^2
+            ok = p < tol
+            print(f"  {'PASS' if ok else 'FAIL'} {tag} {name:15s} peak-rel={p:.2e} (< {tol:g})")
         fails += not ok
 LO, DIMS, SHAPE = (8, 40, 30), (16, 12, 1), (G, G, G)
 SEAM = (56, 40, 30)
@@ -437,17 +344,8 @@ for mode, cls in (("sampled", "window"), ("exact", "tight")):
     compare(f"{mode} window, partition 2 2 2 == full, partition 2 2 2", f"{mode}_fullpart", f"{mode}_part", LO, DIMS, SHAPE, cls)
     compare(f"{mode} window (vertex mass, volume weighted) == full", f"{mode}_fullvm", f"{mode}_winvm", LO, DIMS, SHAPE, cls)
     compare(f"{mode} window (halo release D=2) == full",   f"{mode}_fullhr",   f"{mode}_winhr", LO, DIMS, SHAPE, cls)
-    if gpu:
-        compare(f"{mode} GPU window ~ CPU full",             f"{mode}_full",     f"{mode}_wingpu",  LO,   DIMS, SHAPE, "gpu")
-        compare(f"{mode} GPU seam window ~ CPU full",        f"{mode}_full",     f"{mode}_seamgpu", SEAM, DIMS, SHAPE, "gpu")
-        compare(f"{mode} GPU halo-release window ~ CPU full", f"{mode}_fullhr",  f"{mode}_winhrgpu", LO, DIMS, SHAPE, "gpu")
-        # the GPU window against the CPU window of the same pass (the same units, checked above)
-        compare(f"{mode} GPU window ~ CPU window",           f"{mode}_win",      f"{mode}_wingpu",  (0, 0, 0), DIMS, DIMS, "gpu")
-        compare(f"{mode} GPU seam window ~ CPU seam window", f"{mode}_seam",     f"{mode}_seamgpu", (0, 0, 0), DIMS, DIMS, "gpu")
 ZLO, ZDIMS, ZSHAPE = (64, 64, 8), (128, 128, 1), (256, 256, 16)
 compare("zoom-shaped exact window == full", "zoom_full", "zoom_win", ZLO, ZDIMS, ZSHAPE, "tight")
-if gpu:
-    compare("zoom-shaped exact GPU window ~ CPU full", "zoom_full", "zoom_wingpu", ZLO, ZDIMS, ZSHAPE, "gpu")
 print("ps_window_check:", "ALL PASS" if fails == 0 else f"{fails} FAILED")
 sys.exit(1 if fails else 0)
 PYEOF

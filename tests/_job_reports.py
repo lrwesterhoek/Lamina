@@ -29,7 +29,7 @@ FIGURES = {s["key"]: s for s in json.loads((Path(__file__).resolve().parents[1] 
 FROM_DISK = ("sims", "snapshot")
 APP_ENV = re.compile(r"\b(TESSELLATION_FOLDER|SNAPS)=('[^']*'|\S+) ")          # in a run's command
 # the Advanced settings that no row of the tabs offers any more: a saved job, a queued one and the command line keep them
-NO_ROW = ("gpu", "face_gradient", "parallel_triangulation", "ordered_merge")
+NO_ROW = ("face_gradient", "parallel_triangulation", "ordered_merge")
 # a key inside a setting is written 'advanced.precision'
 NESTED = ("advanced",)
 # the names of the jobs in the tabs' saved settings: the job kinds

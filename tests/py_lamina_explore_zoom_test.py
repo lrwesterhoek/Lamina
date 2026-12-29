@@ -100,8 +100,7 @@ def t_python_parity():
     strip = lambda c: [v for v in c if not re.search("(lamina|dtfe)-zoom-", v)]
     assert strip(py["cmd"]) == strip(me["cmd"]), (py["cmd"], me["cmd"])
     assert me["grid"] == [16, 16, 1] and me["k"] == 1, (me["grid"], me["k"])
-    env = {**os.environ, "LAMINA_GPU": "0"}
-    subprocess.run(py["cmd"], check=True, capture_output=True, env=env, timeout=900)
+    subprocess.run(py["cmd"], check=True, capture_output=True, timeout=900)
     f = XZ.load_exact_planes(py["root"], py["grid"], redshift=o.redshift)
     shutil.rmtree(Path(py["root"]).parent, ignore_errors=True)
     den = np.squeeze(np.asarray(f.density, float), axis=2)
@@ -1033,7 +1032,8 @@ def t_qt_window():
                    {"sleep": 1000, "no_wait": True}, now, {"set": {"zoom_kind_point": True}, "no_wait": True}, {"press": "zoom_run", "no_wait": True}, now,
                    {"set": {"zoom_kind_exact": True}, "no_wait": True}, {"press": "zoom_run", "no_wait": True}, {"set": {"view": "map"}, "no_wait": True}, now, {"press": "zoom_cancel", "no_wait": True},
                    {"sleep": 1500, "no_wait": True},
-                   {"set": {"view": "nested"}, "dump": True})
+                   {"set": {"view": "nested"}, "dump": True},
+                   {"press": "zoom_run", "no_wait": True}, {"sleep": 1000, "no_wait": True}, {"press": "zoom_cancel", "no_wait": True}, {"sleep": 1500}, {"dump": True})
     finally:
         kept.write_text(had)
         slow.unlink()
@@ -1043,13 +1043,14 @@ def t_qt_window():
     assert "running" not in long["asked_heavy"], long["asked_heavy"]
     assert re.search(r", about [\d.]+ h left$", one[0]["line"]["run"] or "") and one[0]["line"]["line"] == [], one[0]["line"]
     assert one[1]["line"]["run"] is None and one[1]["zoom"]["state"] == "Cancelled" and one[1]["line"]["steps"] == [], (one[1]["line"], one[1]["zoom"])
-    first, mixed, other, last = all_
+    first, mixed, other, last, stopped = all_
     for x in (first, other):
         m = re.fullmatch(r"Panel 2 of 3, about ([\d.]+) h left, ([\d.]+) h in all", x["line"]["run"] or "")
         assert m and abs(float(m[2]) / float(m[1]) - 2) < 0.2, x["line"]
     # (point values waiting behind an exact square: how long all take is not known)
     assert mixed["grid"]["zoom_queue"] and re.fullmatch(r"Panel 2 of 3, about [\d.]+ h left", mixed["line"]["run"] or ""), mixed["line"]
     assert last["line"]["run"] is None and last["grid"]["zoom_queue"] == 0 == last["grid"]["zoom_kept"], last["grid"]
+    assert stopped["line"]["run"] is None and stopped["grid"]["zoom_text"] == "Cancelled at panel 2", stopped["grid"]["zoom_text"]
     words.say("exact zoom beside a run: the question", re.sub(r"Time: .*\n", "", asked).splitlines())
     words.say("a long exact zoom: the question, refused", [*long["asked_heavy"].splitlines(), refused["zoom"]["state"]])
 

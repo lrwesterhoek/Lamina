@@ -15,8 +15,8 @@ folder (lognormal density, a header at z = 0.5):
   * the profile against a brute-force one in double (numpy transforms, the window at every mode) round a dense core whose
     high modes the smoothing does not empty: every value to 2e-7 of the contrast's rms, at one thread and at two; round
     spheres much wider than the box, to 1e-5 of the band;
-  * the maxima taken from the catalogue are those searched here when the catalogue has none; where memory would ask for a
-    block average the voids are still in the grid's own cells;
+  * the maxima taken from the catalogue are those searched here when the catalogue has none; a grid that does not fit in
+    memory: the table of its 2^3 block averages, the voids in the same cells, a match distance given in the grid's own;
   * plot_phi_delta draws the table: its figures and its stats table, the numbers from lamina.
 Usage:  python3 tests/py_lamina_phivoids_test.py      (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
@@ -150,13 +150,13 @@ def main_table():
 
 def t_points():
     need_lamina()
-    from dtfelib import lamina
+    from dtfelib import pipeline
     t, ref = main_table()
     assert t["@n_phi"] == len(ref["phi_coords"]) > 3, (t["@n_phi"], len(ref["phi_coords"]))
     assert np.array_equal(t["phi_maxima_coords"], ref["phi_coords"]), "the potential's maxima"
     err = float(np.max(np.abs(t["phi_maxima_values"] / ref["phi_values"] - 1)))
     assert err < 1e-6, f"the potential at its maxima differs by {err:.1e}"
-    fl = lamina.fields_of(products(), say=quiet)
+    fl = pipeline.fields_of(products(), say=quiet)
     assert np.array_equal(fl["phi_maxima_coords"], t["phi_maxima_coords"]), "not the maxima 'lamina fields' finds"
     assert np.array_equal(fl["phi_maxima_values"], t["phi_maxima_values"]), "not the potential 'lamina fields' has"
     assert t["@n_voids"] == len(ref["void_coords"]) > 3 and np.array_equal(t["void_coords"], ref["void_coords"])
@@ -363,11 +363,10 @@ def t_profile_truth():
         assert err < 1e-5, f"{name} round spheres wider than the box differs from the brute force by {err:.1e} of the band"
 
 
-def t_maxima_and_blocks():
-    """The catalogue's list of the maxima, a search where it has none, and a machine whose memory asks for blocks."""
+def t_maxima_listed():
+    """The catalogue's list of the maxima, and a search where it has none."""
     need_lamina()
     import h5py
-    from dtfelib import lamina
     a = table(name="listed.h5")
     with h5py.File(a["@catalogue"], "r+") as f:
         assert np.array_equal(f["extrema/potential_maxima/coords"][()], a["phi_maxima_coords"])
@@ -377,24 +376,54 @@ def t_maxima_and_blocks():
     finally:
         with h5py.File(a["@catalogue"], "r+") as f:
             f.move("extrema/other_maxima", "extrema/potential_maxima")
-    os.environ["LAMINA_FREE_GB"] = "4.003"                # 29 bytes a cell and 4 GB of headroom: 32^3 cells fit, not 64^3
-    os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache_small")
+    same_tables(a, b)
+
+
+def same_tables(x, y):
+    for key in x:
+        if key.startswith("@"):
+            assert key in ("@catalogue", "@output") or x[key] == y[key] or (x[key] != x[key] and y[key] != y[key]), key
+        else:
+            assert np.array_equal(x[key], y[key], equal_nan=x[key].dtype.kind == "f"), key
+
+
+def t_little_memory():
+    """A grid that does not fit in memory: to the last bit the table of an output that holds its 2^3 block averages; the
+    grid itself where the blocks would be too coarse for the smoothing; refused with the memory it needs where that does not
+    fit either."""
+    need_lamina()
+    import shutil
+
+    from dtfelib import lamina
+    averaged = TMP / "AVG" / "SIM" / "snapdir_050"
+    averaged.mkdir(parents=True)
+    shutil.copy(SNAP / "combined_050.hdf5", averaged)
+    rho = np.fromfile(SNAP / "ps_output.a_den", np.float32).reshape(N // 2, 2, N // 2, 2, N // 2, 2)
+    rho.mean(axis=(1, 3, 5), dtype=np.float64).astype(np.float32).tofile(averaged / "ps_output.a_den")
+
+    def run(snap, free, *args):
+        os.environ["LAMINA_FREE_GB"] = free
+        try:
+            lamina.run("phi-voids", snap / "ps_output", "-o", TMP / "little.h5", "--seed", "92", "--null-draws", "40", "--slices",
+                       "--cache-dir", TMP / f"little{free}", *args, say=quiet)
+        finally:
+            del os.environ["LAMINA_FREE_GB"]
+        return lamina.read_table(TMP / "little.h5")
+    little = repr(4.003e9 / 2 ** 30)           # 29 bytes a cell beside 4e9 kept free: 32^3 cells fit, not 64^3
+    for rule, half in (((), ()), (("--match-cells", "8"), ("--match-cells", "4"))):
+        a = run(SNAP, little, "--smooth-cells", "8", *rule)
+        b = run(averaged, "", "--smooth-cells", "4", *half)
+        assert a["@n_grid"] == N // 2 and a["@cell_mpc"] == 2 * BOX / N and "_avg2" in a["@catalogue"], (a["@n_grid"], a["@catalogue"])
+        assert a.pop("@coarsen") == 2 and set(a) == set(b) and a["@n_phi"] > 0 and a["@n_voids"] > 0, set(a) ^ set(b)
+        same_tables(a, b)
+    whole = run(SNAP, little, "--smooth-cells", "6")
+    assert whole["@n_grid"] == N and "_avg" not in whole["@catalogue"] and "@coarsen" not in whole, whole["@catalogue"]
+    same_tables(whole, run(SNAP, "", "--smooth-cells", "6"))
     try:
-        c = TMP / "small.h5"
-        lamina.run("phi-voids", SNAP / "ps_output", "-o", c, "--smooth-cells", "8", "--seed", "92", "--null-draws", "40", say=quiet)
-        c = lamina.read_table(c)
-    finally:
-        del os.environ["LAMINA_FREE_GB"]
-        os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache")
-    d = TMP / "large.h5"
-    lamina.run("phi-voids", SNAP / "ps_output", "-o", d, "--smooth-cells", "8", "--seed", "92", "--null-draws", "40", say=quiet)
-    d = lamina.read_table(d)
-    for x, y, what in ((a, b, "searched maxima"), (d, c, "little memory")):
-        for key in x:
-            if key.startswith("@"):
-                assert key == "@catalogue" or x[key] == y[key] or (x[key] != x[key] and y[key] != y[key]), f"{what}: {key}"
-            else:
-                assert np.array_equal(x[key], y[key], equal_nan=x[key].dtype.kind == "f"), f"{what}: {key}"
+        run(SNAP, "0.001", "--smooth-cells", "6")
+        raise AssertionError("ran without the memory it needs")
+    except RuntimeError as e:
+        assert f"of memory for a {N}^3 grid" in str(e) and "is available" in str(e), e
 
 
 def t_seed():
@@ -440,6 +469,7 @@ def t_script():
     t = table(seed=config.CORRELATION_SEED + 50, name="script_rv.h5", match=None)
     assert r["stats"]["match_fraction"] == t["@match_fraction"] and r["stats"]["completeness"] == t["@completeness"]
     assert r["null"]["frac_hi"] == t["@frac_hi"]
+    assert (m.CELL_SIZE, m.FOOTPRINT) == (t["@cell_mpc"], t["@footprint"]), "the voids by a plane: not in the table's cells"
     # a snapshot without grids is skipped
     assert m.analyze_snapshot("099", 0.0, Path(m.OUTPUT_DIR), sim="SIM", method="ps", data_root=str(TMP)) is None
 

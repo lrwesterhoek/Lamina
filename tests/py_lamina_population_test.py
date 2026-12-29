@@ -196,7 +196,7 @@ def t_header_cosmology():
     cosmology); the counts do not move; a header without them keeps Planck 2015 (t_theory)."""
     import shutil
     import h5py
-    from dtfelib import config, theory
+    from dtfelib import theory
     snap2 = TMP / "SIM2" / "snapdir_050"
     snap2.mkdir(parents=True, exist_ok=True)
     shutil.copy(f"{ROOT}.a_den", snap2 / "ps_output.a_den")
@@ -217,7 +217,7 @@ def t_header_cosmology():
     for k in ("n_total", "n_resolved", "n_sf"):
         assert c[f"@{k}"] == b[f"@{k}"], k
     same("dn/dlnR measured", c["sf_dn_dlnr"], b["sf_dn_dlnr"])
-    cosmo = dict(config.COSMOLOGY, Omega_m=0.25, Omega_Lambda=0.75)
+    cosmo = dict(theory.COSMOLOGY, Omega_m=0.25, Omega_Lambda=0.75)
     close("Vdn dn/dlnR, header cosmology", c["sf_theory_dn_dlnr"],
           theory.void_size_function(c["sf_theory_r_mpc"], Z, "vdn", cosmo=cosmo))
     close("Vdn n(>R), header cosmology", c["sf_theory_n_cum"],

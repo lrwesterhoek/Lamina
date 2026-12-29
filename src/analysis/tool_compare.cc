@@ -184,6 +184,8 @@ int run_compare(int argc, char** argv) {
                       << fb.grid_n() << ", " << fb.grid_n() << ", " << fb.grid_n() << ")" << std::endl;
             return 1;
         }
+        // the two densities, a field of each beside them, the masks and the values a percentile is taken from
+        blocks_or_refuse({"the comparison needs", fa.grid_n(), fa.dtype_bytes("density") == 4 && fb.dtype_bytes("density") == 4 ? 22. : 38.}, free_memory_room());
         // the two densities in float32 when both grids are (half the memory; every number as from double copies)
         auto report = [&](auto prec) {
             using T = decltype(prec);

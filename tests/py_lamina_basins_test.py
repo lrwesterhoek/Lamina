@@ -179,7 +179,7 @@ def empty_radii(s, r08, pos, root="a"):
         return map_coordinates(rho, ((p + r * BALL) / (BOX / G) - 0.5).T, order=1, mode="grid-wrap").mean()
     worst = 0.
     for p, r in zip(pos, r08):
-        if 0 < r < BOX / G:                                                      # (less than a cell: between two samples)
+        if 0 < r < 2 * BOX / G:                                                  # (how the density runs within a cell would count)
             continue
         if np.isfinite(r):
             worst = max(worst, abs(inside(p, r) - 0.2), *(inside(p, k * r) - 0.2 for k in (0.4, 0.7, 0.9)))

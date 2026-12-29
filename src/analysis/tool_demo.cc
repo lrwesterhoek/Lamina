@@ -13,6 +13,7 @@
 
 #include "cli.h"
 #include "h5util.h"
+#include "npstats.h"
 #include "tools.h"
 #include "util.h"
 
@@ -21,77 +22,6 @@ namespace lamina {
 namespace {
 
 void say(const std::string& s) { std::cerr << s << std::endl; }
-
-// numpy.random.SeedSequence(seed).generate_state(4, np.uint64) for a seed below 2^32 and no spawn key
-// (numpy/random/bit_generator.pyx: _coerce_to_uint32_array, mix_entropy, generate_state; pool size 4).
-std::vector<uint64_t> seed_sequence_state(uint32_t seed) {
-    constexpr uint32_t kInitA = 0x43b0d7e5u, kMultA = 0x931e8875u, kInitB = 0x8b51f9ddu, kMultB = 0x58f38dedu;
-    constexpr uint32_t kMixL = 0xca01f9ddu, kMixR = 0x4973f715u;
-    constexpr int kXShift = 16, kPool = 4;
-    uint32_t hash_const = kInitA;
-    auto hashmix = [&](uint32_t value) {
-        value ^= hash_const;
-        hash_const *= kMultA;
-        value *= hash_const;
-        value ^= value >> kXShift;
-        return value;
-    };
-    auto mix = [](uint32_t x, uint32_t y) {
-        uint32_t r = kMixL * x - kMixR * y;
-        r ^= r >> kXShift;
-        return r;
-    };
-    const std::vector<uint32_t> entropy = {seed};
-    uint32_t pool[kPool];
-    for (int i = 0; i < kPool; i++) pool[i] = hashmix(i < int(entropy.size()) ? entropy[i] : 0u);
-    for (int src = 0; src < kPool; src++)
-        for (int dst = 0; dst < kPool; dst++)
-            if (src != dst) pool[dst] = mix(pool[dst], hashmix(pool[src]));
-    // (the entropy beyond the pool would mix in here: one word never reaches it)
-    uint32_t words[8];
-    uint32_t hc = kInitB;
-    for (int i = 0; i < 8; i++) {
-        uint32_t v = pool[i % kPool];
-        v ^= hc;
-        hc *= kMultB;
-        v *= hc;
-        v ^= v >> kXShift;
-        words[i] = v;
-    }
-    std::vector<uint64_t> out(4);
-    for (int i = 0; i < 4; i++) out[i] = uint64_t(words[2 * i]) | (uint64_t(words[2 * i + 1]) << 32);   // little-endian view
-    return out;
-}
-
-// numpy's PCG64 (XSL-RR 128/64): pcg64_set_seed(state, seed words 0-1, increment words 2-3), next64 steps then outputs.
-class Pcg64 {
-public:
-    explicit Pcg64(const std::vector<uint64_t>& s) {
-        const u128 initstate = (u128(s[0]) << 64) | s[1];
-        const u128 initseq = (u128(s[2]) << 64) | s[3];
-        state_ = 0;
-        inc_ = (initseq << 1) | 1u;
-        step();
-        state_ += initstate;
-        step();
-    }
-    uint64_t next64() {
-        step();
-        const uint64_t x = uint64_t(state_ >> 64) ^ uint64_t(state_);
-        const unsigned rot = unsigned(state_ >> 122);
-        return (x >> rot) | (x << ((64u - rot) & 63u));
-    }
-    // Generator.uniform(low, high): low + (high - low) * next_double, next_double = (next64 >> 11) * 2^-53
-    double uniform(double low, double high) {
-        return low + (high - low) * (double(next64() >> 11) * (1.0 / 9007199254740992.0));
-    }
-
-private:
-    using u128 = unsigned __int128;
-    static constexpr u128 kMult = (u128(0x2360ed051fc65da4ull) << 64) | 0x4385df649fccf645ull;
-    void step() { state_ = state_ * kMult + inc_; }
-    u128 state_ = 0, inc_ = 0;
-};
 
 // np.mod for floats (npy_remainder): fmod, moved into the divisor's sign; a zero takes the divisor's sign
 double np_mod(double a, double b) {
@@ -111,7 +41,7 @@ struct Pancake {
 // build_pancake(n, box, amplitude_factor, jitter_frac, seed, margin 0, crossed, swallowtail off, dim, modulation 0)
 Pancake build_pancake(int64_t n, double box, double amplitude_factor, double jitter_frac, uint32_t seed, bool crossed,
                       int dim) {
-    Pcg64 rng(seed_sequence_state(seed));
+    NumpyRng rng(seed);
     const double spacing = box / double(n);
     std::vector<double> c1(n);
     for (int64_t i = 0; i < n; i++) c1[i] = (double(i) + 0.5) * spacing;

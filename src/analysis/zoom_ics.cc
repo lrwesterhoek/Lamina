@@ -11,6 +11,7 @@
 #include <fftw3.h>
 #include <omp.h>
 
+#include "constants.h"
 #include "h5util.h"
 #include "util.h"
 
@@ -343,7 +344,7 @@ ZoomParent read_zoom_parent(const fs::path& ics) {
     for (int t = 2; t < 6; ++t)
         if (h5::exists(f, "PartType" + std::to_string(t) + "/ParticleIDs"))
             throw std::runtime_error(ics.string() + " holds several kinds of particles: a zoom starts from a plain twin");
-    p.site_mass = 27.7536627 * p.omega_m * p.box * p.box * p.box / double(np);   // 1e10 Msun/h
+    p.site_mass = kRhoCrit10 * p.omega_m * p.box * p.box * p.box / double(np);   // 1e10 Msun/h
     // the IDs and where the lattice lies: its particles' mean displacement is zero
     std::vector<uint64_t> id(kChunk);
     std::vector<double> x(3 * kChunk);

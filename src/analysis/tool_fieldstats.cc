@@ -122,6 +122,7 @@ int run_fieldstats(int argc, char** argv) {
         ("sections", po::bool_switch(&sections), "also the deep voids on the three middle slices")
         ("tolerance", po::value(&tolerance), "--sections: voids within this many cells of the slice (default 5)")
         ("threads", po::value(&threads), "threads (default: all cores)");
+    r.o.whole = true;                    // (how many critical points there are depends on the cells)
     add_fields_options(opts, r);
     po::options_description hidden;
     hidden.add_options()("path", po::value(&r.path));
@@ -278,7 +279,6 @@ int run_fieldstats(int argc, char** argv) {
             co.no_raw = co.no_extrema = false;
             co.out.clear();
             co.force = false;
-            co.coarsen = 1;      // in the cells of the fields, also where memory would ask for a block average
             cr = catalogue_for(in, co, "lamina fieldstats, catalogue", say);
         }
         // the deep voids on the middle slices (plot_ellipses_contour_3D): the centres within 'tolerance' cells of each

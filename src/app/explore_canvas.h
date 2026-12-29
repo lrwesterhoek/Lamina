@@ -85,8 +85,6 @@ struct CritLayer {                         // the shown field's critical points,
     std::vector<Point> points;
     bool operator==(const CritLayer&) const = default;
 };
-inline const std::array<std::array<int, 3>, 4> kCritColour{{{80, 150, 255}, {60, 200, 110}, {200, 110, 255},
-                                                            {255, 90, 80}}};
 struct FlowLayer {                         // explore_flow's lines, in FRACTIONS of the picture (y down)
     struct Group {                         // the pieces of one opacity and colour
         double alpha;
@@ -149,6 +147,7 @@ struct CanvasGeom {
     double pt = 1;                         // logical pixels per point (logicalDpiY / 72)
     std::array<double, 4> view{0, 0, 1, 1};
     double bottom = 34;                    // the margin under the picture: its axis' numbers and name
+    bool operator==(const CanvasGeom&) const = default;
 };
 struct CanvasLayout {                      // where a w x h picture goes on a canvas of that geometry
     QRectF t;                              // the shown part's place (logical pixels)
@@ -164,9 +163,7 @@ struct ContourKey {
     double dpr = 0, pt = 0;
     QRectF t, f;
     int w = 0, h = 0;
-    bool operator==(const ContourKey& o) const {
-        return dev == o.dev && dpr == o.dpr && pt == o.pt && t == o.t && f == o.f && w == o.w && h == o.h;
-    }
+    bool operator==(const ContourKey&) const = default;
 };
 ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect);
 // 'part': only these device pixels of the layer (null: all of it), the same as the whole layer has there

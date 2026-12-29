@@ -33,7 +33,7 @@ echo "============================================================"
 
 if [ "${1:-}" != "--no-build" ]; then
     echo ">> building PS-DTFE ..."
-    # rebuild in the current GPU mode (a plain make would strip GPU support from the binary)
+    # rebuild in the current build mode
     BUILD_MODE="$(cat o_ps/.build_mode 2>/dev/null || true)"
     make PS-DTFE ${BUILD_MODE:+"$BUILD_MODE"} >/dev/null
 fi

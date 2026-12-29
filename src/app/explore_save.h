@@ -139,6 +139,7 @@ json::object voids_json(const VoidLayer& v, const Frame& f);
 json::array critical_json(const CritLayer& c, const Frame& f);
 json::object flow_json(const FlowLayer& fl, const Frame& f);    // the flow layer is in fractions of the picture
 json::object marks_json(const MarkLayer& m, const Frame& f);    // as the marks are
+json::object style_json();                                     // the overlays' look (overlay_style.h) for the script
 
 // ---- the values (explore_save.save_values): '.npy' values[iy, ix] from the bottom, float64; '.csv' 'x,y,value' at the
 // cell centres. 'plane' n0 x n1, rows along the first in-plane axis. Returns the path written; throws on failure.

@@ -64,7 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Apple Silicon (with the Metal GPU code). No Intel Mac: Homebrew no longer builds bottles for Intel Macs, so on
+        # Apple Silicon. No Intel Mac: Homebrew no longer builds bottles for Intel Macs, so on
         # macos-15-intel `brew install` compiles LLVM, Qt, Boost, ... from source and runs past the 2-hour limit.
         runner: [macos-15]
     runs-on: ${{ matrix.runner }}

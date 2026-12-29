@@ -122,6 +122,15 @@ for k in (1, 2):
     rc, out, log = lamina("zoom", twin, "--list", "--json", "--number", k)
     short.append(json.loads(out)["clusters"] if rc == 0 else [])
 check("  a shorter list is the beginning of a longer one", short == [clusters[:1], clusters[:2]], str(short)[:300])
+shutil.copytree(twin, TMP / "params")
+(TMP / "params/clusters_001.json").unlink()
+for file in ("ics/ics.hdf5", "output/snapshot_001.hdf5"):
+    with h5py.File(TMP / "params" / file, "a") as h:
+        own = {k: h["Header"].attrs.pop(k) for k in ("Omega0", "OmegaLambda", "HubbleParam")}
+        if file.startswith("output"):
+            h.create_group("Parameters").attrs.update(own)
+rc, out, log = lamina("zoom", TMP / "params", "--list", "--json", "--number", 2)
+check("  a Gadget-4 twin's, which has its cosmology in /Parameters alone: the same clusters", rc == 0 and json.loads(out)["clusters"] == clusters[:2], log[-300:])
 rc, _, log = lamina("zoom", twin, "--halo", 1, "--refine", 2, "--write-only")
 check("--write-only: says the particles, the memory and the disk, writes nothing", rc == 0 and "\nlamina zoom: cluster 1 " in "\n" + log and "(built " not in log and "memory: " in log and " GB in all, " in log
       and not twin.with_name(twin.name + "-zoom-halo1-2x").exists(), log[-400:])

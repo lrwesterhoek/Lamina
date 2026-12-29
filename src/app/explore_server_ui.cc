@@ -16,7 +16,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
-#include <stdexcept>
 #include <chrono>
 #include <thread>
 #include <tuple>
@@ -765,7 +764,7 @@ void ServerPanel::begin_ahead(const Check& k) {
     a->o = current_, a->plan = k.look.plan, a->tess = k.look.tess, a->log = new_log();
     a->thread = std::thread([a = a.get()] {
         try {
-            QueryServerOptions q = a->plan.options();
+            QueryServerOptions q = a->plan.opts;
             q.log_path = a->log;
             q.on_spawn = [a](int pid) {
                 a->pid = pid;
@@ -805,16 +804,16 @@ void ServerPanel::begin(std::shared_ptr<const ex::OutputSet> o, const ex::Server
             if (const char* d = std::getenv("LAMINA_TEST_START_DELAY_MS"))   // tests: time to press Cancel
                 for (int ms = std::atoi(d); ms > 0 && !start_cancelled_.load(); ms -= 10)
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            if (start_cancelled_.load()) throw std::runtime_error(ex::kCancelled);
+            if (start_cancelled_.load()) throw lamina::Cancelled();
             std::unique_ptr<QueryServer> s;
             if (ahead) {
                 ahead->thread.join();
                 ahead->pid = -1;
                 if (ahead->est && ahead->est->running()) s = std::move(ahead->est);
             }
-            if (!s && start_cancelled_.load()) throw std::runtime_error(ex::kCancelled);
+            if (!s && start_cancelled_.load()) throw lamina::Cancelled();
             if (!s) {
-                QueryServerOptions q = opts->options();
+                QueryServerOptions q = opts->opts;
                 q.log_path = log;
                 q.on_spawn = [this](int pid) {
                     spawn_pid_ = pid;
@@ -827,7 +826,7 @@ void ServerPanel::begin(std::shared_ptr<const ex::OutputSet> o, const ex::Server
                     s->close();
                 } catch (...) {
                 }
-                throw std::runtime_error(ex::kCancelled);
+                throw lamina::Cancelled();
             }
             server_pid_ = s->pid();
             parts_ = int(s->n_partitions ? s->n_partitions : 1);
@@ -969,7 +968,7 @@ std::shared_ptr<std::atomic<bool>> ServerPanel::point_zoom(ex::PointZoomPlan zp,
             }, Qt::QueuedConnection);
         };
         if (stop->load()) {
-            say(ex::kCancelled);
+            say("");
             return;
         }
         if (!est_) {
@@ -991,12 +990,10 @@ std::shared_ptr<std::atomic<bool>> ServerPanel::point_zoom(ex::PointZoomPlan zp,
                 };
             auto f = std::make_shared<ex::ZoomFields>(ex::point_zoom_eval(zp, *est_, calls));
             QMetaObject::invokeMethod(this, [done, f] { done(f); }, Qt::QueuedConnection);
+        } catch (const lamina::Cancelled&) {
+            say("");
         } catch (const std::exception& e) {
             const std::string msg = e.what();
-            if (msg == ex::kCancelled) {
-                say(ex::kCancelled);
-                return;
-            }
             const bool exited = !est_->running();
             if (exited) {
                 try {

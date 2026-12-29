@@ -26,11 +26,10 @@ if sys.platform == "win32":
         return _subprocess_run(cmd, *args, **kwargs)
 
     subprocess.run = _run_through_bash
-# The run mode and the device, as tests/lib.sh pins them for the shell suites: these tests were written for the
-# program's earlier defaults (performance, and the CPU unless '--gpu'). Started by hand, the suite sets them here; a
-# value the caller set (tests/ci_suite.sh exports lib.sh's) is kept.
+# The run mode, as tests/lib.sh pins it for the shell suites: these tests were written for the program's earlier default
+# (performance). Started by hand, the suite sets it here; a value the caller set (tests/ci_suite.sh exports lib.sh's) is
+# kept.
 os.environ.setdefault("LAMINA_RUN_MODE", "performance")
-os.environ.setdefault("LAMINA_GPU", "0")
 # LAMINA_TEST_REFERENCE_DIR: where the regression reference lives (default tests/reference, which CI uses too:
 # see test_regression). A folder without one gets a reference written from the run, and the
 # regression is then a SKIP, never a pass: it compared nothing (tests/run_tests_check.sh R3)

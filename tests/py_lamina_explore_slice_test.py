@@ -435,7 +435,7 @@ def t_new_rules(tmp):
         assert np.isclose(float(a["key_length"]), ks / ref, rtol=1e-12)
         n_ar += 1
     # the velocity's coarse copies: momentum over mass, stamped with the density they were weighted by
-    import dtfelib.io as IO
+    import dtfelib.records as IO
     pr = subprocess.run([str(LAMINA), "coarse", str(s4 / "ps_output"), "--levels", "8"], capture_output=True,
                         text=True, timeout=300)
     assert pr.returncode == 0, pr.stderr[-800:]

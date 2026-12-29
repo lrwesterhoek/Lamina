@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "constants.h"
 #include "expansion.h"
 #include "run_lines.h"
 #include "treepm_gpu.h"
@@ -30,7 +31,7 @@ class TreePm {
 public:
     struct Params {
         double box = 0.;                 // Mpc/h
-        double omega_m = 0.3089;
+        double omega_m = kTngOmegaM;
         int mesh = 0;                    // mesh cells per axis
         double asmth = 1.25;             // r_s in mesh cells
         double rcut = 5.;                // the tree force's range in r_s (its force there: 0.6% of Newton's)
@@ -125,7 +126,7 @@ private:
 struct TreeRun {
     std::filesystem::path ics;      // Gadget HDF5, PartType1 to 5, masses from the MassTable or PartTypeN/Masses
     std::filesystem::path outdir;   // writes snapshot_NNN.hdf5 in the ICs' layout and particle order
-    double omega_m = 0.3089, omega_l = 0.6911;
+    double omega_m = kTngOmegaM, omega_l = kTngOmegaL;
     DarkEnergy de;
     double sigma8 = 0.;             // for the snapshot headers (0: not written)
     TreePm::Params force;           // (box and omega_m are filled in)

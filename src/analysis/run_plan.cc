@@ -137,7 +137,7 @@ std::optional<double> earlier_peak_gb(const std::vector<runlog::RunRecord>& runs
     runlog::EstimateQuery q;
     if (s.is_custom()) {
         const auto& own = static_cast<const CustomSpec&>(s);
-        q = runlog::query_of(own.command(), s.run_mode, s.mode().gpu);
+        q = runlog::query_of(own.command(), s.run_mode);
         q.sim = detail::expanded(own.input_file);
         q.points = count;
     } else {

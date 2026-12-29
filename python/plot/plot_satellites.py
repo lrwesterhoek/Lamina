@@ -10,45 +10,12 @@ example orbits. 'lamina satellites' measures everything; this script draws its t
 figures."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-from pathlib import Path
-
 import numpy as np
 
-from dtfelib import config, lamina
+from dtfelib import lamina
 from dtfelib import figures as style
-from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
 
-OUTPUT_DIR = Path(config.figures_path("satellites"))
-
-# lamina satellites' defaults (the GUI's figure set repeats them; only a changed value is passed on)
-DEFAULTS = dict(radius="m200m", host_min_particles=1000, min_particles=100, select="peak", x_max=3.0, merged=True,
-                web="auto", web_smooth_mpc=3.0, x_edges=(0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3),
-                t_edges=(0, 1, 2, 3, 4, 6, 8, 10, 14), mu_edges=(0.003, 0.01, 0.03, 0.1, 0.3, 1), splash_mu_max=0.03,
-                n_examples=8, n_boot=200, seed=0, min_count=10)
 CLASS_COLORS = ("#b5b5b5", style.COLORS[1], style.COLORS[0], style.COLORS[2])
-
-
-def lamina_args(args) -> list:
-    """The satellites options of the parsed arguments: each one only when it is not lamina's default."""
-    a = []
-    for k, d in DEFAULTS.items():
-        v = getattr(args, k)
-        flag = "--" + k.replace("_", "-")
-        if k == "merged":
-            if not v:
-                a.append("--no-merged")
-        elif isinstance(d, tuple):
-            v = tuple(map(float, v))
-            if v != tuple(map(float, d)):
-                a += [flag, *map(repr, v)]
-        elif isinstance(d, float):
-            if abs(float(v) - d) > 1e-6 * max(1.0, abs(d)):
-                a += [flag, repr(float(v))]
-        elif v != d:
-            a += [flag, str(v)]
-    if args.mass_edges:
-        a += ["--mass-edges", *map(repr, map(float, args.mass_edges))]
-    return [str(x) for x in a]
 
 
 # ---------------------------------------------------------------------------------------------------------- labels
@@ -346,72 +313,17 @@ def summary(t) -> str:
 
 
 def draw(t, base, sim) -> list:
-    """The figures of one table at '<base>_<suffix>_<name>.png'; the suffixes drawn."""
-    base = Path(base)
-    base.parent.mkdir(parents=True, exist_ok=True)
-    where = (sim, style.at_redshift(float(t["@redshift"])))
-    return [suffix for suffix, fn in (("phase_space", plot_phase_space), ("census", plot_census),
-                                      ("fractions", plot_fractions), ("mass_loss", plot_mass_loss),
-                                      ("orbits", plot_orbits), ("merging", plot_merging), ("infall", plot_infall),
-                                      ("examples", plot_examples))
-            if fn(t, where, Path(f"{base}_{suffix}.png"))]
+    return lamina.draw_figures(t, base, sim, (("phase_space", plot_phase_space), ("census", plot_census),
+                                              ("fractions", plot_fractions), ("mass_loss", plot_mass_loss),
+                                              ("orbits", plot_orbits), ("merging", plot_merging),
+                                              ("infall", plot_infall), ("examples", plot_examples)))
 
 
 # ---------------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
-    parser = make_parser("Infall, pericentres, backsplash, mass loss and merging times of satellites.")
-    add_snaps_arg(parser, help="snapshots (default: --snap)")
-    g = parser.add_argument_group("hosts and satellites")
-    g.add_argument("--radius", choices=("m200m", "m200c"), default=DEFAULTS["radius"])
-    g.add_argument("--host-min-particles", type=int, default=DEFAULTS["host_min_particles"])
-    g.add_argument("--min-particles", type=int, default=DEFAULTS["min_particles"])
-    g.add_argument("--select", choices=("peak", "now"), default=DEFAULTS["select"])
-    g.add_argument("--x-max", type=float, default=DEFAULTS["x_max"])
-    g.add_argument("--no-merged", dest="merged", action="store_false")
-    add_list_arg(g, "--mass-edges", kind=float, default=None, metavar="MSUN")
-    g = parser.add_argument_group("web")
-    g.add_argument("--web", choices=("auto", "tidal", "none"), default=DEFAULTS["web"])
-    g.add_argument("--web-smooth-mpc", type=float, default=DEFAULTS["web_smooth_mpc"])
-    g = parser.add_argument_group("statistics")
-    add_list_arg(g, "--x-edges", kind=float, default=list(DEFAULTS["x_edges"]), metavar="X")
-    add_list_arg(g, "--t-edges", kind=float, default=list(DEFAULTS["t_edges"]), metavar="GYR")
-    add_list_arg(g, "--mu-edges", kind=float, default=list(DEFAULTS["mu_edges"]), metavar="MU")
-    g.add_argument("--splash-mu-max", type=float, default=DEFAULTS["splash_mu_max"])
-    g.add_argument("--n-examples", type=int, default=DEFAULTS["n_examples"])
-    g.add_argument("--n-boot", type=int, default=DEFAULTS["n_boot"])
-    g.add_argument("--seed", type=int, default=DEFAULTS["seed"])
-    g.add_argument("--min-count", type=int, default=DEFAULTS["min_count"])
-    add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
-    args = parser.parse_args(argv)
-    style.apply()
-    use_data_root(args.data_root)
-    lamina.binary()
-    snaps = args.snaps if args.snaps else [args.snap]
-    out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim
-    out_dir.mkdir(parents=True, exist_ok=True)
-    opts = lamina_args(args)
-    failed, written = [], []
-    for snap in snaps:
-        work = out_dir / f".satellites_{snap:03d}.h5"
-        print(f"  snapshot {snap:03d}:")
-        try:
-            lamina.run("satellites", *lamina.output_args(args.sim, snap, "auto", None), "-o", work, *opts)
-            t = lamina.read_table(work)
-        except (FileNotFoundError, RuntimeError, OSError) as e:
-            print(f"  snapshot {snap:03d}: {e}")
-            work.unlink(missing_ok=True)
-            failed.append(snap)
-            continue
-        z = float(t["@redshift"])
-        base = out_dir / f"satellites_{t['@radius']}_z{z:.2f}"
-        work.replace(f"{base}.h5")
-        drawn = draw(t, base, args.sim)
-        print(f"    {summary(t)}")
-        print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
-        written.append(base)
-    print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))
-    raise SystemExit(1 if failed or not written else 0)
+    lamina.figure_job("satellites", "Infall, pericentres, backsplash, mass loss and merging times of satellites.", draw, summary,
+                      lambda t: t["@radius"], grids=False, argv=argv)
 
 
 if __name__ == "__main__":

@@ -25,13 +25,13 @@ mkdir -p "$TMP"
 SNAP="$TMP/waves.hdf5"
 [ -f "$SNAP" ] || "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 32 --box 100 --seed 9 --crossed-waves >/dev/null || { echo "FAIL data gen"; exit 1; }
 G=64
-# volume only: density, the multiplicity and counts, the caustics, the per-tetrahedron gradient (LAMINA_GPU=0: the CPU's deposit)
+# volume only: density, the multiplicity and counts, the caustics, the per-tetrahedron gradient
 BASE=(--grid $G --periodic --mpc-unit 1 --field density gradient --ps-caustics --per-tet-gradient --exact --max-concurrent 1
       --ps-tet-touch)   # (a whole-box run's '.tetTouch' is opt-in; J2 compares it)
 WA=(--grid-window 12.5 37.5 62.5 81.25 46.875 48.4375)
 WB=(--grid-window 87.5 112.5 62.5 81.25 46.875 48.4375)
 WZ=(--grid-window 12.5 37.5 62.5 81.25 96.875 103.125)   # across the z seam: z cells 62, 63, 0, 1
-run() { local out="$1"; shift; local t0=$SECONDS; env LAMINA_GPU=0 "$@" > "$out.log" 2>&1 || { echo "FAIL: $* (see $out.log)"; exit 1; }; echo "   $(basename "$out"): $((SECONDS - t0)) s"; }
+run() { local out="$1"; shift; local t0=$SECONDS; "$@" > "$out.log" 2>&1 || { echo "FAIL: $* (see $out.log)"; exit 1; }; echo "   $(basename "$out"): $((SECONDS - t0)) s"; }
 echo ">> volume-only exact deposits: projection (default) and r3d, full, windows, a 2x2x2 split"
 run "$TMP/proj"      "$PS_BIN" "$SNAP" "$TMP/proj"      "${BASE[@]}"
 run "$TMP/r3d"       env LAMINA_TEST_EXACT_R3D=1 "$PS_BIN" "$SNAP" "$TMP/r3d" "${BASE[@]}"

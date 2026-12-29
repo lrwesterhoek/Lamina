@@ -12,7 +12,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdarg>
 #include <cstdio>
 #include <filesystem>
 #include <map>
@@ -41,15 +40,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-std::string pf(const char* f, ...) {
-    char b[512];
-    va_list a;
-    va_start(a, f);
-    std::vsnprintf(b, sizeof b, f, a);
-    va_end(a);
-    return b;
-}
-
 double fields_bytes(const ex::ZoomFields& f) {
     double b = 0;
     for (const auto& [k, v] : f.data) b += double(v.size()) * sizeof(double);
@@ -57,9 +47,9 @@ double fields_bytes(const ex::ZoomFields& f) {
 }
 
 std::string duration(double s) {
-    if (s < 60) return pf("%.1f s", s);
-    if (s < 3600) return pf("%d min %02d s", int(s) / 60, int(s) % 60);
-    return pf("%d h %02d min", int(s) / 3600, (int(s) % 3600) / 60);
+    if (s < 60) return fmt("%.1f s", s);
+    if (s < 3600) return fmt("%d min %02d s", int(s) / 60, int(s) % 60);
+    return fmt("%d h %02d min", int(s) / 3600, (int(s) % 3600) / 60);
 }
 
 // The cells per side: any number, its arrows halve and double
@@ -85,8 +75,8 @@ public:
 std::string ZoomShot::where() const {
     const auto& z = region;
     const char* unit = out && out->box ? "Mpc" : "cells";
-    return pf("%c %.2f–%.2f, %c %.2f–%.2f %s", "xyz"[z.rest[0]], z.a0[0], z.a0[1], "xyz"[z.rest[1]], z.a1[0], z.a1[1],
-              unit);
+    return fmt("%c %.2f–%.2f, %c %.2f–%.2f %s", "xyz"[z.rest[0]], z.a0[0], z.a0[1], "xyz"[z.rest[1]], z.a1[0], z.a1[1],
+               unit);
 }
 
 int64_t ZoomShot::n0() const {
@@ -133,8 +123,8 @@ std::string zoom_memo_key(const ex::OutputSet& o, const ex::ZoomRegion& z, bool 
                         std::to_string((long long)st.st_size));
     }
     std::sort(stamp.begin(), stamp.end());
-    std::string key = o.root + pf("|%d|%lld|%lld|%.9f|%.9f|%.9f|%.9f|%d|", z.axis, (long long)z.index,
-                                  (long long)z.thickness, z.a0[0], z.a0[1], z.a1[0], z.a1[1], z.res);
+    std::string key = o.root + fmt("|%d|%lld|%lld|%.9f|%.9f|%.9f|%.9f|%d|", z.axis, (long long)z.index,
+                                   (long long)z.thickness, z.a0[0], z.a0[1], z.a1[0], z.a1[1], z.res);
     for (const auto& s : stamp) key += s + ";";
     key += exact ? "|exact" : "|point";
     return chosen.first.empty() && chosen.second.empty() ? key : key + "|" + chosen.first + "|" + chosen.second;
@@ -181,6 +171,41 @@ ExactAsk ask_exact(const ex::OutputSet& o, const ex::ZoomRegion& z, const std::f
     (void)machine::dtfe_processes();              // (start_ok asks again: remembered for a moment)
     a.memory_gb = ex::exact_zoom_memory_gb(a.plan);
     return a;
+}
+
+std::shared_ptr<ZoomShot> exact_shot(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegion& z, const ex::ExactPlan& plan) {
+    auto shot = std::make_shared<ZoomShot>();
+    shot->out = std::move(o);
+    shot->region = z;
+    shot->region.a0 = plan.e0, shot->region.a1 = plan.e1;       // (as the run grids it)
+    shot->i0 = plan.i0;
+    shot->exact = true;
+    shot->ps = plan.ps;
+    shot->mass_weighted_map = plan.mass_weighted_map;
+    return shot;
+}
+
+std::optional<std::string> run_exact_zoom(ZoomShot& shot, const ex::ZoomRegion& z, ex::PlanOptions options, ex::ExactRun& run,
+                                          const std::function<void(const ex::ExactStep&)>& step) {
+    std::optional<std::string> why;
+    ex::ExactPlan plan;
+    options.make_dir = true;
+    try {
+        {
+            const RememberedOnly known;
+            plan = ex::exact_zoom_plan(*shot.out, z, options);
+        }
+        if (plan.cmd.empty()) throw std::runtime_error(plan.note);
+        ex::run_exact(plan, run, step);
+        shot.fields = std::make_shared<ex::ZoomFields>(ex::load_exact_fields(plan.root, plan.grid, shot.out->redshift));
+    } catch (const lamina::Cancelled&) {
+        why = "";
+    } catch (const std::exception& e) {
+        why = e.what();
+    }
+    std::error_code ec;
+    if (!plan.out_dir.empty()) fs::remove_all(plan.out_dir, ec);
+    return why;
 }
 
 double zoom_keep_bytes() {
@@ -512,8 +537,6 @@ void ZoomPanel::planned(ExactAsk a, std::shared_ptr<const ex::OutputSet> o, cons
         not_run("⚠ " + plan.note);
         return;
     }
-    ex::ZoomRegion gridded = z;
-    gridded.a0 = plan.e0, gridded.a1 = plan.e1;
     const std::string key = a.key;
     if (auto hit = memo_get(key)) {               // the same exact zoom ran a moment ago: no run, no question
         auto shot = std::make_shared<ZoomShot>(*hit);
@@ -531,25 +554,7 @@ void ZoomPanel::planned(ExactAsk a, std::shared_ptr<const ex::OutputSet> o, cons
         not_run("Not started");
         return;
     }
-    // (its folder made with the run; where the window's thread had to look, it plans that too)
-    ex::PlanOptions po = a.options;
-    po.make_dir = true;
-    std::optional<ex::ExactPlan> whole;
-    if (a.missed) {
-        try {
-            whole = ex::exact_zoom_plan(*o, z, po);
-        } catch (const std::exception& e) {
-            not_run(std::string("⚠ ") + e.what());
-            return;
-        }
-    }
-    auto shot = std::make_shared<ZoomShot>();
-    shot->out = o;
-    shot->region = gridded;
-    shot->i0 = plan.i0;
-    shot->exact = true;
-    shot->ps = plan.ps;
-    shot->mass_weighted_map = plan.mass_weighted_map;
+    const auto shot = exact_shot(o, z, plan);
     shot->colours = colours;
     join();
     run_ = std::make_shared<ex::ExactRun>();
@@ -558,34 +563,16 @@ void ZoomPanel::planned(ExactAsk a, std::shared_ptr<const ex::OutputSet> o, cons
     if (est && est->time) run_about_ = est->time->seconds;
     const auto cells = ex::zoom_cells(z);
     set_state("");
-    say_run(pf("%lld × %lld cells", (long long)cells[0], (long long)cells[1]));
+    say_run(fmt("%lld × %lld cells", (long long)cells[0], (long long)cells[1]));
     if (changed) changed();
-    auto run = run_;
-    thread_ = std::thread([this, whole, z, po, run, shot, key, step] {
-        std::string why;
-        ex::ExactPlan plan;
-        try {
-            if (whole) {
-                plan = *whole;
-            } else {
-                const RememberedOnly known;
-                plan = ex::exact_zoom_plan(*shot->out, z, po);
-            }
-            if (plan.cmd.empty()) throw std::runtime_error(plan.note);
-            ex::run_exact(plan, *run, [this](const ex::ExactStep& s) {
-                QMetaObject::invokeMethod(this, [this, s] { progress(s); }, Qt::QueuedConnection);
-            });
-            auto f = std::make_shared<ex::ZoomFields>(ex::load_exact_fields(plan.root, plan.grid, shot->out->redshift));
-            shot->fields = f;
-        } catch (const std::exception& e) {
-            why = e.what();
-        }
-        std::error_code ec;
-        if (!plan.out_dir.empty()) fs::remove_all(plan.out_dir, ec);
-        if (why.empty())
-            QMetaObject::invokeMethod(this, [this, shot, key, step] { finished(shot, key, step); }, Qt::QueuedConnection);
-        else
-            QMetaObject::invokeMethod(this, [this, why] { failed(why); }, Qt::QueuedConnection);
+    thread_ = std::thread([this, z, options = a.options, run = run_, shot, key, step] {
+        const std::optional<std::string> why = run_exact_zoom(*shot, z, options, *run, [this](const ex::ExactStep& s) {
+            QMetaObject::invokeMethod(this, [this, s] { progress(s); }, Qt::QueuedConnection);
+        });
+        QMetaObject::invokeMethod(this, [this, shot, key, step, why] {
+            if (!why) finished(shot, key, step);
+            else failed(*why);
+        }, Qt::QueuedConnection);
     });
 }
 
@@ -739,7 +726,7 @@ void ZoomPanel::finished(std::shared_ptr<ZoomShot> shot, const std::string& key,
         shot->out = read_;                        // (the list was read again meanwhile)
     memo_put(key, shot);
     if (std::exchange(dropped_, false)) ended_quietly();
-    else if (cancelled) failed(ex::kCancelled);
+    else if (cancelled) failed("");
     else show_shot(shot, step);
 }
 
@@ -755,7 +742,7 @@ void ZoomPanel::failed(const std::string& why) {
         ended_quietly();
         return;
     }
-    const bool cancelled = why == ex::kCancelled;
+    const bool cancelled = why.empty();
     set_state(cancelled ? "Cancelled" : "⚠ " + why);
     if (status) status(cancelled ? "Zoom cancelled" : why);
     if (changed) changed();

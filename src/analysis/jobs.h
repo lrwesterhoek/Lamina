@@ -37,9 +37,8 @@ inline const char* const kQualities[] = {"exact", "smooth", "fast"};
 inline constexpr const char* kQualityDefault = "exact";
 inline const char* const kOutputs[] = {"grids", "stack"};
 inline const char* const kRunModes[] = {"gentle", "balanced", "performance"};
-inline const char* const kAdvancedKeys[] = {"gpu", "nsub", "smooth_sites", "face_gradient", "partition", "max_concurrent",
-                                            "mem_budget_gb", "parallel_triangulation", "ordered_merge", "precision"};
-inline constexpr const char* kDeviceMixed = "mixed";
+inline const char* const kAdvancedKeys[] = {"nsub", "smooth_sites", "face_gradient", "partition", "max_concurrent", "mem_budget_gb",
+                                            "parallel_triangulation", "ordered_merge", "precision"};
 inline constexpr const char* kAutomatic = "automatic";
 extern const std::vector<std::string> kDefaultFields;          // both drivers' FIELDS default
 extern const std::vector<std::string> kDtfeAllowedFields;      // what the standard binary computes
@@ -57,8 +56,6 @@ std::string advanced_name(const std::string& key); // ... and their names in a o
 // ---- builds and machine facts
 std::string binary_name(const std::string& estimator, const std::string& precision = "single", int dim = 3);
 bool binary_built(const std::string& estimator, const std::string& precision = "single", int dim = 3);
-bool gpu_built(const std::string& estimator, const std::string& precision = "single", int dim = 3);
-std::string gpu_backend(const std::string& estimator, const std::string& precision = "single", int dim = 3);
 bool tbb_built(const std::string& precision = "single", int dim = 3);
 double machine_ram_gb();
 std::string sim_dir(const std::string& sim, const std::string& data_root);   // runspec.sim_dir, as str(Path)
@@ -68,9 +65,7 @@ bool root_ok(const std::string& data_root);
 struct QualityMode {
     std::string deposit;              // 'exact' | 'sampled'
     int64_t nsub = 1;
-    std::optional<bool> gpu;          // nullopt: Automatic
     bool face_gradient = true, vertex_mass = true, parallel_triangulation = false, ordered_merge = true;
-    std::string gpu_share = "auto";
 };
 QualityMode quality_mode(const std::string& quality);
 
@@ -107,6 +102,13 @@ struct Step {
     json::object to_json() const;
 };
 
+// What holds of an option beside its key and its member in a job class's 'each_option', the one list from which a job is read
+// and saved (job_options.h), the queue's filter and the memory key come (tests/py_job_options_test.py finds a member without a row)
+enum OptionIs : unsigned {
+    kWhenSet = 1,       // saved only where it is not its default: a job without it saves as before there was such an option
+    kNotMemory = 2      // it changes no run's memory: no part of the memory key
+};
+
 // The fields every run job shares (duck-typed in the Python): a Grids, Pipeline or Custom job overrides what differs.
 class JobSpec {
 public:
@@ -118,7 +120,6 @@ public:
     virtual std::optional<std::string> own_precision() const { return std::nullopt; }   // a Custom job's field
     virtual std::string output() const { return "grids"; }
     virtual double halo_release() const { return 0.0; }
-    virtual std::set<std::string> extra_device_flags() const { return {}; }
     virtual std::optional<bool> extra_names_route() const { return std::nullopt; }      // nullopt: the job has none
     virtual std::optional<bool> extra_names_merge() const { return std::nullopt; }
     virtual bool is_custom() const { return false; }
@@ -165,11 +166,9 @@ json::object advanced_object(const Advanced& a);
 std::string refusal(const JobSpec& s, const std::string& key, const json::value& value, const std::string& deposit);
 bool one_run_stack(const JobSpec& s);   // a slice stack one run makes
 QualityMode apply_advanced(QualityMode mode, const JobSpec& s);
-bool job_mixes(const JobSpec& s, const QualityMode* m = nullptr, const std::string& reported = "");
 std::string job_precision(const JobSpec& s);
 double job_smooth_sites(const JobSpec& s);        // '--ps-smooth-sites' (0: the program's own)
 void prefix_of_quality(std::string& prefix, const JobSpec& s);     // the default prefix is the quality's: 'ps_output' or 'ps_smooth'
-bool job_gpu_built(const JobSpec& s);
 int64_t job_partition(const JobSpec& s);
 int64_t job_concurrency(const JobSpec& s);
 double job_memory_budget(const JobSpec& s);
@@ -195,7 +194,6 @@ Problems tng_problems(const JobSpec& s, const std::string& sim_path, const std::
 Problems fates_problems(const JobSpec& s, const std::string& sim_path, const std::vector<int64_t>& snapshots, const std::string& prefix, bool several = false);
 Env after_run_env(const JobSpec& s);              // the knobs of the steps after a run
 Env run_option_env(const JobSpec& s);
-Env gpu_pin_env(std::optional<bool> gpu);
 Env ps_run_env(const JobSpec& s);
 Env ps_exact_env(bool exact);
 Problems root_problems(const std::string& data_root);
@@ -323,6 +321,41 @@ public:
     bool stack_columns = false;
     std::string stack_method = "exact";
     bool plan_only = false;                          // the driver's dry run: what it would do, and nothing done
+
+    // every option once, in the order the JSON has them
+    template <class F>
+    static void each_option(F&& f) {
+        f("data_root", &RunSpec::data_root);
+        f("sim", &RunSpec::sim);
+        f("snapshots", &RunSpec::snapshots, kNotMemory);
+        f("estimator", &RunSpec::estimator_);
+        f("quality", &RunSpec::quality);
+        f("grid", &RunSpec::grid);
+        f("fields", &RunSpec::fields);
+        f("run_mode", &RunSpec::run_mode);
+        f("caustics", &RunSpec::caustics);
+        f("caustic_cusps", &RunSpec::caustic_cusps);
+        f("slice_plane", &RunSpec::slice_plane);
+        f("slice_vel_grad", &RunSpec::slice_vel_grad);
+        f("scratch_dir", &RunSpec::scratch_dir);
+        f("output_prefix", &RunSpec::output_prefix);
+        f("tess_cache", &RunSpec::tess_cache, kNotMemory);
+        f("tess_folder", &RunSpec::tess_folder, kWhenSet | kNotMemory);
+        f("keep_tess", &RunSpec::keep_tess);
+        f("brick_grids", &RunSpec::brick_grids, kWhenSet | kNotMemory);
+        f("mean_field_grids", &RunSpec::mean_field_grids, kWhenSet | kNotMemory);
+        f("mean_field_extra", &RunSpec::mean_field_extra, kWhenSet | kNotMemory);
+        f("tng_fields", &RunSpec::tng_fields, kWhenSet | kNotMemory);
+        f("tables", &RunSpec::tables, kWhenSet | kNotMemory);
+        f("stream_twins", &RunSpec::stream_twins, kWhenSet);
+        f("density_weighted", &RunSpec::density_weighted, kWhenSet);
+        f("start_over", &RunSpec::start_over, kNotMemory);
+        f("plan_only", &RunSpec::plan_only, kWhenSet | kNotMemory);
+        f("output", &RunSpec::output_);
+        f("stack_fields", &RunSpec::stack_fields);
+        f("stack_columns", &RunSpec::stack_columns);
+        f("stack_method", &RunSpec::stack_method);
+    }
 };
 
 // The settings that change a run's memory, as a string (a job's memory checks are kept per key): its to_dict without
@@ -335,8 +368,6 @@ inline constexpr double kPointevalDerivativeSmooth = 10.0; // dtfelib.pointeval.
 inline const char* const kPointevalFields[] = {"density", "streams", "speed",    "dispTrace", "dispMag",
                                                "velDiv",  "velShear", "velVort", "denGradMag"};
 inline constexpr int64_t kPlaneGhostingMin = 16;          // lamina plane: fewer planes across a slab ghost
-inline const char* const kPipelineRenderKeys[] = {"render", "render_fields", "render_project", "render_smooth",
-                                                  "render_smooth_derivatives", "render_fixed_range", "render_force"};
 inline const char* const kPipelineOnlyKeys[] = {"SIMS",       "SNAPS",       "NU",           "AXIS",
                                                 "CENTER",     "PLANES",      "THICKNESS",    "SUPERSAMPLE",
                                                 "PLANE_WINDOW", "GRID_SIZE", "FORCE",        "DRY_RUN", "PYTHON"};
@@ -414,6 +445,58 @@ public:
     std::string plan_key;
     int64_t plan_nu = 0;                  // the size the plan was made for (0: a plan saved without it)
 
+    // every option once, in the order the JSON has them
+    template <class F>
+    static void each_option(F&& f) {
+        f("data_root", &PipelineSpec::data_root);
+        f("sims", &PipelineSpec::sims, kNotMemory);
+        f("snapshots", &PipelineSpec::snapshots, kWhenSet | kNotMemory);
+        f("own_snapshots", &PipelineSpec::own_snapshots, kWhenSet | kNotMemory);
+        f("slice", &PipelineSpec::slice, kWhenSet);
+        f("nu", &PipelineSpec::nu, kNotMemory);
+        f("axis", &PipelineSpec::axis);
+        f("center", &PipelineSpec::center, kNotMemory);
+        f("planes", &PipelineSpec::planes);
+        f("thickness", &PipelineSpec::thickness, kNotMemory);
+        f("supersample", &PipelineSpec::supersample);
+        f("window", &PipelineSpec::window_);
+        f("vel_grad", &PipelineSpec::vel_grad);
+        f("grid", &PipelineSpec::grid);
+        f("fields", &PipelineSpec::fields);
+        f("quality", &PipelineSpec::quality);
+        f("run_mode", &PipelineSpec::run_mode);
+        f("caustics", &PipelineSpec::caustics);
+        f("caustic_cusps", &PipelineSpec::caustic_cusps);
+        f("tess_cache", &PipelineSpec::tess_cache);
+        f("tess_folder", &PipelineSpec::tess_folder, kWhenSet | kNotMemory);
+        f("keep_tess", &PipelineSpec::keep_tess);
+        f("brick_grids", &PipelineSpec::brick_grids, kWhenSet | kNotMemory);
+        f("mean_field_grids", &PipelineSpec::mean_field_grids, kWhenSet | kNotMemory);
+        f("mean_field_extra", &PipelineSpec::mean_field_extra, kWhenSet | kNotMemory);
+        f("tng_fields", &PipelineSpec::tng_fields, kWhenSet | kNotMemory);
+        f("tables", &PipelineSpec::tables, kWhenSet | kNotMemory);
+        f("stream_twins", &PipelineSpec::stream_twins, kWhenSet);
+        f("density_weighted", &PipelineSpec::density_weighted, kWhenSet);
+        f("start_over", &PipelineSpec::start_over, kNotMemory);
+        f("output_prefix", &PipelineSpec::output_prefix);
+        f("scratch_dir", &PipelineSpec::scratch_dir);
+        f("force", &PipelineSpec::force, kNotMemory);
+        f("plan_only", &PipelineSpec::plan_only, kNotMemory);
+        f("render", &PipelineSpec::render, kNotMemory);
+        f("render_fields", &PipelineSpec::render_fields, kNotMemory);
+        f("render_project", &PipelineSpec::render_project, kNotMemory);
+        f("render_smooth", &PipelineSpec::render_smooth, kNotMemory);
+        f("render_smooth_derivatives", &PipelineSpec::render_smooth_derivatives, kNotMemory);
+        f("render_fixed_range", &PipelineSpec::render_fixed_range, kNotMemory);
+        f("render_force", &PipelineSpec::render_force, kNotMemory);
+        f("maps", &PipelineSpec::maps, kWhenSet | kNotMemory);
+        f("figures_root", &PipelineSpec::figures_root_, kNotMemory);
+        f("adaptive", &PipelineSpec::adaptive, kNotMemory);
+        f("plan", &PipelineSpec::plan, kNotMemory);
+        f("plan_key", &PipelineSpec::plan_key, kNotMemory);
+        f("plan_nu", &PipelineSpec::plan_nu, kWhenSet | kNotMemory);
+    }
+
 private:
     Problems slice_problems() const;
     json::object map_options() const;
@@ -470,7 +553,6 @@ public:
     int dim() const override { return int(dim_); }
     std::optional<std::string> own_precision() const override { return precision; }
     double halo_release() const override { return halo_release_; }
-    std::set<std::string> extra_device_flags() const override;
     std::optional<bool> extra_names_route() const override;
     std::optional<bool> extra_names_merge() const override;
     bool is_custom() const override { return true; }
@@ -527,6 +609,57 @@ public:
     bool after_steps = true;               // the steps after a run that a simulation's grids get too
     int64_t demo_n = 0;
     std::string demo_file;
+
+    // every option once, in the order the JSON has them
+    template <class F>
+    static void each_option(F&& f) {
+        f("input_file", &CustomSpec::input_file);
+        f("input_type", &CustomSpec::input_type);
+        f("dim", &CustomSpec::dim_);
+        f("mpc_unit", &CustomSpec::mpc_unit);
+        f("periodic", &CustomSpec::periodic);
+        f("box", &CustomSpec::box);
+        f("estimator", &CustomSpec::estimator_);
+        f("lagrangian", &CustomSpec::lagrangian);
+        f("lagrangian_file", &CustomSpec::lagrangian_file);
+        f("grid", &CustomSpec::grid);
+        f("quality", &CustomSpec::quality);
+        f("fields", &CustomSpec::fields);
+        f("run_mode", &CustomSpec::run_mode);
+        f("vertex_mass", &CustomSpec::vertex_mass);
+        f("caustics", &CustomSpec::caustics);
+        f("caustic_cusps", &CustomSpec::caustic_cusps);
+        f("precision", &CustomSpec::precision);
+        f("alpha_shape", &CustomSpec::alpha_shape);
+        f("scalar_dataset", &CustomSpec::scalar_dataset);
+        f("output_dir", &CustomSpec::output_dir, kNotMemory);
+        f("output_name", &CustomSpec::output_name, kNotMemory);
+        f("scratch_dir", &CustomSpec::scratch_dir);
+        f("tess_cache", &CustomSpec::tess_cache, kNotMemory);
+        f("sample_points", &CustomSpec::sample_points);
+        f("pts_vel_grad", &CustomSpec::pts_vel_grad);
+        f("window", &CustomSpec::window);
+        f("halo_release", &CustomSpec::halo_release_);
+        f("per_stream", &CustomSpec::per_stream);
+        f("per_stream_ids", &CustomSpec::per_stream_ids);
+        f("elements", &CustomSpec::elements, kWhenSet);
+        f("lattice_sites", &CustomSpec::lattice_sites, kWhenSet);
+        f("subdivide", &CustomSpec::subdivide, kWhenSet);
+        f("cell_streams", &CustomSpec::cell_streams, kWhenSet);
+        f("flat_tets", &CustomSpec::flat_tets, kWhenSet);
+        f("tess_folder", &CustomSpec::tess_folder, kWhenSet | kNotMemory);
+        f("keep_tess", &CustomSpec::keep_tess, kWhenSet);
+        f("brick_grids", &CustomSpec::brick_grids, kWhenSet | kNotMemory);
+        f("mean_field_extra", &CustomSpec::mean_field_extra, kWhenSet);
+        f("tables", &CustomSpec::tables, kWhenSet | kNotMemory);
+        f("stream_twins", &CustomSpec::stream_twins, kWhenSet);
+        f("density_weighted", &CustomSpec::density_weighted, kWhenSet);
+        f("start_over", &CustomSpec::start_over, kWhenSet | kNotMemory);
+        f("after_steps", &CustomSpec::after_steps, kNotMemory);
+        f("extra_args", &CustomSpec::extra_args);
+        f("demo_n", &CustomSpec::demo_n, kNotMemory);
+        f("demo_file", &CustomSpec::demo_file, kNotMemory);
+    }
 };
 inline constexpr const char* kElements[] = {"delaunay", "quadratic", "lattice-linear"};
 inline constexpr const char* kLatticeSites[] = {"positions", "ids", "ids_auto"};
@@ -619,6 +752,24 @@ public:
     bool merge_snapshots = true, merge_groupcats = false, merge_trees = false, convert_ics = false;
     bool delete_chunks = false;
     bool tng_fields = false;                              // the columns of TNG's own fields: downloaded, not merged
+
+    // every option once, in the order the JSON has them
+    template <class F>
+    static void each_option(F&& f) {
+        f("data_root", &DataSpec::data_root);
+        f("sim", &DataSpec::sim);
+        f("snapshots", &DataSpec::snapshots);
+        f("download_snapshots", &DataSpec::download_snapshots);
+        f("download_groupcats", &DataSpec::download_groupcats);
+        f("download_trees", &DataSpec::download_trees);
+        f("download_ics", &DataSpec::download_ics);
+        f("merge_snapshots", &DataSpec::merge_snapshots);
+        f("merge_groupcats", &DataSpec::merge_groupcats);
+        f("merge_trees", &DataSpec::merge_trees);
+        f("convert_ics", &DataSpec::convert_ics);
+        f("delete_chunks", &DataSpec::delete_chunks);
+        f("tng_fields", &DataSpec::tng_fields);
+    }
 };
 
 // ---- the Plots job: the figure scripts in python/plot (and analyze.py), one step per script call. The figure sets
@@ -767,6 +918,26 @@ public:
     json::value options = json::object();
     std::string figures_root_;
     std::vector<Coming> coming;       // (not saved: no warning for what these will have made)
+
+    // every option once, in the order the JSON has them
+    template <class F>
+    static void each_option(F&& f) {
+        f("data_root", &PlotSpec::data_root);
+        f("sim", &PlotSpec::sim);
+        f("snapshots", &PlotSpec::snapshots);
+        f("sets", &PlotSpec::sets);
+        f("method", &PlotSpec::method);
+        f("prefix", &PlotSpec::prefix);
+        f("smooth", &PlotSpec::smooth);
+        f("smooth_mpc", &PlotSpec::smooth_mpc);
+        f("smooth_maps_mpc", &PlotSpec::smooth_maps_mpc);
+        f("n_boot", &PlotSpec::n_boot);
+        f("min_count", &PlotSpec::min_count);
+        f("seed", &PlotSpec::seed);
+        f("redraw", &PlotSpec::redraw);
+        f("options", &PlotSpec::options);
+        f("figures_root", &PlotSpec::figures_root_);
+    }
 
 private:
     bool own(const std::string& set_key, const std::string& key) const;   // the job has a value of its own for the option

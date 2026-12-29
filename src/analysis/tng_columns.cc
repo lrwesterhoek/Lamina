@@ -118,7 +118,7 @@ void TngColumns::look(const std::string& place, const std::string& snap, bool gl
                     if (total >= 0. && h5::has_attr(header, "NumPart_Total_HighWord"))
                         if (const std::vector<double> high = h5::attr_doubles(header, "NumPart_Total_HighWord"); t < high.size()) total += high[t] * 4294967296.;
                 }
-                p.h = h5::has_attr(header, "HFreeUnits") ? 1. : header_number(header, "HubbleParam", 1.);
+                p.h = h5::has_attr(header, "HFreeUnits") ? 1. : h5::snapshot_value(f, "HubbleParam").value_or(1.);
                 if (!h5::has_attr(header, "Time") && !h5::has_attr(header, "Redshift")) throw std::runtime_error("no Time or Redshift in its header");
                 p.a = header_number(header, "Time", 1. / (1. + header_number(header, "Redshift", 0.)));
                 p.box = header_number(header, "BoxSize", 0.) / p.h / 1000.;

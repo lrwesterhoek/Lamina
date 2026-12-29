@@ -117,7 +117,9 @@ def python_tabs(qa, A, jobs, which, check=None, load_run=None):
         while w._mcheck is not None and time.time() - t0 < 120:
             qa.processEvents()
             time.sleep(0.005)
-        checked = {"results": {key: {json.dumps(list(k)): r for k, r in recs.items()} for key, recs in w.mem_results.items()},
+        # (without the launcher's 'gpu_built': no program has a GPU build)
+        checked = {"results": {key: {json.dumps(list(k)): {n: v for n, v in r.items() if n != "gpu_built"} for k, r in recs.items()}
+                               for key, recs in w.mem_results.items()},
                    "plan": w.pipe.plan, "plan_key": w.pipe.plan_key, "running": w._mcheck is not None}
     out = []
     for i in which:

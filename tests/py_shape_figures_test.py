@@ -4,8 +4,8 @@
     a pancake p = +e (oblate); theory.shape_fractions counts p < -0.05 as prolate, p > 0.05 as oblate;
   * the theory curve is BBKS's joint (e, p) pdf of all Gaussian-field minima (theory.minima_shape_joint_pdf): unit
     integral, zero outside BBKS's domain, its marginals those of theory.minima_shape_pdf;
-  * contour levels enclose the stated fractions: figures.grid_hdr_levels (mass of a gridded pdf) and
-    figures.sample_hdr_levels (fraction of the samples), whatever the plotted window;
+  * contour levels enclose the stated fractions: gridtools.grid_hdr_levels (mass of a gridded pdf) and
+    gridtools.sample_hdr_levels (fraction of the samples), whatever the plotted window;
   * (the scripts draw 'lamina shapes' tables: tests/py_lamina_shapes_test.py checks those numbers and the figures).
 Usage:  python3 tests/py_shape_figures_test.py      (exit 0 = pass)"""
 
@@ -55,12 +55,12 @@ def t_theory():
 
 
 def t_levels():
-    from dtfelib import figures as style
+    from dtfelib import gridtools
     x = np.linspace(-5, 5, 401)
     X, Y = np.meshgrid(x, x, indexing="ij")
     g = np.exp(-0.5 * (X ** 2 + Y ** 2))
     fr = (0.95, 0.68, 0.5)
-    lv = style.grid_hdr_levels(g, fr)
+    lv = gridtools.grid_hdr_levels(g, fr)
     assert (np.diff(lv) > 0).all(), lv
     for f, level in zip(fr, lv):
         held = g[g >= level].sum() / g.sum()
@@ -70,11 +70,11 @@ def t_levels():
     rng = np.random.default_rng(1)
     s = rng.standard_normal((2, 20000))
     dens = np.exp(-0.5 * (s ** 2).sum(axis=0))
-    ls = style.sample_hdr_levels(dens, fr)
+    ls = gridtools.sample_hdr_levels(dens, fr)
     for f, level in zip(fr, ls):
         assert abs((dens >= level).mean() - f) < 1e-3, (f, (dens >= level).mean())
         assert abs(level - (1.0 - f)) < 0.02, (f, level)
-    assert np.isnan(style.sample_hdr_levels([], fr)).all() and np.isnan(style.grid_hdr_levels(np.zeros(4), fr)).all()
+    assert np.isnan(gridtools.sample_hdr_levels([], fr)).all() and np.isnan(gridtools.grid_hdr_levels(np.zeros(4), fr)).all()
 
 
 def axes_of(e, p):

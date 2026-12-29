@@ -21,13 +21,13 @@ namespace lamina {
 inline double min_image(double d, double box) { return d - box * std::nearbyint(d / box); }
 
 // The snapshot an output belongs to: its snapdir_NNN folder, the simulation folder above it and the number. Throws
-// std::runtime_error naming what is missing ('who' starts the message).
+// std::runtime_error naming what is missing.
 struct SnapshotOf {
     std::filesystem::path snapdir, sim_root;
     int64_t snap = -1;
     std::string snap_s;
 };
-SnapshotOf snapshot_of(const OutputInput& in, const std::string& who);
+SnapshotOf snapshot_of(const OutputInput& in);
 
 // The points of a periodic cubic box binned into nc^3 cells, for the points within a radius of a centre.
 class HaloCellList {

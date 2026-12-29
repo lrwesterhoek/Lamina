@@ -180,18 +180,14 @@ int run_environment(int argc, char** argv) {
             }
             sigma_mpc = cr.sigma_mpc;
             const VoidCatalogue& cat = cr.cat;
-            const std::vector<double> rv_all = r_v_mpc_of(cat, definition);
-            std::vector<uint8_t> sel(cat.size());
-            for (size_t i = 0; i < cat.size(); i++) sel[i] = cat.well_resolved[i] && std::isfinite(rv_all[i]);
-            if (!keep_overlaps) sel = distinct_mask(cat, sel);
-            for (size_t i = 0; i < cat.size(); i++)
-                if (sel[i]) {
-                    rows.push_back(int64_t(i));
-                    std::array<double, 3> c{};
-                    for (int a = 0; a < 3; a++) c[size_t(a)] = (double(cat.coords[i][size_t(a)]) + 0.5) / double(cat.frame.n);
-                    centres.push_back(c);
-                    r_v.push_back(rv_all[i]);
-                }
+            VoidSample voids = void_sample(cat, r_v_mpc_of(cat, definition), false, keep_overlaps);
+            rows = std::move(voids.rows);
+            r_v = std::move(voids.r);
+            for (int64_t i : rows) {
+                std::array<double, 3> c{};
+                for (int a = 0; a < 3; a++) c[size_t(a)] = (double(cat.coords[size_t(i)][size_t(a)]) + 0.5) / double(cat.frame.n);
+                centres.push_back(c);
+            }
         }
         // the grids: raw density, 1 + the smoothed contrast, the velocity, at the finest block size that fits
         // given centres: only --criterion's grid besides the raw density (classify_tracks)

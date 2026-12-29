@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The double-precision pair (DTFE-double / PS-DTFE-double, 'make DTFE PS-DTFE DOUBLE=1 [METAL=1]') against the
+# The double-precision pair (DTFE-double / PS-DTFE-double, 'make DTFE PS-DTFE DOUBLE=1') against the
 # single-precision pair on the same crossed-wave snapshot:
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,34 +26,20 @@ PYEOF
 G=48
 COMMON=(--grid $G --periodic --input-format 105 --mpc-unit 1 --verbose 1)
 run() { local out="$1"; shift; "$@" > "$out.log" 2>&1 || { echo "FAIL run $(basename "$out") (see $out.log)"; exit 1; }; }
-# the banners: DTFE prints "Metal GPU (...)" and PS-DTFE "Metal GPU deposit (...)", both at verbose 2;
-# every fallback path prints a warning naming the CPU
-gpu_ok() { grep -q " GPU (\| GPU deposit (" "$1" && ! grep -q "using the CPU deposit\|using the CPU interpolation\|deposit unavailable" "$1"; }
-echo ">> phase-space grids and slices, both pairs, CPU"
+echo ">> phase-space grids and slices, both pairs"
 run "$TMP/ps_f"  ./PS-DTFE        "$SNAP" "$TMP/ps_f"  "${COMMON[@]}" --field density_a velocity_a --subsamples 2 --ps-caustics
 run "$TMP/ps_d"  ./PS-DTFE-double "$SNAP" "$TMP/ps_d"  "${COMMON[@]}" --field density_a velocity_a --subsamples 2 --ps-caustics
 run "$TMP/pts_f" ./PS-DTFE        "$SNAP" "$TMP/pts_f" --grid 16 --periodic --input-format 105 --mpc-unit 1 --verbose 1 --field density --sample-points "$TMP/slice.bin"
 run "$TMP/pts_d" ./PS-DTFE-double "$SNAP" "$TMP/pts_d" --grid 16 --periodic --input-format 105 --mpc-unit 1 --verbose 1 --field density --sample-points "$TMP/slice.bin"
-echo ">> standard DTFE cell averages, both pairs, CPU"
-# the sampled average (an '_a' field would select the exact one): D4 and D5 hold it to the parity class of its
+echo ">> standard DTFE cell averages, both pairs"
+# the sampled average (an '_a' field would select the exact one): D4 holds it to the parity class of its
 # sample flips, as the PS runs above with their count
 run "$TMP/dt_f"  ./DTFE        "$SNAP" "$TMP/dt_f" "${COMMON[@]}" --field density_a velocity_a --sampled
 run "$TMP/dt_d"  ./DTFE-double "$SNAP" "$TMP/dt_d" "${COMMON[@]}" --field density_a velocity_a --sampled
-DOUBLE_GPU=0
-if [ -d o_ps_d ] && [ ! -f o_ps_d/.gpu_mode_off ] && [ -d o_d ] && [ ! -f o_d/.gpu_mode_off ]; then   # any GPU backend stamp
-    DOUBLE_GPU=1
-    echo ">> GPU deposits of the double pair"
-    run "$TMP/ps_dg" ./PS-DTFE-double "$SNAP" "$TMP/ps_dg" --grid $G --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a velocity_a --subsamples 2 --ps-caustics --gpu
-    gpu_ok "$TMP/ps_dg.log" || { echo "FAIL: PS-DTFE-double --gpu did not run on the GPU"; exit 1; }
-    run "$TMP/dt_dg" ./DTFE-double "$SNAP" "$TMP/dt_dg" --grid $G --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a velocity_a --sampled --gpu
-    gpu_ok "$TMP/dt_dg.log" || { echo "FAIL: DTFE-double --gpu did not run on the GPU"; exit 1; }
-else
-    echo ">> the double pair has no GPU (built without METAL=1): D5 skipped"
-fi
-"$PY" - "$TMP" "$G" "$DOUBLE_GPU" "$ROOT" <<'PYEOF'
+"$PY" - "$TMP" "$G" "$ROOT" <<'PYEOF'
 import sys, numpy as np
 from pathlib import Path
-tmp, G, dgpu, root = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "1", Path(sys.argv[4])
+tmp, G, root = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
 ok = True
 def check(name, cond, detail=""):
     global ok
@@ -70,7 +56,7 @@ def cmp(a, b):
     sc = float(np.max(np.abs(a))) or 1.0
     d = np.abs(a - b)
     return abs(float(a.mean() - b.mean())) / sc, float(d.max()) / sc, float((d > 1e-3 * sc).mean())
-def close(m, p, f):      # the parity class of tests/dtfe_metal_check.sh (sample flips, not a different estimator)
+def close(m, p, f):      # the parity class (sample flips, not a different estimator)
     return m < 1e-5 and p < 5e-2 and f < 1e-3
 # D1 dtype
 for name, per_want in (("ps_f.a_den", 4), ("ps_d.a_den", 8), ("dt_f.a_den", 4), ("dt_d.a_den", 8)):
@@ -103,26 +89,16 @@ check("D3 point stream counts identical", np.array_equal(sf, sd))
 fd, _ = rd(tmp / "dt_f.a_den"); dd, _ = rd(tmp / "dt_d.a_den")
 m, p, f = cmp(fd, dd)
 check("D4 standard-DTFE density, double vs single in the parity class", close(m, p, f), f"mean-rel {m:.1e} peak-rel {p:.1e} frac {f:.1e}")
-# D5 the double pair's GPU against its own CPU (the dtfe_metal_check tolerances)
-if dgpu:
-    for pre, suf, comps in (("ps_d", "a_den", 1), ("ps_d", "a_vel", 3), ("dt_d", "a_den", 1), ("dt_d", "a_vel", 3)):
-        c, _ = rd(tmp / f"{pre}.{suf}", comps); g, perg = rd(tmp / f"{pre}g.{suf}", comps)
-        m, p, f = cmp(c, g)
-        check(f"D5 {pre} {suf}: GPU (float deposit) vs CPU (double): mean 1e-5, peak 5e-2, frac>1e-3 below 1e-3; float64 file",
-              m < 1e-5 and p < 5e-2 and f < 1e-3 and perg == 8, f"mean-rel {m:.1e} peak-rel {p:.1e} frac {f:.1e} bytes {perg}")
-    c, _ = rd(tmp / "ps_d.a_streams"); g, _ = rd(tmp / "ps_dg.a_streams")
-    nd = int((c != g).sum()) if c.shape == g.shape else c.size
-    check("D5 PS-DTFE-double GPU stream counts identical to its CPU", c.shape == g.shape and nd == 0, f"{nd} differ")
-    c, _ = rd(tmp / "ps_d.a_den"); g, _ = rd(tmp / "ps_dg.a_den")
-    check("D5 PS-DTFE-double GPU conserves the mass (sum to 1e-6)", abs(c.sum() - g.sum()) / c.sum() < 1e-6, f"{abs(c.sum()-g.sum())/c.sum():.1e}")
-# D6 the GUI reader
-sys.path.insert(0, str(root / "tests" / "reference" / "gui"))   # the launcher's reader, kept as the parity reference
+# D5 the GUI reader
+sys.path.insert(0, str(root / "tests"))
+from _harness import setup
+setup("ps_double_", paths=("tests/reference/gui",))             # the launcher's reader, kept as the parity reference
 import grids as GR
 o = GR.OutputSet(tmp / "ps_d")
 plane = o.slice("density", 2, G // 2) if o else None
-check("D6 the reference grids.py (tests/reference/gui) opens the float64 grids and reads a plane", bool(o) and o.n == G and plane is not None
+check("D5 the reference grids.py (tests/reference/gui) opens the float64 grids and reads a plane", bool(o) and o.n == G and plane is not None
       and plane.shape == (G, G) and np.isfinite(plane).all() and abs(float(plane.mean()) - float(rd(tmp / "ps_d.a_den")[0].reshape(G, G, G)[:, :, G // 2].mean())) < 1e-9,
       f"n={getattr(o, 'n', None)} dtype={getattr(o, 'dtype', None)}")
-print("RESULT:", "PASS  (the double pair matches the single pair to float rounding, writes float64, and its GPU deposit matches its CPU like the single build's)" if ok else "FAIL")
+print("RESULT:", "PASS  (the double pair matches the single pair to float rounding and writes float64)" if ok else "FAIL")
 sys.exit(0 if ok else 1)
 PYEOF

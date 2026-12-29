@@ -4,7 +4,7 @@
 # snapshot (src/io/snapshot_stream.cc) must fill it as the general one does.
 #   A straight reader == general reader (one file, several, float32, IDs with gaps, masses, chunked, a length unit), in DTFE too
 #   B store == memory on the same snapshots; nothing left in the folder; blocks smaller than the snapshot
-#   C written in rounds (a short disk), one partition at a time, with the look-ahead, planned on a sample of the particles
+#   C written in rounds (a short disk), one partition at a time, planned on a sample of the particles
 #   D splits that differ per axis, padding past a neighbour, every field, cell streams, sample points, the mass audit,
 #     '--scratch-dir', IDs that are all 0
 #   E killed and resumed, from the store and from memory, each way round
@@ -169,9 +169,8 @@ said rounds "${KEPT}" "... the later rounds with the initial positions the first
 LAMINA_MEM_BUDGET_GB=0.0005 LAMINA_PARTICLE_STORE_GB=0.0012 run rounds-filed many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}"
 said rounds-filed "${FILED}" "... with those on file from the start"
 bytes ref3 rounds-filed "the same outputs"
-LAMINA_PARTICLE_STORE_GB=0.0012 LAMINA_OVERLAP=1 run ahead many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}" --max-concurrent 1
-said ahead "look-ahead on" "one partition at a time, the next prepared beside it"
-bytes ref3 ahead "the same outputs"
+LAMINA_PARTICLE_STORE_GB=0.0012 run single many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}" --max-concurrent 1
+bytes ref3 single "one partition at a time: the same outputs"
 LAMINA_PARTICLE_STORE_GB=0.0012 run completion many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}" --ps-merge completion-order
 said completion "LAMINA_PARTICLE_STORE_GB allows no more at once" "'--ps-merge completion-order' runs to its end in rounds"
 LAMINA_PARTICLE_STORE_GB=0.0012 LAMINA_PARTICLE_STORE_SAMPLE=500 run sampled many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}"

@@ -5,61 +5,10 @@ void-halos' measures everything from the snapshot's group catalogue (or the merg
 draws its table and keeps it beside the figures."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-from pathlib import Path
-
 import numpy as np
 
-from dtfelib import config, lamina, settings
+from dtfelib import lamina
 from dtfelib import figures as style
-from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
-
-OUTPUT_DIR = Path(config.figures_path("void_halos"))
-
-# lamina void-halos' defaults (the GUI's figure set repeats them; only a changed value is passed on)
-DEFAULTS = dict(halo_source="auto", halos="groups", mass="", min_particles=100, x_max=3.0, x_bins=30, census=(0.5, 1.0, 2.0),
-                randoms=10, massive=(1e13, 1e14), hmf_x=0.5, hmf_radius="crossing", hmf_per_dex=5, fit_x=0.0, bias_min_delta=0.1,
-                n_boot=200, seed=0, min_count=5)
-
-
-def lamina_args(args) -> list:
-    """The void-halos options of the parsed arguments: each one only when it is not lamina's default."""
-    a = []
-
-    def put(flag, value, default):
-        if value != default:
-            a.extend([flag, *(map(repr, value) if isinstance(value, (list, tuple)) else [value])])
-    put("--halo-source", args.halo_source, DEFAULTS["halo_source"])
-    put("--halos", args.halos, DEFAULTS["halos"])
-    put("--mass", args.mass, DEFAULTS["mass"])
-    put("--min-particles", args.min_particles, DEFAULTS["min_particles"])
-    if args.mass_edges:
-        a += ["--mass-edges", *map(repr, map(float, args.mass_edges))]
-    put("--x-max", float(args.x_max), DEFAULTS["x_max"])
-    put("--x-bins", args.x_bins, DEFAULTS["x_bins"])
-    put("--census", tuple(map(float, args.census)), DEFAULTS["census"])
-    put("--randoms", args.randoms, DEFAULTS["randoms"])
-    put("--massive", tuple(map(float, args.massive)), DEFAULTS["massive"])
-    put("--hmf-x", float(args.hmf_x), DEFAULTS["hmf_x"])
-    put("--hmf-radius", args.hmf_radius, DEFAULTS["hmf_radius"])
-    put("--hmf-per-dex", args.hmf_per_dex, DEFAULTS["hmf_per_dex"])
-    put("--fit-x", float(args.fit_x), DEFAULTS["fit_x"])
-    put("--bias-min-delta", float(args.bias_min_delta), DEFAULTS["bias_min_delta"])
-    put("--n-boot", args.n_boot, DEFAULTS["n_boot"])
-    put("--seed", args.seed, DEFAULTS["seed"])
-    put("--min-count", args.min_count, DEFAULTS["min_count"])
-    if args.sample != "resolved":
-        a += ["--sample", args.sample]
-    if args.radius != "r_v":
-        a += ["--radius", args.radius]
-    if args.definition != "crossing":
-        a += ["--definition", args.definition]
-    if args.keep_overlaps:
-        a.append("--keep-overlaps")
-    if args.edges is not None:
-        a += ["--edges", *map(repr, map(float, args.edges))]
-    if args.trees_dir:
-        a += ["--trees-dir", str(args.trees_dir)]
-    return [str(x) for x in a]
 
 
 # ---------------------------------------------------------------------------------------------------------- labels
@@ -276,93 +225,19 @@ def summary(t) -> str:
 
 # ---------------------------------------------------------------------------------------------------------- main
 
+def draw(t, base, sim) -> list:
+    return lamina.draw_figures(t, base, sim, (("profiles", plot_profiles), ("bias", plot_bias), ("hmf", plot_hmf),
+                                              ("census", plot_census), ("massive", plot_massive)))
+
+
+def name(t) -> str:
+    return f"{t['@halos']}_{t['@mass']}" + ("" if t["@sample"] == "resolved" else f"_{t['@sample']}") \
+        + ("" if t["@radius"] == "r_v" else "_reff") + ("" if t["@distinct"] else "_overlaps")
+
+
 def main(argv=None):
-    parser = make_parser("Halo numbers, bias and mass function in and around the voids.")
-    add_snaps_arg(parser, help="the snapshots (default: --snap)")
-    g = parser.add_argument_group("halos")
-    g.add_argument("--halo-source", choices=("auto", "catalogue", "trees"), default=DEFAULTS["halo_source"],
-                   help="group catalogue, merger trees, or auto: the catalogue, else the trees")
-    g.add_argument("--halos", choices=("groups", "centrals", "subhalos"), default=DEFAULTS["halos"],
-                   help="FoF groups (default), central subhalos, or all subhalos")
-    g.add_argument("--mass", choices=("", "m200c", "m200m", "fof", "subhalo"), default=DEFAULTS["mass"],
-                   help="the halo mass (default: m200c for groups, else the subhalo mass)")
-    g.add_argument("--min-particles", type=int, default=DEFAULTS["min_particles"],
-                   help="least particles per halo (default 100)")
-    add_list_arg(g, "--mass-edges", kind=float, default=None, metavar="MSUN",
-                 help="lower edges of the mass bins (default: automatic)")
-    g.add_argument("--trees-dir", type=Path, default=None, help="the merger-tree folder (default: the simulation's)")
-    g = parser.add_argument_group("shells and bias")
-    g.add_argument("--x-max", type=float, default=DEFAULTS["x_max"], help="outermost shell in void radii (default 3)")
-    g.add_argument("--x-bins", type=int, default=DEFAULTS["x_bins"], help="number of shells (default 30)")
-    g.add_argument("--fit-x", type=float, default=DEFAULTS["fit_x"],
-                   help="bias fitted out to this many void radii (default 0: all shells)")
-    g.add_argument("--bias-min-delta", type=float, default=DEFAULTS["bias_min_delta"],
-                   help="bias only where |delta_m| is at least this (default 0.1)")
-    g = parser.add_argument_group("census and mass function")
-    add_list_arg(g, "--census", kind=float, default=list(DEFAULTS["census"]), metavar="X",
-                 help="radii of the census in void radii (default 0.5 1 2)")
-    g.add_argument("--randoms", type=int, default=DEFAULTS["randoms"],
-                   help="random spheres per void (default 10; 0: none)")
-    add_list_arg(g, "--massive", kind=float, default=list(DEFAULTS["massive"]), metavar="MSUN",
-                 help="distance to the nearest halo above these masses (default 1e13 1e14)")
-    g.add_argument("--hmf-x", type=float, default=DEFAULTS["hmf_x"],
-                   help="mass function within this many void radii (default 0.5)")
-    g.add_argument("--hmf-radius", default=DEFAULTS["hmf_radius"], choices=("crossing", "delta08", "ridge", "r_eff"),
-                   help="the void radius of the mass function (default crossing: R_v)")
-    g.add_argument("--hmf-per-dex", type=int, default=DEFAULTS["hmf_per_dex"], help="mass-function bins per decade")
-    g = parser.add_argument_group("voids")
-    g.add_argument("--sample", choices=("resolved", "deep"), default="resolved",
-                   help="all resolved voids (default), or only deep ones")
-    g.add_argument("--radius", choices=("r_v", "r_eff"), default="r_v", help="the void radius: where the density is back at the mean (r_v, default), or of the ellipsoid (r_eff)")
-    g.add_argument("--definition", choices=("crossing", "delta08", "ridge"), default="crossing", help="where the density is back at the mean (crossing, default), at a contrast of -0.8 (delta08), or the ridge")
-    g.add_argument("--keep-overlaps", action="store_true", help="also voids whose centre lies inside a deeper void")
-    add_list_arg(g, "--edges", kind=float, default=None, metavar="MPC",
-                 help="void-size bin edges (default: automatic)")
-    g.add_argument("--n-boot", type=int, default=DEFAULTS["n_boot"], help="bootstrap resamples (default 200)")
-    g.add_argument("--seed", type=int, default=DEFAULTS["seed"], help="seed of the bootstrap and the random spheres (default 0)")
-    g.add_argument("--min-count", type=int, default=DEFAULTS["min_count"],
-                   help="least voids per bin (default 5)")
-    add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
-    settings.add_smoothing_mpc_arg(parser)
-    args = parser.parse_args(argv)
-    style.apply()
-    settings.apply_smoothing_args(args)
-    use_data_root(args.data_root)
-    if args.raw:
-        raise SystemExit("this figure needs the volume-averaged fields")
-    lamina.binary()
-    snaps = args.snaps if args.snaps else [args.snap]
-    out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim
-    out_dir.mkdir(parents=True, exist_ok=True)
-    opts = lamina_args(args)
-    failed, written = [], []
-    for snap in snaps:
-        work = out_dir / f".void_halos_{snap:03d}.h5"
-        print(f"  snapshot {snap:03d}:")
-        try:
-            lamina.run("void-halos", *lamina.output_args(args.sim, snap, args.method, args.prefix), "-o", work,
-                       *lamina.catalogue_args(), *opts)
-            t = lamina.read_table(work)
-        except (FileNotFoundError, RuntimeError, OSError) as e:
-            print(f"  snapshot {snap:03d}: {e}")
-            work.unlink(missing_ok=True)
-            failed.append(snap)
-            continue
-        z = float(t["@redshift"])
-        tag = args.prefix or t["@method"]
-        kind = f"{t['@halos']}_{t['@mass']}" + ("" if t["@sample"] == "resolved" else f"_{t['@sample']}") \
-            + ("" if t["@radius"] == "r_v" else "_reff") + ("_overlaps" if args.keep_overlaps else "") \
-            + (f"_{settings.smoothing_tag()}" if settings.smoothing_tag() else "")
-        base = out_dir / f"void_halos_{tag}_{kind}_z{z:.2f}"
-        work.replace(f"{base}.h5")
-        drawn = [suffix for suffix, fn in (("profiles", plot_profiles), ("bias", plot_bias), ("hmf", plot_hmf),
-                                           ("census", plot_census), ("massive", plot_massive))
-                 if fn(t, (args.sim, style.at_redshift(z)), Path(f"{base}_{suffix}.png"))]
-        print(f"    {summary(t)}")
-        print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
-        written.append(base)
-    print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))
-    raise SystemExit(1 if failed or not written else 0)
+    lamina.figure_job("void-halos", "Halo numbers, bias and mass function in and around the voids.", draw, summary, name,
+                      voids=True, argv=argv)
 
 
 if __name__ == "__main__":

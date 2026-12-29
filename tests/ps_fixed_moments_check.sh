@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Every PS-DTFE grid is an exact, order-independent fixed-point sum; this checks byte identity of the moment grids on 32^3 crossed waves.
-#   F1  two --gpu runs with different PS_GPU_CHUNK are byte-identical (GPU builds)
-#   F2  CPU deposit on 1 thread, 6 in copy mode and 6 in slab mode are byte-identical (single build only)
+#   F2  the deposit on 1 thread, 6 in copy mode and 6 in slab mode are byte-identical (single build only)
 # Usage: tests/ps_fixed_moments_check.sh [--no-build]   (--no-build is accepted and ignored)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,20 +9,13 @@ cd "$ROOT" || exit 1
 source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
-OBJ="$PS_OBJ"
-GPU=0                                                     # any one GPU backend stamp will do (gpu_mass_check.sh)
-if [ -d "$OBJ" ] && [ ! -f "$OBJ/.gpu_mode_off" ]; then
-    [ -n "$(gpu_backend_of "$OBJ")" ] && GPU=1
-fi
 TMP="${LAMINA_TEST_TMP}/ps_fixed_moments_check"
 mkdir -p "$TMP"
 SNAP="$TMP/waves32.hdf5"
 [ -f "$SNAP" ] || "$PY" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "$SNAP" --n 32 --box 100 --amplitude-factor 1.8 \
     --jitter-frac 0.02 --seed 7 --crossed-waves >/dev/null || { echo "FAIL data gen"; exit 1; }
-# run <out> <command...>: a non-zero exit fails the suite; a GPU run (GPUOK=1) must not fall back to the CPU
-run() { local out="$1"; shift; "$@" > "$out.log" 2>&1 || { echo "FAIL: $(basename "$out") (see $out.log)"; exit 1; }
-        if [ "${GPUOK:-0}" = "1" ] && grep -q "using the CPU deposit\|deposit unavailable\|ran on the CPU instead" "$out.log"; then
-            echo "FAIL: $(basename "$out") fell back to the CPU (see $out.log)"; exit 1; fi; return 0; }
+# run <out> <command...>: a non-zero exit fails the suite
+run() { local out="$1"; shift; "$@" > "$out.log" 2>&1 || { echo "FAIL: $(basename "$out") (see $out.log)"; exit 1; }; }
 C=(--grid 32 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a velocity_a dispersion_a gradient_a
    --subsamples 2)
 VARIANTS="samp ex hr"
@@ -31,18 +23,13 @@ opts() { case "$1" in samp) ;; ex) echo --exact --per-tet-gradient ;;
          hr) echo --ps-halo-release 50 ;; esac; }
 
 echo "============================================================"
-echo " PS-DTFE exact moment grids (${PS_BIN}; GPU: $([ $GPU = 1 ] && echo yes || echo 'no GPU build: F1 SKIP'))"
+echo " PS-DTFE exact moment grids (${PS_BIN})"
 echo "============================================================"
 t0=$SECONDS
-unset PS_GPU_CHUNK
 for v in $VARIANTS; do
     # shellcheck disable=SC2046
     O=($(opts "$v"))
     echo ">> $v: ${O[*]+${O[*]}} ($v)"
-    if [ "$GPU" = 1 ]; then
-        GPUOK=1 run "$TMP/g1_$v" env PS_GPU_CHUNK=2000 "${PS_BIN}" "$SNAP" "$TMP/g1_$v" "${C[@]}" ${O[@]+"${O[@]}"} --gpu
-        GPUOK=1 run "$TMP/g2_$v" env PS_GPU_CHUNK=25000 "${PS_BIN}" "$SNAP" "$TMP/g2_$v" "${C[@]}" ${O[@]+"${O[@]}"} --gpu
-    fi
     run "$TMP/c1_$v" env LAMINA_DEPOSIT_THREADS=1 "${PS_BIN}" "$SNAP" "$TMP/c1_$v" "${C[@]}" ${O[@]+"${O[@]}"}
     if ! precision_double; then
         run "$TMP/c6_$v" env LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=0 "${PS_BIN}" "$SNAP" "$TMP/c6_$v" "${C[@]}" ${O[@]+"${O[@]}"}
@@ -51,10 +38,6 @@ for v in $VARIANTS; do
 done
 P=(--partition 2 2 2 --max-concurrent 1)
 echo ">> F4: --partition 2 2 2 --max-concurrent 1"
-if [ "$GPU" = 1 ]; then
-    GPUOK=1 run "$TMP/pg1" env PS_GPU_CHUNK=2000 "${PS_BIN}" "$SNAP" "$TMP/pg1" "${C[@]}" "${P[@]}" --gpu
-    GPUOK=1 run "$TMP/pg2" "${PS_BIN}" "$SNAP" "$TMP/pg2" "${C[@]}" "${P[@]}" --gpu
-fi
 if ! precision_double; then
     run "$TMP/pc1" env LAMINA_DEPOSIT_THREADS=1 "${PS_BIN}" "$SNAP" "$TMP/pc1" "${C[@]}" "${P[@]}"
     run "$TMP/pc6" env LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=0 "${PS_BIN}" "$SNAP" "$TMP/pc6" "${C[@]}" "${P[@]}"
@@ -63,10 +46,7 @@ N5=0
 if ! precision_double; then
     N5=1
     echo ">> F5: the non-finite guard (LAMINA_TEST_NAN_SHARE=50: about one tetrahedron in 50 with a NaN mass)"
-    run "$TMP/n_cpu" env LAMINA_TEST_NAN_SHARE=50 "${PS_BIN}" "$SNAP" "$TMP/n_cpu" "${C[@]}"
-    if [ "$GPU" = 1 ]; then
-        GPUOK=1 run "$TMP/n_gpu" env LAMINA_TEST_NAN_SHARE=50 "${PS_BIN}" "$SNAP" "$TMP/n_gpu" "${C[@]}" --gpu
-    fi
+    run "$TMP/n" env LAMINA_TEST_NAN_SHARE=50 "${PS_BIN}" "$SNAP" "$TMP/n" "${C[@]}"
 fi
 F6=0
 if ! precision_double; then
@@ -90,20 +70,19 @@ if ! precision_double && [ -x ./PS-DTFE-2d ]; then
     [ -f "$SNAP2" ] || "$PY" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "$SNAP2" --n 64 --dim 2 >/dev/null 2>&1 \
         || { echo "  (no 2D data generator option: the 2D check is skipped)"; D2=0; }
     if [ "$D2" = 1 ]; then
-        echo ">> 2D: 1 vs 6 CPU threads"
+        echo ">> 2D: 1 vs 6 threads"
         C2=(--grid 32 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a velocity_a dispersion_a gradient_a --subsamples 2)
         run "$TMP/d2_1" env LAMINA_DEPOSIT_THREADS=1 ./PS-DTFE-2d "$SNAP2" "$TMP/d2_1" "${C2[@]}"
         run "$TMP/d2_6" env LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=0 ./PS-DTFE-2d "$SNAP2" "$TMP/d2_6" "${C2[@]}"
     fi
 fi
 
-GPU="$GPU" D2="$D2" N5="$N5" F6="$F6" VARIANTS="$VARIANTS" "$PY" - "$TMP" <<'PYEOF'
+D2="$D2" N5="$N5" F6="$F6" VARIANTS="$VARIANTS" "$PY" - "$TMP" <<'PYEOF'
 import numpy as np, os, re, sys
 from pathlib import Path
 tmp = Path(sys.argv[1]); fails = 0
 REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 double = os.environ.get("LAMINA_TEST_PRECISION") == "double"
-gpu = os.environ.get("GPU") == "1"
 nchecks = 0
 def check(tag, ok, msg):
     global fails, nchecks
@@ -121,30 +100,22 @@ def same(a, b, what, tag):
     diff = [e for e in ea if (tmp / f"{a}.{e}").read_bytes() != (tmp / f"{b}.{e}").read_bytes()]
     check(tag, not diff, f"{what}: {len(ea)} grids byte-identical" + (f" -- DIFFER: {diff}" if diff else ""))
 for v in os.environ["VARIANTS"].split():
-    if gpu:
-        same(f"g1_{v}", f"g2_{v}", f"{v}: two GPU runs (chunks 2000 / 25000)", "F1")
     if not double:
-        same(f"c1_{v}", f"c6_{v}", f"{v}: CPU 1 thread vs 6 (copy mode)", "F2")
-        same(f"c1_{v}", f"s6_{v}", f"{v}: CPU 1 thread vs 6 (slab mode)", "F2")
-if gpu:
-    same("pg1", "pg2", "--partition 2 2 2: two GPU runs", "F4")
+        same(f"c1_{v}", f"c6_{v}", f"{v}: 1 thread vs 6 (copy mode)", "F2")
+        same(f"c1_{v}", f"s6_{v}", f"{v}: 1 thread vs 6 (slab mode)", "F2")
 if not double:
-    same("pc1", "pc6", "--partition 2 2 2: CPU 1 thread vs 6", "F4")
+    same("pc1", "pc6", "--partition 2 2 2: 1 thread vs 6", "F4")
 if os.environ.get("D2") == "1":
-    same("d2_1", "d2_6", "2D: CPU 1 thread vs 6 (copy mode)", "F2")
+    same("d2_1", "d2_6", "2D: 1 thread vs 6 (copy mode)", "F2")
 DROP = re.compile(r"(\d+) share\(s\) of the exact fixed-point sums were not finite.*?\((.*?)\)\.")
 if os.environ.get("N5") == "1":
-    for run in ["n_cpu"] + (["n_gpu"] if gpu else []):
-        log = (tmp / f"{run}.log").read_text(errors="replace")
-        m = DROP.findall(log)
-        mass = re.search(r"mass \(density\) grid (\d+)", m[-1][1]) if m else None
-        check("F5", len(m) == 1 and int(m[0][0]) > 0 and mass is not None and int(mass.group(1)) > 0,
-              f"{run}: the run reports its dropped shares once, by grid: "
-              + (f"{m[0][0]} ({m[0][1]})" if m else "NO such warning"))
-        den = np.fromfile(tmp / f"{run}.a_den", dtype=REAL)
-        check("F5", den.size > 0 and bool(np.isfinite(den).all()), f"{run}: '.a_den' finite everywhere ({den.size} cells)")
-    clean = [r for r in (["c1_samp"] + (["g1_samp"] if gpu else [])) if DROP.search((tmp / f"{r}.log").read_text(errors="replace"))]
-    check("F5", not clean, "runs without the hook report no dropped share" + (f" -- they do: {clean}" if clean else ""))
+    m = DROP.findall((tmp / "n.log").read_text(errors="replace"))
+    mass = re.search(r"mass \(density\) grid (\d+)", m[-1][1]) if m else None
+    check("F5", len(m) == 1 and int(m[0][0]) > 0 and mass is not None and int(mass.group(1)) > 0,
+          "the run reports its dropped shares once, by grid: " + (f"{m[0][0]} ({m[0][1]})" if m else "NO such warning"))
+    den = np.fromfile(tmp / "n.a_den", dtype=REAL)
+    check("F5", den.size > 0 and bool(np.isfinite(den).all()), f"'.a_den' finite everywhere ({den.size} cells)")
+    check("F5", not DROP.search((tmp / "c1_samp.log").read_text(errors="replace")), "a run without the hook reports no dropped share")
 WALK = re.compile(r"^LAMINA_TEST_FX_BOUNDS: bound walk on (\d+) thread\(s\), (\d+ blocks; sums .*)$", re.M)
 if os.environ.get("F6") == "1":
     for what, runs in (("whole box", ("w1", "w3", "w6")), ("--grid-window", ("ww1", "ww6"))):
@@ -163,8 +134,8 @@ if os.environ.get("F6") == "1":
         face = [float.fromhex(v) for v in first[0][1].split()[-3:]]
         check("F6", all(v > 0. for v in face), f"{what}: the face bounds are summed ({first[0][1].split()[-3:]})")
         same(runs[0], runs[-1], f"{what}: exact with the face sums, 1 thread vs {runs[-1].lstrip('w')}", "F6")
-if not nchecks:   # the double build without a GPU: F1 and F4 need a GPU, the other checks the single build
-    print("RESULT: PASS  (the runs completed; this build has no check of its own: the double build without a GPU)")
+if not nchecks:   # the double build: its sums are doubles
+    print("RESULT: PASS  (the runs completed; the double build has no check of its own)")
 else:
     print("RESULT:", "PASS  (every grid of a pass is an exact sum: run- and thread-count independent)"
           if not fails else f"FAIL ({fails} check(s))")

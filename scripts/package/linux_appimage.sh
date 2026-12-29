@@ -14,9 +14,9 @@
 # The programs are built for x86-64-v3 (AVX2, every x86 PC since about 2015; ARCH_FLAGS overrides it); the AppImage
 # says so and stops on an older processor. Tools: linuxdeploy, its Qt plugin and appimagetool, downloaded into
 # ~/.cache/lamina-package the first time (or LAMINA_PACKAGE_TOOLS). Needs patchelf and a Qt 6: LAMINA_QT_PREFIX
-# names one (the release uses conda-forge's Qt 6.10: Qt's RHI and Shader Tools, so the AppImage's 3D view and Explore's
-# velocity derivatives run on the GPU through Vulkan); else the system's (qt6-base-dev, qmake6; Ubuntu 24.04's Qt 6.4
-# has no RHI: the CPU does that work).
+# names one (the release uses conda-forge's Qt 6.10: Qt's RHI and Shader Tools, so the AppImage's 3D view runs on the
+# GPU through Vulkan); else the system's (qt6-base-dev, qmake6; Ubuntu 24.04's Qt 6.4 has no RHI: the CPU does that
+# work).
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION=""; PYRT=""; OUT="$REPO/dist"; BUILD=1

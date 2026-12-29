@@ -29,6 +29,7 @@
 #include "pairwise_omp.h"
 #include "proc.h"
 #include "runlog.h"
+#include "sample_stats.h"
 #include "spectral.h"
 #include "table_io.h"
 #include "tools.h"
@@ -140,13 +141,7 @@ std::array<double, 3> boot_mean(std::vector<double> v, int n_boot, NumpyRng& rng
     const int64_t n = int64_t(v.size());
     const double mean = np_mean(v.data(), n);
     if (n < 2) return {mean, NAN, NAN};
-    std::vector<int64_t> draws;
-    rng.below(n, int64_t(n_boot) * n, draws);
-    std::vector<double> means(static_cast<size_t>(n_boot)), row(static_cast<size_t>(n));
-    for (int b = 0; b < n_boot; b++) {
-        for (int64_t k = 0; k < n; k++) row[size_t(k)] = v[size_t(draws[size_t(b * n + k)])];
-        means[size_t(b)] = np_mean(row.data(), n);
-    }
+    std::vector<double> means = bootstrap(v, n_boot, rng, [n](const std::vector<double>& pick) { return np_mean(pick.data(), n); });
     const std::vector<double> q = np_percentiles(means, {16.0, 84.0});
     return {mean, q[0], q[1]};
 }
@@ -336,11 +331,7 @@ int run_profiles(int argc, char** argv) {
         return say("lamina profiles: --definition must be crossing, delta08 or ridge"), 2;
     if (o.smooth_mpc > 0 && o.smooth_cells > 0) return say("lamina profiles: give --smooth-mpc or --smooth-cells, not both"), 2;
     if (points < 1 || n_boot < 1 || min_count < 0) return say("lamina profiles: --points and --n-boot must be positive"), 2;
-    if (!edges.empty()) {
-        bool rising = edges.size() >= 2;
-        for (size_t i = 0; rising && i + 1 < edges.size(); i++) rising = edges[i + 1] > edges[i];
-        if (!rising) return say("lamina profiles: --edges must be at least two increasing numbers"), 2;
-    }
+    if (!edges.empty() && !increasing(edges, 2)) return say("lamina profiles: --edges must be at least two increasing numbers"), 2;
     const std::vector<std::string> fields = names_of(fields_text);
     for (const std::string& name : fields)
         if (!taken(name)) return say("lamina profiles: --fields cannot take '" + name + "', only " + known), 2;
@@ -397,26 +388,14 @@ int run_profiles(int argc, char** argv) {
             return 1;
         }
         const VoidCatalogue& cat = cr.cat;
-        const size_t nv = cat.size();
         const int64_t n_cat = cat.frame.n;
-        // the sample (profiles.void_profiles)
-        std::vector<uint8_t> sel(nv);
-        for (size_t i = 0; i < nv; i++) sel[i] = cat.well_resolved[i] && (sample != "deep" || cat.deep[i]);
         const std::vector<double> r_v_all = r_v_mpc_of(cat, radius == "r_v" ? definition : "crossing");
         const std::vector<double> r_eff_all = r_eff_mpc_of(cat);
-        const std::vector<double>& r_all = radius == "r_v" ? r_v_all : r_eff_all;
-        int64_t n_sample = 0, n_with = 0;
-        for (size_t i = 0; i < nv; i++) {
-            n_sample += sel[i];
-            sel[i] = sel[i] && std::isfinite(r_all[i]);
-            n_with += sel[i];
-        }
-        if (!keep_overlaps) sel = distinct_mask(cat, sel);
-        std::vector<int64_t> rows;
-        for (size_t i = 0; i < nv; i++)
-            if (sel[i]) rows.push_back(int64_t(i));
-        n_no_radius = n_sample - n_with;
-        n_overlapping = n_with - int64_t(rows.size());
+        const VoidSample voids = void_sample(cat, radius == "r_v" ? r_v_all : r_eff_all, sample == "deep", keep_overlaps);
+        const std::vector<int64_t>& rows = voids.rows;
+        const std::vector<double>& r_mpc = voids.r;
+        n_no_radius = voids.n_no_radius;
+        n_overlapping = voids.n_overlapping;
         // the grids, at the finest block size whose density, velocity and single-stream fraction fit in memory
         const bool has_vel = !in.field_path("velocity").empty(), has_single = !in.field_path("streams").empty();
         const double bytes = 4.0 + (has_vel ? 12.0 : 0.0) + (has_single ? 4.0 : 0.0);
@@ -434,11 +413,10 @@ int run_profiles(int argc, char** argv) {
         clock.mark("read");
         // centres and radii in cells of the profile grid (an R_eff stays float32 as numpy divides it)
         std::vector<std::array<double, 3>> centres(rows.size());
-        std::vector<double> r_mpc(rows.size()), r_cells(rows.size());
+        std::vector<double> r_cells(rows.size());
         for (size_t t = 0; t < rows.size(); t++) {
             const Cell& c = cat.coords[size_t(rows[t])];
             for (int a = 0; a < 3; a++) centres[t][size_t(a)] = (double(c[size_t(a)]) + 0.5) / double(n_cat);
-            r_mpc[t] = r_all[size_t(rows[t])];
             r_cells[t] = radius == "r_eff" ? double(float(r_mpc[t]) / float(cell)) : r_mpc[t] / cell;
         }
         const std::vector<double> bins = default_shell_bins();

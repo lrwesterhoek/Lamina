@@ -22,8 +22,6 @@ echo "============================================================"
 
 build_target "${1:-}" PS-DTFE o_ps
 [ -x "${BIN}" ] || { echo "FAIL: ${BIN} not built"; exit 1; }
-GPU_BUILT=0
-[ -f o_ps/.gpu_mode_off ] || GPU_BUILT=1
 # capture FIRST -- piping the binary straight into grep -q would SIGPIPE it under pipefail
 FULL_HELP="$("${BIN}" --full-help 2>/dev/null)" || { echo "FAIL: ${BIN} --full-help exited non-zero"; exit 1; }
 # '--sampled' marks a binary with a flag for each deposit ('--exact', the default for an '_a' field, and '--sampled');
@@ -62,30 +60,6 @@ run "${TMP}/pdep_pan_ex_pN" "${SNAP_PAN}" --periodic --exact --partition 2 2 2
 echo ">> runs 5-6: pancake, sampled '.a_den' at nSub 1/5 (3 is run 1) for the convergence ladder"
 run "${TMP}/pdep_pan_ns1" "${SNAP_PAN}" --periodic --subsamples 1
 run "${TMP}/pdep_pan_ns5" "${SNAP_PAN}" --periodic --subsamples 5
-if [ "${GPU_BUILT}" -eq 1 ]; then
-    echo ">> runs 7-8: exact deposit + dispersion, CPU vs --gpu (float32 exact-clip parity)"
-    # dedicated pair (with the dispersion field run() does not request): the GPU exact
-    # deposit is a hand-written float32 z-sweep (not r3d), and this pair is its parity coverage in the suite
-    for tag in exd exg; do
-        GPUFLAG=""; [ "${tag}" = "exg" ] && GPUFLAG="--gpu"
-        rm -f "${TMP}/pdep_pan_${tag}".*
-        set +e
-        "${BIN}" "${SNAP_PAN}" "${TMP}/pdep_pan_${tag}" --grid "${GRID}" \
-            --field density velocity dispersion --input-format 105 --mpc-unit 1 --verbose 1 \
-            --periodic --exact ${GPUFLAG} > "${TMP}/pdep_pan_${tag}.log" 2>&1
-        rc=$?
-        set -e
-        if [ "${rc}" -ne 0 ]; then
-            echo "   ERROR: PS-DTFE exited with code ${rc} -- last 25 lines:"
-            tail -n 25 "${TMP}/pdep_pan_${tag}.log" | sed 's/^/      | /'
-            exit 1
-        fi
-    done
-    echo ">> run 9: exact deposit --gpu (its pipelines and the mass audit: B)"
-    LAMINA_MASS_AUDIT=1 LAMINA_GPU_TIMING=1 run "${TMP}/pdep_pan_exug" "${SNAP_PAN}" --periodic --exact --gpu --partition 1 1 1
-else
-    echo ">> runs 7-9 skipped (CPU-only build: no exact-deposit GPU parity to check)"
-fi
 
 echo ">> C: a binary Gadget snapshot, named ('--input-format 101') and found, with '--ps-lagrangian-input': the HDF5 snapshot's own grid"
 # the pancake as a binary snapshot (positions, velocities, IDs, one mass), which has no initial positions; those as
@@ -132,13 +106,13 @@ LAG_RC=0
     && [ ! -e "${TMP}/pdep_lagt.a_den" ] && LAG_REFUSED=1
 
 echo ">> checking the numbers ..."
-"${PY}" - "${TMP}" "${GRID}" "${GPU_BUILT}" "${LAG_REFUSED}" "${LAG_RC}" "${LAG_SAME}" <<'PY'
+"${PY}" - "${TMP}" "${GRID}" "${LAG_REFUSED}" "${LAG_RC}" "${LAG_SAME}" <<'PY'
 import sys
 import numpy as np
 import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
-tmp, grid, gpu = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-lag_refused, lag_rc, lag_same = int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
+tmp, grid = sys.argv[1], int(sys.argv[2])
+lag_refused, lag_rc, lag_same = int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
 ncell = grid ** 3
 fails = []
 
@@ -210,43 +184,6 @@ for ns, root in ((1, "pdep_pan_ns1"), (3, "pdep_pan_u"), (5, "pdep_pan_ns5")):
 check("A sampled a_den converges to exact (L1, nSub 1>3>5)",
       l1[1] > l1[3] > l1[5],
       f"L1 = {l1[1]:.4e} (nSub=1) > {l1[3]:.4e} (nSub=3) > {l1[5]:.4e} (nSub=5)")
-# float32 exact-clip parity: the GPU exact deposit (depositExactItems in metal/ps_deposit.metal, clipping
-# with sweep_moments from metal/exact_clip.metal.inc) vs the CPU double r3d
-if gpu:
-    for ext, nc, tol in ((".den", 1, 1e-4), (".vel", 3, 1e-4), (".velDisp", 1, 1e-4)):
-        c = load(f"{tmp}/pdep_pan_exd", ext, nc)
-        g = load(f"{tmp}/pdep_pan_exg", ext, nc)
-        mrel = np.abs(c - g).mean() / (np.abs(c).max() + 1e-30)
-        check(f"A exact GPU{ext} matches CPU", mrel < tol, f"mean rel = {mrel:.3e}")
-    sc = np.fromfile(f"{tmp}/pdep_pan_exd.streams", dtype=REAL).astype(np.float64)
-    sg = np.fromfile(f"{tmp}/pdep_pan_exg.streams", dtype=REAL).astype(np.float64)
-    srel = np.abs(sc - sg).max() / (np.abs(sc).max() + 1e-30)
-    check("A exact GPU streams match CPU", srel < 1e-3,
-          f"max rel = {srel:.3e} (float volume-weighted multiplicity)")
-
-    # ---------- (B) run 9: which pipeline ran each item pass (LAMINA_GPU_TIMING), and the mass audit of every pass ----------
-    import re
-    num = r"([-+]?(?:nan|inf|[0-9.]+(?:[eE][-+]?[0-9]+)?))"
-    with open(f"{tmp}/pdep_pan_exug.log") as fh:
-        text = fh.read()
-    # passes on the two-pipeline pair, and on the run-time-pass pipeline (which only the removed linear deposit used)
-    nd = len(re.findall(r"PS-DTFE Metal: depositExactItems\s", text))
-    nl = len(re.findall(r"PS-DTFE Metal: exactItems linear\s", text))
-    check("B exact GPU: its item passes on the two pipelines", nd >= 2 and nl == 0,
-          f"{nd} pass(es) on 'depositExactItems', {nl} on 'exactItems linear' (want none there)")
-    rows = []                # [(handed, handed-deferred-fixed)] of every pass line with a GPU part
-    for line in text.splitlines():
-        if not line.startswith("PS mass audit: partition"):
-            continue
-        h, x = re.search(r"gpu handed " + num, line), re.search(r"handed-deferred-fixed " + num, line)
-        if h and x:
-            rows.append((float(h.group(1)), float(x.group(1))))
-    worst = max((abs(x) / h if h > 0 else float("inf") for h, x in rows), default=float("inf"))
-    check("B exact GPU: mass audit", len(rows) > 0 and worst <= 1e-7,
-          f"|handed-deferred-fixed| / handed = {worst:.2e} over {len(rows)} pass(es) (<= 1e-7: the shares' rounding)")
-else:
-    print("   SKIP A exact GPU parity, B (CPU-only build)")
-
 # ---------- (C) a Lagrangian input needs a reader that gives the IDs ----------
 check("C a binary Gadget snapshot with '--ps-lagrangian-input' gives the HDF5 snapshot's density, bit for bit",
       lag_same == 1, f"the type named and found in the file (logs: {tmp}/pdep_lag1.log, pdep_lag2.log)")

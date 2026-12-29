@@ -66,9 +66,6 @@ std::optional<bool> pid_alive(const json::value& pid);         // nullopt: canno
 std::optional<bool> dtfe_pid_alive(const json::value& pid);    // alive AND a DTFE / PS-DTFE binary
 std::optional<json::object> read_progress(const std::string& path);   // the sidecar with 'state' added
 std::string progress_text(const json::object* d);
-std::string retries_text(int64_t total);
-// The device a run's header names in text[pos, endpos): 'cpu', 'gpu' or ''.
-std::string read_device(std::string_view text, size_t pos = 0, size_t endpos = std::string_view::npos);
 
 // ---- one output set's record
 struct RunRecord {
@@ -170,7 +167,6 @@ struct EstimateQuery {
     double particles = 0;                  // 0: as in the last run of 'sim'
     double points = 0;                     // of the slice
     std::string estimator;
-    std::optional<bool> gpu;
     bool sliced = false;
     std::string precision = "single";
     int dim = 3;
@@ -181,7 +177,7 @@ struct EstimateQuery {
     std::vector<std::string> fields;       // in any order; empty: any
 };
 // What a run of the binary with this command line is looked for as.
-EstimateQuery query_of(const std::vector<std::string>& argv, const std::string& run_mode, std::optional<bool> gpu);
+EstimateQuery query_of(const std::vector<std::string>& argv, const std::string& run_mode);
 // The time and memory of the earlier runs with the same settings, whole and successful (run_times.h says which count).
 std::optional<times::Expected> time_estimate(const std::vector<RunRecord>& records, const EstimateQuery& q);
 std::optional<double> peak_estimate_gb(const std::vector<RunRecord>& records, const EstimateQuery& q);

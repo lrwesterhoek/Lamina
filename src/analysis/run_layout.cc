@@ -16,7 +16,9 @@
 #include <stdexcept>
 #include <thread>
 
+#include "constants.h"
 #include "jobs.h"
+#include "json_get.h"
 #include "quijote.h"
 #include "runlog.h"
 #include "twin_presets.h"
@@ -28,7 +30,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr double kTngH = 0.6774;
 constexpr const char* kMarkers[] = {"twin.json", "zoom.json", "quijote.json"};
 
 bool starts(const std::string& s, const std::string& p) { return s.compare(0, p.size(), p) == 0; }
@@ -37,14 +38,6 @@ bool ends(const std::string& s, const std::string& p) {
 }
 bool all_digits(const std::string& s) {
     return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
-}
-bool is_file(const fs::path& p) {
-    std::error_code ec;
-    return fs::is_regular_file(p, ec);
-}
-bool is_dir(const fs::path& p) {
-    std::error_code ec;
-    return fs::is_directory(p, ec);
 }
 std::string nnn(int n) {
     char b[24];
@@ -62,18 +55,7 @@ std::optional<json::object> marker(const fs::path& file) {
     if (!v || !v->is_object()) return std::nullopt;
     return v->as_object();
 }
-double num(const json::object& o, const char* key, double none = 0) {
-    const json::value* v = o.if_contains(key);
-    return v && v->is_number() ? v->to_number<double>() : none;
-}
-std::string text(const json::object& o, const char* key) {
-    const json::value* v = o.if_contains(key);
-    return v && v->is_string() ? std::string(v->as_string()) : "";
-}
-const json::object* sub(const json::object& o, const char* key) {
-    const json::value* v = o.if_contains(key);
-    return v ? v->if_object() : nullptr;
-}
+using jget::num, jget::obj, jget::str;
 std::string short_num(double v) {
     char b[32];
     std::snprintf(b, sizeof b, "%.4g", v);
@@ -94,7 +76,7 @@ std::vector<double> redshifts_of(const json::object& o) {
 std::string variant_of(const json::object& o) {
     std::string out;
     if (const json::value* v = o.if_contains("inverted"); v && v->is_bool() && v->as_bool()) out = "inverted";
-    if (const json::object* c = sub(o, "cosmology")) {
+    if (const json::object* c = obj(o, "cosmology")) {
         auto add = [&](const std::string& w) { out += (out.empty() ? "" : ", ") + w; };
         if (const double om = num(*c, "Omega_m", kTwinOmegaM); om != kTwinOmegaM) add("Omega_m = " + short_num(om));
         if (const double s8 = num(*c, "sigma_8", kTwinSigma8); s8 != kTwinSigma8) add("sigma_8 = " + short_num(s8));
@@ -134,7 +116,7 @@ bool tng_name(const std::string& name, Run& r) {
 }
 
 // the folder's own name; a part of something larger (a zoom inside its twin's folder, a box of a set) with that in front
-std::string name_of(const fs::path& folder, Kind kind) {
+std::string run_name(const fs::path& folder, Kind kind) {
     std::string name = folder.filename().generic_string();
     const fs::path up = folder.parent_path();
     if (kind == Kind::box_set) return up.filename().generic_string() + "-" + (starts(name, "box-") ? name.substr(4) : name);
@@ -240,7 +222,7 @@ std::shared_ptr<Run> read_run(const std::string& folder_in) {
     if (const auto q = marker(dir / "quijote.json")) {
         r->marked = true;
         r->kind = Kind::quijote;
-        if (const json::object* p = sub(*q, "parameters")) r->h = num(*p, "h");
+        if (const json::object* p = obj(*q, "parameters")) r->h = num(*p, "h");
         if (r->h > 0) r->box = num(*q, "box_mpc_h") / r->h;
         r->particles = std::llround(std::cbrt(num(*q, "particles")));
         return r;
@@ -250,21 +232,21 @@ std::shared_ptr<Run> read_run(const std::string& folder_in) {
         const json::object& o = zoom ? *zoom : *twin;
         r->marked = true;
         r->h = kTngH;
-        if (const json::object* c = sub(o, "cosmology"); c && num(*c, "h") > 0) r->h = num(*c, "h");
+        if (const json::object* c = obj(o, "cosmology"); c && num(*c, "h") > 0) r->h = num(*c, "h");
         r->box = num(o, "box_mpc_h") / r->h;
         r->particles = int64_t(num(o, "particles"));
         r->redshifts = redshifts_of(o);
         r->variant = variant_of(o);
-        r->flags = text(o, "ps_dtfe");
+        r->flags = str(o, "ps_dtfe");
         if (zoom) {
             r->kind = Kind::zoom;
-            if (const json::object* p = sub(o, "parent")) r->particles = int64_t(num(*p, "particles") * std::max(1.0, num(o, "refine", 1)));
+            if (const json::object* p = obj(o, "parent")) r->particles = int64_t(num(*p, "particles") * std::max(1.0, num(o, "refine", 1)));
         } else {
             r->kind = is_file(dir.parent_path() / "set.json") ? Kind::box_set
-                      : text(o, "sim") == "Gpc" || r->box > 900 ? Kind::gpc
+                      : str(o, "sim") == "Gpc" || r->box > 900 ? Kind::gpc
                                                                 : Kind::twin;
         }
-        r->name = name_of(dir, r->kind);
+        r->name = run_name(dir, r->kind);
         return r;
     }
     if (!tng_name(r->name, *r) && starts(r->name, "Quijote-")) r->kind = Kind::quijote;

@@ -19,15 +19,15 @@ struct PSMeshPass
 // density, the velocity, the mass-weighted sums (momentum, dispersion), the streams, the caustic bits and the compact face sums.
 // Everything else keeps the loop.
 static inline bool psMeshEligible(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, PSFxState const &fx,
-                                  bool const metalDeposited, bool const massAudit, bool const slabMode)
+                                  bool const massAudit, bool const slabMode)
 {
     User_options const &u = passCtx.userOptions;
     Field const &f = passCtx.field;
-    if ( !std::is_same<Real, float>::value || metalDeposited || massAudit || slabMode || !gridsCtx.psExact || !u.periodic ) return false;
+    if ( !std::is_same<Real, float>::value || massAudit || slabMode || !gridsCtx.psExact || !u.periodic ) return false;
     if ( Env::tristate( "LAMINA_MESH_DEPOSIT" ) == 0 ) return false;
     if ( u.psHaloRelease > Real(0.) || u.psCausticCusps || u.psMap || u.psTetTouchOut() || psCellStreams::on() ) return false;
     if ( fixedShareTestNanEvery() || !PSCpuProfile::projVolumes() ) return false;   // (the tests' hooks into the loop)
-    for (int g = 0; g < PS_FX_CPU_N; ++g)
+    for (int g = 0; g < PS_FX_N; ++g)
     {
         if ( !gridsCtx.fxSel[g] || ( g == PS_FX_DW && gridsCtx.massFxOn ) ) continue;   // (the mass grid's words are that one's too)
         if ( g == PS_FX_SCAL || g == PS_FX_SG || g == PS_FX_RM || ( g == PS_FX_GRAD && !fx.face ) ) return false;

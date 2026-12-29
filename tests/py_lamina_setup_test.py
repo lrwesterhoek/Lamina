@@ -266,7 +266,7 @@ def t_older():
     r = subprocess.run([str(APP), "--dump-setup", "/dev/stdin"], input=json.dumps({"pages": [1]}), capture_output=True, text=True,
                        timeout=300, env={**os.environ, "LAMINA_REPO": str(repo)})
     said = next(w["text"] for w in _texts(json.loads(r.stdout)["pages"][0]) if "PS-DTFE" in w["text"]).split("\n")
-    assert said[:3] == ["✔ PS-DTFE 1.0 · CPU only · no TBB: slower", "⚠ DTFE 1.0 · CPU only · older than the source", "✔ lamina 1.0"], said
+    assert said[:3] == ["✔ PS-DTFE 1.0 · no TBB: slower", "⚠ DTFE 1.0 · older than the source", "✔ lamina 1.0"], said
 
 
 def _texts(w):

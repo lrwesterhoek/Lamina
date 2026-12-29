@@ -16,6 +16,7 @@
 
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_voids.h"
+#include "../analysis/json_get.h"
 #include "../analysis/util.h"
 #include "../gb_units.h"
 #include "explore_rows.h"
@@ -397,7 +398,7 @@ std::optional<MarkLayer> MarksPanel::skeleton(const SliceGeom& g, const std::arr
     // the key: what is on screen
     const auto done = [&]() -> std::optional<MarkLayer> {
         const bool none = r.layer.lines.empty() && r.layer.dots.empty();
-        say(r, none ? "none on this map" : "");
+        say(r, none ? "none on this map" : in->cosmo.no_omega ? ex::cosmology_note(in->cosmo) : "");
         if (none) return std::nullopt;
         const QRectF on(QPointF(view[0], view[1]), QPointF(view[2], view[3]));
         r.layer.key.clear();
@@ -485,8 +486,8 @@ void MarksPanel::restore_state(const json::object& d, bool ticks) {
     for (const auto& [k, r] : {std::pair{"skeleton", skeleton_.get()}, {"tides", tides_.get()}}) {
         const json::value* v = d.if_contains(k);
         if (!v || !v->is_object()) continue;
-        const json::value *on = v->as_object().if_contains("on"), *smooth = v->as_object().if_contains("smoothing");
-        r->typed = smooth && smooth->is_number() ? std::max(0.0, smooth->to_number<double>()) : 0;
+        const json::value *on = v->as_object().if_contains("on");
+        r->typed = std::max(0.0, jget::num(v->as_object(), "smoothing"));
         if (ticks && on && on->is_bool()) {
             const QSignalBlocker quiet(r->tick);
             r->tick->setChecked(on->as_bool());

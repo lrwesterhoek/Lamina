@@ -1,12 +1,12 @@
 // Part of ps_interpolation.cc (included in order inside its #ifdef PHASE_SPACE, never compiled alone). The pass's
-// fixed-point moment state (PSFxState), the walk that bounds its words (psFxBoundWalk) and the face walk (psFaceWalk).
+// fixed-point moment state (PSFxState) and the walk that bounds its words (psFxBoundWalk).
 
 // The pass's moment grids as fixed-point sums (fxg in interpolateGrid_phaseSpace): which grids it accumulates, their words,
 // their Real accumulators and their bounds and units. Used per pass, never per cell.
 struct PSFxState
 {
-    PSFxWords (&fxg)[PS_FX_CPU_N];
-    bool const (&fxSel)[PS_FX_CPU_N];
+    PSFxWords (&fxg)[PS_FX_N];
+    bool const (&fxSel)[PS_FX_N];
     User_options &userOptions;
     Quantities *quantities;
     Field &field;
@@ -15,8 +15,8 @@ struct PSFxState
     std::vector< Pvector<Real,noVelComp> > &dispVel;
     bool fxVelBound, fxScalSel, fxSGradSel;
     Real cellVolume;
-    // --face-gradient: this pass accumulates the face sums (the exact CPU deposit): words faceS (9 per cell), faceN (NO_DIM),
-    // outside the PSFxGrid set so the GPU's grids and counters are untouched, and the grid spacing their bound counts planes with
+    // --face-gradient: this pass accumulates the face sums (the exact deposit): words faceS (9 per cell), faceN (NO_DIM), and
+    // the grid spacing their bound counts planes with
     bool face = false;
     // the compact layout (a periodic box, no '--grid-window'): each face's sums once, at the cell above it (its lower
     // face), NO_DIM x (3 + 1 + 1) words per cell instead of 2 x NO_DIM x (3 + 1 + 1) (Quantities::face_velocity_lo)
@@ -31,25 +31,11 @@ struct PSFxState
     PSFxWords faceR;                 // (the stream density rho_s/rho_bar integrated over each face)
     PSFxWords faceM;                 // (the momentum rho_s v_s,j integrated over each face, 3 per face)
     Real const *gridDx = nullptr;
-    // the bounds the GPU extraction summed for this pass (same tets, same block order), kept for the face sums' units so no
-    // second bound walk runs after a GPU deposit (psFxBoundsFromGpu says when they stand in for the walk's)
-    PSFixedBounds gpuBounds;
-    bool gpuBoundsValid = false;
-    // the CPU --grid-window deposit's kept list (PSKeptList; null or !want: none), built by the bound walk
+    // the --grid-window deposit's kept list (PSKeptList; null or !want: none), built by the bound walk
     PSKeptList *kept = nullptr;
-    // the face walk ran beside the GPU deposit (the default, PSEarlyFaceWalk) and the device call succeeded:
-    // the face words are filled and their units set, so psCpuFixedUnits and the walk after the deposit leave them
-    // alone; and that walk's wall time
-    bool faceWalked = false;
-    double faceWalkSec = 0.;
-    // forgets the face words and their units (a walk beside the GPU deposit that is thrown away)
-    void faceRelease()
-    {
-        for (PSFxWords *const p : { &faceS, &faceN, &faceP, &faceR, &faceM }) p->release();
-    }
 
     // the Real accumulator of grid g, allocated (zeroed) if the pass has none yet: a grid that is not a fixed-point
-    // sum after all (no unit, or the GPU's float grid)
+    // sum after all (no unit)
     void ensureReal(int const g)
     {
         if ( !fxSel[g] ) return;
@@ -130,8 +116,7 @@ struct PSFxState
         }
     }
     // One kept tet's terms of the bounds (PSFixedBounds::addTet): the largest |value| it can deposit per grid, from the vertex
-    // values and the gradients the CPU deposit forms (geo.posMatInv, Real). The GPU kernel's float gradients may exceed these
-    // near the degeneracy cut; the factor-4 headroom in the unit absorbs it (psMomentFixedScale).
+    // values and the gradients the deposit forms (geo.posMatInv, Real).
     void tetBound(Cell_handle const &cell, PSCellGeometry const &geo, double const tetMass, PSFixedBounds &fb) const
     {
         double const V = geo.cellAbsDet / double(factorial(NO_DIM));
@@ -211,7 +196,7 @@ struct PSFxState
     // keeps the float sums.
     float unit(int const g, double const bound) const
     {
-        static char const *const name[PS_FX_CPU_N] = { "velocity moment", "dispersion second moment", "velocity-gradient moment",
+        static char const *const name[PS_FX_N] = { "velocity moment", "dispersion second moment", "velocity-gradient moment",
             "moment weight", "exact multiplicity", "dispersion mean", "dispersion weight", "scalar moment",
             "scalar-gradient moment", "released multiplicity" };
         float scale = 0.f;
@@ -221,17 +206,16 @@ struct PSFxState
                 << "sums it in floating point (not bit-reproducible).\n" << MESSAGE::EndWarning;
         return 0.f;
     }
-    // --verbose 3: the pass's fixed-point units, one line -- the mass grid's and each moment grid's
-    // 2^k (DW, the mass grid's twin, left out) -- the same for a GPU and a CPU deposit of one pass
-    // (tests/ps_window_check.sh compares a GPU and a CPU --grid-window run's lines).
-    void logUnits(char const *path, float const massScale, float const (&scale)[PS_FX_N]) const
+    // --verbose 3: the pass's fixed-point units, one line -- the mass grid's and each moment grid's 2^k (left out: DW, the
+    // mass grid's twin, and the released multiplicity)
+    void logUnits(float const massScale) const
     {
         if ( userOptions.verboseLevel < 3 ) return;
         std::ostringstream line;
-        line << "PS-DTFE fixed-point units (" << path << "): mass ";
+        line << "PS-DTFE fixed-point units (CPU): mass ";
         if ( massScale > 0.f ) line << "2^" << std::ilogb( massScale ); else line << "float";
-        for (int g = 0; g < PS_FX_N; ++g)
-            if ( g != PS_FX_DW && scale[g] > 0.f ) line << ", [" << g << "] 2^" << std::ilogb( scale[g] );
+        for (int g = 0; g < PS_FX_RM; ++g)
+            if ( g != PS_FX_DW && !fxg[g].w.empty() ) line << ", [" << g << "] 2^" << std::ilogb( fxg[g].scale );
         if ( userOptions.verboseLevel == MESSAGE::bothLogs )
             MESSAGE::Message( userOptions.verboseLevel ) << line.str() + "\n" << MESSAGE::Flush;
         else
@@ -242,8 +226,7 @@ struct PSFxState
 // The bounds of the pass's fixed-point units: one walk over the cells with the deposit's own filter and tet mass, summing
 // PSFixedBounds per tet. Cells go in blocks of 256 claimed by the team's threads (PSBlockClaim); each block's sums are made by
 // the one thread that claimed it, from zero, in the cells' order, then added in block order: the 13 doubles are the same at every
-// thread count and claim order, and the same a GPU deposit takes (gpuBoundPart). --grid-window: only tets that reach the window
-// count (windowTouched, as the GPU extraction), so GPU and CPU window deposits take the same units.
+// thread count and claim order. --grid-window: only tets that reach the window count (windowTouched).
 static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx, bool const psVertexMass)
 {
     DT &dt = passCtx.dt;   // (PS_FINITE_CELLS_BEGIN / END)
@@ -286,7 +269,7 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
         claim.nCells = k;
     }
     std::vector<PSFixedBounds> part( std::max( claim.blockStart.size(), size_t(1) ) );
-    std::vector<size_t> windowTets( nT, 0 );   // (--grid-window: the tets that reach it, per thread; psWindowTetsTaken)
+    std::vector<size_t> tetsKept( nT, 0 );   // (per thread, for the profile; --grid-window: those that reach it)
     // the kept list (PSKeptList): per thread, its cells with their block (each thread claims rising blocks), merged below in
     // block order; the cull is the deposit loop's (psEarlyWindowOut, a cell wider than psWindowTouched), and only the cells
     // that also touch the window add to the bounds, as without the list
@@ -319,9 +302,9 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
                 }
                 else if ( !psFilterCell( cell, userOptions, boxCoordinates, true, NULL, geo, false, outsideWindow ) )
                     continue;
-                ++windowTets[th];
+                ++tetsKept[th];
                 double tetMass;
-                if ( psVertexMass ) tetMass = psVertexShareMass(cell);   // (as the CPU deposit: in double)
+                if ( psVertexMass ) tetMass = psVertexShareMass(cell);   // (as the deposit: in double)
                 else
                 {
                     double Lag[NO_DIM][NO_DIM];
@@ -363,16 +346,10 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
         kept->valid = true;
         kept->walkSec = PSCpuProfile::now() - profT0;
     }
-    if ( windowMode )
-    {
-        size_t n = 0;
-        for (size_t const k : windowTets) n += k;
-        psWindowTetsCount( n );
-    }
     if ( PSCpuProfile::on() )
     {
         size_t n = 0;
-        for (size_t const k : windowTets) n += k;
+        for (size_t const k : tetsKept) n += k;
         std::fprintf( stderr, "PS-DTFE CPU profile: bound walk %.2f s on %zu thread(s) over %zu tets, %zu kept%s%s\n",
                       PSCpuProfile::now() - profT0, nT, noTotalCells, n, windowMode ? " (in the window)" : "",
                       passCtx.cellOrd ? " (window load: the cells within reach)" : "" );
@@ -385,7 +362,7 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
         line << "LAMINA_TEST_FX_BOUNDS: bound walk on " << nT << " thread(s), " << claim.blockStart.size()
              << " blocks; sums";
         char word[48];
-        for (int g = 0; g < PS_FX_CPU_N; ++g)
+        for (int g = 0; g < PS_FX_N; ++g)
         {
             std::snprintf( word, sizeof(word), " %a", fb.B[g] );
             line << word;
@@ -399,97 +376,3 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
     }
     return fb;
 }
-
-#if NO_DIM==3
-// --face-gradient beside a GPU deposit: the face sums (psDepositFaces) of every kept tetrahedron from ONE CPU walk, on the bound
-// walk's skeleton (same filter, mass, gradient and block order as the deposit loop, GPU-deferred tets included), then the
-// deposit loop's span test or face-only test (psOwnsUpperBoundarySection). It writes the face words only, shared by its threads
-// (relaxed atomics, order-free). 'threads': the walk's team (it runs outside the partition loop's team). 'dropsOut': where
-// dropped shares are counted (FX_DROP_SLOTS counters, or null: the run's), for a walk whose sums may be thrown away.
-static void psFaceWalk(PSPassCtx const &passCtx, PSFxState &fx, bool const psVertexMass, int const threads,
-                       unsigned long long *const dropsOut)
-{
-    DT &dt = passCtx.dt;   // (PS_FINITE_CELLS_BEGIN / END)
-    User_options &userOptions = passCtx.userOptions;
-    Box &boxCoordinates = passCtx.boxCoordinates;
-    size_t const noTotalCells = passCtx.noTotalCells;
-    bool const windowMode = passCtx.windowMode;
-    Real boxL[2*NO_DIM], dxL[NO_DIM];
-    size_t nGridL[NO_DIM], subOriginL[NO_DIM], subDimsL[NO_DIM];
-    for (int d = 0; d < NO_DIM; ++d)
-    {
-        boxL[2*d] = boxCoordinates[2*d]; boxL[2*d+1] = boxCoordinates[2*d+1];
-        dxL[d] = passCtx.dx[d]; nGridL[d] = passCtx.nGrid[d];
-        subOriginL[d] = passCtx.subOrigin[d]; subDimsL[d] = passCtx.subDims[d];
-    }
-    bool const periodic = userOptions.periodic;
-    double const avgDensity = userOptions.rhoBar();   // rho_bar in double, as the deposit loop takes it (avgDensityL)
-    size_t const BLK = 256;
-    size_t const nBlocks = noTotalCells / BLK + 1;
-    size_t const nT = size_t( std::max( 1, std::min( threads, int( std::min<size_t>( nBlocks, 1024 ) ) ) ) );
-    bool const atomic = nT > 1;
-    std::vector<unsigned long long> dropPart( dropsOut ? nT * FX_DROP_SLOTS : 0, 0ull );   // (per walk thread)
-    auto faceRun = [&](size_t const th)
-    {
-        FixedShareDropSinkScope const sink( dropsOut ? &dropPart[th * FX_DROP_SLOTS] : nullptr );
-        PSFxSink const S = fx.faceS.sink( th ), N = fx.faceN.sink( th ), P = fx.faceP.sink( th ), R = fx.faceR.sink( th ),
-                       M = fx.faceM.sink( th );
-        size_t idx = 0;
-        for (auto it = PS_FINITE_CELLS_BEGIN; it != PS_FINITE_CELLS_END; ++it, ++idx)
-        {
-            if ( ( idx / BLK ) % nT != th ) continue;
-            Cell_handle cell = it;
-            PSCellGeometry geo;
-            // (the span test as the filter's early reject: on the wrapped positions the loop tests, before the inverse;
-            // with the loop's face-only case, a tetrahedron outside the grid that owns an upper boundary section)
-            if ( !psFilterCell(cell, userOptions, boxCoordinates, true, NULL, geo, false,
-                               [&](PosReal const (&ep)[NO_DIM+1][NO_DIM])
-                               { return !psLoopSpanReaches( ep, boxL, dxL, nGridL, periodic, windowMode, subOriginL, subDimsL )
-                                        && !psOwnsUpperBoundarySection( ep, boxL, dxL, nGridL, periodic,
-                                                                        windowMode ); }) )
-                continue;
-            double tetMass;   // (the deposit loop's: psVertexShareMass, or rho_bar times the Lagrangian volume, in Real)
-            if ( psVertexMass ) tetMass = double( Real( psVertexShareMass(cell) ) );
-            else
-            {
-                double Lag[NO_DIM][NO_DIM];
-                for (int v = 0; v < NO_DIM; ++v)
-                    for (int i = 0; i < NO_DIM; ++i)
-                        Lag[v][i] = double(cell->vertex(v+1)->point()[i]) - double(cell->vertex(0)->point()[i]);
-                tetMass = double( Real( avgDensity * std::fabs(determinant(Lag)) / factorial(NO_DIM) ) );
-            }
-            // the deposit loop's clamp: a negative mass to 0, a NaN kept, so that its momentum shares (P) are left
-            // out and counted here as the loop counts them (a zero share would add the same nothing, uncounted)
-            if ( tetMass < 0. ) tetMass = 0.;
-            // LAMINA_TEST_NAN_SHARE (ps_deposit_params.h), after the clamp as in the deposit loop: the hooked tetrahedron's
-            // density is NaN there, so its momentum shares (P) are dropped and counted; the same here
-            if ( fixedShareTestNanEvery() && fixedShareTestNan( double(cell->vertex(0)->point()[0]), double(cell->vertex(0)->point()[1]),
-                                                                double(cell->vertex(0)->point()[NO_DIM-1]) ) )
-                tetMass = std::numeric_limits<double>::quiet_NaN();
-            // the constant velocity gradient, as the deposit loop forms it (geo.posMatInv, Real)
-            Vertex_handle base = cell->vertex(0);
-            Real velGrad[NO_DIM][noVelComp], temp[NO_DIM][noVelComp];
-            for (int v = 0; v < NO_DIM; ++v)
-                for (size_t i = 0; i < noVelComp; ++i)
-                    temp[v][i] = cell->vertex(v+1)->info().velocity(i) - base->info().velocity(i);
-            matrixMultiplication<noVelComp>(geo.posMatInv, temp, velGrad);
-            double v0[noVelComp];
-            for (size_t j = 0; j < noVelComp; ++j) v0[j] = double( base->info().velocity(j) );
-            double const vTet = double(geo.cellAbsDet) / double(factorial(NO_DIM));
-            double const rhoTet = ( vTet > 0. && avgDensity > 0. ) ? tetMass / ( vTet * avgDensity ) : 0.;
-            psDepositFaces( geo.eulerPos, boxL, dxL, nGridL, periodic, subOriginL, subDimsL, 0L, LONG_MAX,
-                            velGrad, v0, S, N, P, R, M, rhoTet, atomic, fx.faceCompact );
-        }
-    };
-    {
-        CorePool::Hold const hold( int(nT) - 1 );   // (a static team: its cores counted in the pool, thread_count.h)
-        std::vector<std::thread> pool;
-        for (size_t th = 1; th < nT; ++th) pool.emplace_back( faceRun, th );
-        faceRun( 0 );
-        for (std::thread &x : pool) x.join();
-    }
-    if ( dropsOut )
-        for (size_t th = 0; th < nT; ++th)
-            for (int k = 0; k < FX_DROP_SLOTS; ++k) dropsOut[k] += dropPart[th * FX_DROP_SLOTS + k];
-}
-#endif

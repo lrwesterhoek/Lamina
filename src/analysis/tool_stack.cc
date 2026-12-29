@@ -19,7 +19,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include "../posix_compat.h"
@@ -67,10 +66,7 @@ constexpr int64_t kPointBytes = 24 + 88 + 24 + 88;
 constexpr int kExactMaxConcurrent = 3;
 constexpr double kExactCachedPartitionGb = 6.0;
 constexpr double kExactMergeParkGb = 8.0;
-const char* const kExactGpuSplit = "share";
-const char* const kExactGpuShare = "0.4";
 constexpr int64_t kNuDefault = 4096, kSlicesDefault = 512;
-constexpr double kExactGpuTetShare = 0.35;
 
 // --method exact: field -> (the program's '--field' values and switches, the file it writes, the redshift exponent of
 // the velocity unit; 0 = none)
@@ -210,16 +206,9 @@ bool py_equal(const json::value& a, const json::value& b) {
 }
 
 // ---------------------------------------------------------------------------------------------- paths
-std::string expanduser(const std::string& p) {
-    if (p == "~" || starts_with(p, "~/")) {
-        if (const char* h = std::getenv("HOME")) return std::string(h) + p.substr(1);
-    }
-    return p;
-}
-
 std::string path_join(const std::string& a, const std::string& b) { return py_path(a + "/" + b); }
 
-// Python's Path.parent / Path.name
+// Python's Path.parent
 std::string path_parent(const std::string& p0) {
     const std::string p = py_path(p0);
     const size_t s = p.rfind('/');
@@ -227,21 +216,6 @@ std::string path_parent(const std::string& p0) {
     if (s == 0) return "/";
     if (p == "//") return p;
     return p.substr(0, s);
-}
-std::string path_name(const std::string& p0) {
-    const std::string p = py_path(p0);
-    const size_t s = p.rfind('/');
-    const std::string n = s == std::string::npos ? p : p.substr(s + 1);
-    return n == "." ? "" : n;
-}
-
-bool is_file(const std::string& p) {
-    struct stat st {};
-#ifdef _WIN32
-    // (a program named as on Unix, 'PS-DTFE', is its .exe there)
-    if (!(stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) && stat((p + ".exe").c_str(), &st) == 0) return S_ISREG(st.st_mode);
-#endif
-    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 bool exists(const std::string& p) {
     struct stat st {};
@@ -262,17 +236,15 @@ struct Exit : std::runtime_error {
 
 // ---------------------------------------------------------------------------------------------- the options
 struct Args {
-    std::string sim, combined, ics, axis = "z", out, cache, run_mode = "performance", gpu_split, gpu_share, binary;
+    std::string sim, combined, ics, axis = "z", out, cache, run_mode = "performance", binary;
     std::string method = "point";
     std::optional<int> snap, grid, nu, slices;
-    double mpc_unit = 1000.0, cached_partition_gb = kExactCachedPartitionGb, gpu_tet_share = kExactGpuTetShare,
-           padding = kPsPadding;
+    double mpc_unit = 1000.0, cached_partition_gb = kExactCachedPartitionGb, padding = kPsPadding;
     std::vector<double> range, window;
     std::vector<std::string> fields = kDefaultFields;
     int partition = 0, slices_per_run = 0, max_concurrent = kExactMaxConcurrent, rows_per_request = 0, max_slices = 0;
     bool estimate = false, no_vertex_mass = false, no_caffeinate = false, no_voids = false, ics_given = false;
     bool no_flat_mesh = false, no_sweep = false;
-    bool gpu = false;               // --method exact: the GPU deposits part of each run (--gpu-split, --gpu-share)
 };
 
 // ---------------------------------------------------------------------------------------------- the log
@@ -416,11 +388,6 @@ std::vector<std::vector<int64_t>> runs_of(const std::vector<int64_t>& todo, int6
     }
     if (!cur.empty()) out.push_back(cur);
     return out;
-}
-
-std::string device_text(const Args& a) {
-    if (!a.gpu) return "the CPU";
-    return "the CPU and the GPU (split " + a.gpu_split + (a.gpu_split == "share" ? ", share " + a.gpu_share : "") + ")";
 }
 
 std::string revision() {
@@ -600,7 +567,7 @@ std::string find_ps_binary() {
     if (const char* d = ::Env::value("LAMINA_BIN_DIR"); d && *d) cands.push_back(path_join(d, "PS-DTFE"));
     cands.push_back(path_join(repo_root(), "PS-DTFE"));
     for (const auto& c : cands)
-        if (is_file(c) && access(c.c_str(), X_OK) == 0) return c;   // (Windows: X_OK asks only that it exists)
+        if (is_program(c) && access(c.c_str(), X_OK) == 0) return c;   // (Windows: X_OK asks only that it exists)
     const std::string w = which("PS-DTFE");
     if (!w.empty()) return w;
     std::string looked;
@@ -616,7 +583,7 @@ int run_point(const Args& a, const std::string& combined, const std::string& ics
     const bool vel_grad = std::find(fields.begin(), fields.end(), "velDiv") != fields.end();
     auto has = [&](const char* n) { return std::find(fields.begin(), fields.end(), n) != fields.end(); };
     const int64_t rows = 0 < a.rows_per_request && a.rows_per_request < nv ? a.rows_per_request : nv;
-    log("   building or loading the tessellation ...", "   starting the query server on " + path_name(combined) + " (the first start builds every partition into " + cache +
+    log("   building or loading the tessellation ...", "   starting the query server on " + name_of(combined) + " (the first start builds every partition into " + cache +
         ") ...");
     const auto t0 = std::chrono::steady_clock::now();
     auto since = [](std::chrono::steady_clock::time_point t) {
@@ -626,7 +593,7 @@ int run_point(const Args& a, const std::string& combined, const std::string& ics
     double scale = 1.0;
     try {
         QueryServerOptions o;
-        o.binary = a.binary.empty() ? find_ps_binary() : canonical_path(expanduser(a.binary));
+        o.binary = a.binary.empty() ? find_ps_binary() : canonical_path(runlog::expand_user(a.binary));
         o.snapshot = combined;
         o.periodic = true;
         o.mpc_unit = py_float_repr(a.mpc_unit);
@@ -783,88 +750,10 @@ int run_point(const Args& a, const std::string& combined, const std::string& ics
 }
 
 // ---------------------------------------------------------------------------------------------- --method exact
-// --gpu-split plan: the '--gpu-share list:' value for a run from the previous run's window tetrahedra per partition
-std::string plan_gpu_split(const std::map<int64_t, int64_t>& prev, double share, int64_t total) {
-    share = std::min(std::max(share, 0.0), 1.0);
-    std::vector<std::pair<int64_t, int64_t>> order(prev.begin(), prev.end());
-    std::sort(order.begin(), order.end(), [](const auto& x, const auto& y) {
-        return x.second != y.second ? x.second > y.second : x.first < y.first;
-    });
-    double gl = 0, cl = 0;
-    std::vector<int64_t> gpu;
-    for (const auto& [pi, n] : order) {
-        if (share >= 1.0 || (share > 0.0 && gl * (1.0 - share) <= cl * share)) {
-            gpu.push_back(pi);
-            gl += double(n);
-        } else {
-            cl += double(n);
-        }
-    }
-    if (share >= 0.5)
-        for (int64_t pi = 0; pi < total; pi++)
-            if (!prev.count(pi)) gpu.push_back(pi);
-    std::sort(gpu.begin(), gpu.end());
-    std::string s = "list:";
-    for (size_t i = 0; i < gpu.size(); i++) s += (i ? "," : "") + std::to_string(gpu[i]);
-    return s;
-}
-
-struct DepositTimes {
-    char device;
-    double seconds;
-    std::optional<int64_t> tets;
-};
-
-// The program's 'partition deposit seconds' line -> {index: (device, seconds, window tets)}
-std::optional<std::map<int64_t, DepositTimes>> parse_gpu_split(const std::string& line) {
-    static const std::regex re(R"(partition deposit seconds[^:]*:\s*(.*)$)");
-    std::smatch m;
-    if (!std::regex_search(line, m, re)) return std::nullopt;
-    std::map<int64_t, DepositTimes> out;
-    std::istringstream ss(m[1].str());
-    std::string tok;
-    while (ss >> tok) {
-        std::vector<std::string> parts;
-        std::stringstream ts(tok);
-        std::string p;
-        while (std::getline(ts, p, ':')) parts.push_back(p);
-        if (!tok.empty() && tok.back() == ':') parts.push_back("");
-        if (parts.size() < 2 || parts[0].empty() || !std::all_of(parts[0].begin(), parts[0].end(), ::isdigit)) continue;
-        if (parts[1].empty() || (parts[1][0] != 'G' && parts[1][0] != 'C')) continue;
-        try {
-            DepositTimes d{parts[1][0], std::stod(parts[1].substr(1)), std::nullopt};
-            if (parts.size() > 2) d.tets = std::stoll(parts[2]);
-            out[std::stoll(parts[0])] = d;
-        } catch (...) {
-            throw std::runtime_error("could not read the program's line: " + line);
-        }
-    }
-    return out;
-}
-
-// Python's json.dumps(..., sort_keys=True): the keys of every object in order
-json::value sorted_keys(const json::value& v) {
-    if (v.is_object()) {
-        std::vector<std::string> keys;
-        for (const auto& kv : v.get_object()) keys.emplace_back(kv.key());
-        std::sort(keys.begin(), keys.end());
-        json::object o;
-        for (const auto& k : keys) o[k] = sorted_keys(v.get_object().at(k));
-        return o;
-    }
-    if (v.is_array()) {
-        json::array arr;
-        for (const auto& e : v.get_array()) arr.push_back(sorted_keys(e));
-        return arr;
-    }
-    return v;
-}
-
 std::vector<std::string> exact_command(const Args& a, const std::string& binary, const std::string& combined,
                                        const std::string& ics, const std::string& root, const std::vector<std::string>& fields,
                                        const std::array<int64_t, 3>& vgrid, const std::array<std::array<double, 2>, 3>& window,
-                                       const std::optional<std::array<int, 3>>& split, const std::string& cache,
-                                       const std::string& gpu_share) {
+                                       const std::optional<std::array<int, 3>>& split, const std::string& cache) {
     std::vector<std::string> grids{"density_a"}, switches;
     for (const auto& n : fields)
         for (const auto& o : exact_sources().at(n).opts) {
@@ -890,7 +779,6 @@ std::vector<std::string> exact_command(const Args& a, const std::string& binary,
         for (int v : *split) cmd.push_back(std::to_string(v));
     }
     if (a.max_concurrent > 0) cmd.insert(cmd.end(), {"--max-concurrent", std::to_string(a.max_concurrent)});
-    if (!gpu_share.empty()) cmd.insert(cmd.end(), {"--gpu-share", gpu_share});
     cmd.insert(cmd.end(), {"--verbose", "2"});
     return cmd;
 }
@@ -935,7 +823,7 @@ void scan_window_file(std::ifstream& in, const std::string& path, const std::arr
 // Opens a window grid of the run: float32 or float64 (by its size), 'comps' values a cell.
 std::pair<std::string, bool> open_window_file(const ExactRunOut& r, const std::string& name, std::ifstream& in, int& comps) {
     const ExactSource& src = exact_sources().at(name);
-    const std::string path = path_parent(r.root) + "/" + path_name(r.root) + "." + src.suffix;
+    const std::string path = path_parent(r.root) + "/" + name_of(r.root) + "." + src.suffix;
     comps = src.suffix == "a_vel" ? 3 : src.suffix == "a_velGrad" ? 9 : 1;
     const int64_t cells = r.count[0] * r.count[1] * r.count[2];
     const int64_t n = cells * comps;
@@ -943,7 +831,7 @@ std::pair<std::string, bool> open_window_file(const ExactRunOut& r, const std::s
     if (stat(path.c_str(), &st) != 0) throw std::runtime_error("[Errno 2] No such file or directory: '" + path + "'");
     const int64_t size = int64_t(st.st_size);
     if (size != 4 * n && size != 8 * n)
-        throw std::runtime_error(path_name(path) + " holds " + std::to_string(size) + " bytes, not the window's " +
+        throw std::runtime_error(name_of(path) + " holds " + std::to_string(size) + " bytes, not the window's " +
                                  std::to_string(cells) + " x " + std::to_string(comps) + " values");
     in.open(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot read " + path);
@@ -1056,12 +944,12 @@ int binary_real_bytes(const std::string& binary) {
 
 // --method exact in ONE PS-DTFE run ('--ps-stack', src/dtfe/ps_stack_run.cc): it sweeps the box along the stack's axis, writes every
 // slice straight into the stack's files and names it on its output; here the slices are flushed, marked done and logged. For the
-// density, the stream counts and the caustic classes on the CPU. No value: that program refused (its options, or the memory), or
+// density, the stream counts and the caustic classes. No value: that program refused (its options, or the memory), or
 // this stack asks for more than it makes; the window runs below then make the slices.
 bool sweep_wanted(const Args& a, const std::vector<std::string>& fields) {
     if (::Env::tristate("LAMINA_STACK_SWEEP") == 0) return false;
     // (options that name the window runs' own settings ask for the window runs)
-    if (a.gpu || a.partition || a.slices_per_run > 0 || a.no_sweep) return false;
+    if (a.partition || a.slices_per_run > 0 || a.no_sweep) return false;
     for (const auto& n : fields)
         if (n != "density" && n != "streams" && n != "caustic") return false;
     return true;
@@ -1073,8 +961,8 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
                              const std::vector<std::string>& fields, const std::string& out, std::vector<int64_t>& todo, Log& log,
                              const std::array<int64_t, 3>& vgrid, const std::array<int64_t, 3>& voff, int64_t cap,
                              times::Summary& said) {
-    const std::string binary = canonical_path(expanduser(a.binary.empty() ? path_join(repo_root(), "PS-DTFE") : a.binary));
-    if (!is_file(binary)) return std::nullopt;                      // (run_exact says so)
+    const std::string binary = canonical_path(runlog::expand_user(a.binary.empty() ? path_join(repo_root(), "PS-DTFE") : a.binary));
+    if (!is_program(binary)) return std::nullopt;                      // (run_exact says so)
     const auto ax = plane_axes(geo.axis);
     double room = sweep_room();
     const double avail = available_memory_bytes();
@@ -1204,8 +1092,8 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
               const std::vector<std::string>& fields, const std::string& out, const std::string& cache,
               const std::vector<int64_t>& todo, Log& log, const std::array<int64_t, 3>& vgrid,
               const std::array<int64_t, 3>& voff, int64_t k_run, int64_t cap, times::Summary& said) {
-    const std::string binary = canonical_path(expanduser(a.binary.empty() ? path_join(repo_root(), "PS-DTFE") : a.binary));
-    if (!is_file(binary)) {
+    const std::string binary = canonical_path(runlog::expand_user(a.binary.empty() ? path_join(repo_root(), "PS-DTFE") : a.binary));
+    if (!is_program(binary)) {
         log("!! " + binary + " is not built (make PS-DTFE)");
         return 1;
     }
@@ -1241,7 +1129,6 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
         }
     };
     if (a.cached_partition_gb > 0) setdefault("LAMINA_CACHED_PARTITION_GB", g(a.cached_partition_gb));
-    log.detail("Device: " + device_text(a));
     if (a.max_concurrent != 1) {
         setdefault("LAMINA_MERGE_STAGE_GB", g(kExactMergeParkGb));
         setdefault("LAMINA_MERGE_SPILL", "0");
@@ -1250,12 +1137,6 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
     // the window's grids to the disk once more
     setdefault("LAMINA_CHECKPOINT", "0");
     SliceWriter wr(out, fields, geo, todo.size(), log, cap);
-    const std::string split_file = path_join(out, "gpu_split.json");
-    json::object splits;
-    if (exists(split_file)) {
-        auto v = read_json_file(split_file);
-        if (v && v->is_object()) splits = v->as_object();
-    }
     int rc = 0;
     double peak_gb = 0;
     std::unique_ptr<Child> proc;
@@ -1276,29 +1157,6 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
             const auto& run = runs[ri];
             const std::string& scratch = scratches[ri % 2];
             const int64_t k0 = run.front(), k1 = run.back() + 1;
-            std::string gpu_share;
-            if (a.gpu_split == "share" && !a.gpu_share.empty() && a.gpu_share != "auto") gpu_share = a.gpu_share;
-            else if (a.gpu_split == "live") gpu_share = "live";
-            else if (a.gpu_split == "plan") {
-                // the run just before this one in the stack (its slices end where these begin), if it was kept
-                for (const auto& kv : splits) {
-                    if (!kv.value().is_object()) continue;
-                    const auto& pv = kv.value().get_object();
-                    const bool ends_here = pv.contains("k1") && is_number(pv.at("k1")) && as_double(pv.at("k1")) == double(k0);
-                    const bool has_tets = pv.contains("tets") && pv.at("tets").is_object() && !pv.at("tets").get_object().empty();
-                    if (ends_here && has_tets) {
-                        std::map<int64_t, int64_t> prev;
-                        for (const auto& t : pv.at("tets").get_object())
-                            prev[std::stoll(std::string(t.key()))] = json_int(t.value());
-                        gpu_share = plan_gpu_split(prev, a.gpu_tet_share,
-                                                   pv.contains("total") ? json_int(pv.at("total")) : 0);
-                        break;
-                    }
-                }
-            }
-            // a split with no share of its own (a 'plan' split's first run, '--gpu-share auto'): 'auto' named, since the
-            // program keeps an exact deposit on the CPU unless a '--gpu-share' (or '--gpu') asks for the GPU
-            if (gpu_share.empty() && a.gpu) gpu_share = "auto";
             // the window, its edges inside the cells (the program snaps them outward to the cell edges)
             std::array<std::array<double, 2>, 3> window{};
             std::array<int64_t, 3> count{};
@@ -1315,7 +1173,7 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
             if (exists(scratch)) fs::remove_all(scratch);
             fs::create_directory(scratch);
             const std::string root = path_join(scratch, "w");
-            const auto cmd = exact_command(a, binary, combined, ics, root, fields, vgrid, window, split, cache, gpu_share);
+            const auto cmd = exact_command(a, binary, combined, ics, root, fields, vgrid, window, split, cache);
             std::string joined;
             for (size_t i = 0; i < cmd.size(); i++) joined += (i ? " " : "") + cmd[i];
             std::fprintf(plog, "\n===== %s  slices %lld..%lld of %lld\n%s\n", now_text().c_str(), (long long)(k0 + 1),
@@ -1339,9 +1197,7 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                 pending.reset();
             }
             std::map<std::string, std::string> notes;
-            std::optional<std::map<int64_t, DepositTimes>> parts_split;
             static const std::regex re_parts(R"((\d+) of (\d+) partitions never reach)");
-            static const std::regex re_list(R"('--gpu-share (list:[0-9,]*)' replays it)");
             std::string line;
             while (proc->read_line(line)) {
                 std::fwrite(line.data(), 1, line.size(), plog);
@@ -1361,10 +1217,6 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                     notes["rss"] = v;
                 } else if (ls.find("reading the particles after all") != std::string::npos) {
                     notes["build"] = "partitions not cached: built and cached";
-                } else if (ls.find("partition deposit seconds") != std::string::npos) {
-                    parts_split = parse_gpu_split(ls);
-                } else if (ls.find("replays it") != std::string::npos) {
-                    if (std::regex_search(ls, m, re_list)) notes["list"] = m[1].str();
                 }
             }
             const int rc_run = proc->wait();
@@ -1380,48 +1232,6 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                 if (notes.count(k)) msg += ", " + notes[k];
             if (notes.count("rss")) msg += ", peak memory " + notes["rss"], peak_gb = std::max(peak_gb, std::atof(notes["rss"].c_str()));
             log.detail(msg);
-            if (parts_split && !parts_split->empty()) {
-                const auto& ps = *parts_split;
-                std::map<int64_t, int64_t> tets;
-                for (const auto& [pi, v] : ps)
-                    if (v.tets) tets[pi] = *v.tets;
-                int64_t n_g = 0, n_all = 0, on_gpu = 0;
-                double s_g = 0, s_c = 0;
-                for (const auto& [pi, n] : tets) {
-                    if (ps.at(pi).device == 'G') n_g += n;
-                    n_all += n;
-                }
-                for (const auto& [pi, v] : ps) {
-                    if (v.device == 'G') s_g += v.seconds, on_gpu++;
-                    else s_c += v.seconds;
-                }
-                int64_t total = 0;
-                if (notes.count("parts")) {
-                    std::smatch m;
-                    static const std::regex re_of(R"(of (\d+))");
-                    if (std::regex_search(notes["parts"], m, re_of)) total = std::stoll(m[1].str());
-                }
-                json::object rec;
-                rec["k0"] = k0;
-                rec["k1"] = k1;
-                rec["mode"] = a.gpu_split;
-                rec["asked"] = gpu_share;
-                rec["list"] = notes.count("list") ? notes["list"] : "";
-                rec["total"] = total;
-                json::object jt, js;
-                for (const auto& [pi, n] : tets) jt[std::to_string(pi)] = n;
-                for (const auto& [pi, v] : ps) js[std::to_string(pi)] = v.seconds;
-                rec["tets"] = jt;
-                rec["seconds"] = js;
-                rec["run_s"] = py_round(run_s, 2);
-                splits[std::to_string(k0)] = rec;
-                write_text_atomic(split_file, py_json_dumps(sorted_keys(splits), 1), "tmp");
-                std::string gl = "   GPU split (" + a.gpu_split + (starts_with(gpu_share, "list:") ? ", planned" : "") + "): " +
-                                 std::to_string(on_gpu) + " of " + std::to_string(ps.size()) + " partitions on the GPU";
-                if (n_all) gl += ", " + f("%.2f", double(n_g) / double(n_all)) + " of the window's tetrahedra";
-                gl += "; deposits " + f("%.0f", s_g) + " s GPU, " + f("%.0f", s_c) + " s CPU";
-                log.detail(gl);
-            }
             pending = ExactRunOut{k0, k1, root, scratch, count, run_s};
         }
         if (pending) {
@@ -1543,10 +1353,6 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
         ("cached-partition-gb", po::value(&a.cached_partition_gb), "exact, runs of a few slices: memory booked per cached "
                                                                    "partition (default 6; 0: the program's)")
         ("favor", po::value<std::string>(), "no effect (older scripts may give it)")
-        ("gpu-split", po::value(&a.gpu_split), "exact: the GPU does a part of each run: share, live or plan (default: the CPU alone)")
-        ("gpu-share", po::value(&a.gpu_share), "the same, with the program's --gpu-share (0.4 with --gpu-split share; 'auto')")
-        ("gpu-tet-share", po::value(&a.gpu_tet_share), "--gpu-split plan: the GPU's share of a window's tetrahedra "
-                                                       "(default 0.35)")
         ("padding", po::value(&a.padding), "particles copied around each partition, in mean spacings (default 50)")
         ("rows-per-request", po::value(&a.rows_per_request), "split each slice into requests of this many rows (default 0: one)")
         ("max-slices", po::value(&a.max_slices), "stop after this many more slices; the next run goes on")
@@ -1558,9 +1364,14 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
         ("no-voids", po::bool_switch(&a.no_voids), "do not build the finished stack's void catalogue")
         ("verbose", kVerboseHelp)
         ("binary", po::value(&a.binary), "the PS-DTFE program (default: Lamina's own)");
+    // (older commands may give the GPU's share of an exact stack)
+    std::string gpu_split, gpu_share = "0", gpu_tet_share;
+    po::options_description hidden, all;
+    hidden.add_options()("gpu-split", po::value(&gpu_split))("gpu-share", po::value(&gpu_share))("gpu-tet-share", po::value(&gpu_tet_share));
+    all.add(opts).add(hidden);
     po::positional_options_description pos;
     po::variables_map vm;
-    if (!cli_parse("stack", argc, argv, opts, pos, vm)) {
+    if (!cli_parse("stack", argc, argv, all, pos, vm)) {
         rc = 2;
         return false;
     }
@@ -1585,8 +1396,6 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
     if (a.axis != "x" && a.axis != "y" && a.axis != "z") return error("argument --axis: invalid choice: '" + a.axis + "' (choose from 'x', 'y', 'z')");
     if (a.run_mode != "gentle" && a.run_mode != "balanced" && a.run_mode != "performance")
         return error("argument --run-mode: invalid choice: '" + a.run_mode + "' (choose from 'gentle', 'balanced', 'performance')");
-    if (!a.gpu_split.empty() && a.gpu_split != "share" && a.gpu_split != "live" && a.gpu_split != "plan")
-        return error("argument --gpu-split: invalid choice: '" + a.gpu_split + "' (choose from 'share', 'live', 'plan')");
     if (vm.count("range") && a.range.size() != 2) return error("argument --range: expected 2 arguments");
     if (vm.count("window") && a.window.size() != 4) return error("argument --window: expected 4 arguments");
     for (const auto& n : a.fields)
@@ -1595,15 +1404,8 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
                          "'velocity', 'dispTrace', 'velDiv')");
     if (a.grid && (a.nu || a.slices)) return error("--grid sets the pixels and the slices: give it instead of --nu and --slices");
     if (a.grid && *a.grid < 2) return error("--grid must be at least 2");
-    if (a.gpu_split.empty() || a.gpu_split == "share") a.gpu = a.gpu_share != "0" && !(a.gpu_split.empty() && a.gpu_share.empty());
-    else a.gpu = true;
-    if (!a.gpu) {
-        a.gpu_split = "share";
-        a.gpu_share = "0";
-    } else {
-        if (a.gpu_split.empty()) a.gpu_split = kExactGpuSplit;
-        if (a.gpu_share.empty()) a.gpu_share = kExactGpuShare;
-    }
+    if (!gpu_split.empty() || gpu_share.find_first_not_of("0.") != std::string::npos)
+        std::cout << "the GPU deposit was removed: this runs on the CPU\n";
     return true;
 }
 
@@ -1613,7 +1415,7 @@ int stack_main(Args& a) {
     // ---- the inputs
     std::string combined, ics, snapdir, near;
     if (!a.combined.empty()) {
-        combined = py_path(expanduser(a.combined));
+        combined = py_path(runlog::expand_user(a.combined));
         if (!is_file(combined)) die("snapshot not found: " + combined);
         snapdir = path_parent(combined);
         near = snapdir;
@@ -1640,7 +1442,7 @@ int stack_main(Args& a) {
     if (a.ics == "none") {
         ics = "";
     } else if (!a.ics.empty()) {
-        ics = py_path(expanduser(a.ics));
+        ics = py_path(runlog::expand_user(a.ics));
         if (!is_file(ics)) die("initial positions not found: " + ics);
     } else {
         ics = is_file(path_join(sim_root, kIcsName)) ? path_join(sim_root, kIcsName) : "";
@@ -1653,7 +1455,7 @@ int stack_main(Args& a) {
     const int64_t ns = geo.slices, nv = geo.nv, nu = geo.nu;
     const bool sub = !a.range.empty() || !a.window.empty();
     const std::string kind = exact ? "exact_stack" : "pointeval_stack";
-    const std::string out = py_path(expanduser(!a.out.empty() ? a.out
+    const std::string out = py_path(runlog::expand_user(!a.out.empty() ? a.out
                                                               : path_join(snapdir, kind + "_" + a.axis + std::to_string(nu) + "x" +
                                                                                        std::to_string(ns) + (sub ? "_sub" : ""))));
     // (one kept in another folder that Explore looks in is taken, not made again)
@@ -1690,7 +1492,6 @@ int stack_main(Args& a) {
               << f("%.4g", (geo.w1 - geo.w0) / double(ns)) << ", pixel " << f("%.4g", (geo.u1 - geo.u0) / double(nu))
               << " box units\n";
     std::cout << "Method: " << (exact ? "exact cell averages" : "values at the pixel centres") << "\n";
-    if (exact) std::cout << "Device: " << device_text(a) << "\n";
     std::cout << "Snapshot: " << combined << " (z = " << f("%.3f", head.redshift) << ", " << commas(head.particles)
               << " particles, box " << g(head.box) << ")\n";
     if (all) std::cout << "Pixels: " << commas(pts_slice) << " per slice, " << commas(pts_slice * ns) << " in all\n";
@@ -1895,7 +1696,7 @@ int stack_main(Args& a) {
     }
 #endif
     fs::create_directories(cache);
-    const std::string name = path_name(out);
+    const std::string name = name_of(out);
     if (a.max_slices > 0)
         log("== " + name + ": " + std::to_string(todo.size()) + " of " + std::to_string(ns) + " slices to compute (" +
             std::to_string(ns - n_done - int64_t(todo.size())) + " left after this run)");
@@ -1922,8 +1723,8 @@ int stack_main(Args& a) {
         // (one that found its tessellations built says nothing of a whole stack's time)
         if (rc == 0 && !kept && said.engine.find("cached") == std::string::npos) {
             times::Timing t;
-            t.kind = "stack", t.what = path_name(sim_root), t.fields = fields;
-            t.like = times::stack_route(exact, swept.has_value(), a.gpu, a.run_mode);
+            t.kind = "stack", t.what = name_of(sim_root), t.fields = fields;
+            t.like = times::stack_route(exact, swept.has_value(), a.run_mode);
             t.engine = exact ? said.engine : "point values, CPU";
             t.particles = double(head.particles), t.cells = slices * double(pts_slice);
             t.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), t.peak_gb = said.peak_gb;

@@ -1,6 +1,6 @@
 // The launcher's run jobs (see jobs.h): runspec.py's Grids job and the helpers every run job shares.
 #include "jobs.h"
-#include "jobs_detail.h"
+#include "job_options.h"
 
 #include "../posix_compat.h"
 
@@ -48,29 +48,11 @@ bool contains(const std::vector<std::string>& v, const std::string& x) {
     return std::find(v.begin(), v.end(), x) != v.end();
 }
 
-bool is_file(const std::string& p) {
-    struct stat st;
-#ifdef _WIN32
-    // (a program named as on Unix, 'DTFE' or 'lamina', is its .exe there)
-    if (!(::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) && ::stat((p + ".exe").c_str(), &st) == 0) return S_ISREG(st.st_mode);
-#endif
-    return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-bool is_dir(const std::string& p) {
-    struct stat st;
-    return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
 bool exists(const std::string& p) {
     struct stat st;
     return ::stat(p.c_str(), &st) == 0;
 }
 std::string join(const std::string& a, const std::string& b) { return py_path(a + "/" + b); }
-std::string name_of(const std::string& p) {    // pathlib's .name
-    const std::string n = py_path(p);
-    if (n == "/" || n == ".") return "";
-    const auto k = n.rfind('/');
-    return k == std::string::npos ? n : n.substr(k + 1);
-}
 std::string expanded(const std::string& p) { return py_path(runlog::expand_user(py_path(p))); }   // Path(p).expanduser()
 std::string fmt(const char* f, double v) {
     char b[64];
@@ -165,7 +147,7 @@ std::string quality_name(const std::string& q) { return q == "fast" ? "Sampled" 
 
 std::string advanced_row(const std::string& key) {
     static const std::map<std::string, std::string> m = {
-        {"gpu", "Device"}, {"nsub", "Samples per cell axis"}, {"smooth_sites", "Sites per spacing"}, {"face_gradient", "Velocity derivatives"},
+        {"nsub", "Samples per cell axis"}, {"smooth_sites", "Sites per spacing"}, {"face_gradient", "Velocity derivatives"},
         {"partition", "Partitions per axis"}, {"max_concurrent", "Tessellations at once"},
         {"mem_budget_gb", "Memory budget (GB)"}, {"parallel_triangulation", "Parallel tessellation"},
         {"ordered_merge", "Merge order"}, {"precision", "Precision"}};
@@ -173,7 +155,7 @@ std::string advanced_row(const std::string& key) {
 }
 std::string advanced_name(const std::string& key) {
     static const std::map<std::string, std::string> m = {
-        {"gpu", "Device"}, {"nsub", "Samples"}, {"smooth_sites", "Sites per spacing"}, {"face_gradient", "Velocity derivatives"},
+        {"nsub", "Samples"}, {"smooth_sites", "Sites per spacing"}, {"face_gradient", "Velocity derivatives"},
         {"partition", "Partitions"}, {"max_concurrent", "Tessellations at once"},
         {"mem_budget_gb", "Memory budget"}, {"parallel_triangulation", "Parallel tessellation"},
         {"ordered_merge", "Merge order"}, {"precision", "Precision"}};
@@ -186,7 +168,7 @@ std::string binary_name(const std::string& estimator, const std::string& precisi
            (precision == "double" ? "-double" : "");
 }
 bool binary_built(const std::string& estimator, const std::string& precision, int dim) {
-    return is_file(join(places().repo, binary_name(estimator, precision, dim)));
+    return is_program(join(places().repo, binary_name(estimator, precision, dim)));
 }
 std::string detail::not_built(const std::string& estimator, const std::string& precision, int dim) {
     // (Settings builds no double-precision 2D programs)
@@ -195,15 +177,6 @@ std::string detail::not_built(const std::string& estimator, const std::string& p
 std::string detail::objdir(const std::string& estimator, const std::string& precision, int dim) {
     return join(places().repo, std::string(estimator == "ps" ? "o_ps" : "o") + (dim == 2 ? "_2d" : "") +
                                    (precision == "double" ? "_d" : ""));
-}
-bool gpu_built(const std::string& estimator, const std::string& precision, int dim) {
-    if (dim == 2) return false;
-    const std::string d = objdir(estimator, precision);
-    return is_dir(d) && !exists(d + "/.gpu_mode_off");
-}
-std::string gpu_backend(const std::string& estimator, const std::string& precision, int dim) {
-    if (dim == 2) return "";
-    return exists(objdir(estimator, precision) + "/.gpu_mode_metal") ? "Metal" : "";
 }
 bool tbb_built(const std::string& precision, int dim) {
     return dim == 3 && exists(objdir("ps", precision) + "/.tbb_1");
@@ -262,10 +235,6 @@ std::vector<std::string> JobSpec::advanced_keys() const {
 QualityMode JobSpec::mode() const { return apply_advanced(quality_mode(quality), *this); }
 
 std::optional<json::value> advanced_value(const std::string& key, const json::value& v) {
-    if (key == "gpu") {
-        if (v.is_bool() || (v.is_string() && v.as_string() == kDeviceMixed)) return v;
-        return std::nullopt;
-    }
     if (key == "face_gradient") return v.is_bool() ? std::optional<json::value>(v) : std::nullopt;
     if (key == "parallel_triangulation") return is_true(v) ? std::optional<json::value>(true) : std::nullopt;
     if (key == "ordered_merge") return is_false(v) ? std::optional<json::value>(false) : std::nullopt;
@@ -335,20 +304,6 @@ std::string refusal(const JobSpec& s, const std::string& key, const json::value&
     if (key == "smooth_sites" && !s.smooth()) return "Smooth only";
     if (stack_refused.count(key) && s.output() == "stack") return stack_refused.at(key);
     if (key == "max_concurrent" && one_run_stack(s)) return "the stack is made in one run";
-    if (key == "gpu") {
-        const auto named = s.extra_device_flags();
-        if (is_false(value) && !named.count("--gpu")) return "";
-        if (s.smooth()) return "Smooth runs on the CPU";
-        if (!named.empty()) return "set in Extra options";
-        if (dim == 2) return "2D runs on the CPU";
-        if (!job_gpu_built(s)) return "this build has no GPU";
-        if (value.is_string() && value.as_string() == kDeviceMixed) {
-            if (!ps) return "standard DTFE runs on one device";
-            if (job_precision(s) == "double") return "needs single precision";
-            if (deposit != "exact") return "needs Exact";
-        }
-        return "";
-    }
     if (key == "nsub") {
         if (!ps) return "PS-DTFE only";
         return deposit == "exact" ? "Exact uses no samples" : "";
@@ -377,29 +332,12 @@ std::string refusal(const JobSpec& s, const std::string& key, const json::value&
     return "";
 }
 
-namespace {
-// PS-DTFE's Exact deposit stays on the CPU: the quicker device for it, in double precision
-bool exact_on_cpu(const JobSpec& s, const std::string& deposit) {
-    return s.estimator() == "ps" && s.dim() != 2 && deposit == "exact" && job_precision(s) == "single" &&
-           gpu_built("ps", "single", 3) && s.extra_device_flags().empty();
-}
-}  // namespace
-
 QualityMode apply_advanced(QualityMode mode, const JobSpec& s) {
     const Advanced adv = job_advanced(s);
-    bool gpu_passed = false;
     for (const auto& [k, v] : adv) {
-        if (!(k == "gpu" || k == "nsub" || k == "face_gradient" || k == "parallel_triangulation" ||
-              k == "ordered_merge"))
-            continue;
+        if (!(k == "nsub" || k == "face_gradient" || k == "parallel_triangulation" || k == "ordered_merge")) continue;
         if (!refusal(s, k, v, mode.deposit).empty()) continue;
-        if (k == "gpu") {
-            gpu_passed = true;
-            const bool on = !is_false(v);
-            mode.gpu = on;
-            if (on && mode.deposit == "exact" && s.estimator() == "ps" && s.dim() != 2)
-                mode.gpu_share = (v.is_string() && v.as_string() == kDeviceMixed) ? kDeviceMixed : "1";
-        } else if (k == "nsub") {
+        if (k == "nsub") {
             mode.nsub = *runlog::py_int(v);
         } else if (k == "face_gradient") {
             mode.face_gradient = v.as_bool();
@@ -409,15 +347,10 @@ QualityMode apply_advanced(QualityMode mode, const JobSpec& s) {
             mode.ordered_merge = v.as_bool();
         }
     }
-    if (!gpu_passed && exact_on_cpu(s, mode.deposit)) mode.gpu = false;
     return mode;
 }
 
 namespace {
-bool share_mixes(const std::string& share) {
-    const auto f = runlog::py_float(json::value(share));
-    return f && 0.0 < *f && *f < 1.0;
-}
 // the value of one of the four overrides QualityMode does not hold, where the job passes it
 std::optional<json::value> passed(const JobSpec& s, const std::string& key) {
     const Advanced adv = job_advanced(s);
@@ -427,22 +360,11 @@ std::optional<json::value> passed(const JobSpec& s, const std::string& key) {
 }
 }  // namespace
 
-bool job_mixes(const JobSpec& s, const QualityMode* m_in, const std::string& reported) {
-    const QualityMode m = m_in ? *m_in : s.mode();
-    const bool on_gpu = m.gpu ? *m.gpu : reported == "gpu";
-    if (!(s.estimator() == "ps" && s.dim() != 2 && on_gpu && m.deposit == "exact" && job_precision(s) == "single" &&
-          s.extra_device_flags().empty()))
-        return false;
-    return m.gpu_share == kDeviceMixed || (m.gpu_share == "auto" && s.run_mode == "performance") ||
-           share_mixes(m.gpu_share);
-}
-
 std::string job_precision(const JobSpec& s) {
     if (const auto own = s.own_precision()) return *own;
     const auto v = passed(s, "precision");
     return v ? std::string(v->as_string()) : "single";
 }
-bool job_gpu_built(const JobSpec& s) { return gpu_built(s.estimator(), job_precision(s), s.dim()); }
 double job_smooth_sites(const JobSpec& s) {
     const auto v = passed(s, "smooth_sites");
     return v ? *runlog::py_float(*v) : 0.0;
@@ -476,10 +398,6 @@ std::vector<std::pair<std::string, std::string>> advanced_refused(const JobSpec&
 std::string g_text(double v) { return fmt("%g", v); }
 
 std::string advanced_value_text(const std::string& key, const json::value& v) {
-    if (key == "gpu") {
-        if (v.is_string() && v.as_string() == kDeviceMixed) return "CPU + GPU";
-        return is_true(v) ? "GPU" : "CPU";
-    }
     if (key == "face_gradient") return truthy(v) ? "Exact face integrals" : "Stream average";
     if (key == "parallel_triangulation") return "On";
     if (key == "ordered_merge") return "Completion order";
@@ -490,13 +408,8 @@ std::string advanced_value_text(const std::string& key, const json::value& v) {
 std::vector<std::pair<json::value, std::string>> advanced_choices(const JobSpec& s, const std::string& key) {
     const std::string est = s.estimator(), prec = job_precision(s);
     const int dim = s.dim();
-    const bool gpu = gpu_built(est, prec, dim);
     std::vector<json::value> values;
-    if (key == "gpu") {
-        values.emplace_back(false);
-        if (gpu) values.emplace_back(true);
-        if (gpu && est == "ps" && dim != 2 && prec == "single") values.emplace_back(kDeviceMixed);
-    } else if (key == "smooth_sites") {
+    if (key == "smooth_sites") {
         values = {1.0, 1.5, 3.0};
         if (const double own = job_smooth_sites(s); own > 0 && own != 1.0 && own != 1.5 && own != 3.0) values.emplace_back(own);
     } else if (key == "face_gradient") {
@@ -521,8 +434,7 @@ std::vector<std::string> advanced_rows(const JobSpec& s) {
     for (const char* k0 : kAdvancedKeys) {
         const std::string k = k0;
         bool shown = true;
-        if (k == "gpu") shown = three;
-        else if (k == "nsub") shown = ps;
+        if (k == "nsub") shown = ps;
         else if (k == "smooth_sites") shown = s.smooth();
         else if (k == "face_gradient") shown = ps && three;
         else if (k == "parallel_triangulation") shown = ps && three;
@@ -540,7 +452,7 @@ bool in_range_key(const std::string& k) {
 std::string value_words(const std::string& key, const json::value& v) {
     const std::string text = advanced_value_text(key, v);
     if (key == "mem_budget_gb") return text + " GB";
-    if (key == "gpu" || in_range_key(key)) return text;
+    if (in_range_key(key)) return text;
     return ascii::lower(text);
 }
 }  // namespace
@@ -755,21 +667,14 @@ Env run_option_env(const JobSpec& s) {
     return env;
 }
 
-Env gpu_pin_env(std::optional<bool> gpu) {
-    Env e;
-    e.set("LAMINA_GPU", !gpu ? "auto" : *gpu ? "1" : "0");
-    return e;
-}
-
 Env ps_run_env(const JobSpec& s) {
     const QualityMode m = s.mode();
-    Env e = gpu_pin_env(m.gpu);
+    Env e;
     e.set("PARALLEL_TRIANGULATION", m.parallel_triangulation ? "1" : "0");
     e.set("PS_MERGE", m.ordered_merge ? "index-order" : "completion-order");
     e.set("LAMINA_RESUME", s.start_over ? "0" : "1");
     if (s.start_over) e.set("FORCE", "1");      // (and a snapshot already made with these settings is run again)
     e.set("LAMINA_RUN_MODE", s.run_mode);
-    e.set("GPU_SHARE", m.gpu_share);
     return e;
 }
 
@@ -1100,14 +1005,7 @@ std::vector<std::pair<int64_t, json::object>> parse_reports(const std::string& t
             }
         out.emplace_back(k, std::move(rec));
     };
-    size_t run_start = 0, pos = 0;
     for (const auto& line_k : splitlines_keep(text)) {
-        const size_t start = pos;
-        pos += line_k.size();
-        if (line_k.compare(0, 9, "RUNNING: ") == 0) {
-            run_start = start;
-            continue;
-        }
         std::string line = line_k;
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         // AUTO-TUNE-REPORT (?:snap=(\d+) )?(\w+=.*)$  (search; '.' stops at a line end inside the line)
@@ -1142,8 +1040,6 @@ std::vector<std::pair<int64_t, json::object>> parse_reports(const std::string& t
                 rec[k] = *f;
             }
         }
-        const std::string device = runlog::read_device(text, run_start, start);
-        if (!device.empty()) rec["device"] = device;
         put(snap ? *snap : 0, std::move(rec));
     }
     return out;
@@ -1383,101 +1279,16 @@ void RunSpec::normalise() {
 }
 
 RunSpec RunSpec::from_dict(const json::object& d) {
-    RunSpec s;
-    auto str = [&](const char* k, std::string& out) {
-        if (const json::value* v = d.if_contains(k); v && v->is_string()) out = std::string(v->as_string());
-    };
-    auto boolean = [&](const char* k, bool& out) {
-        if (const json::value* v = d.if_contains(k)) out = truthy(*v);
-    };
-    auto strs = [&](const char* k, std::vector<std::string>& out, bool& list_ok) {
-        list_ok = true;
-        if (const json::value* v = d.if_contains(k)) {
-            if (!v->is_array()) {
-                list_ok = false;
-                return;
-            }
-            out.clear();
-            for (const auto& x : v->as_array()) out.push_back(machine::py_str(x));
-        }
-    };
-    bool ok = true;
-    str("data_root", s.data_root);
-    str("sim", s.sim);
-    if (const json::value* v = d.if_contains("snapshots"); v && v->is_array()) {
-        s.snapshots.clear();
-        for (const auto& x : v->as_array())
-            if (const auto i = runlog::py_int(x)) s.snapshots.push_back(*i);
-    }
-    str("estimator", s.estimator_);
-    str("quality", s.quality);
-    if (const json::value* v = d.if_contains("grid"))
-        if (const auto i = runlog::py_int(*v)) s.grid = *i;
-    strs("fields", s.fields, ok);
-    str("run_mode", s.run_mode);
-    boolean("caustics", s.caustics);
-    boolean("caustic_cusps", s.caustic_cusps);
-    str("slice_plane", s.slice_plane);
-    boolean("slice_vel_grad", s.slice_vel_grad);
-    str("scratch_dir", s.scratch_dir);
-    str("output_prefix", s.output_prefix);
-    str("tess_cache", s.tess_cache);
-    str("tess_folder", s.tess_folder);
-    boolean("keep_tess", s.keep_tess);
-    boolean("brick_grids", s.brick_grids);
-    boolean("mean_field_grids", s.mean_field_grids);
-    str("mean_field_extra", s.mean_field_extra);
-    str("tng_fields", s.tng_fields);
-    str("tables", s.tables);
-    str("stream_twins", s.stream_twins);
-    str("density_weighted", s.density_weighted);
-    boolean("start_over", s.start_over);
-    boolean("plan_only", s.plan_only);
-    str("output", s.output_);
-    strs("stack_fields", s.stack_fields, ok);
-    if (!ok && !d.at("stack_fields").is_array()) s.stack_fields = kStackDefaultFields;
-    boolean("stack_columns", s.stack_columns);
-    str("stack_method", s.stack_method);
+    RunSpec s = read_options<RunSpec>(d);
     if (const json::value* v = d.if_contains("advanced")) s.advanced = *v;
     s.normalise();
     return s;
 }
 
-json::object RunSpec::to_dict() const {
-    json::array snaps;
-    for (const auto n : snapshots) snaps.emplace_back(n);
-    json::object d;
-    d["data_root"] = data_root;
-    d["sim"] = sim;
-    d["snapshots"] = snaps;
-    d["estimator"] = estimator_;
-    d["quality"] = quality;
-    d["grid"] = grid;
-    d["fields"] = str_array(fields);
-    d["run_mode"] = run_mode;
-    d["caustics"] = caustics;
-    d["caustic_cusps"] = caustic_cusps;
-    d["slice_plane"] = slice_plane;
-    d["slice_vel_grad"] = slice_vel_grad;
-    d["scratch_dir"] = scratch_dir;
-    d["output_prefix"] = output_prefix;
-    d["tess_cache"] = tess_cache;
-    if (!tess_folder.empty()) d["tess_folder"] = tess_folder;
-    d["keep_tess"] = keep_tess;
-    if (!brick_grids) d["brick_grids"] = false;   // (written only when off)
-    if (!mean_field_grids) d["mean_field_grids"] = false;
-    if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
-    if (!tng_fields.empty()) d["tng_fields"] = tng_fields;                     // (written only when set)
-    if (!tables.empty()) d["tables"] = tables;                                 // (written only when set)
-    if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
-    if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
-    d["start_over"] = start_over;
-    if (plan_only) d["plan_only"] = true;                                      // (written only when set)
-    d["output"] = output_;
-    d["stack_fields"] = str_array(stack_fields);
-    d["stack_columns"] = stack_columns;
-    d["stack_method"] = stack_method;
-    const Advanced adv = job_advanced(*this);
+json::object RunSpec::to_dict() const { return with_advanced(saved_options(*this), *this); }
+
+json::object detail::with_advanced(json::object d, const JobSpec& s) {
+    const Advanced adv = job_advanced(s);
     if (!adv.empty()) d["advanced"] = advanced_object(adv);
     return d;
 }
@@ -1500,10 +1311,7 @@ std::string memory_key_of(const JobSpec& s, const std::vector<std::string>& igno
     return py_json_dumps(sorted(d));
 }
 
-std::string RunSpec::memory_key() const {
-    return memory_key_of(*this, {"snapshots", "tess_cache", "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra", "tng_fields", "tables", "start_over",
-                                 "plan_only"});
-}
+std::string RunSpec::memory_key() const { return memory_key_of(*this, option_keys<RunSpec>(kNotMemory)); }
 
 std::vector<std::string> JobSpec::run_fields() const {
     if (smooth()) return fields;                                               // (the rest: 'lamina meanfield', after the run)
@@ -1589,7 +1397,6 @@ std::pair<std::vector<std::string>, Env> RunSpec::command() const {
             env.set("SAMPLE_POINTS", slice_plane);
             env.set("PTS_VEL_GRAD", slice_vel_grad ? "1" : "0");
         }
-        env.update(gpu_pin_env(m.gpu));
         env.set("LAMINA_RUN_MODE", run_mode);
         env.set("LAMINA_EXACT_AVERAGE", m.deposit == "exact" ? "1" : "0");
         env.set("LAMINA_RESUME", start_over ? "0" : "1");
@@ -1598,7 +1405,6 @@ std::pair<std::vector<std::string>, Env> RunSpec::command() const {
         env.set("THREADS", "");
         env.set("FACE_GRADIENT", "");
         env.set("LAMINA_FACE_GRADIENT", "");
-        if (m.gpu && *m.gpu) argv.push_back("-m");
         if (m.deposit == "exact") argv.push_back("-e");
         argv.insert(argv.end(), snaps.begin(), snaps.end());
         return {argv, env};
@@ -1610,7 +1416,6 @@ std::pair<std::vector<std::string>, Env> RunSpec::command() const {
         argv.push_back("-n");
         argv.push_back(std::to_string(m.nsub));
     }
-    if (m.gpu && *m.gpu) argv.push_back("-m");
     if (m.deposit == "exact") argv.push_back("-e");
     std::string f;
     for (size_t k = 0; k < fields.size(); k++) f += (k ? " " : "") + fields[k];
@@ -1699,8 +1504,6 @@ int64_t RunSpec::stack_bytes() const {
 bool RunSpec::stack_sweeps() const {
     // ('lamina stack' sweep_wanted, with the options stack_command gives it)
     if (stack_method != "exact" || job_partition(*this) > 0) return false;
-    const QualityMode m = mode();
-    if (m.gpu && *m.gpu) return false;
     for (const auto& n : stack_fields)
         if (n != "density" && n != "streams" && n != "caustic") return false;
     return ::Env::tristate("LAMINA_STACK_SWEEP") != 0 &&
@@ -1805,7 +1608,6 @@ std::pair<std::vector<std::string>, Env> RunSpec::stack_command(int64_t snap) co
     const std::string& cache = tess_cache.empty() ? tess_folder : tess_cache;
     Env env;
     env.set("LAMINA_DATA_ROOT", data_root);
-    env.update(gpu_pin_env(exact ? m.gpu : std::nullopt));
     const double budget = job_memory_budget(*this);
     if (budget > 0) env.set("LAMINA_MEM_BUDGET_GB", g_text(budget));
     std::vector<std::string> argv = {places().repo + "/lamina", "stack", "--sim", sim, "--snap", std::to_string(snap),
@@ -1821,10 +1623,6 @@ std::pair<std::vector<std::string>, Env> RunSpec::stack_command(int64_t snap) co
         }
         if (!cache.empty()) argv.insert(argv.end(), {"--cache", expanded(cache)});
         return {argv, env};
-    }
-    if (m.gpu && *m.gpu) {                       // the Advanced Device: the GPU, alone or with the CPU
-        argv.push_back("--gpu-share");
-        argv.push_back(m.gpu_share == "1" ? "1" : "0.4");
     }
     const int64_t part = job_partition(*this), conc = job_concurrency(*this);
     if (part > 0) {
@@ -1926,7 +1724,7 @@ std::optional<times::Expected> RunSpec::stack_time(const std::vector<StackRow>& 
         return t.has_value();
     };
     times::Timing stack;
-    stack.like = times::stack_route(stack_method == "exact", stack_sweeps(), mode().gpu.value_or(false), run_mode);
+    stack.like = times::stack_route(stack_method == "exact", stack_sweeps(), run_mode);
     stack.particles = double(dm_particles(sim).value_or(0));
     for (const auto& r : plan) {
         if (r.status != "new" && r.status != "continue") {

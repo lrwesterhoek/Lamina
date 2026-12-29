@@ -134,7 +134,7 @@ def t_quiver_block_mean():
     """plot_DTFE's arrows (fields.block_mean_slice): every cell of a step x step block counts, the edge blocks hold
     the remainder at their own centres, a weight gives sum w a / sum w (the plain mean where the weights sum to 0),
     and on a 3D grid the slice's volume-weighted block mean is convergence.block_average's in that plane."""
-    from dtfelib.fields import block_mean_slice
+    from dtfelib.gridtools import block_mean_slice
     from dtfelib import convergence as cv
     a = np.arange(20 * 18, dtype=np.float64).reshape(20, 18)
     m, c0, c1 = block_mean_slice(a, 8)

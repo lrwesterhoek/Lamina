@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The local battery (macOS, Apple Silicon): CI's stages plus what CI cannot run -- the Metal GPU suites, single and
-# double precision -- and the Python suites under CI's numpy 1.26 / matplotlib 3.6 (Ubuntu 24.04's versions), with
+# The local battery (macOS, Apple Silicon): CI's stages, two suites on the double pair, and the Python suites under CI's
+# numpy 1.26 / matplotlib 3.6 (Ubuntu 24.04's versions), with
 # no simulation data (LAMINA_DATA_ROOT points at an empty folder, as on CI). Stages: see --list.
-# It builds the three binary pairs first (METAL=1, METAL=1 DOUBLE=1, DIM=2) and runs on this checkout; do not edit
+# It builds the three binary pairs first (single, DOUBLE=1, DIM=2) and runs on this checkout; do not edit
 # the tree while it runs (the summary says if it changed).
 # split_bytes_check, ps_auto_tune_check and ps_scratch_check run only inside ci_core. ci_core and ci_double go on
 # past a failing step (CI_KEEP_GOING=1) and name every failed step at the end of their logs.
@@ -18,7 +18,7 @@
 set -uo pipefail
 unset LAMINA_EXACT_AVERAGE   # the '_a' average's pin: an export from the caller's shell would steer every stage's runs
 unset LAMINA_FACE_GRADIENT  # the gradient route's pin: both binaries read it, so an export would steer every PS stage too
-# the run mode and the device, as tests/lib.sh pins them for the suites that source it; exported here, they reach
+# the run mode and the processor for the zoom's forces, as tests/lib.sh pins them for the suites that source it; exported here, they reach
 # the direct python runs below too. A suite that tests the defaults unsets them itself
 export LAMINA_RUN_MODE=performance
 export LAMINA_GPU=0
@@ -43,8 +43,7 @@ PY_SUITES="dtfelib:py_dtfelib_test void_core:py_void_core_test profiles:py_profi
            vic:py_vic_test meanfield:py_meanfield_test"
 selected() { [ -z "$ONLY" ] || [[ "$ONLY" == *",$1,"* ]]; }
 if [ "$LIST" = 1 ]; then
-    for s in build build_d build_2d ci_core ci_double ci_2d dtfe_metal gpu_scalar gpu_mass gpu_retry dtfe_gpu_retry \
-             padding_d gpu_mass_d auto_tune_d gpu_retry_d; do echo "$s"; done
+    for s in build build_d build_2d ci_core ci_double ci_2d padding_d auto_tune_d; do echo "$s"; done
     for t in $PY_SUITES; do echo "${t%%:*}_np126"; done
     exit 0
 fi
@@ -82,24 +81,17 @@ run() { local name="$1"; shift
     echo "$(printf '%-28s' "$name") rc=$rc  $((SECONDS - t0)) s" | tee -a "$summary"; }
 
 J="-j$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
-run build       make "$J" DTFE PS-DTFE METAL=1
-run build_d     make "$J" DTFE PS-DTFE METAL=1 DOUBLE=1
+run build       make "$J" DTFE PS-DTFE
+run build_d     make "$J" DTFE PS-DTFE DOUBLE=1
 run build_2d    make "$J" DTFE PS-DTFE DIM=2
 # the shared library too, when one is built: tests/dtfe_sampling_check.sh links its user-sampling driver against it,
 # and a stale library would crash that driver
-[ -e "$ROOT/libDTFE.dylib" ] || [ -e "$ROOT/libDTFE.so" ] && run build_lib make "$J" library METAL=1
+[ -e "$ROOT/libDTFE.dylib" ] || [ -e "$ROOT/libDTFE.so" ] && run build_lib make "$J" library
 run ci_core     env CI_KEEP_GOING=1 tests/ci_suite.sh core
 run ci_double   env CI_KEEP_GOING=1 tests/ci_suite.sh double
 run ci_2d       tests/ci_suite.sh 2d
-run dtfe_metal  tests/dtfe_metal_check.sh --no-build
-run gpu_scalar  tests/gpu_scalar_check.sh --no-build
-run gpu_mass    tests/gpu_mass_check.sh --no-build
-run gpu_retry   tests/gpu_retry_check.sh --no-build
-run dtfe_gpu_retry tests/dtfe_gpu_retry_check.sh --no-build
 run padding_d   env LAMINA_TEST_PRECISION=double tests/ps_partition_padding_check.sh --no-build
-run gpu_mass_d  env LAMINA_TEST_PRECISION=double tests/gpu_mass_check.sh --no-build
 run auto_tune_d env LAMINA_TEST_PRECISION=double tests/ps_auto_tune_check.sh --no-build
-run gpu_retry_d env LAMINA_TEST_PRECISION=double tests/gpu_retry_check.sh --no-build
 for t in $PY_SUITES; do
     run "${t%%:*}_np126" env LAMINA_DATA_ROOT="$ER" "$CI_PY" "tests/${t#*:}.py"
 done

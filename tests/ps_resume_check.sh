@@ -249,25 +249,4 @@ OMP_NUM_THREADS=1 "$BIN" "$SNAP" "$TMP/two" "${C[@]:0:${#C[@]}-4}" --partition 2
 [ "$rc" = 0 ] && grep -q "checkpoints: 1 written" "$TMP/two.log"; rc=$?
 check "C18 one checkpoint for two partitions, after the first ($(grep -ao 'checkpoints: [0-9]* written' "$TMP/two.log"))" $rc
 
-echo ">> C8: a killed --gpu run, resumed"
-OBJ="$PS_OBJ"
-if [ ! -d "$OBJ" ] || [ -f "$OBJ/.gpu_mode_off" ] || [ ! -f "$OBJ/.gpu_mode_metal" ]; then
-    echo "  SKIP C8: $OBJ is not a Metal GPU build"
-else
-    G=("${C[@]}" --verbose 2 --max-concurrent 1 --ps-merge index-order --gpu)
-    "$BIN" "$SNAP" "$TMP/gref" "${G[@]}" > "$TMP/gref.log" 2>&1 || { echo "FAIL: gref (see $TMP/gref.log)"; exit 1; }
-    LAMINA_TEST_EXIT_AFTER_PARTITIONS=12 "$BIN" "$SNAP" "$TMP/g" "${G[@]}" > "$TMP/g1.log" 2>&1; rc1=$?
-    "$BIN" "$SNAP" "$TMP/g" "${G[@]}" --resume > "$TMP/g2.log" 2>&1; rc2=$?
-    [ "$rc1" = 137 ] && [ "$rc2" = 0 ] && grep -q -- "--resume: 12 of 64" "$TMP/g2.log" \
-        && ! grep -q "ran on the CPU instead" "$TMP/gref.log" "$TMP/g1.log" "$TMP/g2.log"
-    check "C8 killed after 12 GPU partitions, resumed the other 52 on the GPU (no CPU fallback)" $?
-    ok=0
-    # every PS grid of a GPU deposit is an exact fixed-point sum and the partitions merge in index order, so the
-    # resumed run is byte-identical in every grid
-    for e in den a_den streams a_streams hidden_streams a_hidden_streams vel a_vel a_velDisp; do
-        cmp -s "$TMP/gref.$e" "$TMP/g.$e" || { echo "    differs: .$e"; ok=1; }
-    done
-    check "C8 every grid (velocity and dispersion included: exact fixed-point sums) byte-identical to the uninterrupted GPU run" $ok
-fi
-
 check_result

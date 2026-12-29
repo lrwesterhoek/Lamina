@@ -192,8 +192,9 @@ inline constexpr const Row *find(const char *name, Group group)
 // the values a cell of a field's grid holds in a build of 'dim' dimensions (a scalar row: per scalar)
 inline constexpr int comps(const char *name, Group group, int dim)
 {
-    const Row *r = find( name, group );
-    return r == nullptr ? -1 : dim == 2 ? r->ncomp2d : r->ncomp;
+    for (const Row &r : kRows)      // (not through 'find': under -fsanitize=undefined g++ takes no address for a constant)
+        if ( r.group == group and same( r.name, name ) ) return dim == 2 ? r.ncomp2d : r.ncomp;
+    return -1;
 }
 
 } // namespace fieldtable

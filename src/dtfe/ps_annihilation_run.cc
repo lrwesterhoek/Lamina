@@ -182,7 +182,7 @@ static void psAnnihilationRun(DTFE_State &state, User_options &userOptions, Box 
     state.options.paddedBox = state.options.region;
     state.options.paddedBox.addPadding( state.options.paddingLength );
     // (the partitions' options, as psFlatWanted takes them)
-    state.options.psWindowOn = state.options.psUseMetal = state.options.psFlatTets = false;
+    state.options.psWindowOn = state.options.psFlatTets = false;
     state.options.aField = Field();
     state.options.aField.density = true;
     if ( not periodicCopies or not psFlatWanted( state.options ) )

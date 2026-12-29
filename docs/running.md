@@ -166,10 +166,9 @@ longer than quadratic cells.
   times per spacing) the per-cell error was 0.85 cubic, 0.72 quadratic and 0.84 straight, and the velocity error
   0.094, 0.077 and 0.094. So cubic cells suit smooth, high-redshift fields; quadratic stays the choice at low
   redshift.
-- What was tried and left out, with the numbers: refining only where the cell bends (adaptive subdivision) was no
-  faster for the same error, because the per-cell error is the same share of the density from voids to halos, and
-  mixed sub-cube sizes leave cracks that count as extra streams. A GPU deposit was not built: on the Mac the GPU
-  path for Delaunay cells already ran slower than the CPU's clip, and the GPU has no double precision.
+- What was tried and left out, with the numbers: refining only where the cell bends (adaptive subdivision) was no faster
+  for the same error, because the per-cell error is the same share of the density from voids to halos, and mixed
+  sub-cube sizes leave cracks that count as extra streams.
 - `--ps-cell-streams K` writes each cell's streams: `<root>.a_stream_n` (uint32 per cell: how many streams) and
   `<root>.a_stream_rec` (per stream, cell by cell, heaviest first: float32 rho_s/rho_bar, the fraction of the cell it
   covers, and its mass-weighted vx vy vz). Past K streams the K-th record holds the rest. A stream is the pieces of
@@ -241,8 +240,8 @@ inside the cell. The face labels come from the particle IDs (a reader without ID
 neighbouring cubes (`LAMINA_CELL_STREAMS_LAG` mean particle spacings, default 0.5; `LAMINA_CELL_STREAMS_ADJ`: 1
 across faces, 2 also across edges (the default), 3 also across corners).
 
-- It needs `--exact`, `density_a` and `velocity_a`, and runs the deposit on the CPU (a GPU request falls back with a
-  warning). It combines with `--grid-window` and `--partition`, but not with `--serve`, `--sample-points` or `--interlace`.
+- It needs `--exact`, `density_a` and `velocity_a`. It combines with `--grid-window` and `--partition`, but not with
+  `--serve`, `--sample-points` or `--interlace`.
 - Memory and time grow with the deposit's pieces (tetrahedra x cells each reaches), so use it with a modest grid
   or a `--grid-window`. The records (40 B each) are kept per x slab of the output grid. Past
   `LAMINA_CELL_STREAMS_GB` (default a quarter of RAM) they spill to `<root>.streams-spill.<i>.slab<k>` files in
@@ -412,22 +411,14 @@ The volume of the filaments hangs on the settings more than their mass does. Com
 - The size of the box does not matter: six boxes of 35 Mpc/h give 7.0% with a scatter of 0.5%. The cosmology of the 2013 paper
   adds 0.5%.
 
-## Device
+## The engine
 
-Standard DTFE makes the Exact grids of a whole periodic box on the CPU, in [one sweep](#standard-dtfe-in-one-sweep). On a
-`METAL=1` build its other Exact runs go to the GPU, and so does PS-DTFE's Sampled deposit;
-standard DTFE's Sampled average and point evaluation stay on the CPU. PS-DTFE's Exact deposit stays on the CPU unless
-asked: its geometry is in double there, while the GPU's float32 clipping can put a few percent of a thin caustic
-tetrahedron's share in the neighbouring cell (measured on TNG100-3). `--gpu` or `LAMINA_GPU=1` asks for
-the GPU, `LAMINA_GPU=0` keeps the CPU. In an Exact PS-DTFE run split into partitions, `--gpu-share` sends a share of
-the partitions to the GPU and the rest to the free CPU cores at the same time; given without `--gpu` (other than `0`)
-it asks for the GPU too (`auto`, the default with `--gpu`, splits only in
-`performance`). The run log names the device and why, and its `SUMMARY` has two lines for comparing run times:
-`engine`, what made the grids (as in `flat Delaunay, shared faces, CPU`), and `machine`, the processor, its cores and memory.
+The programs run on the CPU. A run's `SUMMARY` has two lines for comparing run times: `engine`, what made the grids (as in
+`flat Delaunay, shared faces, CPU`), and `machine`, the processor, its cores and memory.
 
 ## Phase-space DTFE's shared faces
 
-A CPU run of PS-DTFE with Exact averages of a periodic box cuts each face between two tetrahedra once, for both, and takes the
+A run of PS-DTFE with Exact averages of a periodic box cuts each face between two tetrahedra once, for both, and takes the
 rest of the grid from sums along its lines (engine `shared faces`; the tetrahedra come from the program's own Delaunay
 tessellation, `flat Delaunay`, the same ones as CGAL's). This holds for every Exact field: the density, the velocity, its face
 gradient, the derivatives' stream averages, the momentum, the density gradient, the density-weighted velocity and its
@@ -435,13 +426,13 @@ derivatives, the dispersion, the stream counts and the caustics. What a field ad
 a run of density and velocity, the dispersion about three quarters.
 
 The other ways to run cut every tetrahedron by itself (engine `cell by cell`), three to eight times slower, with the
-same grids to single-precision rounding: `--gpu` or a GPU share, `--grid-window` (but for [one
-sweep](#phase-space-dtfe-in-one-sweep)), `--per-tet-gradient` with any gradient field, a scalar field,
-`--ps-cell-streams`, `--ps-halo-release`, `--ps-caustic-cusps`, `--ps-tet-touch`, `--ps-map` (a way of its own), a box
-that is not periodic and the `-double` programs. `--tessellation-cache` without `--flat-mesh` and a field without `_a`
-keep CGAL's tessellation and still cut each face once; a partition with a velocity that is not a number goes that way
-too. One whose sums are too small for fixed point (velocities of next to nothing) goes by CGAL and cell by cell, and
-the log says so. Sampled averages (`--sampled`) are the slower choice.
+same grids to single-precision rounding: `--grid-window` (but for [one sweep](#phase-space-dtfe-in-one-sweep)),
+`--per-tet-gradient` with any gradient field, a scalar field, `--ps-cell-streams`, `--ps-halo-release`,
+`--ps-caustic-cusps`, `--ps-tet-touch`, `--ps-map` (a way of its own), a box that is not periodic and the `-double`
+programs. `--tessellation-cache` without `--flat-mesh` and a field without `_a` keep CGAL's tessellation and still cut
+each face once; a partition with a velocity that is not a number goes that way too. One whose sums are too small for
+fixed point (velocities of next to nothing) goes by CGAL and cell by cell, and the log says so. Sampled averages
+(`--sampled`) are the slower choice.
 
 The dispersion is a small difference of large sums. The shared faces take the velocities relative to the mean of the tetrahedra
 nearby, and either way each cell's second moments are taken about its own mean velocity in double precision before the grids are
@@ -453,16 +444,16 @@ the same flow, and more in the cells of a halo core with tetrahedra far smaller 
 
 For a whole periodic box standard DTFE makes its Exact grids (density, velocity, its gradient, divergence, shear and
 vorticity, or a scalar) in one sweep along x instead of partition by partition: small groups of particles are
-tessellated and cut into the grid side by side, each face between two tetrahedra once for both, and a plane of the
-grid is written as soon as nothing more reaches it. The grids themselves are never in memory: the particles (41 bytes
-each) and the planes in the making are, and where the list of particles is too long for the memory it stays on disk
+tessellated and cut into the grid side by side, each face between two tetrahedra once for both, and a plane of the grid
+is written as soon as nothing more reaches it. The grids themselves are never in memory: the particles (41 bytes each)
+and the planes in the making are, and where the list of particles is too long for the memory it stays on disk
 ([particles on disk](#memory-and-long-runs)). With little free memory it makes the box's slabs one after the other, in
 smaller groups, for half the memory and some 15% more time, and if that is not enough on fewer threads. The result
 equals the partitioned run's to single-precision rounding and does not depend on the number of threads; groups of
-another size repeat it at rounding only. A run that needs more takes the partitions: `--partition`, `--gpu`,
-`--region`, a tessellation cache, the per-tetrahedron gradient, the dispersion, momentum and density-gradient fields,
-the `-double` programs, or a grid whose planes do not fit the memory budget even so (the `--verbose` log says so). A
-stopped sweep starts again from the beginning; it has no checkpoints.
+another size repeat it at rounding only. A run that needs more takes the partitions: `--partition`, `--region`, a
+tessellation cache, the per-tetrahedron gradient, the dispersion, momentum and density-gradient fields, the `-double`
+programs, or a grid whose planes do not fit the memory budget even so (the `--verbose` log says so). A stopped sweep
+starts again from the beginning; it has no checkpoints.
 
 ## Phase-space DTFE in one sweep
 
@@ -487,10 +478,9 @@ has no large grids to put there. A sweep has no checkpoints: a stopped one start
 
 ## Run mode
 
-`--run-mode` sets how hard a run leans on the computer: `performance` takes every core and long GPU buffers,
-`balanced` (the default; `performance` inside a SLURM or PBS job) most of the performance cores and short buffers,
-so the display never waits on the GPU, and `gentle` half of them. The mode changes no byte of PS-DTFE's
-single-precision grids (except through the GPU share) or of standard DTFE's single-precision Exact grids.
+`--run-mode` sets how hard a run leans on the computer: `performance` takes every core, `balanced`
+(the default; `performance` inside a SLURM or PBS job) most of the performance cores, and `gentle` half of them. The mode
+changes no byte of PS-DTFE's single-precision grids or of standard DTFE's single-precision Exact grids.
 
 ## Run times
 
@@ -513,9 +503,9 @@ particles. The peak memory at the end of a run stands beside the planned one.
 the run may leave out (the caustic strata) or whose size is an upper bound (a text format, a `--grid-window` whose box
 the input gives, the per-stream point records). The drivers check the free space with it.
 
-**Freed memory on macOS.** Both programs start with the allocator's cache of freed blocks off (`MallocLargeCache=0`, as does
-`lamina nexus`), hand each partition's tessellation memory back after the partition and release the GPU's buffers at once, so
-their peak is the memory they use.
+**Freed memory on macOS.** Both programs start with the allocator's cache of freed blocks off (`MallocLargeCache=0`, as
+does `lamina nexus`) and hand each partition's tessellation memory back after the partition, so their peak is the memory
+they use.
 
 **Out of core.** `--scratch-dir DIR` backs every allocation of 1 GB or more, in practice the full-size grids, with
 memory-mapped files on a local disk, so a grid larger than the RAM runs with bit-identical results. DIR must be on a
@@ -551,8 +541,8 @@ miss and a rebuild, never a wrong result. A PS-DTFE `--grid-window` run (a zoom,
 cells within reach of its window from a cached partition that has an occupancy map, with byte-identical grids;
 `LAMINA_WINDOW_LOAD=0` loads every cell.
 
-**Compact copies.** With `--flat-mesh` the cache holds each partition as a compact copy instead (`<cache file>.flat`: the
-tetrahedra it owns, their vertices and a cell index as plain arrays, 250 to 300 bytes a particle). A partitioned
+**Compact copies.** With `--flat-mesh` the cache holds each partition as a compact copy instead (`<cache file>.flat`:
+the tetrahedra it owns, their vertices and a cell index as plain arrays, 250 to 300 bytes a particle). A partitioned
 PS-DTFE grid run writes them as it goes, from the tessellation it makes anyway, and saves no tessellation file; its
 grids are those of a run without the option to rounding, because the partitions are padded by one spacing more. A copy
 that finds no room beside the run's own files is left out, and the run says so. `./lamina run ps` passes the option for
@@ -560,10 +550,10 @@ Explore (`KEEP_TESSELLATION`), but not with a `SCALAR_DATASET`: a file with part
 ask for the same values, and Explore's server asks for none. A PS-DTFE composite server with `--flat-mesh` maps the
 files, so no partition is reloaded between requests; a partition without one it makes from its cached tessellation, or
 tessellates itself. The answers are bit-identical to those from the cached tessellations, with `--ps-vertex-mass` equal
-to 1e-12; in a box so far from the origin that its float32 coordinates are coarse the densities are equal to 1e-7, as between
-two splits. Explore's server and `./lamina stack --method point` use it (`LAMINA_FLAT_MESH=0`, `--no-flat-mesh` turn it
-off). A `--grid-window` run on the CPU whose partitions are there only as compact copies reads the stretches of each file
-that reach its window and deposits from those; one on the GPU, or with `--ps-caustic-cusps`, builds them again.
+to 1e-12; in a box so far from the origin that its float32 coordinates are coarse the densities are equal to 1e-7, as
+between two splits. Explore's server and `./lamina stack --method point` use it (`LAMINA_FLAT_MESH=0`, `--no-flat-mesh`
+turn it off). A `--grid-window` run whose partitions are there only as compact copies reads the stretches of each file
+that reach its window and deposits from those; one with `--ps-caustic-cusps` builds them again.
 
 **Positions in double.** PS-DTFE keeps the particles' Eulerian positions in double in the single-precision build
 too, because the exact average of a cell in a caustic depends on the geometry of collapsed tetrahedra at the scale of
@@ -577,10 +567,9 @@ or the command line changed. A resumed run equals an uninterrupted one byte for 
 standard DTFE at the same thread count).
 
 **Reproducibility.** The single-precision Exact grids are fixed-point sums that do not depend on the order of the
-additions: the same at any thread count, and at rounding on the CPU and the GPU. PS-DTFE's shared faces add a small block of
-tetrahedra at a time before they round, so after a parallel insertion, whose order varies from run to run
-(`--parallel-triangulation`, by default from a million particles in one tessellation), they repeat at rounding only.
-Sampled grids, the unaveraged fields and the
+additions: the same at any thread count. PS-DTFE's shared faces add a small block of tetrahedra at a time before they
+round, so after a parallel insertion, whose order varies from run to run (`--parallel-triangulation`, by default from a
+million particles in one tessellation), they repeat at rounding only. Sampled grids, the unaveraged fields and the
 `-double` programs follow the thread count at float rounding.
 
 ## Values at the cell centres

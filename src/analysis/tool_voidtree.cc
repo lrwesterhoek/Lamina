@@ -18,7 +18,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -52,12 +51,6 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr double kInf = std::numeric_limits<double>::infinity();
 
 void say(const std::string& s) { std::cerr << s << std::endl; }
-
-std::string gfmt(double v, int digits = 4) {
-    char b[64];
-    std::snprintf(b, sizeof b, "%.*g", digits, v);
-    return b;
-}
 
 // the output's snapshot, from the header of the file its run read, else of the merged one beside the grids: how many
 // particles made the density (0: not known) and the cosmology
@@ -242,7 +235,7 @@ int run_void_tree(int argc, char** argv) {
         double all_matter = 0;
         for (double m : matter) all_matter += m;
         const theory::Cosmo& cosmo = snapshot.cosmo;
-        const double mean = cosmo.omega_m * 2.77536627e11 * cosmo.h * cosmo.h;   // of all matter, Msun / Mpc^3
+        const double mean = cosmo.omega_m * kRhoCrit * cosmo.h * cosmo.h;   // of all matter, Msun / Mpc^3
         for (double& m : matter) m *= mean * box * box * box / all_matter;
 
         // the density at which the voids become one network: the pass where the largest groups meet, by the smaller of the two
@@ -415,9 +408,9 @@ int run_void_tree(int argc, char** argv) {
             f << "void,x_mpc,y_mpc,z_mpc,delta,parent,wall_delta,ratio,level,inside,radius_mpc,volume_mpc3,mass_msun,radius_all_mpc,above_noise,noise_chance,main\n";
             for (size_t v = 0; v < size_t(nb); v++) {
                 f << v;
-                for (double x : {at[3 * v], at[3 * v + 1], at[3 * v + 2], delta[v]}) f << ',' << gfmt(x, 6);
-                f << ',' << parent[v] << ',' << gfmt(wall[v], 6) << ',' << gfmt(ratio[v], 6) << ',' << level[v] << ',' << inside[v];
-                for (double x : {radius[v], volume[v], mass[v], radius_all[v], above[v], chance[v]}) f << ',' << gfmt(x, 6);
+                for (double x : {at[3 * v], at[3 * v + 1], at[3 * v + 2], delta[v]}) f << ',' << fmt_g(x, 6);
+                f << ',' << parent[v] << ',' << fmt_g(wall[v], 6) << ',' << fmt_g(ratio[v], 6) << ',' << level[v] << ',' << inside[v];
+                for (double x : {radius[v], volume[v], mass[v], radius_all[v], above[v], chance[v]}) f << ',' << fmt_g(x, 6);
                 f << ',' << main[v] << '\n';
             }
             if (const fs::path dir = fs::path(csv).parent_path(); !dir.empty()) fs::create_directories(dir);
@@ -426,11 +419,11 @@ int run_void_tree(int argc, char** argv) {
         int64_t voids = 0, within = 0, counted = 0, clear = 0;
         for (size_t v = 0; v < size_t(nb); v++)
             if (delta[v] < 0) voids++, within += parent[v] >= 0, counted += main[v] == int64_t(v), clear += chance[v] * noise_basins < 1.;
-        say("lamina void-tree: the voids join into one network over walls of " + gfmt(network, 3) + " times the mean density");
-        say("lamina void-tree: " + std::to_string(voids) + " voids at " + gfmt(sigma) + " Mpc smoothing on " + std::to_string(n) + "^3 cells, " +
-            std::to_string(within) + " inside another" + (least > 1 ? ", " + std::to_string(counted) + " with a wall " + gfmt(least) + " times their centre's density or more" : "") +
+        say("lamina void-tree: the voids join into one network over walls of " + fmt_g(network, 3) + " times the mean density");
+        say("lamina void-tree: " + std::to_string(voids) + " voids at " + fmt_g(sigma, 4) + " Mpc smoothing on " + std::to_string(n) + "^3 cells, " +
+            std::to_string(within) + " inside another" + (least > 1 ? ", " + std::to_string(counted) + " with a wall " + fmt_g(least, 4) + " times their centre's density or more" : "") +
             (particles > 0 ? ", " + std::to_string(clear) + " stand out from the particles' noise" : ""));
-        say("lamina void-tree: -> " + out + " (" + gfmt(omp_get_wtime() - t0, 3) + " s)");
+        say("lamina void-tree: -> " + out + " (" + fmt_g(omp_get_wtime() - t0, 3) + " s)");
         return 0;
     } catch (const std::exception& e) {
         say(std::string("lamina void-tree: ") + e.what());

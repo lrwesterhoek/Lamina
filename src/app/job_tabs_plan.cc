@@ -15,6 +15,7 @@
 
 #include "../analysis/fieldset.h"
 #include "../analysis/jobs_detail.h"
+#include "../analysis/json_get.h"
 #include "../analysis/preset_needs.h"
 #include "../analysis/run_plan.h"
 #include "../analysis/util.h"
@@ -27,10 +28,6 @@ namespace lamina::app {
 namespace {
 double seconds_now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-double num_of(const json::object& r, const char* k) {
-    const json::value* v = r.if_contains(k);
-    return v && v->is_number() ? v->to_number<double>() : 0.0;
 }
 }  // namespace
 
@@ -75,7 +72,7 @@ void JobTabs::plan_soon(std::vector<ShownJob::Planned> plans, double room) {
         const auto it = p.answers.find(ask.key);
         if (it != p.answers.end()) {
             // planned with another room: again where the answer may change (not more than twice a minute)
-            const double need = num_of(p.plans->at(ask.key), "predicted_gb");
+            const double need = jget::num(p.plans->at(ask.key), "predicted_gb");
             const bool fitted = need <= it->second.room, fits = need <= room;
             if (need <= 0 || (fitted ? fits : room < 1.05 * it->second.room) || seconds_now() - it->second.made < 30) continue;
         }
@@ -157,7 +154,7 @@ void JobTabs::sync_sizes(const std::string& tab) {
     auto show = [&](QCheckBox* box, const char* step, const char* tip, const char* sized_tip) {
         if (!box) return;
         if (!box->property("label").isValid()) box->setProperty("label", box->text());
-        const double bytes = num_of(plan, step);
+        const double bytes = jget::num(plan, step);
         box->setText(box->property("label").toString() + (bytes > 0 ? qs(" (" + gb::disk(bytes) + ")") : QString()));
         box->setToolTip(bytes > 0 ? sized_tip : tip);
     };
@@ -184,8 +181,8 @@ void JobTabs::sync_sizes(const std::string& tab) {
     }
     for (const auto& x : w.tng) field_tip(x.second, 1);
     for (const auto& [name, box] : w.tables) {
-        const double bytes = box->isEnabled() ? num_of(plan, (name + "_b").c_str()) : 0;
-        const double memory = box->isEnabled() ? num_of(plan, (name + "_memory").c_str()) : 0;
+        const double bytes = box->isEnabled() ? jget::num(plan, (name + "_b").c_str()) : 0;
+        const double memory = box->isEnabled() ? jget::num(plan, (name + "_memory").c_str()) : 0;
         box->setToolTip(box->property("tip").toString() + (memory > 0 ? qs("\nSkipped: needs " + gb::memory(memory) + " of memory")
                                                            : bytes > 0 ? qs("\n" + gb::disk(bytes) + per + "; skipped when short of disk") : QString()));
     }

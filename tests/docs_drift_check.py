@@ -26,7 +26,9 @@ drivers read must be documented somewhere a user looks.
      every name both list lacks it); every '-h' name is a '--full-help' name of the same binary (not the other way
      round: '-h' is the short list by design); '-h' stays short, 20 to 35 option names, and carries no date
      (20dd-dd-dd) and no wall time (a number and then 's' or 'ms' as a word);
-  H) the cache folders' limits that docs/output-files.md gives are the code's (CAPS).
+  H) the cache folders' limits that docs/output-files.md gives are the code's (CAPS);
+  I) every LAMINA_* variable the programs read from the environment (src/) is named in a document or a test: a switch that
+     neither knows is dead or untested (UNTOLD: those left, each with its reason).
 The synthetic half (S) feeds the same functions a made-up document with known drift, so a checker that stopped
 finding anything fails too. Standard library only (runs under any python3 >= 3.10, no numpy).
 
@@ -42,6 +44,7 @@ DOCS = ("README.md",) + tuple(sorted(str(p.relative_to(ROOT)) for p in (ROOT / "
 KNOB_DOC = "docs/tng.md"                            # the document that holds the drivers' knob table (rule C)
 RUN_TOOL = "src/analysis/tool_run.cc"              # lamina run: the drivers' knobs and defaults (rules C and D)
 NOT_KNOBS = {"HOME", "PWD", "TMPDIR"}                # the system's variables lamina run reads: no driver knob
+UNTOLD = {"LAMINA_MESH_THIN"}                       # (rule I) a cut of the sheet's flat tetrahedra, still to be decided on
 SKIP_PARTS = {"tmp", "cache", "__pycache__", "figures", "reference"}
 CODE = ("src/**/*.cc", "src/**/*.cpp", "src/**/*.h", "src/**/*.hpp", "src/**/*.metal", "scripts/**/*.sh",
         "scripts/**/*.sbatch", "python/**/*.py", "Makefile", "metal/**/*.cpp")
@@ -127,10 +130,11 @@ def shell_arms(code):
 
 def declared_flags(texts):
     """Every option name the code DECLARES: an entry of the binaries' option table (src/user_options.cc and
-    ./lamina's: src/analysis/lamina_main.cc and its tool_*.cc, a line '("grid,g", ...)': the names have no dashes
-    there), a test of an argument in those parsers ('first == "--version"' in lamina's, 'strcmp(argv[i], "--version")'
-    in the binaries' src/main.cpp), lamina-app's (src/app/app_main.cc: 'a == "--setup"'), a script's case arm
-    (shell_arms), a python parser's names
+    ./lamina's: src/analysis/lamina_main.cc, void_source.cc (what the commands with a void catalogue share) and its
+    tool_*.cc, a line '("grid,g", ...)': the names have no dashes there), a test of an argument in those parsers
+    ('first == "--version"' in lamina's, 'argv[1]) == "--options-json"' of every command in src/analysis/cli.h,
+    'strcmp(argv[i], "--version")' in the binaries' src/main.cpp), lamina-app's (src/app/app_main.cc:
+    'a == "--setup"'), a script's case arm (shell_arms), a python parser's names
     (the literal names before the first keyword of an add_argument / add_list_arg / add_*_arg call, make_parser's
     snap_option) and a python test of its own command line ('"--smoke" in sys.argv'). A comment, a help text, a log
     reader, a test of a command built for a program ('"--gpu" in argv') or a command that passes the flag to a
@@ -138,9 +142,11 @@ def declared_flags(texts):
     flags = set()
     for name, text in texts:
         code = code_lines(name, text)
-        if name.endswith(("user_options.cc", "analysis/lamina_main.cc")) or re.search(r"analysis/tool_\w+\.cc$", name):
+        if name.endswith(("user_options.cc", "analysis/lamina_main.cc", "analysis/void_source.cc")) or re.search(r"analysis/tool_\w+\.cc$", name):
             flags.update("--" + m for m in re.findall(r'^\s*\(\s*"([A-Za-z][\w-]*)(?:,\w)?"\s*,', code, re.M))
             flags.update(re.findall(r'\b(?:first|a\[i\])\s*==\s*"(--[A-Za-z][\w-]*)"', code))
+        elif name.endswith("analysis/cli.h"):
+            flags.update(re.findall(r'\bargv\[1\]\)\s*==\s*"(--[A-Za-z][\w-]*)"', code))
         elif name == "src/main.cpp":                    # the binaries' early '--version' / '--help' tests
             flags.update(re.findall(r'\bstrcmp\(\s*argv\[\w+\]\s*,\s*"(--[A-Za-z][\w-]*)"\s*\)\s*==\s*0', code))
         elif name.endswith("app/app_main.cc"):            # lamina-app's own parser: 'a == "--setup"'
@@ -404,6 +410,14 @@ def main():
     said = {k: re.findall(rf"(\d+) GB in\s+`{k}`", text) for k in CAPS}
     kept = {k: re.findall(r"kDiskCap = (\d+)e9;", read(f)) for k, f in CAPS.items()}
     check(all(kept.values()) and said == kept, f"docs/output-files.md gives them as the code has them ({said}, {kept})")
+    print("(I) every variable the programs read is named in a document or a test")
+    told = documented + "".join(text for _, text in tests)
+    programs = [(n, re.sub(r"(?m)^\s*#.*$", "", t)) for n, t in texts if n.endswith(CPP)]     # (without the macros' tests)
+    read_there = {v for v in env_reads(programs) if v.startswith("LAMINA_")}
+    miss = {v for v in read_there if not re.search(rf"\b{v}\b", told)}
+    check(len(read_there) > 100 and miss == UNTOLD, f"{len(read_there)} LAMINA_* variables of src/, each in a document or a test"
+          + (f" -- in none: {' '.join(sorted(miss - UNTOLD))}" if miss - UNTOLD else "")
+          + (f" -- told after all, or gone: {' '.join(sorted(UNTOLD - miss))}" if UNTOLD - miss else ""))
     print("(S) the checker itself finds planted drift (synthetic)")
     fake = ("x\n| knob (environment) | meaning | default |\n|---|---|---|\n"
             "| `GRID_SIZE` (or `-g`) | cells | 512 (`config.sh`) |\n"

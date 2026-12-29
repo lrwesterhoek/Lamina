@@ -2,15 +2,15 @@
 """'lamina spectrum' (the density power spectrum) against the Python plot_pk_compare computed it with
 (tests/_spectrum_ref.py: dtfelib.spectra.power_spectrum and the script's chi2_interval), on synthetic snapshot folders:
   * a PS-DTFE output (float32, rho/rho_bar), 40 logarithmic bins: the bins' edges (to the few ulp numpy's SIMD log10
-    and power are off libm's on AVX512 Linux), Hermitian-weighted mode counts and mean k exactly, P_raw to the float32
-    transform's rounding (FFTW against scipy.fft), P = the modes divided by the cell window prod sinc^2(k_i h / 2)
-    before the bin average, the 68% intervals and the 95% band of a Gaussian field to scipy's chi2.ppf, linear theory
-    at the bins, averaged over each bin's modes, on the figure's curve and on the wide range to dtfelib.spectra's
-    rounding, Halofit (Takahashi et al. 2012) the same ways against an independent numpy one (tests/_halofit_ref.py);
+    and power are off libm's on AVX512 Linux), Hermitian-weighted mode counts exactly, mean k to a few ulp of the exactly
+    summed one, P_raw to the float32 transform's rounding (FFTW against scipy.fft), P = the modes divided by the cell
+    window prod sinc^2(k_i h / 2) before the bin average, the 68% intervals and the 95% band of a Gaussian field to
+    scipy's chi2.ppf, linear theory at the bins, averaged over each bin's modes, on the figure's curve and on the wide
+    range to dtfelib.spectra's rounding, Halofit (Takahashi et al. 2012) the same ways against an independent numpy one (tests/_halofit_ref.py);
   * the cell window: a field averaged over cells of a finer one gives back the fine field's P with the window divided
     out (P_raw falls short near k_Ny / 2); --no-window and point values (--raw) leave it in;
   * the cosmology from the snapshot header (Omega0, OmegaLambda, HubbleParam), Planck 2015 where it has none;
-  * k_f-wide linear bins (--n-bins 0);
+  * k_f-wide linear bins (--n-bins 0); the same bits on one, two and three threads;
   * fields with a known spectrum (flat, a power law) for an even and an odd N: the estimator itself;
   * a standard-DTFE output of an odd size in float64 holding the physical density (the self-conjugate planes and
     the unit convention);
@@ -18,6 +18,7 @@
     snapshot's P.
 Usage:  python3 tests/py_lamina_spectrum_test.py      (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
+import math
 import os
 import subprocess
 import sys
@@ -107,8 +108,8 @@ def same_k(a, b):
 
 def mode_average(snapdir, method, edges, box, n, window, fns):
     """Per bin of 'edges': the mode average of the windowed |delta_k|^2 (P with the cell window divided out when
-    'window') and of each theory function in 'fns' at the modes' |k|, Hermitian-weighted as power_spectrum weights them
-    (numpy, mode by mode: the reference for lamina's P and its P_*_modes)."""
+    'window'), of |k| (summed exactly) and of each theory function in 'fns' at the modes' |k|, Hermitian-weighted as
+    power_spectrum weights them (numpy, mode by mode: the reference for lamina's P, k and its P_*_modes)."""
     from dtfelib import FieldSet
     from dtfelib._fft import rfftn
     fs = FieldSet(snapdir, method=method)
@@ -132,7 +133,8 @@ def mode_average(snapdir, method, edges, box, n, window, fns):
     ok = (which >= 0) & (which < len(edges) - 1)
     idx, wf, kf = which[ok], wt.ravel()[ok], kmag.ravel()[ok]
     modes = np.bincount(idx, weights=wf, minlength=len(edges) - 1)
-    out = [np.bincount(idx, weights=wf * p3.ravel()[ok], minlength=len(edges) - 1) / modes]
+    out = [np.bincount(idx, weights=wf * p3.ravel()[ok], minlength=len(edges) - 1) / modes,
+           np.array([math.fsum((wf * kf)[idx == b]) for b in range(len(edges) - 1)]) / modes]
     uk, inv = np.unique(kf, return_inverse=True)
     for f in fns:
         out.append(np.bincount(idx, weights=wf * f(uk)[inv], minlength=len(edges) - 1) / modes)
@@ -149,7 +151,7 @@ def compare(t, ref, z, label, snapdir=None, method=None, cosmo=None):
     cd = HF._cosmo_dict(om, ol)
     assert same_k(t["edges"], ref["edges"]), f"{label}: edges {np.max(np.abs(t['edges'] / ref['edges'] - 1))}"
     assert np.array_equal(t["modes"], ref["modes"]), f"{label}: modes"
-    assert np.array_equal(t["k"], ref["k"], equal_nan=True), f"{label}: k {np.nanmax(np.abs(t['k'] - ref['k']))}"
+    assert np.allclose(t["k"], ref["k"], rtol=5e-14, atol=0, equal_nan=True), f"{label}: k {np.nanmax(np.abs(t['k'] / ref['k'] - 1))}"
     ok = ref["modes"] > 0
     rel = np.max(np.abs(t["P_raw"][ok] / ref["P"][ok] - 1.0))
     assert rel < 2e-5, f"{label}: P_raw differs by {rel:.2e} (relative)"
@@ -163,10 +165,11 @@ def compare(t, ref, z, label, snapdir=None, method=None, cosmo=None):
         f"{label}: Halofit at the bins {np.max(np.abs(t['P_halofit'][ok] / pnl - 1))}"
     if snapdir is not None:
         win = t["@window"] == "cell"
-        pw, lm, nm = mode_average(snapdir, method, t["edges"], float(t["@box_mpc"]), int(t["@n_grid"]), win,
+        pw, km, lm, nm = mode_average(snapdir, method, t["edges"], float(t["@box_mpc"]), int(t["@n_grid"]), win,
                                   (lambda k: spectra.linear_pk(k, z, cd, h), lambda k: HF.halofit_pk(k, z, om, ol, h)))
         relw = np.max(np.abs(t["P"][ok] / pw[ok] - 1.0))
         assert relw < 2e-5, f"{label}: P (window {t['@window']}) differs by {relw:.2e}"
+        assert np.allclose(t["k"][ok], km[ok], rtol=2e-15, atol=0), f"{label}: k {np.max(np.abs(t['k'][ok] / km[ok] - 1))}"
         assert np.allclose(t["P_linear_modes"][ok], lm[ok], rtol=1e-12, atol=0), f"{label}: linear P over the modes"
         assert np.allclose(t["P_halofit_modes"][ok], nm[ok], rtol=1e-3, atol=0), f"{label}: Halofit over the modes"
         if win:
@@ -216,6 +219,16 @@ def t_odd_double_physical():
     t = table(DT, "--estimator", "dtfe", "--n-bins", "25", name="dt.h5")
     compare(t, ref, z, "dtfe, 27^3 float64 physical", DT, "dtfe")
     assert t["@grid_bytes"] == 8 and t["@n_grid"] == 27
+
+
+def t_threads():
+    """The same table to the last bit on any number of threads, of a float32 and of a float64 grid."""
+    need_lamina()
+    for snapdir, method in ((PS, "ps"), (DT, "dtfe")):
+        one, *more = (table(snapdir, "--estimator", method, "--n-bins", "0", "--threads", k, name=f"threads{k}.h5") for k in (1, 2, 3))
+        for t in more:
+            assert set(t) == set(one) and all(np.array_equal(one[k], t[k], equal_nan=not isinstance(t[k], str)) for k in one), \
+                [k for k in one if not np.array_equal(one[k], t[k])]
 
 
 def t_known_spectrum():
@@ -391,6 +404,7 @@ def t_script():
 check("ps: 40 logarithmic bins against the Python's P(k), the window, intervals, linear and Halofit theory", t_ps_log)
 check("ps: k_f-wide linear bins (--n-bins 0)", t_linear_bins)
 check("dtfe: an odd 27^3 float64 grid of the physical density", t_odd_double_physical)
+check("the table does not depend on the number of threads", t_threads)
 check("a known spectrum: flat exact per bin, a power law within the bin average, mode count and Parseval against "
       "the full transform, even and odd N", t_known_spectrum)
 check("the cell window: a cell-averaged fine field gives back its P; --no-window and point values keep it", t_window)

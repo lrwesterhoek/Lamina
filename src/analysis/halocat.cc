@@ -81,8 +81,7 @@ double hubble_of(const fs::path& root, int64_t snap) {
     for (const auto& e : fs::directory_iterator(snapdir, ec)) {
         const std::string n = e.path().filename().generic_string();
         if (n.rfind("snap_" + nnn(snap) + ".", 0) == 0 && e.path().extension() == ".hdf5") {
-            const h5::Id f = h5::open_file(e.path().generic_string());
-            return h5::attr_doubles(h5::open_group(f, "Header"), "HubbleParam").at(0);
+            return h5::need_value(h5::open_file(e.path().generic_string()), "HubbleParam");
         }
     }
     throw std::runtime_error("no header of snapshot " + nnn(snap) + " to read the Hubble parameter from (" +

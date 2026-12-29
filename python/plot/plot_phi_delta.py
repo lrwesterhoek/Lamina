@@ -21,15 +21,17 @@ style.apply()
 
 OUTPUT_DIR = config.figures_path('extrema', config.SIMULATION)
 
-FIELD_RESOLUTION = BOX_SIZE = CELL_SIZE = None      # the grid at hand (_set_geometry, per snapshot)
+FIELD_RESOLUTION = BOX_SIZE = CELL_SIZE = FOOTPRINT = MATCH_MPC = None      # the grid at hand (_set_geometry, per snapshot)
 
 
 def _set_geometry(t):
-    """Take grid size / box size from the table's grid."""
-    global FIELD_RESOLUTION, BOX_SIZE, CELL_SIZE
+    """Take grid size / box size / minima window / match distance from the table's grid."""
+    global FIELD_RESOLUTION, BOX_SIZE, CELL_SIZE, FOOTPRINT, MATCH_MPC
     FIELD_RESOLUTION = int(t['@n_grid'])
     BOX_SIZE = float(t['@box_mpc'])
     CELL_SIZE = float(t['@cell_mpc'])
+    FOOTPRINT = int(t['@footprint'])
+    MATCH_MPC = float(t['@match_cells']) * CELL_SIZE
 
 MATCH_RV = config.EXTREMA_MATCH_RV
 MATCH_DIST_CELLS = config.EXTREMA_MATCH_DISTANCE_CELLS   # None: match by R_v
@@ -45,11 +47,10 @@ def match_args():
     return ["--match-rv", repr(float(MATCH_RV))]
 
 
-def match_text(cell_mpc=None):
+def match_text():
     """The match rule in words, for the log and the stats table."""
     if MATCH_DIST_CELLS is not None:
-        mpc = f" = {MATCH_DIST_CELLS * cell_mpc:.2f} Mpc" if cell_mpc else ""
-        return f"nearest void centre within {MATCH_DIST_CELLS:g} cells{mpc}"
+        return f"nearest void centre within {MATCH_DIST_CELLS:g} cells = {MATCH_MPC:.2f} Mpc"
     return f"within {MATCH_RV:g} R_v of a void centre"
 
 
@@ -93,7 +94,7 @@ def plot_max_slices(t, snapshot, redshift, output_dir):
 
     for i, c in enumerate(phi_coords):
         rel_z = (void_coords[:, 2] - c[2] + n // 2) % n - n // 2
-        near = void_coords[np.abs(rel_z) <= config.FOOTPRINT_SIZE // 2]
+        near = void_coords[np.abs(rel_z) <= FOOTPRINT // 2]
 
         def marks(ax, near=near, c=c):
             ax.scatter(near[:, 0] * CELL_SIZE, near[:, 1] * CELL_SIZE, s=16, c='white', edgecolors='black', linewidths=0.8, zorder=5)
@@ -151,7 +152,7 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
 
         stats = {k: t[f'@{k}'] for k in ('match_fraction', 'completeness', 'median_sep_mpc')}
         null = {k: t[f'@{k}'] for k in ('frac_lo', 'frac_hi', 'med_lo', 'med_hi')}
-        print(f"  maxima in a void ({match_text(CELL_SIZE)}): {stats['match_fraction']:.3f} "
+        print(f"  maxima in a void ({match_text()}): {stats['match_fraction']:.3f} "
               f"(at random {null['frac_lo']:.3f}-{null['frac_hi']:.3f}); "
               f"voids with a maximum: {stats['completeness']:.3f}")
         print(f"  median separation: {stats['median_sep_mpc']:.2f} Mpc "
@@ -234,7 +235,7 @@ def main():
               f"{'<d@max>':>8} {'f(d<0)':>7} {'r_sig':>6} "
               f"{'spear_r':>8} {'p':>9}")
     lines = [f"phi-void correspondence v4 "
-             f"(match: {match_text(CELL_SIZE)}, "
+             f"(match: {match_text()}, "
              f"{NULL_DRAWS} null draws; r_sig = radius out to which the "
              f"stacked profile stays below its null band; spear_r = "
              f"Spearman rank corr. of phi height vs delta at the maxima, "

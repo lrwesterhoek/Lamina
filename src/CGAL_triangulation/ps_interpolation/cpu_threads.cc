@@ -2,8 +2,8 @@
 // threads: count and mode (psDepositThreadMode), slab binning (psSlabBinning), each thread's start (psDepositThreadsInit).
 
 // The CPU deposit's thread count and mode (private copies, or slabs of the x axis), and the copy mode's line.
-static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx const &layoutCtx, bool const metalDeposited,
-                                       double const accBytes, bool const massAudit, std::vector<uint32_t> &deferredOrd)
+static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx const &layoutCtx, double const accBytes,
+                                       bool const massAudit)
 {
     User_options &userOptions = passCtx.userOptions;
     MESSAGE::Message &message = passCtx.message;
@@ -13,7 +13,7 @@ static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx con
     bool &slabMode = layoutCtx.slabMode;
     bool &dynamicTeam = layoutCtx.dynamicTeam;
     bool &teamGrows = layoutCtx.teamGrows;
-    if ( !metalDeposited && !userOptions.psCausticCusps )
+    if ( !userOptions.psCausticCusps )
     {
         int const wantThreads = psDepositThreads();
         nDepThreads = wantThreads;
@@ -52,23 +52,7 @@ static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx con
             }
         }
     }
-    // The GPU-DEFERRED tetrahedra run in slab mode too, on the deferred cells only: one thread walking every
-    // finite cell could outlast the GPU deposit itself (a deferred tet is typically a large one whose samples all
-    // take the exact double test). Slab mode writes the real arrays in the single-threaded loop's order, so the grids
-    // stay bit-identical to the one-thread loop (LAMINA_DEPOSIT_SLABS=0 keeps that loop). A few hundred deferred tets are
-    // not worth the binning: below DEFERRED_SLAB_MIN the loop stays serial.
-    size_t const DEFERRED_SLAB_MIN = 2048;
-    if ( metalDeposited && deferredOrd.size() >= DEFERRED_SLAB_MIN && !userOptions.psCausticCusps
-         && subDims[0] >= 2 && noTotalCells < size_t(UINT32_MAX) )
-    {
-        int const slabThreads = std::max( 1, std::min( psDepositThreads(), int( deferredOrd.size() / 1024 ) + 1 ) );
-        if ( Env::tristate( "LAMINA_DEPOSIT_SLABS" ) != 0 && slabThreads > 1 )
-        {
-            slabMode = true;
-            nDepThreads = slabThreads;
-        }
-    }
-    if ( !metalDeposited && !slabMode && !dynamicTeam && ( not userOptions.psSuppressGridStats or userOptions.verboseLevel >= 3 ) )
+    if ( !slabMode && !dynamicTeam && ( not userOptions.psSuppressGridStats or userOptions.verboseLevel >= 3 ) )
         message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " CPU deposit on " << nDepThreads
                 << ( nDepThreads == 1 ? " thread" : " threads" ) << " (copy mode: " << accBytes / 1.e6
                 << " MB of private accumulators per extra thread, budget " << psDepositThreadBytes() / gb::kMemory
@@ -76,8 +60,7 @@ static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx con
 }
 
 // Slab mode: bins the tetrahedra into slabs of local x planes cut at equal work, and prints the slab line.
-static inline void psSlabBinning(PSPassCtx const &passCtx, PSLayoutCtx const &layoutCtx, bool const metalDeposited,
-                                 std::vector<uint32_t> &deferredOrd)
+static inline void psSlabBinning(PSPassCtx const &passCtx, PSLayoutCtx const &layoutCtx)
 {
     DT &dt = passCtx.dt;   // (PS_FINITE_CELLS_BEGIN / END)
     User_options &userOptions = passCtx.userOptions;
@@ -99,19 +82,9 @@ static inline void psSlabBinning(PSPassCtx const &passCtx, PSLayoutCtx const &la
     {
         // binning: each tet's x range of global cells, the bounding box of its Eulerian vertices wrapped EXACTLY as psFilterCell
         // wraps them, widened by two cells: a superset of every cell the deposit writes. No filter here (an extra pass per tet);
-        // the deposit filters and counts a rejection in the tet's first slab. After a GPU deposit: the deferred cells only.
-        if ( metalDeposited )
-        {
-            slabTets.reserve( deferredOrd.size() );
-            size_t ord = 0, next = 0;
-            for (auto it = PS_FINITE_CELLS_BEGIN; it != PS_FINITE_CELLS_END && next < deferredOrd.size(); ++it, ++ord)
-                if ( size_t(deferredOrd[next]) == ord ) { slabTets.push_back( it ); ++next; }
-        }
-        else
-        {
-            slabTets.reserve( noTotalCells );
-            for (auto it = PS_FINITE_CELLS_BEGIN; it != PS_FINITE_CELLS_END; ++it) slabTets.push_back( it );
-        }
+        // the deposit filters and counts a rejection in the tet's first slab.
+        slabTets.reserve( noTotalCells );
+        for (auto it = PS_FINITE_CELLS_BEGIN; it != PS_FINITE_CELLS_END; ++it) slabTets.push_back( it );
         size_t const nTets = slabTets.size();
         std::vector<int32_t> gLo( nTets ), gHi( nTets );         // its global x cells [gLo, gHi)
         std::vector<float> cost( nTets, 0.f );                    // its work: bbox cells + a per-tet overhead
@@ -284,9 +257,8 @@ static inline void psSlabBinning(PSPassCtx const &passCtx, PSLayoutCtx const &la
         for (size_t i = 0; i < nTets; ++i) kept += mask[i] ? 1 : 0;
         if ( not userOptions.psSuppressGridStats or userOptions.verboseLevel >= 3 )   // (a partition's at 3)
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset()
-                    << ( metalDeposited ? " GPU-deferred tetrahedra on the CPU in SLAB mode: " : " CPU deposit in SLAB mode: " )
-                    << nDepThreads << " threads over " << nSlabs << " slabs of the x axis"
-                    << ( metalDeposited ? ", " : " (the accumulator copies would not fit), " )
+                    << " CPU deposit in SLAB mode: " << nDepThreads << " threads over " << nSlabs
+                    << " slabs of the x axis (the accumulator copies would not fit), "
                     << ( kept ? double(entries) / double(kept) : 0. )
                     << " slabs per tetrahedron (mean extent " << meanExtent << " cells).\n" << MESSAGE::Flush;
     }

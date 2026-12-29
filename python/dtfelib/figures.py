@@ -541,27 +541,6 @@ def log_limits(data, floor: float = 1e-6) -> tuple[float, float] | None:
     return vmin, vmax
 
 
-def sample_hdr_levels(density_at_samples, fractions) -> np.ndarray:
-    """The levels of a density estimate (a KDE) whose contours enclose 'fractions' of the samples it was built from:
-    level f is the value that a fraction f of the samples lies above (a highest-density region; independent of the
-    plotted window). density_at_samples: the estimate at each sample. In the order given: fractions largest first
-    give increasing levels, as contour wants them."""
-    v = np.asarray(density_at_samples, dtype=np.float64)
-    v = v[np.isfinite(v)]
-    return np.array([np.quantile(v, 1.0 - float(f)) for f in fractions]) if v.size else np.full(len(fractions), np.nan)
-
-
-def grid_hdr_levels(pdf, fractions) -> np.ndarray:
-    """The levels of a pdf on a regular grid whose upper sets hold 'fractions' of its mass (highest-density
-    regions), in the order given (fractions largest first: increasing levels)."""
-    z = np.sort(np.ravel(np.asarray(pdf, dtype=np.float64)))[::-1]
-    z = z[np.isfinite(z)]
-    if not z.size or not z.sum() > 0:
-        return np.full(len(fractions), np.nan)
-    mass = np.cumsum(z) / z.sum()
-    return np.array([z[min(int(np.searchsorted(mass, float(f))), z.size - 1)] for f in fractions])
-
-
 # ---------------------------------------------------------------- maps
 def norm_log_range(data, fixed: tuple | None = None, floor: float = 1e-6) -> colors.LogNorm | None:
     """A LogNorm for a positive field: 'fixed' = (vmin, vmax) with a None end taken from the slice's own

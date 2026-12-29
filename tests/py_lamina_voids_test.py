@@ -5,6 +5,7 @@ synthetic lognormal field:
     the potential maxima identical; eigenvalues to float32-FFT rounding;
   * the default rules: the same gate without its largest-axis clause, on underdense minima only, half-depth semi-axes, the first ridge past R_v, the
     Hessian in double precision (also on an odd grid);
+  * the raw-density radii against a count of every cell of the sphere, on a lumpy field that sampled shells get wrong;
   * --coarsen searches the means of a grid's blocks, whatever its unit;
   * the catalogue file is reused, --json carries the Explore keys, --cache-dir writes nothing beside the data,
     2D grids and regions with edges build;
@@ -22,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, peak_bytes, setup, summary
 
 TMP = Path(setup("lamina_voids_", paths=("python",), mpl_agg=False))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for
@@ -80,7 +81,7 @@ def python_reference():
     """The Python pipeline's catalogue of RHO, as void_outlines / the cache build it (ref: tests' own copy of the steps)."""
     if _REF:
         return _REF
-    from dtfelib import config, pipeline, raw_radius, catalog, fields as dtfe
+    from dtfelib import config, pipeline, raw_radius, catalog, gridtools as dtfe
     config.FIELD_RESOLUTION, config.CELL_SIZE, config.BOX_SIZE = N, BOX / N, BOX
     config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE = SIGMA, FOOTPRINT
     delta_s = dtfe.smooth_field(dtfe.calculate_density_contrast(RHO), sigma=SIGMA)
@@ -195,6 +196,80 @@ def t_default_rules():
     assert attrs["hessian"] == "double" and rel < 1e-9, f"the eigenvalues are not double precision ({rel:.1e})"
 
 
+def _count(rho, cell, radii, cuts=8):
+    """The mean of rho within each radius (cells) of a cell's centre, periodic: every cell cut into cuts^3 parts, each inside or not."""
+    n, m = rho.shape[0], int(np.ceil(radii[-1])) + 1
+    ax = np.arange(-m, m + 1)
+    sub = (np.arange(cuts) + 0.5) / cuts - 0.5
+    d2 = ((ax[:, None] + sub[None]) ** 2).ravel()                # of every part along one axis
+    vals = np.repeat(np.repeat(rho[np.ix_(*((c + ax) % n for c in cell))].astype(np.float64), cuts, 1), cuts, 2)
+    hist = np.zeros((2, len(radii) + 1))
+    edges = np.asarray(radii) ** 2
+    for i, a in enumerate(d2):
+        at = np.searchsorted(edges, a + d2[:, None] + d2[None], side="left").ravel()
+        hist[0] += np.bincount(at, vals[i // cuts].ravel(), len(radii) + 1)
+        hist[1] += np.bincount(at, minlength=len(radii) + 1)
+    c = np.cumsum(hist[:, :-1], axis=1)
+    return c[0] / c[1]
+
+
+def _raw_radii(name, n, spheres, smooth, least, cuts):
+    """Spheres (centre, radius in cells) of 0.02 in a matter of dense lumps, one cell in 200 with nearly all the mass: the radii of the
+    enclosed contrast of -0.8 over 'least' cells, about each void's minimum and its re-centred centre, against a count of the cells.
+    (the radii, how far off they are, how far off --python's shells are, the catalogue)."""
+    rng = np.random.default_rng(11)
+    step = 0.5
+    rho = np.full((n,) * 3, 0.05) + 190 * (rng.random((n,) * 3) < 0.005)
+    ax = np.arange(n)
+    for centre, r in spheres:
+        rho[sum(np.meshgrid(*(((ax - c + n / 2) % n - n / 2) ** 2 for c in centre), indexing="ij")) < r * r] = 0.02
+    rho = (rho / rho.mean()).astype(np.float32)
+    grid = TMP / name / "output.a_den"
+    grid.parent.mkdir()
+    rho.tofile(grid)
+    cats = []
+    for more in ((), ("--python",)):
+        out = grid.parent / f"v{len(cats)}.h5"
+        p = subprocess.run([str(LAMINA), "voids", str(grid), "--box-mpc", str(n), "--smooth-cells", str(smooth), "--footprint", "5",
+                            "--no-extrema", "-o", str(out), *more], capture_output=True, text=True, timeout=600)
+        assert p.returncode == 0, p.stderr[-400:]
+        cats.append(read_h5(out)[0])
+    cat, old = cats
+    r_all = np.arange(1, int(0.45 * n / step) + 1) * step
+    radius, off, off_old = [], [], []
+    for key, cells in (("raw08", cat["coords"]), ("raw08rc", cat["raw08rc_coords"])):
+        for i in np.nonzero(np.isfinite(cat[key + "_r_cells"]) & (cat[key + "_r_cells"] > least))[0]:
+            got = cat[key + "_r_cells"][i]
+            d = np.concatenate([[float(rho[tuple(cells[i])])], _count(rho, cells[i], r_all[r_all < got + 2], cuts)]) - 1
+            up = np.nonzero((d[:-1] < -0.8) & (d[1:] >= -0.8))[0]
+            assert up.size, (key, i, got, d)
+            j = up[0]
+            want = step * (j + (-0.8 - d[j]) / (d[j + 1] - d[j]))
+            radius.append(got)
+            off.append(got / want - 1)
+            same_void = np.nonzero((old["coords"] == cat["coords"][i]).all(1))[0]
+            if key == "raw08" and same_void.size:
+                off_old.append(old["raw08_r_cells"][same_void[0]] / want - 1)
+    return np.asarray(radius), np.abs(off), np.abs(np.asarray(off_old)), cat
+
+
+def t_raw_radii():
+    """Every cell of the sphere counts, where sampled shells miss a lump or count it for too much; also on an odd grid, past the
+    64 cells where blocks of 2 cells a side do."""
+    radius, off, off_old, cat = _raw_radii("lumps", 96, (((20, 20, 20), 9.3), ((66, 30, 70), 15.7), ((30, 70, 50), 21.2), ((74, 74, 14), 12.4)), 4, 5, 8)
+    wide = radius > 10                                          # (below, how the lumps on the sphere's face are turned still counts)
+    assert wide.sum() >= 6 and off[wide].max() < 0.001 and off.max() < 0.01, (wide.sum(), off[wide].max(), off.max())
+    assert off_old.size >= 3 and np.nanmax(off_old) > 0.02, f"the field does not tell sampled shells from a count ({off_old})"
+    # never below, or below as far as it looks: as the least enclosed mean says
+    wr = cat["well_resolved"].astype(bool)
+    never, capped = (cat["raw08_" + k][wr].astype(bool) for k in ("never_below", "capped"))
+    none = np.isnan(cat["raw08_r_cells"][wr])
+    assert np.array_equal(never | capped, none) and not (never & capped).any()
+    assert np.array_equal(cat["raw08_min_enclosed"][wr] < -0.8, ~never)
+    radius, off, _, _ = _raw_radii("blocks", 171, (((5, 80, 168), 68.),), 20, 64, 2)
+    assert radius.size and off.max() < 0.002, (radius, off)
+
+
 def _double_eigenvalues(ds, co):
     """The Hessian's eigenvalues at cells co of ds, from numpy's float64 transform (every second derivative over the
     whole grid)."""
@@ -225,7 +300,7 @@ def t_odd_grid():
                        timeout=300)
     assert p.returncode == 0, p.stderr[-300:]
     cat, _, attrs = read_h5(TMP / "odd.h5")
-    from dtfelib import fields as dtfe
+    from dtfelib import gridtools as dtfe
     ds = dtfe.smooth_field(dtfe.calculate_density_contrast(rho), sigma=SIGMA)
     co = cat["coords"]
     assert len(co) > 5, f"only {len(co)} minima on the odd grid"
@@ -639,20 +714,13 @@ def t_single_stream():
 def t_all_single_stream():
     """No multi-stream cell in the box: no single-stream region, and no memory beside the build's own 20 bytes a cell."""
     import h5py
-    if not hasattr(os, "wait4"):
-        raise Skip("no wait4 here (a program's peak memory)")
     d, peak = TMP / "all_single", {}
     d.mkdir()
     for n in (16, 192):
         _field(n, 3, 5).tofile(d / f"n{n}.a_den")
         np.ones((n,) * 3, np.float32).tofile(d / f"n{n}.a_streams")
-        p = subprocess.Popen([str(LAMINA), "voids", str(d / f"n{n}"), "--box-mpc", str(n), "--smooth-cells", "3",
-                              "--threads", "2", "-o", str(d / f"n{n}.h5")],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _, status, use = os.wait4(p.pid, 0)
-        p.returncode = os.waitstatus_to_exitcode(status)
-        assert p.returncode == 0, p.returncode
-        peak[n] = use.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        peak[n] = peak_bytes([LAMINA, "voids", d / f"n{n}", "--box-mpc", n, "--smooth-cells", "3", "--threads", "2",
+                              "-o", d / f"n{n}.h5"], TMP)
         with h5py.File(d / f"n{n}.h5") as f:
             assert f["extrema/single_stream_regions/coords"].shape[0] == 0
     a_cell = (peak[192] - peak[16]) / 192 ** 3
@@ -720,6 +788,7 @@ def t_part_of_a_box():
 if __name__ == "__main__":
     for name, fn in (("--python rebuilds the Python catalogue", t_python_rules),
                      ("default rules: underdense gate, half-depth axes, first ridge, double Hessian", t_default_rules),
+                     ("the raw-density radii: every cell of the sphere counted", t_raw_radii),
                      ("an odd grid: the Hessian at the minima is still the float64 one", t_odd_grid),
                      ("catalogue reused, --json for Explore", t_reuse_and_json),
                      ("--cache-dir keeps the catalogue off the data, reads a matching one there; a plain run reads the app's", t_cache_dir),

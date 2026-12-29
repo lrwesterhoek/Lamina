@@ -13,6 +13,8 @@ namespace lamina::figstats {
 std::vector<int64_t> histogram(const std::vector<double>& x, const std::vector<double>& edges);
 // np.histogram(..., density=True): counts / (sum of counts * bin width); NaN everywhere when no value falls in.
 std::vector<double> histogram_density(const std::vector<int64_t>& counts, const std::vector<double>& edges);
+// The same over all finite values of x, those outside the edges too: the share of them per unit width (0 without any).
+std::vector<double> histogram_share(const std::vector<double>& x, const std::vector<double>& edges);
 
 // scipy.stats.gaussian_kde(data, bw_method='scott') of d = 1 or 2 variables (data[v][i]: variable v of sample i):
 // the sample covariance (ddof 1) times n^(-2/(d+4)) as the kernel's covariance.

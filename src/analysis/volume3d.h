@@ -11,10 +11,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "cancel.h"
 #include "explore_data.h"
 #include "view3d.h"
 
@@ -36,9 +36,7 @@ inline constexpr double kBytesPerCell = 10.0;
 inline constexpr int kBlock = 4;             // the GPU's empty-space blocks: B^3 cells
 inline constexpr int kMipFrom = 64;          // a cube this large a side also gets its half for turning
 
-struct Cancelled : std::runtime_error {
-    Cancelled() : std::runtime_error("cancelled") {}
-};
+struct Cancelled : lamina::Cancelled {};
 
 // what a long step reports and how it is stopped: 'done' of 'total', 'stage' a word ('averaging', 'colouring')
 struct Progress {
@@ -103,7 +101,8 @@ double read_bytes(const std::shared_ptr<const OutputSet>& o, const std::string& 
 // the same numbers: the copies hold block means, and the length of a mean is not the mean of the lengths)
 std::shared_ptr<const OutputSet> first_look(const std::shared_ptr<const OutputSet>& o, const std::string& name,
                                             const std::string& gradient, std::vector<int> levels);
-int64_t drop_volumes();                      // forget the averaged and prepared cubes; the bytes freed
+int64_t volumes_held();                      // the bytes of the averaged and prepared cubes and of the computed grid
+int64_t drop_volumes();                      // forget them; the bytes freed
 void cap_volumes(bool on);                   // a job runs: none kept
 bool volumes_capped();
 
@@ -263,8 +262,6 @@ struct MarchParams {
     std::vector<Surface> surfaces;           // choice 49 (at most kMaxSurfaces)
     double region_f = 0;                     // the marched cube's cells per region block (0: no region)
     std::array<int64_t, 3> region_nb{0, 0, 0};
-    bool debug = false;                      // the picture holds counts (crossings found, left out by the region,
-                                             // samples mod 256) / 255 and alpha 1, not colours (LAMINA_MARCH_DEBUG)
 };
 MarchParams march_params(const view3d::Camera& cam, const V3& lo, const V3& hi, const std::array<int64_t, 3>& shape,
                          int width, int height, const MarchTable& table, bool masked, bool shade = false,

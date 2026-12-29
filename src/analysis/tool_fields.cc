@@ -42,14 +42,9 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr const char* kFormat = "lamina-fields-1";
+constexpr double kPerCell = 23.0;        // bytes a cell at the most: the contrast, its transform and the potential
 
 void say(const std::string& s) { std::cerr << s << std::endl; }
-
-std::string gfmt(double v, int digits = 6) {
-    char b[48];
-    std::snprintf(b, sizeof b, "%.*g", digits, v);
-    return b;
-}
 
 // np.mean / np.std of a float32 array (axis None): float32 pairwise sums, each divided by the count in double and
 // rounded to float32 (numpy's _mean / _var with an intp count), the deviations squared in float32
@@ -180,10 +175,9 @@ bool writable_dir(const fs::path& d) { return access(d.generic_string().c_str(),
 std::string fields_table(const FieldsRequest& r) {
     const std::string& path = r.path;
     const std::string& out = r.out;
-    const CatalogueOptions& o = r.o;
     const double grad_threshold = r.grad_threshold;
     const bool tidal = r.tidal;
-    if (o.sparse) throw std::runtime_error("no --sparse for the fields' own table: its extrema are of a box of whole cells");
+    if (r.o.sparse) throw std::runtime_error("no --sparse for the fields' own table: its extrema are of a box of whole cells");
     InputOverrides ov = r.ov;
     if (r.box_mpc > 0) ov.box_mpc = r.box_mpc;
     ov.estimator = r.estimator;
@@ -192,15 +186,18 @@ std::string fields_table(const FieldsRequest& r) {
         if (in.dim != 3 || !in.frame.periodic || in.kind != "grids") {
             throw std::runtime_error(in.root + ": the fields need a periodic 3D grid set");
         }
-        const double cell = in.frame.cell_mpc;
+        // the cells it is measured in: the catalogue's, a block average where the grid does not fit in memory
+        const CatalogueOptions o = r.o.whole ? r.o : with_blocks(in, r.o);
+        const int k = std::max(1, o.coarsen);
+        if (in.n % k) throw std::runtime_error("the grid's " + std::to_string(in.n) + " cells do not divide into blocks of " + std::to_string(k));
+        const double cell = in.frame.cell_mpc * k;
         const bool production = !(o.smooth_mpc > 0) && !(o.smooth_cells > 0);
-        const double sigma_mpc = o.smooth_cells > 0 ? o.smooth_cells * cell
-                               : o.smooth_mpc > 0 ? o.smooth_mpc : 10.0 * (in.full_box_mpc / 512.0);
-        const double sigma = sigma_cells_at(in, o, sigma_mpc, 1);
+        const double sigma_mpc = smoothing_mpc(in, o), sigma = sigma_cells_at(in, o, sigma_mpc, k);
         const int fp = o.footprint > 0 ? o.footprint : (o.smooth_cells > 0 ? 11 : footprint_for(sigma));
         const std::string hessian = o.python ? "float" : "double";
         std::string tag;
-        if (!production) tag += "_s" + gfmt(sigma_mpc) + "Mpc";
+        if (!production) tag += "_s" + fmt_g(sigma_mpc) + "Mpc";
+        if (k > 1) tag += "_avg" + std::to_string(k);
         if (o.python) tag += "_py";
         fs::path file = out;
         if (file.empty()) {
@@ -221,7 +218,6 @@ std::string fields_table(const FieldsRequest& r) {
             co.no_raw = co.no_extrema = false;
             co.out.clear();
             co.force = false;
-            co.coarsen = 1;      // in the cells of the fields, also where memory would ask for a block average
             cr = catalogue_for(in, co, "lamina fields, catalogue", say);
         }
         // reuse
@@ -243,11 +239,13 @@ std::string fields_table(const FieldsRequest& r) {
             } catch (const std::exception&) {
             }
         }
-        say("lamina fields: " + in.root + ": " + std::to_string(in.n) + "^3 cells, sigma " + gfmt(sigma) + " cells = " +
-            gfmt(sigma * cell, 4) + " Mpc, footprint " + std::to_string(fp));
+        need_whole_grid(in, o, "the critical points need", kPerCell);
+        say("lamina fields: " + in.root + ": " + std::to_string(in.n / k) + "^3 cells" +
+            (k > 1 ? " (blocks of " + std::to_string(k) + " averaged)" : "") + ", sigma " + fmt_g(sigma) + " cells = " +
+            fmt_g(sigma * cell, 4) + " Mpc, footprint " + std::to_string(fp));
         StageClock clock;
         // the smoothed contrast (pipeline.delta_smoothed) and the density's mean (SnapshotProducts.density_mean)
-        Grid<float> delta = read_density(in, 1);
+        Grid<float> delta = read_density(in, k);
         const float rho_mean = density_contrast_inplace(delta);
         gaussian_smooth(delta, sigma, Edge::wrap);
         clock.mark("smooth");
@@ -333,7 +331,8 @@ std::string fields_table(const FieldsRequest& r) {
         t.attr("snap", in.snap);
         t.attr("method", in.method);
         t.attr("prefix", in.prefix);
-        t.attr("n_grid", in.n);
+        t.attr("n_grid", in.n / k);
+        if (k > 1) t.attr("coarsen", k);
         t.attr("cell_mpc", cell);
         t.attr("box_mpc", in.full_box_mpc);
         t.attr("sigma_cells", sigma);
@@ -438,7 +437,6 @@ std::string fields_request_problem(const FieldsRequest& r) {
     if (r.path.empty()) return "give the output ('lamina fields --help')";
     if (r.o.smooth_mpc > 0 && r.o.smooth_cells > 0) return "give --smooth-mpc or --smooth-cells, not both";
     if (!(r.grad_threshold > 0)) return "--gradient-threshold must be positive";
-    if (r.o.coarsen > 1) return "the fields are measured on the grid itself (no --coarsen)";
     return "";
 }
 

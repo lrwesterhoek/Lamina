@@ -3,6 +3,7 @@ environment, ...), each writing one HDF5 table; the figure scripts run it and on
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -84,6 +85,14 @@ def grid_root(path) -> Path:
             if any((p / f"{r}.{x}").is_file() for x in ("a_den", "den")):
                 return p / r
     return p
+
+
+def options(cmd: str) -> list:
+    """The options of 'lamina <cmd>' as its --options-json prints them: each one's name, kind, default, choices and help."""
+    p = subprocess.run([str(binary()), cmd, "--options-json"], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"lamina {cmd} --options-json: {p.stderr.strip() or p.returncode}")
+    return json.loads(p.stdout)["options"]
 
 
 def output_args(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None) -> list:
@@ -257,9 +266,10 @@ def fields_args(tidal: bool = False) -> list:
 
 
 def fields_at(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None, tidal: bool = False,
-              say=print) -> dict:
+              coarsen: int = 1, say=print) -> dict:
     """What the field figure scripts measure on the smoothed contrast of snapshot 'snap' of 'sim', from lamina ('lamina
-    fields' on its grids with this process's smoothing, fields_args; reused while grid and settings match), as
+    fields' on its grids with this process's smoothing, fields_args, or on their averages over blocks of 'coarsen' cells,
+    as it takes them itself where the grid does not fit in memory; reused while grid and settings match), as
     read_table gives it: the critical points ('minima', 'maxima', 'saddle1', 'saddle2' _coords/_values/_eigenvalues,
     with '@field_mean' and '@field_std'), the Hessian's eigenvalues on the three middle slices (eig<d>_lambda1..3,
     _trace, _det), the contrast and the potential there (delta_slice<d>, phi_slice<d>), the potential's maxima
@@ -268,20 +278,12 @@ def fields_at(sim: str, snap, method: str = "auto", prefix: str | None = None, r
     FileNotFoundError when the snapshot holds no density grid of that set."""
     if not has_grids(sim, snap, method, prefix, root):
         raise FileNotFoundError(f"no {method} density grid in snapshot {snap} of {sim}")
-    err = run("fields", *output_args(sim, snap, method, prefix, root), *fields_args(tidal), say=say)
+    err = run("fields", *output_args(sim, snap, method, prefix, root), *fields_args(tidal),
+              *(["--coarsen", str(int(coarsen))] if coarsen > 1 else []), say=say)
     path = catalogue_path(err)
     if path is None:
         raise RuntimeError("lamina fields named no table file")
     return read_table(path)
-
-
-def fields_of(products, tidal: bool = False, say=print) -> dict:
-    """fields_at for a pipeline.SnapshotProducts (its simulation, snapshot, estimator, prefix and data root)."""
-    p = products
-    method = getattr(p.fs, "method", None) or p.method
-    if int(getattr(p, "coarsen", 1)) > 1:
-        raise ValueError("lamina fields measures the grid itself, not a block-averaged one")
-    return fields_at(p.sim, p.snapshot, method, p.prefix, p.data_root, tidal=tidal, say=say)
 
 
 def fieldstats_of(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None, tidal: bool = False,
@@ -332,3 +334,99 @@ def shapes_of(sim: str, snap, method: str = "auto", prefix: str | None = None, r
     return output_table("shapes", sim, snap, method, prefix, root, "--smooth-mpc", repr(float(sigma_mpc)),
                         "--footprint", str(int(footprint)), "--light-catalogue", "--gate", settings.void_gate(),
                         catalogue=False, say=say)
+
+
+# ---------------------------------------------------------------- the scripts of the halo figures
+
+# what figure_job settles: the table, the grids (output_args) and the void catalogue (catalogue_args)
+_SETTLED = {"out", "estimator", "box-mpc", "smooth-mpc", "smooth-cells", "footprint", "coarsen", "memory-gb", "cache-dir", "python",
+            "sparse", "smoothing", "gate"}
+
+
+def _add_options(parser, cmd: str) -> list:
+    """Register lamina's options for 'cmd' on a script's parser, without a default: only lamina knows them."""
+    from .cli import add_list_arg
+    kinds = {"int": int, "float": float, "text": str}
+    group = parser.add_argument_group(f"lamina {cmd}")
+    actions = []
+    for o in options(cmd):
+        if o["name"] in _SETTLED:
+            continue
+        kw = {"default": None, "help": o["help"].replace("%", "%%")}
+        flag, kind = "--" + o["name"], o["kind"]
+        if kind == "bool":
+            actions.append(group.add_argument(flag, action="store_true", **kw))
+        elif kind == "choice":
+            actions.append(group.add_argument(flag, choices=dict.fromkeys([o["default"], *o["choices"]]), **kw))
+        elif kind in kinds:
+            actions.append(group.add_argument(flag, type=kinds[kind], **kw))
+        else:
+            actions.append(add_list_arg(group, flag, kind=kinds[kind[:-1]], **kw))
+    return actions
+
+
+def draw_figures(t: dict, base, sim: str, figures) -> list:
+    """The figures of one table at '<base>_<name>_<part>.png', from each (name, its function) of 'figures': the names drawn."""
+    from . import figures as style
+    base = Path(base)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    where = (sim, style.at_redshift(float(t["@redshift"])))
+    return [name for name, draw in figures if draw(t, where, Path(f"{base}_{name}.png"))]
+
+
+def figure_job(cmd: str, about: str, draw, summary, name, grids: bool = True, voids: bool = False, argv=None) -> None:
+    """The whole of a halo figure's script: 'lamina <cmd>' measures each snapshot, with the options that were typed, and
+    draw(table, the files' path without an ending, the simulation) draws the table and returns the names of its figures;
+    the table stays beside them. name(table): what the files are called after, summary(table): the log's line. 'grids':
+    the figure reads the grids that --estimator or --prefix names; 'voids': and the void catalogue, whose smoothing the
+    script takes too."""
+    from . import config, settings
+    from . import figures as style
+    from .cli import add_out_arg, add_snaps_arg, make_parser, use_data_root
+    stem = cmd.replace("-", "_")
+    figures = Path(config.figures_path(stem))
+    parser = make_parser(about)
+    add_snaps_arg(parser)
+    add_out_arg(parser, f"{figures}/<sim>")
+    if voids:
+        settings.add_smoothing_mpc_arg(parser)
+    try:
+        offered = _add_options(parser, cmd)
+    except (FileNotFoundError, RuntimeError) as e:      # lamina is not built, or older than its scripts
+        raise SystemExit(str(e)) from None
+    args = parser.parse_args(argv)
+    if grids and args.raw:
+        raise SystemExit("this figure needs the volume-averaged fields")
+    typed = []
+    for action in offered:
+        value = getattr(args, action.dest)
+        if value is not None:
+            typed += [action.option_strings[0], *([] if value is True else value if isinstance(value, list) else [value])]
+    style.apply()
+    if voids:
+        settings.apply_smoothing_args(args)
+    use_data_root(args.data_root)
+    out_dir = Path(args.out).expanduser() if args.out else figures / args.sim
+    out_dir.mkdir(parents=True, exist_ok=True)
+    failed, written = [], []
+    for snap in args.snaps or [args.snap]:
+        work = out_dir / f".{stem}_{snap:03d}.h5"
+        print(f"  snapshot {snap:03d}:")
+        try:
+            run(cmd, *output_args(args.sim, snap, *((args.method, args.prefix) if grids else ())), "-o", work,
+                *(catalogue_args() if voids else ()), *typed)
+            t = read_table(work)
+        except (FileNotFoundError, RuntimeError, OSError) as e:
+            print(f"  snapshot {snap:03d}: {e}")
+            work.unlink(missing_ok=True)
+            failed.append(snap)
+            continue
+        called = [stem, (args.prefix or t["@method"]) if grids else "", name(t), settings.smoothing_tag() if voids else ""]
+        base = out_dir / f"{'_'.join(filter(None, called))}_z{float(t['@redshift']):.2f}"
+        work.replace(f"{base}.h5")
+        drawn = draw(t, base, args.sim)
+        print(f"    {summary(t)}")
+        print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
+        written.append(base)
+    print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))
+    raise SystemExit(1 if failed or not written else 0)

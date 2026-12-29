@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Resume of a killed partitioned PS-DTFE run with '--sample-points' (point records in the checkpoint).
-# Checks R1-R10 are labelled by their own output lines.
+# Checks R1-R8 are labelled by their own output lines.
 # Usage: tests/ps_resume_points_check.sh [--no-build]   (--no-build is accepted and ignored)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -106,16 +106,7 @@ OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=3 "$BIN" "$SNAP" "$TMP/f" "$
 ok=$?; now="$(points_list "$FK" | wc -w | tr -d ' ')"     # (a "$(...)" in the text would reset $?)
 check "R7 ${before:-?} old points files, then $now after the fresh run's first writes (its 3 partitions)" $ok
 
-echo ">> R8: the look-ahead path (--max-concurrent 1, LAMINA_OVERLAP=1)"
-L=(env OMP_NUM_THREADS=4 LAMINA_OVERLAP=1)
-"${L[@]}" "$BIN" "$SNAP" "$TMP/lref" "${C[@]}" --max-concurrent 1 > "$TMP/lref.log" 2>&1 || { echo "FAIL: lref"; exit 1; }
-"${L[@]}" LAMINA_TEST_EXIT_AFTER_PARTITIONS=30 "$BIN" "$SNAP" "$TMP/l" "${C[@]}" --max-concurrent 1 > "$TMP/l1.log" 2>&1; rc1=$?
-"${L[@]}" "$BIN" "$SNAP" "$TMP/l" "${C[@]}" --max-concurrent 1 --resume > "$TMP/l2.log" 2>&1; rc2=$?
-[ "$rc1" = 137 ] && [ "$rc2" = 0 ] && grep -q "look-ahead on" "$TMP/l1.log" && grep -q "look-ahead on" "$TMP/l2.log" \
-    && same "$TMP/lref" "$TMP/l" && same "$TMP/ref" "$TMP/l" 'pts_*'
-check "R8 killed and resumed under the look-ahead: every output byte-identical (and the points equal R1's)" $?
-
-echo ">> R10: --scratch-dir holds the point records with the checkpoint"
+echo ">> R8: --scratch-dir holds the point records with the checkpoint"
 SCR="$TMP/scratch"; mkdir -p "$SCR"
 SCK="$(ps_checkpoint_dir "$TMP/s" "$SCR")"
 OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --max-concurrent 4 --ps-merge index-order \
@@ -125,20 +116,6 @@ ok1=1
     && [ "$(points_list "$SCK")" = "$(merged_list "$SCK")" ] && ok1=0
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --max-concurrent 4 --scratch-dir "$SCR" --resume > "$TMP/s2.log" 2>&1; rc2=$?
 [ "$ok1" = 0 ] && [ "$rc2" = 0 ] && [ ! -e "$SCK" ] && same "$TMP/ref" "$TMP/s"
-check "R10 the points.<i> files beside the checkpoint in the scratch folder (${SCK##*/}); resumed byte-identical" $?
-
-echo ">> R9: a killed --gpu run"
-OBJ="$PS_OBJ"
-if [ ! -d "$OBJ" ] || [ -f "$OBJ/.gpu_mode_off" ] || [ ! -f "$OBJ/.gpu_mode_metal" ]; then
-    echo "  SKIP R9: $OBJ is not a Metal GPU build"
-else
-    G=("${C[@]}" --max-concurrent 1 --ps-merge index-order --gpu)
-    "$BIN" "$SNAP" "$TMP/gref" "${G[@]}" > "$TMP/gref.log" 2>&1 || { echo "FAIL: gref (see $TMP/gref.log)"; exit 1; }
-    LAMINA_TEST_EXIT_AFTER_PARTITIONS=12 "$BIN" "$SNAP" "$TMP/g" "${G[@]}" > "$TMP/g1.log" 2>&1; rc1=$?
-    "$BIN" "$SNAP" "$TMP/g" "${G[@]}" --resume > "$TMP/g2.log" 2>&1; rc2=$?
-    [ "$rc1" = 137 ] && [ "$rc2" = 0 ] && grep -q -- "--resume: 12 of 64" "$TMP/g2.log" \
-        && same "$TMP/gref" "$TMP/g" 'pts_*' && same "$TMP/ref" "$TMP/g" 'pts_*'
-    check "R9 killed after 12 GPU partitions and resumed: every .pts_* byte-identical (to the CPU run's too)" $?
-fi
+check "R8 the points.<i> files beside the checkpoint in the scratch folder (${SCK##*/}); resumed byte-identical" $?
 
 check_result

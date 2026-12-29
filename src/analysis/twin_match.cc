@@ -24,11 +24,11 @@ namespace {
 struct Universe {                                     // a run as its outputs' twins are judged by
     std::string folder, ics;
     json::object mark;                                // its twin.json (empty: none)
-    double om = 0, ol = 0, box = 0;
-    DarkEnergy de;
+    double box = 0;
+    theory::Cosmo c;
     int64_t particles = 0;                            // in all
     std::vector<std::shared_ptr<const OutputSet>> outs;
-    double growth(const OutputSet& o) const { return growth_d(1.0 / (1.0 + *o.redshift), om, ol, de); }
+    double growth(const OutputSet& o) const { return growth_d(1.0 / (1.0 + *o.redshift), c.omega_m, c.omega_l, c.de); }
 };
 
 std::string run_folder(const OutputSet& o) {
@@ -49,20 +49,9 @@ std::optional<Universe> read_universe(const std::string& folder, const std::vect
         }
     if (u.ics.empty()) u.ics = find_ics(folder);
     if (u.ics.empty() && fs::is_regular_file(folder + "/ics/ics.hdf5", ec)) u.ics = folder + "/ics/ics.hdf5";
-    bool curved = false;
-    const json::value* c = u.mark.if_contains("cosmology");
-    if (c && c->is_object() && c->as_object().contains("Omega_m")) {
-        const auto of = [c](const char* name, double or_else) {
-            const json::value* x = c->as_object().if_contains(name);
-            return x && x->is_number() ? x->to_number<double>() : or_else;
-        };
-        u.om = of("Omega_m", 0), u.ol = of("Omega_L", 1 - u.om), u.de = {of("w0", -1), of("wa", 0)};
-    } else if (!snapshot.empty()) {
-        u.om = header_value(snapshot, "Omega0").value_or(0), u.ol = header_value(snapshot, "OmegaLambda").value_or(1 - u.om);
-        u.de = {header_value(snapshot, "DarkEnergyW0").value_or(-1), header_value(snapshot, "DarkEnergyWa").value_or(0)};
-        curved = std::fabs(u.om + u.ol - 1) > 1e-3 && header_value(snapshot, "OmegaCurvature").value_or(1) != 0;
-    }
-    if (!(u.om > 0) || curved) return std::nullopt;   // (lamina's twins and TNG are flat, or have nothing in place of the dark energy)
+    const theory::FoundCosmo found = cosmology(snapshot, folder);
+    u.c = found.c;
+    if (found.no_omega || std::fabs(u.c.omega_k()) > 1e-3) return std::nullopt;   // (lamina's twins and TNG are flat, or have nothing in place of the dark energy)
     if (const json::value* n = u.mark.if_contains("particles"); n && n->is_number()) u.particles = std::llround(std::pow(n->to_number<double>(), 3));
     else if (outs.front()->run && outs.front()->run->particles > 0) u.particles = std::llround(std::pow(double(outs.front()->run->particles), 3));
     else if (!snapshot.empty()) u.particles = std::llround(dark_particles(snapshot));
@@ -71,7 +60,8 @@ std::optional<Universe> read_universe(const std::string& folder, const std::vect
 
 bool same_cosmology(const Universe& a, const Universe& b) {
     const auto near = [](double x, double y) { return std::fabs(x - y) < 1e-4; };
-    return near(a.om, b.om) && near(a.ol, b.ol) && (a.ol == 0 || (near(a.de.w0, b.de.w0) && near(a.de.wa, b.de.wa)));
+    return near(a.c.omega_m, b.c.omega_m) && near(a.c.omega_l, b.c.omega_l) &&
+           (a.c.omega_l == 0 || (near(a.c.de.w0, b.c.de.w0) && near(a.c.de.wa, b.c.de.wa)));
 }
 
 // the same box and particles from the same places, run by the same program (the places compared once, then remembered)

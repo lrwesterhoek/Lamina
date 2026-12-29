@@ -89,7 +89,7 @@ def t_threaded_filters():
     SAME bits as scipy's serial gaussian_filter / minimum_filter (float32 and float64, wrap and reflect, sigma below
     and above a cell, the cross-box sigma, a 2-D plane, a NaN), and the threaded path is the one taken."""
     from scipy import ndimage
-    from dtfelib import fields
+    from dtfelib import gridtools as fields
     rng = np.random.default_rng(4)
     cases = [(np.float32, (132, 128, 128)), (np.float64, (128, 136, 130)), (np.float32, (1536, 1400))]
     serial_g, serial_m = fields.gaussian_filter, fields.minimum_filter
@@ -121,7 +121,7 @@ def t_threaded_critical_points():
     threaded through fields.box_filter: on a synthetic 256^3 field with plateaus (ties between neighbours decide
     the masks) every output is array_equal to the same function on scipy."""
     from scipy import ndimage
-    from dtfelib import fields, pipeline
+    from dtfelib import gridtools as fields, pipeline
     from dtfelib import config
     rng = np.random.default_rng(11)
     f = fields.smooth_field(rng.standard_normal((256, 256, 256)).astype(np.float32), 2.0)
@@ -160,7 +160,7 @@ def t_shape_estimators():
     """Vectorized BBKS/ellipsoid-fit estimators must reproduce the original per-void
     loops bit-for-bit: NaN rows (trace/lambda1 thresholds, sanity gate), the ellipsoid cuts
     gating, the |lambda| argsort tie order, and the exact float32 roundings."""
-    from dtfelib import fields, pipeline
+    from dtfelib import gridtools as fields, pipeline
 
     def ref_shapes(eigenvalues):        # the pre-vectorization loop, verbatim
         n = len(eigenvalues)
@@ -784,7 +784,7 @@ def t_estimator_command():
         E.subprocess.Popen = popen
         try:
             try:
-                E.Estimator(snap, binary=fake)
+                E.Estimator(snap, binary=fake, scale_factor=1)
             except Started:
                 pass
         finally:
@@ -797,7 +797,7 @@ def t_estimator_command():
 
 def t_estimator_env():
     """dtfelib.Estimator's env: the variables it names reach the binary on top of this process's environment (their
-    values as text), as the launcher pins its query server."""
+    values as text)."""
     from dtfelib import estimator as E
     work = Path(tempfile.mkdtemp(prefix="dtfelib_est_env_"))
     try:
@@ -815,9 +815,9 @@ def t_estimator_env():
         real = E.subprocess.Popen
         E.subprocess.Popen = popen
         try:
-            for env in (None, {"LAMINA_GPU": 1}):
+            for env in (None, {"OMP_NUM_THREADS": 3}):
                 try:
-                    E.Estimator(snap, binary=fake, env=env)
+                    E.Estimator(snap, binary=fake, scale_factor=1, env=env)
                 except Started:
                     pass
         finally:
@@ -825,8 +825,8 @@ def t_estimator_env():
         assert len(seen) == 2, seen
         (c0, e0), (c1, e1) = seen
         # (the command's third word is the server's own temporary folder, new each time)
-        assert c0[:2] + c0[3:] == c1[:2] + c1[3:] and "--gpu" not in c1, (c0, c1)
-        assert e0 is None and e1 == dict(os.environ, LAMINA_GPU="1"), (e0, e1 and e1.get("LAMINA_GPU"))
+        assert c0[:2] + c0[3:] == c1[:2] + c1[3:], (c0, c1)
+        assert e0 is None and e1 == dict(os.environ, OMP_NUM_THREADS="3"), (e0, e1 and e1.get("OMP_NUM_THREADS"))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -987,7 +987,7 @@ def t_void_catalog_export():
     import shutil, tempfile, types
     from dtfelib import config
     from dtfelib import pipeline, catalog
-    from dtfelib import fields as dtfe
+    from dtfelib import gridtools as dtfe
     d = Path(tempfile.mkdtemp(prefix="dtfe_cat_"))
     old_cuts, old_cache, old_deep = config.ELLIPSOID_CUT_RULES, config.CACHE_DIR, config.DEEP_VOID_THRESHOLD
     # cuts no other provenance entry shares (by default min_axis = the gradient threshold = 0.1 and max_axis =
@@ -1268,7 +1268,7 @@ def t_void_cache_frame():
     from dtfelib import config
     from dtfelib import pipeline
     import _export_ref as R              # the Python catalogue's export (catalog's before lamina export)
-    from dtfelib import fields as dtfe
+    from dtfelib import gridtools as dtfe
     n = 16
     rng = np.random.default_rng(2)
     delta = 0.05 * rng.normal(size=(n, n, n)).astype(np.float32)
@@ -1606,14 +1606,14 @@ def t_void_profiles():
     d4 = st4["density"]
     assert np.isclose(d4["mean"][0, 0], 0.3) and np.isclose(d4["lo"][0, 0], 0.2) and np.isclose(d4["hi"][0, 0], 0.4), d4   # 5/95 gives 0.174/0.45
     # linear theory: a flat rho/rho_bar = 0.2 (Delta = -0.8) gives v_r = (0.8 / 3) f H a r > 0 (outflow); at z=1 against
-    # numbers taken from config.COSMOLOGY, not from get_cosmology_params: f = dlnD / dlna = 0.87375 (Omega_m(1)^0.55 is
+    # numbers taken from spectra.COSMOLOGY, not from get_cosmology_params: f = dlnD / dlna = 0.87375 (Omega_m(1)^0.55 is
     # 0.8732), H(1) = 120.46 km/s/Mpc, a = 0.5 -- a dropped a is 2x off, 1/a 4x
     from dtfelib import spectra
     x = np.linspace(0.1, 3.0, 30)
     v = profiles.linear_v_r(x, np.full(30, 0.2), 5.0, 0.0)
     c = spectra.get_cosmology_params(0.0)
     assert np.allclose(v, (0.8 / 3.0) * c["f_growth"] * c["H_z"] * c["a"] * x * 5.0, rtol=0.02) and (v > 0).all(), v[:3]
-    om, ol, h0 = config.COSMOLOGY["Omega_m"], config.COSMOLOGY["Omega_Lambda"], config.COSMOLOGY["H0"]
+    om, ol, h0 = spectra.COSMOLOGY["Omega_m"], spectra.COSMOLOGY["Omega_Lambda"], spectra.COSMOLOGY["H0"]
     e2 = om * 8.0 + ol
     f1, h1 = 0.873754, h0 * np.sqrt(e2)
     assert abs((om * 8.0 / e2) ** 0.55 - 0.8732) < 1e-4 and abs(h1 - 120.46) < 1e-2, h1
@@ -2164,25 +2164,24 @@ def t_void_population_unreadable():
 def t_linear_theory():
     """The linear P(k): sigma_8, D(z), f, k_eq, T(k) pinned against Eisenstein's own code, the D^2 scaling, the
     primordial slope (the grid's P(k) estimator: 'lamina spectrum', tests/py_lamina_spectrum_test.py)."""
-    from dtfelib import config
     from dtfelib import spectra
     # linear theory
-    h = config.HUBBLE_H
-    assert abs(spectra.sigma_r(lambda k: spectra.linear_pk(k, 0.0), 8.0 / h) - config.COSMOLOGY["sigma8"]) < 1e-4 * config.COSMOLOGY["sigma8"]
+    h = spectra.HUBBLE_H
+    assert abs(spectra.sigma_r(lambda k: spectra.linear_pk(k, 0.0), 8.0 / h) - spectra.COSMOLOGY["sigma8"]) < 1e-4 * spectra.COSMOLOGY["sigma8"]
     assert abs(spectra.transfer_eh98(1e-5) - 1.0) < 1e-3 and spectra.transfer_eh98(1.0) < 0.05
     assert abs(spectra.growth_factor(0.0) - 1.0) < 1e-12 and spectra.growth_factor(1.0) < spectra.growth_factor(0.5) < 1.0
     d99, d199 = spectra.growth_factor(99.0) * 100.0, spectra.growth_factor(199.0) * 200.0     # D ~ a early on
     assert abs(d99 / d199 - 1.0) < 0.01, (d99, d199)
-    om = config.COSMOLOGY["Omega_m"]
+    om = spectra.COSMOLOGY["Omega_m"]
     for z in (0.0, 1.0, 3.0):
-        om_z = om * (1 + z) ** 3 / (om * (1 + z) ** 3 + config.COSMOLOGY["Omega_Lambda"])
+        om_z = om * (1 + z) ** 3 / (om * (1 + z) ** 3 + spectra.COSMOLOGY["Omega_Lambda"])
         assert abs(spectra.growth_rate(z) / om_z ** 0.55 - 1.0) < 0.01, (z, spectra.growth_rate(z), om_z ** 0.55)
     k = np.geomspace(1e-4, 10.0, 4000)
     plin = spectra.linear_pk(k, 0.0)
     k_eq = 0.0746 * om * h * h * (spectra.T_CMB / 2.7) ** -2          # EH98 eq 3: already in 1/Mpc (0.01038 here)
     k_peak = k[np.argmax(plin)]
     assert k_eq <= k_peak <= 1.5 * k_eq, (k_peak, k_eq)               # 0.0110 /Mpc with eq 30 on k in 1/Mpc; 0.0096 with k in h/Mpc fails
-    # T(k) itself, against Eisenstein's TFnowiggles evaluated for config.COSMOLOGY (a sound-horizon term taking k in
+    # T(k) itself, against Eisenstein's TFnowiggles evaluated for spectra.COSMOLOGY (a sound-horizon term taking k in
     # h/Mpc, 1/h too far in k, is 5% off at k = 0.02 /Mpc after the sigma_8 renormalisation)
     assert abs(spectra.transfer_eh98(0.02) / 0.44182 - 1.0) < 1e-3 and abs(spectra.transfer_eh98(0.01) / 0.6847 - 1.0) < 2e-3, (spectra.transfer_eh98(0.02), spectra.transfer_eh98(0.01))
     from scipy.integrate import quad
@@ -2190,9 +2189,9 @@ def t_linear_theory():
     def w2(x):
         return (3.0 * (np.sin(x) - x * np.cos(x)) / x ** 3) ** 2
     s8_quad = np.sqrt(quad(lambda lk: spectra.linear_pk(np.exp(lk), 0.0) * w2(np.exp(lk) * r8) * np.exp(lk) ** 3 / (2 * np.pi ** 2), np.log(1e-5), np.log(1e2), limit=400)[0])
-    assert abs(s8_quad - config.COSMOLOGY["sigma8"]) < 2e-3 * config.COSMOLOGY["sigma8"], s8_quad   # an integral of its own, not sigma_r's
+    assert abs(s8_quad - spectra.COSMOLOGY["sigma8"]) < 2e-3 * spectra.COSMOLOGY["sigma8"], s8_quad   # an integral of its own, not sigma_r's
     assert np.allclose(spectra.linear_pk(k, 1.0) / plin, spectra.growth_factor(1.0) ** 2)        # D^2 scaling
-    assert abs(plin[0] / plin[1] - (k[0] / k[1]) ** config.COSMOLOGY["n_s"]) < 5e-3 * (k[0] / k[1]) ** config.COSMOLOGY["n_s"]
+    assert abs(plin[0] / plin[1] - (k[0] / k[1]) ** spectra.COSMOLOGY["n_s"]) < 5e-3 * (k[0] / k[1]) ** spectra.COSMOLOGY["n_s"]
 
 
 def t_pk_script():
@@ -2415,8 +2414,7 @@ def t_caustic_skeleton():
     json.dumps(summ)
     assert summ["components"]["sheet"]["n"] == 2 and summ["components"]["line"]["n"] == 1 and summ["components"]["node"]["n"] == 1
     assert summ["components"]["sheet"]["top_cells"][0] == int(zplanes.sum()) and summ["fractions"]["indicator"]["cusp"]["volume"] == 0.0
-    # no bit 7 or 8 anywhere: cusp/swallowtail were NOT COMPUTED (CPU without --ps-caustic-cusps, or the GPU merge), not
-    # 0%;
+    # no bit 7 or 8 anywhere: cusp/swallowtail were NOT COMPUTED (no --ps-caustic-cusps), not 0%;
     # one cusp and two swallowtail cells are told apart, and either bit alone sets the flag
     assert summ["cusp_bits_present"] is False, summ["cusp_bits_present"]
     cc2 = cc.copy()
@@ -3565,7 +3563,7 @@ def t_cache_atomic():
     from contextlib import redirect_stdout
     from dtfelib import config
     from dtfelib import pipeline
-    from dtfelib import fields as dtfe
+    from dtfelib import gridtools as dtfe
     tmp = Path(tempfile.mkdtemp(prefix="dtfe_atomic_"))
     old_cache, old_save = config.CACHE_DIR, pipeline._save_npz
     vo = old_outlines = None
@@ -4189,7 +4187,7 @@ def main():
           "for bit at 256^3 (synthetic)", t_threaded_critical_points)
     check("FieldSet caustic loader (synthetic)", t_caustic_field_loader)
     check("Estimator: a phase-space server's command with the defaults (synthetic)", t_estimator_command)
-    check("Estimator: env reaches the binary over this environment (LAMINA_GPU, as the launcher pins its server), none "
+    check("Estimator: env reaches the binary over this environment (OMP_NUM_THREADS), none "
           "leaves it as it is; the command the same (synthetic)", t_estimator_env)
     check("velocity_single_stream float-streams + hidden-streams mask (synthetic)", t_velocity_single_stream_float_mask)
     check("FieldSet velocity_scale u-units conversion (synthetic)", t_velocity_scale)

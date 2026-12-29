@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The run modes: '--run-mode gentle|balanced|performance' (or LAMINA_RUN_MODE), PS-DTFE's '--gpu-share', and the run log's lines that say what was set.
+# The run modes: '--run-mode gentle|balanced|performance' (or LAMINA_RUN_MODE), and the run log's line that says what was set.
 # Thread budgets are src/run_mode.h runModeCoreBudget recomputed from this machine; runs on a synthetic 16^3 crossed-waves snapshot, grid 16.
 # Usage: tests/run_mode_check.sh [--no-build]   (--no-build is accepted and ignored: the binaries are used as built)
 set -uo pipefail
@@ -14,16 +14,15 @@ STD="$(cd "$(dirname "${DTFE_BIN}")" && pwd)/$(basename "${DTFE_BIN}")"
 TMP="${LAMINA_TEST_TMP}/run_mode_check"
 rm -rf "$TMP"; mkdir -p "$TMP"
 TMP="$(cd "$TMP" && pwd -P)"
-# what the cases set themselves: the thread count, a batch job's names, the GPU retry hooks, what moves the auto share
-# (autoTuneGpuShare) and what steers the plan (G8). The mode stays tests/lib.sh's pin, performance (UNPIN unsets it).
-unset OMP_NUM_THREADS OMP_THREAD_LIMIT SLURM_JOB_ID PBS_JOBID LAMINA_GPU_FAULT_AT LAMINA_GPU_PACE_RECOVER_SEC PS_GPU_CHUNK \
-      LAMINA_GPU_CHECKPOINT_CHUNKS LAMINA_MASS_AUDIT \
+# what the cases set themselves: the thread count, a batch job's names and what steers the plan. The mode stays
+# tests/lib.sh's pin, performance (UNPIN unsets it).
+unset OMP_NUM_THREADS OMP_THREAD_LIMIT SLURM_JOB_ID PBS_JOBID LAMINA_MASS_AUDIT \
       LAMINA_MEM_BUDGET_GB LAMINA_MEM_FRACTION LAMINA_TEST_PLAN_MC LAMINA_AUTO_TUNE_DEBUG
 UNPIN=(-u LAMINA_RUN_MODE)
 SNAP="$TMP/waves.hdf5"
 "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 16 --box 100 --crossed-waves --seed 7 >/dev/null \
     || { echo "FAIL data gen"; exit 1; }
-# check / check_result, has, mode_of, share_of, key_of: tests/lib.sh
+# check / check_result, has, mode_of, key_of: tests/lib.sh
 
 # ---- the machine, and the budgets the formula gives it
 case "$(uname -s)" in
@@ -64,10 +63,9 @@ go() {
 }
 # no_nice <log>: the log has a 'run mode' line and it names no nice (a missing line fails: M8 must see one)
 no_nice()  { local m; m="$(mode_of "$1" 2>/dev/null)"; [ -n "$m" ] && case "$m" in *nice*) false ;; *) true ;; esac; }
-# want <mode> <source> <threads> [<GPU part>]: the value the 'run mode' line should have (gentle adds the priority
-# note on Linux)
+# want <mode> <source> <threads>: the value the 'run mode' line should have (gentle adds the priority note on Linux)
 want() {
-    local w="$1 ($2; $3${4:+; $4}"
+    local w="$1 ($2; $3"
     [ "$1" = gentle ] && [ -n "$NICE_NOTE" ] && w="$w; $NICE_NOTE"
     echo "$w)"
 }
@@ -80,16 +78,9 @@ is_mode() {
 }
 # mc_of <log>: the concurrency of its AUTO-TUNE-REPORT line
 mc_of() { LC_ALL=C sed -n 's/^AUTO-TUNE-REPORT partition=[0-9]* mc=\([0-9]*\) .*/\1/p' "$1" | head -n 1; }
-FALLBACK='using the CPU deposit|deposit unavailable|ran on the CPU instead|gave up'
-no_fallback() { ! grep -aqE "$FALLBACK" "$@"; }
-# the error texts and the not-applicable note
+# the error texts
 E_MODE="Unknown value 'fast' for '--run-mode'; use 'gentle', 'balanced' (the default) or 'performance'."
 E_ENV="Unknown value 'fast' for LAMINA_RUN_MODE; use gentle, balanced or performance (in any case), or leave it unset (or 'auto') for the default."
-e_share() { echo "Unknown value '$1' for '--gpu-share'; use a fraction from 0 to 1 (0.6: 60% of the partitions deposit on the GPU), 'auto' (the run mode's share), 'mixed' (the GPU and the free cores in every run mode), 'live' (whichever is free takes the next partition) or 'list:I,J,...' (these partitions on the GPU)."; }
-note_of() { echo "note: '--gpu-share $1' does not apply to $2: every partition deposits on $3."; }
-# mixed_line <share> <source> <on the GPU> <to deposit>: the post-plan line of a mixed run
-mixed_line() { echo "PS-DTFE: GPU share $1 ($2): $3 of the $4 partitions to deposit do so on the GPU, the other $(($4 - $3)) on the CPU with r3d clipping (a mixed run's grids differ from an all-GPU run's at float rounding)."; }
-MIXED="partitions to deposit do so on the GPU, the other"
 
 A=(--input-format 105 --mpc-unit 1 --periodic --grid 16 --verbose 2 --field density_a velocity_a)
 DEF="--run-mode balanced, the default"
@@ -176,14 +167,6 @@ for b in PS STD; do
     [ "$rc" != 0 ] && has "$TMP/M5_${b}_twice.log" "'--run-mode' cannot be specified more than once"
     check "M5 $b: '--run-mode' twice is refused (boost: 'cannot be specified more than once'; exit $rc)" $?
 done
-for v in 600 x both; do
-    go "$TMP/M5_PS_share$v" "$PS" "${A[@]}" --auto-tune-report --gpu-share "$v"; rc=$?
-    [ "$rc" != 0 ] && has "$TMP/M5_PS_share$v.log" "$(e_share "$v")"
-    check "M5 PS: '--gpu-share $v' is refused with the --gpu-share text (exit $rc)" $?
-done
-go "$TMP/M5_STD_share" "$STD" "${A[@]}" --auto-tune-report --gpu-share 1; rc=$?
-[ "$rc" != 0 ] && has "$TMP/M5_STD_share.log" "unrecognised option '--gpu-share'"
-check "M5 STD: '--gpu-share 1' is refused, an unknown option of standard DTFE (exit $rc)" $?
 
 echo ">> M6: OMP_NUM_THREADS=2 keeps its count under gentle"
 RUN_ENV=(OMP_NUM_THREADS=2 LAMINA_RAM_GB=64 LAMINA_AUTO_MINN=1000)
@@ -307,285 +290,8 @@ go "$TMP/M10" "$PS" "${A[@]}" "${PSX[@]}" --resume --run-mode performance; r2=$?
 RUN_ENV=()
 [ "$r1" = 137 ] && [ "$r2" = 0 ] && has "$TMP/M10.log" "--resume: " && same "$TMP/M9a_PS_performance" "$TMP/M10"
 check "M10 killed after 3 partitions (exit $r1), resumed under --run-mode performance (exit $r2): the uninterrupted outputs" $?
-grep -q '^opt ' <<< "$KEY" && ! grep -qE 'run-mode|gpu-share' <<< "$KEY" && grep -qx 'device=cpu' <<< "$KEY"
-check "M10 the checkpoint's settings key has no 'run-mode' or 'gpu-share' line, and 'device=cpu' (LAMINA_GPU=0)" $?
-
-echo ">> M11: --gpu-share on a run on the CPU (no --gpu, LAMINA_GPU=0)"
-OBJ="$PS_OBJ"
-GPU=0
-if [ -d "$OBJ" ] && [ ! -f "$OBJ/.gpu_mode_off" ] && [ -n "$(gpu_backend_of "$OBJ")" ]; then GPU=1; fi
-WHY="a run on the CPU"; [ "$GPU" = 1 ] || WHY="this CPU-only build"   # the first cause that holds
-RUN_ENV=(OMP_NUM_THREADS=2 LAMINA_TEST_EXIT_AFTER_PARTITIONS=3)
-go "$TMP/M11" "$PS" "${A[@]}" "${PSX[@]}" --gpu-share 0.5; r1=$?
-RUN_ENV=(OMP_NUM_THREADS=2)
-go "$TMP/M11_auto" "$PS" "${A[@]}" "${PSX[@]}" --gpu-share auto; r2=$?
-go "$TMP/M11_mixed" "$PS" "${A[@]}" "${PSX[@]}" --gpu-share mixed --run-mode balanced; r3=$?
-RUN_ENV=()
-NOTE="$(note_of 0.5 "$WHY" "the CPU")"
-KEY="$(key_of "$TMP/M11")"
-[ -n "$KEY" ] || no_checkpoint_why "$TMP/M11.log" "$TMP"
-[ "$r1" = 137 ] && [ "$(grep -acF -- "$NOTE" "$TMP/M11.log")" = 1 ] && grep -q '^opt ' <<< "$KEY" \
-    && ! grep -q 'gpu-share' <<< "$KEY"
-check "M11 '--gpu-share 0.5' without --gpu: the note \"$NOTE\" once, and no key line (exit $r1)" $?
-[ "$r2" = 0 ] && ! grep -aqE "does not apply|GPU share" "$TMP/M11_auto.log"
-check "M11 '--gpu-share auto' without --gpu says nothing (exit $r2)" $?
-[ "$r3" = 0 ] && ! grep -aqE "does not apply|GPU share" "$TMP/M11_mixed.log"
-check "M11 '--gpu-share mixed --run-mode balanced' without --gpu says nothing (exit $r3)" $?
-
-echo ">> G: the GPU block"
-if [ "$GPU" != 1 ]; then
-    echo "  SKIP G1-G8: $OBJ is not a Metal GPU build"
-else
-    GX=(--gpu --exact --partition 2 2 2 --max-concurrent 2)
-
-    echo ">> G1: gentle against performance on the GPU"
-    go "$TMP/G1_gentle" "$PS" "${A[@]}" "${GX[@]}" --run-mode gentle; r1=$?
-    go "$TMP/G1_performance" "$PS" "${A[@]}" "${GX[@]}" --run-mode performance; r2=$?
-    [ "$r1$r2" = 00 ] && is_mode "$TMP/G1_gentle.log" "$(want gentle "--run-mode gentle" "$(of_n "$G")" "GPU buffers up to 50 ms")" \
-        && is_mode "$TMP/G1_performance.log" "$(want performance "--run-mode performance" "$(of_n "$N0")" "GPU buffers up to 250 ms")"
-    check "G1 the header's 'GPU buffers up to 50 ms' (gentle) against '250 ms' (performance) (exit $r1, $r2)" $?
-    [ "$r1$r2" = 00 ] && same "$TMP/G1_performance" "$TMP/G1_gentle" && no_fallback "$TMP/G1_gentle.log" "$TMP/G1_performance.log"
-    check "G1 every grid byte-identical, and no CPU fallback" $?
-
-    echo ">> G2: --gpu-share 1, 0 and 0.5 (OMP_NUM_THREADS=2)"
-    RUN_ENV=(OMP_NUM_THREADS=2)
-    go "$TMP/G2_none" "$PS" "${A[@]}" "${GX[@]}"; r1=$?
-    go "$TMP/G2_one" "$PS" "${A[@]}" "${GX[@]}" --gpu-share 1; r2=$?
-    RUN_ENV=(OMP_NUM_THREADS=2 LAMINA_TEST_EXIT_AFTER_PARTITIONS=3)
-    go "$TMP/G2_k" "$PS" "${A[@]}" "${GX[@]}"; r3=$?; k1="$(key_of "$TMP/G2_k")"
-    [ -n "$k1" ] || no_checkpoint_why "$TMP/G2_k.log" "$TMP"; rm -rf "$TMP"/G2_k.*
-    go "$TMP/G2_k" "$PS" "${A[@]}" "${GX[@]}" --gpu-share 1; r4=$?; k2="$(key_of "$TMP/G2_k")"
-    [ -n "$k2" ] || no_checkpoint_why "$TMP/G2_k.log" "$TMP"; rm -rf "$TMP"/G2_k.*
-    RUN_ENV=()
-    [ "$r1$r2" = 00 ] && [ "$r3$r4" = 137137 ] && same "$TMP/G2_none" "$TMP/G2_one" && grep -q '^opt ' <<< "$k1" \
-        && [ "$k1" = "$k2" ] && [ "$(share_of "$TMP/G2_one.log")" = "1 (--gpu-share)" ] && grep -qx 'device=gpu' <<< "$k1"
-    rc=$?; [ "$rc" = 0 ] || diff <(echo "$k1") <(echo "$k2") | sed 's/^/      | /'
-    check "G2 '--gpu-share 1' is the run without it: the outputs and the checkpoint key, 'device=gpu' (exit $r1, $r2; killed $r3, $r4)" $rc
-    RUN_ENV=(OMP_NUM_THREADS=2)
-    go "$TMP/G2_zero" "$PS" "${A[@]}" "${GX[@]}" --gpu-share 0; r1=$?
-    go "$TMP/G2_cpu" "$PS" "${A[@]}" --exact --partition 2 2 2 --max-concurrent 2; r2=$?
-    [ "$r1$r2" = 00 ] && same "$TMP/G2_cpu" "$TMP/G2_zero"
-    check "G2 '--gpu-share 0 --gpu' writes the outputs of the run without --gpu (exit $r1, $r2)" $?
-    go "$TMP/G2_half" "$PS" "${A[@]}" "${GX[@]}" --gpu-share 0.5; r1=$?
-    go "$TMP/G2_half2" "$PS" "${A[@]}" "${GX[@]}" --gpu-share 0.5; r2=$?
-    RUN_ENV=(OMP_NUM_THREADS=2 LAMINA_TEST_EXIT_AFTER_PARTITIONS=3)
-    go "$TMP/G3" "$PS" "${A[@]}" "${GX[@]}" --gpu-share 0.5; r3=$?
-    RUN_ENV=()
-    KEY="$(key_of "$TMP/G3")"
-    [ -n "$KEY" ] || no_checkpoint_why "$TMP/G3.log" "$TMP"
-    HALF="$(mixed_line 0.50 "--gpu-share 0.5" 4 8)"
-    [ "$r1$r2" = 00 ] && same "$TMP/G2_half" "$TMP/G2_half2" && has "$TMP/G2_half.log" "$HALF" \
-        && [ "$(share_of "$TMP/G2_half.log")" = "0.5 (--gpu-share)" ] && no_fallback "$TMP/G2_half.log" "$TMP/G2_half2.log"
-    check "G2 '--gpu-share 0.5' twice: byte-identical, '${HALF%% to deposit*}', no CPU fallback (exit $r1, $r2)" $?
-    [ "$r3" = 137 ] && grep -qx 'gpu-share=500' <<< "$KEY"
-    check "G2 the key of a killed 0.5 run holds 'gpu-share=500' (exit $r3)" $?
-
-    echo ">> G3: the killed 0.5 run, resumed"
-    mv "$TMP/G3.log" "$TMP/G3.killed.log"
-    RUN_ENV=(OMP_NUM_THREADS=2)
-    go "$TMP/G3" "$PS" "${A[@]}" "${GX[@]}" --resume --gpu-share 1; r1=$?
-    mv "$TMP/G3.log" "$TMP/G3.refused.log"
-    go "$TMP/G3" "$PS" "${A[@]}" "${GX[@]}" --resume --gpu-share auto --run-mode performance; r2=$?
-    RUN_ENV=()
-    [ "$r1" != 0 ] && has "$TMP/G3.refused.log" "'--resume' refused" && has "$TMP/G3.refused.log" "gpu-share=500"
-    check "G3 '--resume --gpu-share 1' is refused, naming 'gpu-share=500' (exit $r1)" $?
-    [ "$r2" = 0 ] && has "$TMP/G3.log" "PS-DTFE: --resume: the GPU share 0.50 is the checkpoint's." \
-        && same "$TMP/G2_half" "$TMP/G3" && no_fallback "$TMP/G3.log"
-    check "G3 '--resume --gpu-share auto --run-mode performance' takes the checkpoint's 0.50: the uninterrupted outputs (exit $r2)" $?
-    # 'mixed' takes the checkpoint's share as 'auto' does (a second killed 0.5 run: the resume above removed the
-    # first one's checkpoint); at 2 threads its model alone would put every partition on the GPU
-    RUN_ENV=(OMP_NUM_THREADS=2 LAMINA_TEST_EXIT_AFTER_PARTITIONS=3)
-    go "$TMP/G3m" "$PS" "${A[@]}" "${GX[@]}" --gpu-share 0.5; r1=$?
-    mv "$TMP/G3m.log" "$TMP/G3m.killed.log"
-    [ -n "$(key_of "$TMP/G3m")" ] || no_checkpoint_why "$TMP/G3m.killed.log" "$TMP"
-    RUN_ENV=(OMP_NUM_THREADS=2)
-    go "$TMP/G3m" "$PS" "${A[@]}" "${GX[@]}" --resume --gpu-share mixed --run-mode balanced; r2=$?
-    RUN_ENV=()
-    [ "$r1" = 137 ] && [ "$r2" = 0 ] && has "$TMP/G3m.log" "PS-DTFE: --resume: the GPU share 0.50 is the checkpoint's." \
-        && same "$TMP/G2_half" "$TMP/G3m" && no_fallback "$TMP/G3m.log"
-    check "G3 '--resume --gpu-share mixed --run-mode balanced' takes the checkpoint's 0.50 too: the uninterrupted outputs (killed $r1, exit $r2)" $?
-
-    echo ">> G4: --gpu-share auto at OMP_NUM_THREADS=10 (LAMINA_AUTO_MINN=1000)"
-    RUN_ENV=(OMP_NUM_THREADS=10 LAMINA_AUTO_MINN=1000)
-    G4=(--gpu --exact --partition 3 3 3 --gpu-share auto)
-    for c in 1 2 4; do
-        go "$TMP/G4_mc$c" "$PS" "${A[@]}" "${G4[@]}" --max-concurrent "$c" --run-mode performance; eval "r_$c=\$?"
-    done
-    go "$TMP/G4_balanced" "$PS" "${A[@]}" "${G4[@]}" --max-concurrent 2 --run-mode balanced; rb=$?
-    RUN_ENV=()
-    if precision_double; then   # the double build's auto share is 1 in every mode
-        PRE="PS-DTFE: GPU share 1 (--gpu-share auto: "; SUF="): every partition deposits on the GPU."
-    else
-        PRE="PS-DTFE: GPU share 0.60 (--gpu-share auto: "
-        SUF="): 16 of the 27 partitions to deposit do so on the GPU, the other 11 on the CPU with r3d clipping (a mixed run's grids differ from an all-GPU run's at float rounding)."
-    fi
-    ok=0
-    for c in 1 2 4; do
-        eval "r=\$r_$c"
-        [ "$r" = 0 ] && grep -aF -- "$PRE" "$TMP/G4_mc$c.log" | grep -qF -- "$SUF" || { echo "    G4_mc$c: exit $r, no '$PRE...$SUF'"; ok=1; }
-    done
-    [ "$ok" = 0 ] && [ "$(share_of "$TMP/G4_mc1.log")" = "auto (the run mode's share, resolved with the plan)" ] \
-        && same "$TMP/G4_mc1" "$TMP/G4_mc2" && same "$TMP/G4_mc1" "$TMP/G4_mc4" \
-        && no_fallback "$TMP/G4_mc1.log" "$TMP/G4_mc2.log" "$TMP/G4_mc4.log"
-    check "G4 performance: '${PRE}...', byte-identical at --max-concurrent 1, 2 and 4, no CPU fallback" $?
-    [ "$rb" = 0 ] && has "$TMP/G4_balanced.log" "PS-DTFE: GPU share 1 (--gpu-share auto: balanced" \
-        && ! has "$TMP/G4_balanced.log" "$MIXED"
-    check "G4 balanced: 'GPU share 1 (--gpu-share auto: balanced', no mixed line (exit $rb)" $?
-
-    echo ">> G4b: --gpu-share mixed, auto's model in every mode (G4's set-up, --max-concurrent 2)"
-    RUN_ENV=(OMP_NUM_THREADS=10 LAMINA_AUTO_MINN=1000)
-    for m in balanced gentle performance; do
-        go "$TMP/G4b_$m" "$PS" "${A[@]}" --gpu --exact --partition 3 3 3 --gpu-share mixed --max-concurrent 2 \
-            --run-mode "$m"; eval "r_$m=\$?"
-    done
-    RUN_ENV=()
-    HEAD_MIXED="mixed (the GPU and the free cores in every mode, resolved with the plan)"
-    for m in balanced gentle performance; do
-        eval "r=\$r_$m"
-        if precision_double; then   # (as under auto: the double build keeps every partition on the GPU)
-            LINE="PS-DTFE: GPU share 1 (--gpu-share mixed: $m, the double build: every partition on the GPU): every partition deposits on the GPU."
-            [ "$r" = 0 ] && has "$TMP/G4b_$m.log" "$LINE" && ! has "$TMP/G4b_$m.log" "$MIXED"
-        else
-            LINE="$(mixed_line 0.60 "--gpu-share mixed: $m, 10 threads, rho 0.09" 16 27)"
-            [ "$r" = 0 ] && has "$TMP/G4b_$m.log" "$LINE"
-        fi
-        rc=$?
-        SHOW="${LINE%% to deposit*}"; SHOW="${SHOW%%: every partition deposits*}"
-        [ "$rc" = 0 ] && [ "$(share_of "$TMP/G4b_$m.log")" = "$HEAD_MIXED" ] && no_fallback "$TMP/G4b_$m.log"
-        check "G4b $m: '$SHOW', the header's '$HEAD_MIXED' (exit $r)" $?
-        [ "$r" = 0 ] && same "$TMP/G4_mc2" "$TMP/G4b_$m"
-        check "G4b $m: the grids of G4's '--gpu-share auto --run-mode performance --max-concurrent 2' run" $?
-    done
-    # the threads the model counts outside performance are the mode's own: without OMP_NUM_THREADS balanced's B,
-    # also where '--max-concurrent B+1' raises the run's threads (a raise moves no share)
-    if precision_double; then
-        echo "  SKIP G4b own threads: the double build's mixed share is 1 before the threads are counted"
-    else
-        RUN_ENV=(LAMINA_AUTO_MINN=1000)
-        go "$TMP/G4b_own" "$PS" "${A[@]}" --gpu --exact --partition 3 3 3 --gpu-share mixed --max-concurrent 1 \
-            --run-mode balanced; r1=$?
-        go "$TMP/G4b_raised" "$PS" "${A[@]}" --gpu --exact --partition 3 3 3 --gpu-share mixed \
-            --max-concurrent "$((B + 1))" --run-mode balanced; r2=$?
-        RUN_ENV=()
-        OWN="(--gpu-share mixed: balanced, $B threads"
-        [ "$r1" = 0 ] && grep -aF -- "PS-DTFE: GPU share " "$TMP/G4b_own.log" | grep -qF -- "$OWN" \
-            && no_fallback "$TMP/G4b_own.log"
-        check "G4b balanced without OMP_NUM_THREADS: '$OWN' (the mode's threads, not N0 = $N0) (exit $r1)" $?
-        [ "$r2" = 0 ] && grep -aF -- "PS-DTFE: GPU share " "$TMP/G4b_raised.log" | grep -qF -- "$OWN" \
-            && same "$TMP/G4b_own" "$TMP/G4b_raised" && no_fallback "$TMP/G4b_raised.log"
-        check "G4b balanced with '--max-concurrent $((B + 1))' (a raise): still '$OWN', the same grids (exit $r2)" $?
-    fi
-
-    echo ">> G5: the notes of a --gpu-share that does not apply"
-    RUN_ENV=(OMP_NUM_THREADS=2)
-    go "$TMP/G5_sampled" "$PS" "${A[@]}" --gpu --sampled --subsamples 3 --partition 2 2 2 --max-concurrent 2 \
-        --gpu-share 0.5; r1=$?
-    go "$TMP/G5_one" "$PS" "${A[@]}" --gpu --exact --partition 1 --gpu-share 0.5; r2=$?
-    RUN_ENV=()
-    [ "$r1" = 0 ] && has "$TMP/G5_sampled.log" "$(note_of 0.5 "the sampled deposit" "the GPU")" \
-        && ! has "$TMP/G5_sampled.log" "PS-DTFE: GPU share"
-    check "G5 '--gpu-share 0.5 --sampled': the 'sampled deposit' note, no share line (exit $r1)" $?
-    [ "$r2" = 0 ] && has "$TMP/G5_one.log" "$(note_of 0.5 "one domain (no partition loop)" "the GPU")" \
-        && ! has "$TMP/G5_one.log" "PS-DTFE: GPU share"
-    check "G5 '--gpu-share 0.5 --partition 1': the 'one domain' note, no share line (exit $r2)" $?
-
-    echo ">> G6: balanced, a watchdog fault: the pace eases back to the run mode's base"
-    # pinned chunking (as tests/gpu_retry_check.sh): the opening chunk and a checkpoint every 2 buffers
-    RUN_ENV=(PS_GPU_CHUNK=2000 LAMINA_GPU_CHECKPOINT_CHUNKS=2 LAMINA_GPU_FAULT_AT=3:timeout LAMINA_GPU_PACE_RECOVER_SEC=0)
-    go "$TMP/G6" "$PS" "${A[@]}" --gpu --exact --partition 2 2 2 --max-concurrent 1 --run-mode balanced; rc=$?
-    RUN_ENV=()
-    [ "$rc" = 0 ] && has "$TMP/G6.log" "[watchdog]" && has "$TMP/G6.log" "pace eased to 50 ms buffers, 8 ms gaps (the run mode's)" \
-        && ! grep -aqE '(^|[^0-9.])250 ms' "$TMP/G6.log" && no_fallback "$TMP/G6.log"
-    check "G6 the watchdog fault eases back to '50 ms buffers, 8 ms gaps (the run mode's)', never 250 ms (exit $rc)" $?
-
-    echo ">> G7: the auto-tuner's lines (OMP_NUM_THREADS=10, LAMINA_AUTO_MINN=1000, LAMINA_RAM_GB=64)"
-    RUN_ENV=(OMP_NUM_THREADS=10 LAMINA_AUTO_MINN=1000 LAMINA_RAM_GB=64)
-    go "$TMP/G7_performance" "$PS" "${A[@]}" --gpu --exact --gpu-share auto --run-mode performance --auto-tune-report; r1=$?
-    go "$TMP/G7_balanced" "$PS" "${A[@]}" --gpu --exact --gpu-share auto --run-mode balanced --auto-tune-report; r2=$?
-    RUN_ENV=()
-    tune_of() { grep -a '^AUTO-TUNE: .* -> --partition' "$1" | head -n 1; }
-    TAG="GPU deposit with the free cores (GPU share 0.60)"
-    if precision_double; then   # (the double build: not mixed)
-        TAG=", GPU deposit"
-        tune_of "$TMP/G7_performance.log" | grep -qF -- "$TAG" && ! tune_of "$TMP/G7_performance.log" | grep -q "GPU share"
-    else
-        tune_of "$TMP/G7_performance.log" | grep -qF -- "$TAG"
-    fi
-    rc=$?
-    [ "$r1" = 0 ] && [ "$rc" = 0 ] && grep -aEq '^AUTO-TUNE-REPORT .*over_budget=[01]$' "$TMP/G7_performance.log"
-    check "G7 performance: the AUTO-TUNE line's '$TAG', the report's over_budget last (exit $r1)" $?
-    [ "$r2" = 0 ] && tune_of "$TMP/G7_balanced.log" | grep -qF ", GPU deposit" && ! tune_of "$TMP/G7_balanced.log" | grep -q "GPU share" \
-        && grep -aEq '^AUTO-TUNE-REPORT .*over_budget=[01]$' "$TMP/G7_balanced.log"
-    check "G7 balanced: no 'GPU share' on the AUTO-TUNE line (exit $r2)" $?
-
-    echo ">> G8: the dynamic concurrency of a mixed run books the GPU lock holder's grids once"
-    if precision_double; then
-        echo "  SKIP G8: the double build keeps the plan's concurrency (no dynamic concurrency)"
-    else
-        A8=(--input-format 105 --mpc-unit 1 --periodic --grid 128 --verbose 2 --field density_a velocity_a)
-        G8=(--gpu --exact --partition 2 2 2)
-        E8=(OMP_NUM_THREADS=4 LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 LAMINA_TEST_PLAN_MC=1 LAMINA_AUTO_TUNE_DEBUG=1)
-        # start_of <log>: 'partition once reserve own' of the start check's debug line (bytes, bytes, bytes, GB)
-        start_of() {
-            LC_ALL=C sed -n 's/^AUTO-TUNE-DEBUG PS dynamic start: partition \([0-9]*\) B, once \([0-9]*\) B, reserve \([0-9]*\) B, free [0-9.]* GB, own \([0-9.]*\) GB, budget .*/\1 \2 \3 \4/p' "$1" | head -n 1
-        }
-        # most_of <log>: the most partitions the dynamic concurrency had in flight
-        most_of() { LC_ALL=C sed -n 's/^PS-DTFE: dynamic concurrency: at most \([0-9]*\) partitions in flight at once.*/\1/p' "$1" | head -n 1; }
-        # pred_of <log>: the summary's predicted memory (GB), which holds a lane for each partition beyond the plan's
-        pred_of() { LC_ALL=C sed -n 's/.*memory model *: \([0-9.]*\) GB predicted (auto-tune).*/\1/p' "$1" | head -n 1; }
-        STARTED="(dynamic: at least the plan's 1,"
-        NOT_STARTED="dynamic concurrency not started: the free memory or the budget at the start holds no partition beyond it"
-        RUN_ENV=("${E8[@]}")
-        go "$TMP/G8_dyn" "$PS" "${A8[@]}" "${G8[@]}" --gpu-share 0.5; r1=$?
-        go "$TMP/G8_all" "$PS" "${A8[@]}" "${G8[@]}" --gpu-share 1; r3=$?
-        RUN_ENV=(OMP_NUM_THREADS=4 LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000)
-        go "$TMP/G8_ref" "$PS" "${A8[@]}" "${G8[@]}" --gpu-share 0.5 --max-concurrent 1; r2=$?
-        read -r P8 O8 R8 OWN8 <<< "$(start_of "$TMP/G8_dyn.log")"; MO8="$(most_of "$TMP/G8_dyn.log")"
-        [ "$r1" = 0 ] && [ "${O8:-0}" -gt 0 ] && [ "$O8" -lt "${P8:-0}" ] && has "$TMP/G8_dyn.log" "$STARTED" \
-            && [ "$MO8" -ge 2 ] 2>/dev/null
-        check "G8 a mixed run: the start check's once part ${O8:-?} B of the partition's ${P8:-?} B, '${STARTED}...', ${MO8:-?} partitions in flight (exit $r1)" $?
-        [ "$r1$r2" = 00 ] && same "$TMP/G8_ref" "$TMP/G8_dyn" && no_fallback "$TMP/G8_dyn.log" "$TMP/G8_ref.log"
-        check "G8 every grid byte-identical to the --max-concurrent 1 run's, no CPU fallback (exit $r2)" $?
-        read -r Pa Oa Ra OWNa <<< "$(start_of "$TMP/G8_all.log")"
-        [ "$r3" = 0 ] && [ "${Oa:-0}" -gt 0 ] 2>/dev/null && [ "$Oa" -lt "${Pa:-0}" ] && [ "$Oa" -lt "${O8:-0}" ] \
-            && has "$TMP/G8_all.log" "$STARTED"
-        check "G8 an all-GPU run: its GPU snapshot once (once ${Oa:-?} B of the partition's ${Pa:-?} B, below the mixed run's ${O8:-?} B, which holds the lock holder's grids too) (exit $r3)" $?
-        if [ "${O8:-0}" -gt 0 ] 2>/dev/null; then
-            # the budget the start check compares: own + reserve + (floor + 1) lanes + the once part once
-            B_IN="$(awk -v p="$P8" -v o="$O8" -v r="$R8" -v own="$OWN8" 'BEGIN { printf "%.6f", ( own*1073741824 + r + 2*(p-o) + 1.5*o ) / 1073741824 }')"
-            B_OUT="$(awk -v p="$P8" -v o="$O8" -v r="$R8" -v own="$OWN8" 'BEGIN { printf "%.6f", ( own*1073741824 + r + 2*(p-o) + 0.5*o ) / 1073741824 }')"
-            RUN_ENV=("${E8[@]}" LAMINA_MEM_BUDGET_GB="$B_IN")
-            go "$TMP/G8_in" "$PS" "${A8[@]}" "${G8[@]}" --gpu-share 0.5; r4=$?
-            RUN_ENV=("${E8[@]}" LAMINA_MEM_BUDGET_GB="$B_OUT")
-            go "$TMP/G8_out" "$PS" "${A8[@]}" "${G8[@]}" --gpu-share 0.5; r5=$?
-            RUN_ENV=()
-            # each run's own start line: its total (own + reserve + 2 lanes + the once part once) against its budget
-            read -r Pi Oi Ri OWNi <<< "$(start_of "$TMP/G8_in.log")"
-            read -r Po Oo Ro OWNo <<< "$(start_of "$TMP/G8_out.log")"
-            awk -v p="${Pi:-x}" -v o="${Oi:-x}" -v r="${Ri:-x}" -v own="${OWNi:-x}" -v b="$B_IN" \
-                -v p2="${Po:-x}" -v o2="${Oo:-x}" -v r2="${Ro:-x}" -v own2="${OWNo:-x}" -v b2="$B_OUT" 'BEGIN {
-                    if ( ( p o r own p2 o2 r2 own2 ) !~ /^[0-9.]+$/ ) exit 1
-                    exit ( own*1073741824 + r + 2*(p-o) + o <= b*1073741824 && own2*1073741824 + r2 + 2*(p2-o2) + o2 > b2*1073741824 ) ? 0 : 1 }'
-            check "G8 each budget on its side of that run's own start total (own ${OWNi:-?} and ${OWNo:-?} GB, the first run's ${OWN8:-?}; the two checks below rest on this)" $?
-            MOi="$(most_of "$TMP/G8_in.log")"
-            [ "$r4" = 0 ] && has "$TMP/G8_in.log" "$STARTED" && ! has "$TMP/G8_in.log" "$NOT_STARTED" && same "$TMP/G8_ref" "$TMP/G8_in" \
-                && [ "${MOi:-0}" -ge 2 ] 2>/dev/null
-            check "G8 a budget of $B_IN GB (own + reserve + 2 lanes + 1.5 times the once part): the dynamic concurrency starts, ${MOi:-?} partitions in flight, the same grids (exit $r4)" $?
-            [ "$r5" = 0 ] && has "$TMP/G8_out.log" "$NOT_STARTED" && ! has "$TMP/G8_out.log" "$STARTED" && same "$TMP/G8_ref" "$TMP/G8_out"
-            check "G8 a budget of $B_OUT GB (own + reserve + 2 lanes + half the once part): not started, the same grids (exit $r5)" $?
-            # the summary's prediction: the plan's plus a lane (not a whole partition) for each partition beyond it
-            PRi="$(pred_of "$TMP/G8_in.log")"; PRo="$(pred_of "$TMP/G8_out.log")"
-            awk -v a="${PRi:-x}" -v b="${PRo:-x}" -v m="${MOi:-x}" -v p="$P8" -v o="$O8" 'BEGIN {
-                    if ( ( a b m ) !~ /^[0-9.]+$/ || m < 2 ) exit 1
-                    d = ( a - b ) - ( m - 1 ) * ( p - o ) / 1073741824
-                    exit ( d < 0.015 && d > -0.015 ) ? 0 : 1 }'
-            check "G8 the summary predicts ${PRi:-?} GB with ${MOi:-?} in flight against ${PRo:-?} GB at the plan's 1: a lane for each partition beyond the plan's" $?
-        else
-            RUN_ENV=()
-            check "G8 the budget pair (no start line to read the bytes from)" 1
-        fi
-    fi
-fi
+grep -q '^opt ' <<< "$KEY" && ! grep -q 'run-mode' <<< "$KEY"
+check "M10 the checkpoint's settings key has no 'run-mode' line" $?
 
 echo ""
 check_result

@@ -17,8 +17,6 @@
 #include "util.h"
 #include "../gb_units.h"
 
-extern char** environ;
-
 namespace lamina::explore {
 
 namespace fs = std::filesystem;
@@ -100,14 +98,6 @@ std::string signal_name(int sig) {
     }
 }
 
-std::string expand_user(const std::string& p) {
-    if (p == "~" || starts_with(p, "~/")) {
-        const char* h = std::getenv("HOME");
-        if (h && *h) return std::string(h) + p.substr(1);
-    }
-    return p;
-}
-
 std::string vec_text(const double* a, int n, int digits) {
     std::string s = "(";
     for (int i = 0; i < n; i++) s += (i ? ", " : "") + fixed(a[i], digits);
@@ -123,7 +113,7 @@ ServerPlan server_plan(const OutputSet& o, const ServerInputs& in) {
     const OutputSet& run = o.parent ? *o.parent : o;
     p.kw = server_settings(run, in.snapshot, in.ics, in.ic_roots);
     const std::string typed = strip(in.cache_dir);
-    p.cache_dir = !typed.empty() ? expand_user(typed)
+    p.cache_dir = !typed.empty() ? runlog::expand_user(typed)
                   : p.kw         ? kept_cache_dir(tess_run(*p.kw), run.dir, in.folders, in.ic_roots)
                                  : default_cache_dir(run.dir, in.folders);
     if (!p.kw) return p;
@@ -164,19 +154,7 @@ ServerPlan server_plan(const OutputSet& o, const ServerInputs& in) {
         q.options.push_back("--ps-vertex-mass");
     if (in.partition > 0) q.partition = in.partition;
     q.peculiar = true;
-    // the device pinned to the program's pick (runspec.gpu_pin_env(None)): LAMINA_GPU=auto over this environment
-    for (char** e = environ; e && *e; e++) {
-        const std::string s(*e);
-        if (!starts_with(s, "LAMINA_GPU=") && !starts_with(s, "DTFE_GPU=")) p.env.push_back(s);   // (and its old name)
-    }
-    p.env.push_back("LAMINA_GPU=auto");
     return p;
-}
-
-QueryServerOptions ServerPlan::options() const {
-    QueryServerOptions o = opts;
-    o.env = &env;
-    return o;
 }
 
 TessState tess_state(const ServerPlan& p) {
@@ -641,7 +619,7 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s, const PointZo
         measured(points, std::chrono::duration<double>(t1 - t0).count());
         done += points;
         if (calls.between) calls.between();
-        if (calls.progress && !calls.progress(done, total)) throw std::runtime_error(kCancelled);
+        if (calls.progress && !calls.progress(done, total)) throw Cancelled();
         t0 = std::chrono::steady_clock::now();
         s.ask(next.points);
         take(now, q);

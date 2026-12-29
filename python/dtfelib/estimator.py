@@ -35,6 +35,21 @@ _ERROR = b"DTFEERR1"
  _F_SCALAR, _F_LAGRANGIAN, _F_COMPOSITE, _F_DIM2) = (1 << i for i in range(12))   # _F_DIM2: a 2D build
 
 
+def _header_scale_factor(snapshot: Path) -> float:
+    """The expansion factor a in a snapshot's header: binary Gadget of format 1 or 2, in either byte order (the layout is
+    src/gadget_binary.h's), Gadget HDF5, or SWIFT, whose Time is the cosmic time and Scale-factor a."""
+    with open(snapshot, "rb") as f:
+        head = f.read(280)
+    for order in "<>":
+        at = {256: 4, 8: 20}.get(struct.unpack_from(order + "I", head)[0]) if len(head) == 280 else None
+        if at is not None and struct.unpack_from(order + "I", head, at + 256)[0] == 256:
+            return struct.unpack_from(order + "d", head, at + 72)[0]
+    import h5py
+    with h5py.File(snapshot, "r") as f:
+        header = f["Header"].attrs
+        return float(np.ravel(header["Scale-factor" if "Scale-factor" in header and "Cosmology" in f else "Time"])[0])
+
+
 def find_binary(phase_space: bool = True, precision: str = "single", dim: int = 3) -> Path:
     """Locates the DTFE / PS-DTFE executable (precision 'double': DTFE-double / PS-DTFE-double, built by
     'make DTFE PS-DTFE DOUBLE=1'; dim 2: DTFE-2d / PS-DTFE-2d, 'make DTFE PS-DTFE DIM=2'):
@@ -96,9 +111,9 @@ class PointFields:
 class Estimator:
     """A live DTFE / PS-DTFE tessellation answering point queries (see the module docstring).
 
-    snapshot           Gadget snapshot the binary reads (HDF5 by default, input_type=105).
+    snapshot           Gadget snapshot the binary reads, HDF5 (input_type 105) or binary (101, found by itself too).
     phase_space        True: PS-DTFE (needs Lagrangian positions: the snapshot's 'InitialCoordinates' or
-                       lagrangian_input, which needs input_type 105). False: standard DTFE.
+                       lagrangian_input). False: standard DTFE.
     periodic           periodic box (default True).
     mpc_unit           '--mpc-unit' (length of 1 Mpc in input units); None keeps the binary's default.
     per_stream, per_stream_ids, density_gradient, velocity_gradient, caustics
@@ -118,6 +133,7 @@ class Estimator:
     run_mode           '--run-mode': 'gentle', 'balanced' or 'performance'; None keeps the binary's default.
     peculiar           convert velocities to peculiar km/s with the snapshot's scale factor (FieldSet
                        convention); False returns the binary's raw units.
+    scale_factor       that a; None reads it from the snapshot's header, and a header without one is an error.
     padding            '--padding' in mean particle spacings. None: STANDARD_PADDING for the standard
                        estimator, the binary's default for PS-DTFE. A '--padding'/'--padding-mpc' in
                        'options' wins.
@@ -129,7 +145,7 @@ class Estimator:
     progress           the server writes plain progress lines to its log ('--serve-progress'), for a launcher.
     log_path           write the server's log to this file instead, at the 'verbose' level.
     env                environment variables set for the binary on top of this process's own, e.g.
-                       {"LAMINA_GPU": "0"}.
+                       {"OMP_NUM_THREADS": "4"}.
     """
 
     def __init__(self, snapshot, *, phase_space: bool = True, periodic: bool = True,
@@ -142,8 +158,7 @@ class Estimator:
                  tessellation_cache=None, partition=None, resident: int | None = None,
                  flat_mesh: bool = False,
                  max_concurrent: int | None = None, run_mode: str | None = None, peculiar: bool = True,
-                 padding: float | None = None,
-                 options=(),
+                 scale_factor: float | None = None, padding: float | None = None, options=(),
                  binary=None, precision: str = "single", dim: int = 3, verbose: int = 0, log_path=None,
                  progress: bool = False, env: dict | None = None, _owned_dir=None, _shift=None, _on_spawn=None):
         self._owned_dir = Path(_owned_dir) if _owned_dir else None   # from_arrays' temporary snapshot
@@ -157,6 +172,7 @@ class Estimator:
         self.snapshot = Path(snapshot)
         if not self.snapshot.exists():
             raise FileNotFoundError(f"snapshot not found: {self.snapshot}")
+        self.scale_factor = self._scale_factor(scale_factor) if peculiar else 1.0
         self.phase_space = bool(phase_space)
         self.binary = Path(binary) if binary else find_binary(self.phase_space, precision, self.dim)
         if lagrangian_positions and not self.phase_space:
@@ -241,8 +257,6 @@ class Estimator:
             self.close()
             raise
 
-        self.scale_factor = self._read_scale_factor() if peculiar else 1.0
-
     # ------------------------------------------------------------------ protocol plumbing
     def _server_failure(self, what: str) -> RuntimeError:
         code = self._proc.poll()
@@ -308,13 +322,18 @@ class Estimator:
             raise RuntimeError(f"{self.binary.name} is not a "
                                f"{'PS-DTFE' if self.phase_space else 'standard DTFE'} binary")
 
-    def _read_scale_factor(self) -> float:
-        try:
-            import h5py
-            with h5py.File(self.snapshot, "r") as f:
-                return float(f["Header"].attrs["Time"])
-        except Exception:      # not HDF5, no h5py, no header: raw units are all we can offer
-            return 1.0
+    def _scale_factor(self, given) -> float:
+        why = f"scale_factor={given!r}"
+        if given is None:
+            try:
+                given = _header_scale_factor(self.snapshot)
+                why = f"its header's is {given!r}"
+            except (OSError, LookupError, ImportError) as e:
+                why = f"none found in its header: {e}"
+        if given is None or not 0 < float(given) < np.inf:
+            raise ValueError(f"{self.snapshot}: peculiar velocities need the snapshot's expansion factor a ({why}): "
+                             "give scale_factor=a, or peculiar=False for the velocities as the file stores them")
+        return float(given)
 
     # ------------------------------------------------------------------ queries
     def __call__(self, points) -> PointFields:

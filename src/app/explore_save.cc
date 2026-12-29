@@ -35,8 +35,11 @@
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_voids.h"
 #include "../analysis/jobs.h"
+#include "../analysis/json_get.h"
 #include "../analysis/util.h"
 #include "figure_draw.h"
+#include "overlay_style.h"
+#include "text.h"
 #include "vector_arrows.h"
 
 namespace lamina::app::save {
@@ -44,14 +47,6 @@ namespace lamina::app::save {
 namespace ex = lamina::explore;
 
 namespace {
-QString qs(const std::string& s) { return QString::fromStdString(s); }
-std::string ss(const QString& s) { return s.toStdString(); }
-template <class... A>
-std::string fmt(const char* f, A... a) {
-    char b[512];
-    std::snprintf(b, sizeof b, f, a...);
-    return b;
-}
 std::string suffix_of(const std::string& path) {               // '.png' -> 'png' (lower case), '' without
     const std::string name = std::filesystem::path(path).filename().generic_string();
     const auto k = name.rfind('.');
@@ -611,6 +606,20 @@ json::object flow_json(const FlowLayer& fl, const Frame& f) {
     return o;
 }
 
+json::object style_json() {
+    const auto pair = [](const look::Dash& d) { return json::array{d[0], d[1]}; };
+    const auto size = [](const look::Size& s) { return json::array{s.own, s.other}; };
+    json::array kinds;
+    for (const auto& k : look::kCritical) kinds.push_back(json::array{std::string(1, k.marker), json::array{k.rgb[0], k.rgb[1], k.rgb[2]}});
+    return {{"amber", json::array{look::kAmber[0], look::kAmber[1], look::kAmber[2]}},
+            {"dash", pair(look::kDash)},
+            {"dots", pair(look::kDots)},
+            {"critical", kinds},
+            {"critical_size", size(look::kCriticalPt)},
+            {"extremum_size", size(look::kExtremumPt)},
+            {"centre_size", look::kCentrePt}};
+}
+
 json::object marks_json(const MarkLayer& m, const Frame& f) {
     const double W = f.ext[1] - f.ext[0], H = f.ext[3] - f.ext[2];
     auto X = [&](double fx) { return f.ext[0] + fx * W; };
@@ -799,11 +808,8 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     title_edit_->setPlaceholderText(ctx_.auto_title.empty() ? QString("the map's own title") : qs(ctx_.auto_title));
     title_edit_->setToolTip("For this picture only");
     {
-        const json::value* t = opened_.if_contains("title_text");
-        const json::value* tf = opened_.if_contains("title_for");
-        const std::string tt = t && t->is_string() ? std::string(t->as_string()) : "";
-        const std::string tfor = tf && tf->is_string() ? std::string(tf->as_string()) : ctx_.auto_title;
-        if (!tt.empty() && tfor == ctx_.auto_title) title_edit_->setText(qs(tt));
+        const std::string tt = jget::str(opened_, "title_text");
+        if (!tt.empty() && jget::str(opened_, "title_for", ctx_.auto_title) == ctx_.auto_title) title_edit_->setText(qs(tt));
     }
     tl->addWidget(title_edit_);
     title_overlays_ = new QCheckBox("Name the overlays");
@@ -1058,10 +1064,8 @@ Drawer::~Drawer() {
 void Drawer::finish(bool ok, const std::string& text, const std::string& note) {
     auto done = std::move(done_);
     done_ = nullptr;
-    if (std::getenv("LAMINA_KEEP_FIGURE_DATA") == nullptr) {
-        std::error_code ec;
-        std::filesystem::remove_all(folder_, ec);
-    }
+    std::error_code ec;
+    std::filesystem::remove_all(folder_, ec);
     if (done) done(ok, text, note);
 }
 
@@ -1109,7 +1113,7 @@ void Drawer::start(const std::string& out, std::function<void(bool, const std::s
                 r = draw_native(folder, out, &figure);
                 to_script = r.status == NativeResult::Status::unsupported || r.status == NativeResult::Status::failed;
             }
-            if (to_script || std::getenv("LAMINA_KEEP_FIGURE_DATA")) {
+            if (to_script) {
                 std::ofstream o(folder + "/figure.json", std::ios::binary);
                 o << py_json_dumps(figure);
                 if (!o) unwritten = "cannot write " + folder + "/figure.json";

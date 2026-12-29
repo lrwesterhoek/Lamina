@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "jobs.h"
+#include "util.h"
 
 namespace lamina::jobs::detail {
 
@@ -20,11 +21,11 @@ bool one_of(const char* const (&arr)[N], const std::string& x) {
         if (x == a) return true;
     return false;
 }
-bool is_file(const std::string& p);
-bool is_dir(const std::string& p);
+using lamina::is_dir;
+using lamina::is_file;
+using lamina::name_of;
 bool exists(const std::string& p);
 std::string join(const std::string& a, const std::string& b);   // a / b, as pathlib
-std::string name_of(const std::string& p);                       // pathlib's .name
 std::string expanded(const std::string& p);                      // Path(p).expanduser()
 std::string fmt(const char* f, double v);                        // printf of one double
 std::string snap3(int64_t n);                                    // f'{n:03d}'
@@ -33,6 +34,7 @@ bool is_true(const json::value& v);                              // v is True
 bool is_false(const json::value& v);                             // v is False
 bool py_equal(const json::value& a, const json::value& b);       // a == b (True == 1 == 1.0)
 json::value sorted(const json::value& v);                        // for json.dumps(..., sort_keys=True)
+json::object with_advanced(json::object d, const JobSpec& s);       // a run job's saved options with its Advanced overrides
 json::array str_array(const std::vector<std::string>& v);
 std::string snapshots_text(const std::vector<int64_t>& snaps);   // 'snapshot 099', 'snapshots 050 099'
 // 'o_ps', 'o_ps_d', 'o_2d': the folder with a program's objects

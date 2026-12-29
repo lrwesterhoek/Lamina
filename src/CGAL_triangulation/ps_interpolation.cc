@@ -7,8 +7,8 @@
 /* 2D phase space (DIM=2 build: PS-DTFE-2d). The Gadget-HDF5 reader reads N*NO_DIM values, so a 2D build must be fed 2D data
  * (tests/generate_ps_test_data.py --dim 2). The 2D path rests on the exact point-in-TRIANGLE test (ps_exact_inside.h), CGAL's
  * 2D face circulator for the degrees and ps_clip2d.h for the exact deposit; CGAL's 2D binary triangulation I/O does not read
- * back (tessellation_cache.h uses ASCII). 3D only: the GPU deposit, point evaluation (--sample-points, --serve),
- * --grid-window and --ps-caustic-cusps. In 2D --ps-caustics gives parity + collapse multiplicity k = 0..2. */
+ * back (tessellation_cache.h uses ASCII). 3D only: point evaluation (--sample-points, --serve), --grid-window and
+ * --ps-caustic-cusps. In 2D --ps-caustics gives parity + collapse multiplicity k = 0..2. */
 
 #include "triangulation_common.h"
 #include "../engine_note.h"
@@ -33,18 +33,8 @@
 #include <omp.h>
 #endif
 
-// gpu_host.h declares the GPU deposit API (the CPU deposit is the fallback) and defines psWindowHull, which the CPU loop uses
-// in every build, so it is included unconditionally.
-#include "gpu_host.h"
 #include "ps_clip2d.h"
 #include "../thread_count.h"
-
-// The deposit passes meant for the GPU, asked or picked, that ran on the CPU (ps_point_eval.h psGpuFallbacksTaken).
-static std::atomic<int> psGpuFallbacks{ 0 };
-int psGpuFallbacksTaken(bool reset)
-{
-    return reset ? psGpuFallbacks.exchange( 0 ) : psGpuFallbacks.load();
-}
 
 // The --grid-window passes that no tetrahedron reached, so they made no grids (ps_point_eval.h psEmptyWindowPassesTaken)
 static std::atomic<int> psEmptyWindowPasses{ 0 };
@@ -53,31 +43,8 @@ int psEmptyWindowPassesTaken(bool reset)
     return reset ? psEmptyWindowPasses.exchange( 0 ) : psEmptyWindowPasses.load();
 }
 
-// The window tetrahedra of this thread's passes since its last reset (ps_point_eval.h psWindowTetsTaken): the GPU extraction
-// walk and the CPU bound walk each report their pass's count, the largest kept.
-static thread_local size_t psWindowTets = 0;
-static inline void psWindowTetsCount(size_t const n) { if ( n > psWindowTets ) psWindowTets = n; }
-size_t psWindowTetsTaken(bool reset)
-{
-    size_t const n = psWindowTets;
-    if ( reset ) psWindowTets = 0;
-    return n;
-}
 
-// The face walks beside the GPU deposit (the default, PSEarlyFaceWalk; ps_point_eval.h psFaceWalksEarlyTaken):
-// the passes whose walk was kept, the walks thrown away after a failed device call, the kept walks' summed wall time
-// and the part of it their passes still waited for after the device call had returned (microseconds).
-static std::atomic<long long> psFaceEarlyKept{ 0 }, psFaceEarlyDiscarded{ 0 };
-static std::atomic<long long> psFaceEarlyWalkUs{ 0 }, psFaceEarlyWaitUs{ 0 };
-void psFaceWalksEarlyTaken(long long &kept, long long &discarded, double &walkSec, double &waitSec, bool reset)
-{
-    kept      = reset ? psFaceEarlyKept.exchange( 0 )      : psFaceEarlyKept.load();
-    discarded = reset ? psFaceEarlyDiscarded.exchange( 0 ) : psFaceEarlyDiscarded.load();
-    walkSec = double( reset ? psFaceEarlyWalkUs.exchange( 0 ) : psFaceEarlyWalkUs.load() ) * 1e-6;
-    waitSec = double( reset ? psFaceEarlyWaitUs.exchange( 0 ) : psFaceEarlyWaitUs.load() ) * 1e-6;
-}
-
-// --ps-flat-tets: the CPU deposit's tetrahedra flatter than the degeneracy tolerance, kept (thickened) or dropped, and the
+// --ps-flat-tets: the deposit's tetrahedra flatter than the degeneracy tolerance, kept (thickened) or dropped, and the
 // kept ones' mass, over the run (each tet once); printed after each pass (psFlatTetsMessage)
 static std::atomic<long long> psFlatKept{ 0 }, psFlatDropped{ 0 };
 static std::mutex psFlatMassMutex;
@@ -94,22 +61,12 @@ void psFlatTetsTaken(long long &kept, long long &dropped, double &mass, bool res
 // the TBB allocator's kept tessellation blocks back to the system (triangulation.cpp)
 void dtfeReleaseTessellationMemory();
 
-// Failed GPU deposit attempts of this run (run_progress.h: the progress sidecar's gpu_retries), counted by
-// the GPU host (ps_metal_host.cc).
-std::atomic<int> psGpuRetries{ 0 };
-// ... and the same attempts by cause (the sidecar's gpu_retries_by_cause and the run's closing
-// 'GPU deposit retries:' line): [0] innocent victim, [1] timeout (a watchdog kill), [2] out of memory, [3] any
-// other cause; they sum to psGpuRetries (each host bumps both for every failed buffer / kernel).
-std::atomic<int> psGpuRetriesByCause[4] = { { 0 }, { 0 }, { 0 }, { 0 } };
-
-// Wall time of the phases inside 'field interpolation' (extraction walk, cost sort, GPU call, GPU-deferred tets,
-// normalization), in microseconds over every pass of the run; each pass prints its own split and the run's totals so far.
+// Wall time of the phases inside 'field interpolation', in microseconds over every pass of the run; each pass prints its
+// own split and the run's totals so far.
 namespace {
-enum PSPhase { PS_PH_SETUP, PS_PH_EXTRACT, PS_PH_SORT, PS_PH_GPU, PS_PH_COPY, PS_PH_DEFERRED, PS_PH_CPU, PS_PH_NORM, PS_PH_N };
-char const* const psPhaseName[PS_PH_N] = { "setup", "extraction walk", "cost sort", "GPU deposit", "copy-back",
-                                           "deferred tets on the CPU", "CPU deposit", "normalization" };
+enum PSPhase { PS_PH_SETUP, PS_PH_CPU, PS_PH_NORM, PS_PH_N };
+char const* const psPhaseName[PS_PH_N] = { "setup", "CPU deposit", "normalization" };
 std::atomic<long long> psPhaseTotalUs[PS_PH_N];
-std::atomic<long long> psPhaseTotalDeferred{ 0 };
 std::atomic<int>       psPhasePasses{ 0 };
 }
 
@@ -151,6 +108,33 @@ static inline bool psSpanTouches(long lo, long hi, long n, bool periodic, long s
             if (A[i][0] < B[j][1] && B[j][0] < A[i][1]) return true;
     return false;
 }
+// --grid-window, the exact deposit: the contiguous hull, in RAW (unwrapped) cell indices, of the part of a
+// tetrahedron's span [lo, hi) inside the window [o, o+m) or one of its periodic images (o+m may exceed n). False when
+// the span misses the window. At most two images meet a span; their hull can hold a gap of cells outside the window,
+// which the per-cell test skips. A non-periodic span is clamped to the grid first.
+static inline bool psWindowHull(long lo, long hi, long n, bool periodic, long o, long m, long& outLo, long& outHi)
+{
+    if (hi <= lo || m <= 0 || n <= 0) return false;
+    if (!periodic)
+    {
+        lo = lo < 0 ? 0 : lo;  hi = hi > n ? n : hi;
+        if (hi <= lo) return false;
+    }
+    bool any = false;
+    long hlo = 0, hhi = 0;
+    int const kMax = periodic ? 2 : 0;
+    for (int k = -kMax; k <= kMax; ++k)
+    {
+        long const a = lo > o + k*n ? lo : o + k*n;
+        long const b = hi < o + m + k*n ? hi : o + m + k*n;
+        if (b <= a) continue;
+        if (!any) { hlo = a; hhi = b; any = true; }
+        else { if (a < hlo) hlo = a; if (b > hhi) hhi = b; }
+    }
+    if (!any) return false;
+    outLo = hlo; outHi = hhi;
+    return true;
+}
 // The deposit loop's early --grid-window cull (psFilterCell's earlyReject): true when the wrapped span,
 // formed in Real as the loop's iMin/iMax block and widened by one cell on each side, misses the sub-box on some axis. The widening
 // keeps it inside the loop's own window test and markFlipped's double bbox: a tet it drops deposits and marks nothing there.
@@ -180,16 +164,13 @@ template <class F> struct PSScopeExit
 };
 // a cell index that marks "counted for the tet's normalization, outside the window: not deposited"
 static size_t const PS_NOT_IN_WINDOW = size_t(-1);
-// the GPU per-tet record (psFillTetRecord), and the fixed-point mass unit and the shares' guard (psMassFixedScale,
-// psFixedShareOk) that the CPU deposit uses in every build, GPU or not
+// the fixed-point grids' units and the shares' guard (psMassFixedScale, psFixedShareOk)
 #include "ps_deposit_params.h"
 #include "face_sweep.h"
 
 #include "ps_interpolation/fixed_point.cc"
 
-// --ps-caustics: per-tetrahedron caustic stratification bits. Included UNCONDITIONALLY -- the
-// classification is part of the CPU deposit and exists in 2D as well, so it must not sit behind
-// a GPU or 3D guard (doing so breaks the CPU-only and the 2D builds).
+// --ps-caustics: per-tetrahedron caustic stratification bits (in 2D as well: not behind a 3D guard)
 #include "ps_caustic_class.h"
 #include "ps_exact_inside.h"
 #include "../auto_tune.h"
@@ -224,7 +205,6 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 #include "ps_interpolation/flat_partition.cc"
 #include "ps_interpolation/mesh_pass.cc"
 #include "ps_interpolation/pass_close.cc"
-#include "ps_interpolation/gpu_deposit.cc"
 
 /* Interpolates fields onto a regular grid via PS-DTFE: scatters each finite cell's contribution to the grid points it
    overlaps. nSub = sub-samples per axis for volume-averaged fields (1 = unaveraged). mayClearDT = the last use of an
@@ -291,13 +271,10 @@ void interpolateGrid_phaseSpace(DT &dt,
 
     // psUseSubgrid: store only the Eulerian bbox of cells this partition touches (the same filter as the scatter). The box may
     // WRAP a periodic axis: subOrigin+subDims can exceed nGrid and the local index is then (g - subOrigin + nGrid) % nGrid.
-    // Every consumer must apply that same wrap (the CPU scatter loops, the GPU kernels, Quantities::addFromSubgrid); it is a
+    // Every consumer must apply that same wrap (the scatter loops, Quantities::addFromSubgrid); it is a
     // no-op for an unwrapped box.
     size_t subOrigin[NO_DIM], subDims[NO_DIM];
     for (int d = 0; d < NO_DIM; ++d) { subOrigin[d] = 0; subDims[d] = nGrid[d]; }
-    // cells surviving the dummy/ownership/degeneracy filters, counted by the subgrid pass below, to right-size the Metal tet
-    // arrays (an upper bound when the pass does not run).
-    size_t psKeptCells = noTotalCells;
     bool const windowMode = userOptions.psWindowOn;   // --grid-window: the sub-box is a window of the full grid
     int const streamPart = psCellStreams::partition();   // --ps-cell-streams: this thread's partition, for its team
     // a window-loaded partition (TessellationCache::readTriangulationWindow): only the cells within reach of the window are
@@ -312,7 +289,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     PSPassCtx const passCtx{ dt, userOptions, quantities, field, message, boxCoordinates, nGrid, dx, nSub, noTotalCells,
                              windowMode, subOrigin, subDims, noTotalCellsFile, cellOrd };
     if ( windowLoad && userOptions.psFlat ) throwError( "internal: a flat partition with a window load." );
-    psSubgridBox( passCtx, psKeptCells );
+    psSubgridBox( passCtx );
     size_t subTotal = 1; for (int d = 0; d < NO_DIM; ++d) subTotal *= subDims[d];
     if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // the sub-grid the planner's span estimate books
     {
@@ -329,7 +306,7 @@ void interpolateGrid_phaseSpace(DT &dt,
 
     // Exact containment of the sub-samples (ps_exact_inside.h): a float tolerance would count a sample near a shared face in
     // BOTH tets depending on each run's periodic-copy rounding (serial and --partition runs would disagree). Every sample is
-    // counted by exactly one tetrahedron of each stream; the GPU kernel reaches the same decisions and defers the rest here.
+    // counted by exactly one tetrahedron of each stream.
     psExactInside::Frame exactFrame;
     exactFrame.init( userOptions );
     // Sample positions in DOUBLE per axis: samplePosAxis[d][g * nSub + k] = lo + ((g + (k+0.5)/nSub) * L) / n for the WRAPPED
@@ -351,14 +328,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     {
         psVertexDegreePass( dt, userOptions, boxCoordinates );
     };
-    // --grid-window on the GPU: only the vertices of the tetrahedra that reach the window need their degree, computed LAZILY
-    // from the vertex's own incident cells (same filter, ownership skipped: the same count as the full pass); -1 = not computed.
-    // The threaded CPU loop keeps the full pass, run before it whenever the GPU does not deposit (degreesLazy cleared).
-    bool degreesLazy = false;
-#if defined(PS_GPU) && NO_DIM==3
-    degreesLazy = psVertexMass && windowMode && userOptions.psUseMetal;
-#endif
-    // The CPU --grid-window deposit's kept list (PSKeptList): the bound walk keeps the cells the loop
+    // The --grid-window deposit's kept list (PSKeptList): the bound walk keeps the cells the loop
     // deposits from and computes their vertex degrees, so the loop visits only them and no full degree pass runs. Only where
     // the loop culls with psEarlyWindowOut (earlyRejectL below) and its team sums order-free: not under the mass audit, the
     // halo release (their tallies count every tet) or the cusp stencil (one thread).
@@ -374,9 +344,11 @@ void interpolateGrid_phaseSpace(DT &dt,
             keptList.dxL[d] = dx[d]; keptList.nGridL[d] = nGrid[d];
             keptList.subOriginL[d] = subOrigin[d]; keptList.subDimsL[d] = subDims[d];
         }
-        if ( psVertexMass ) degreesLazy = true;   // (the walk computes them: keptList.lazyDegrees below)
     }
-    keptList.lazyDegrees = keptList.want && degreesLazy;
+    // only the vertices of the kept list's tetrahedra need their degree: the walk computes it LAZILY from the vertex's own
+    // incident cells (psLazyDegrees; same filter, ownership skipped: the same count as the full pass); -1 = not computed
+    bool degreesLazy = keptList.want && psVertexMass;
+    keptList.lazyDegrees = degreesLazy;
     if ( degreesLazy && !( windowLoad && windowLoad->degrees ) )
     {
         for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
@@ -384,25 +356,22 @@ void interpolateGrid_phaseSpace(DT &dt,
     }
     else if ( psVertexMass && !userOptions.psFlat && !( windowLoad && windowLoad->degrees ) )   // (a flat partition has them, and a window from a flat mesh)
         fullDegreePass();
-    // (the lazy degrees themselves: lazyDegrees in psGpuExtractAndDeposit)
 
-    // The MASS grid is an exact 64-bit fixed-point sum on the GPU (metal/ps_deposit.metal depositMass) and the CPU alike: a
-    // float '+=' drops shares below half an ulp of a busy cell's sum and depends on the thread count. After a GPU deposit the
-    // host keeps its words (PSGpuGrids::massFx) and released/deferred tets add rint(share * scale) into them (psFxAdd); a CPU
-    // deposit starts from zero with psMassFixedScale's unit. Integer adds commute: the grid is independent of thread count,
-    // slab split and atomics' order. Single-precision build only (a 2^-62 unit is coarser than a double sum in a light cell).
+    // The MASS grid is an exact 64-bit fixed-point sum: a float '+=' drops shares below half an ulp of a busy cell's
+    // sum and depends on the thread count. The shares add rint(share * scale) (psFxAdd) from zero, in
+    // psMassFixedScale's unit. Integer adds commute: the grid is independent of thread count, slab split and atomics'
+    // order. Single-precision build only (a 2^-62 unit is coarser than a double sum in a light cell).
     bool const massFxWanted = std::is_same<Real, float>::value && field.density;
     PSFxWords massFx;                    // totalGrid fixed-point words while massFxOn, else EMPTY
     float &massFxScale = massFx.scale;   // their unit: 1/massFxScale mass (a power of two)
     bool massFxOn = false;
 
-    // The MOMENT grids (PSFxGrid) are exact 64-bit fixed-point sums too: shares added as rint(v*w * scale). A GPU deposit returns
-    // the words of every grid it got a unit for (fxUnits); a CPU deposit takes its units from the same bounds, summed in one
-    // filter pass in fixed blocks of cells (thread-count independent, fxBoundWalk); all threads add into ONE set of words,
-    // converted once after the loop (fx.toReal). A grid's Real accumulator stays EMPTY while its words live. Single-precision
-    // build only, like the mass; a GPU deposit sums its grids and exact weight totals in fixed point in both builds.
+    // The MOMENT grids (PSFxGrid) are exact 64-bit fixed-point sums too: shares added as rint(v*w * scale), in units
+    // from the grids' bounds, summed in one filter pass in fixed blocks of cells (thread-count independent,
+    // fxBoundWalk); all threads add into ONE set of words, converted once after the loop (fx.toReal). A grid's Real
+    // accumulator stays EMPTY while its words live. Single-precision build only, like the mass.
     bool const fxMomWanted = std::is_same<Real, float>::value;
-    PSFxWords fxg[PS_FX_CPU_N];    // grid g's words (EMPTY = its Real accumulator is in use) and their unit
+    PSFxWords fxg[PS_FX_N];    // grid g's words (EMPTY = its Real accumulator is in use) and their unit
 
     // LAMINA_MASS_AUDIT=1 (ps_mass_audit.h): what this pass should deposit, counted before it in one extra filter pass: (a) owned
     // vertices, (c) degree 0, (b) tets passing the filter with ownership and their mass, (d) owned tets the drop filters reject.
@@ -411,7 +380,6 @@ void interpolateGrid_phaseSpace(DT &dt,
     {
         double owned = 0., deg0 = 0., tets = 0., dropped = 0., after = 0.;
         size_t nOwned = 0, nDeg0 = 0, nTets = 0, nTetsDeg0 = 0, nDropped = 0, nAfter = 0;
-        double gpuHanded = -1., gpuDeferred = -1., gpuFixed = -1., gpuFloat = -1., released = 0., releasedGain = 0.;
         double cpuTets = 0., cpuShares = 0., cpuGain = -1.;
         size_t nCpuTets = 0;
     } audit;
@@ -429,12 +397,12 @@ void interpolateGrid_phaseSpace(DT &dt,
     };
     psMassAuditCount( passCtx, massAudit, psVertexMass, degreesLazy, fullDegreePass, audit );
 
-    // Allocate the requested output fields, zeroed since the cell loop accumulates into them. The density comes later: from the
-    // GPU's mass words at the copy, or (CPU) just before the loop, as the fixed-point mass grid that stands in for it.
+    // Allocate the requested output fields, zeroed since the cell loop accumulates into them. The density comes just before
+    // the loop, as the fixed-point mass grid that stands in for it.
     if ( field.density )
         std::vector<Real>().swap( quantities->density );
     // The velocity grid only when the velocity is asked: the dispersion carries its OWN mass-weighted mean
-    // (disp_velocity/disp_weight below), so a dispersion-only run allocates, deposits and GPU-round-trips no
+    // (disp_velocity/disp_weight below), so a dispersion-only run allocates and deposits no
     // 12 B/cell velocity grid.
     bool const haveVel = field.velocity;
     // the dispersion always needs the per-sample velocity VALUES (for sum m v_i v_j and its
@@ -453,12 +421,11 @@ void interpolateGrid_phaseSpace(DT &dt,
     if ( userOptions.psHaloRelease > Real(0.) && !userOptions.psExactDeposit )
         releasedMult.assign(totalGrid, Real(0.));
     // 1 where a tetrahedron deposited MASS here without any of its samples lying here (the centroid fallback), invisible in the
-    // sample count; exported as '.hidden_streams' to keep single-stream masks clean (quantities.h). The GPU kernel reports it in
-    // bit 31 of its stream counter.
+    // sample count; exported as '.hidden_streams' to keep single-stream masks clean (quantities.h).
     std::vector<unsigned char> subSampleMassFlag(totalGrid, 0);
     // The EXACT companion ('.hidden_streams' bit 1): 1 where a negatively oriented (folded) tet overlaps the cell with positive
     // volume. In a periodic box the map has degree 1, so the stream count is 1 + 2 #negative and a point is multi-stream EXACTLY
-    // where a flipped tet covers it. Marked per tet in both deposit paths (markFlipped), OR-merged across partitions;
+    // where a flipped tet covers it. Marked per tet (markFlipped), OR-merged across partitions;
     // DTFE() keeps it only where '.streams' reads single-stream (finalizeHiddenStreams). Also '--ps-caustics' parity bit 1.
     std::vector<unsigned char> flippedFlag(totalGrid, 0);
     // psMarkFlipped (xLo/xHi and 'shared' as there); the closure copies the pass context, as centroidCell's does
@@ -483,7 +450,7 @@ void interpolateGrid_phaseSpace(DT &dt,
 
     // --ps-halo-release: threshold D on the geometric stream density rho_geo/rho_bar = |det Lag| / |det Ax|. Tets beyond D
     // sit in virialized, mixed regions where the sheet estimate is unconverged (Stuecker et al. 2021): they take the
-    // mass-conserving centroid fallback. Classified in double in BOTH deposits (CPU and GPU must release identical tets). 0 = off.
+    // mass-conserving centroid fallback. Classified in double. 0 = off.
     double const psHaloRelease = double(userOptions.psHaloRelease);
     size_t nReleased = 0;
 
@@ -529,7 +496,7 @@ void interpolateGrid_phaseSpace(DT &dt,
 #else
     bool const fxScalSel = false, fxSGradSel = false;
 #endif
-    bool const fxSel[PS_FX_CPU_N] = { haveVel, bool(field.velocity_dispersion), bool(field.velocity_gradient),
+    bool const fxSel[PS_FX_N] = { haveVel, bool(field.velocity_dispersion), bool(field.velocity_gradient),
                                       needWeight, psExact, dispNeedsOwnWeight, dispNeedsOwnWeight,
                                       fxScalSel, fxSGradSel, !releasedMult.empty() };
     // the moment grids' fixed-point state: allocation, units, bounds and the conversion of grid g (PSFxState)
@@ -567,44 +534,12 @@ void interpolateGrid_phaseSpace(DT &dt,
         message << "\n" << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset()
                 << " Interpolating fields to grid by iterating over all Delaunay cells ...\n" << MESSAGE::Flush;
 
-    // GPU deposit (--gpu): extract flat per-tet arrays with EXACTLY the CPU loop's filters, dispatch depositFields (mirrors the
-    // CPU scatter incl. the partition sub-grid) and copy the grids back. Any failure falls back to the CPU loop with a warning.
-    bool metalDeposited = false;
-    // Ordinals of the tets the GPU DEFERRED (a sample within float rounding of a face): the CPU loop below deposits these.
-    std::vector<uint32_t> deferredOrd;
     PSGridsCtx const gridsCtx{ totalGrid, streamCount, releasedMult, subSampleMassFlag, flippedFlag, exactMult, orientBits,
                                massWeight, dispWeight, dispVel, massFx, massFxScale, massFxOn, insideFlat, insideRel,
                                exMom, exW, fxSel, massFxWanted, fxMomWanted, haveVel, needWeight,
                                dispNeedsOwnWeight, deferNorm, psExact, psCaustics };
-#if defined(PS_GPU) && NO_DIM==3
-    PSGpuCtx const gpuCtx{ passCtx, gridsCtx, fx, exactFrame, gridLenD, psKeptCells, subTotal, degreesLazy, psVertexMass,
-                           massAudit, psHaloRelease, cellVolume, nReleased,
-                           nDegenerateInverse, metalDeposited, deferredOrd };
-    psGpuExtractAndDeposit( gpuCtx, audit, lap, gridSum );
-#endif // PS_GPU
-    psDebugDegreesCheck( passCtx, degreesLazy, metalDeposited );
-    if ( degreesLazy && not metalDeposited && !keptList.lazyDegrees )
-    {   // the CPU loop deposits every cell: it needs every degree
-        fullDegreePass();
-        degreesLazy = false;
-    }
-#if defined(PS_GPU) && NO_DIM==3
-#else
-    if ( userOptions.psUseMetal )
-    {
-        ++psGpuFallbacks;
-        static bool warned = false;
-        if ( !warned )
-        {
-            warned = true;
-            MESSAGE::Warning warning( userOptions.verboseLevel );
-            warning << userOptions.gpuRequest() << " requested but this binary was built without GPU support (rebuild with METAL=1 on a Mac; or NO_DIM!=3); using the CPU deposit.\n" << MESSAGE::EndWarning;
-        }
-    }
-#endif // PS_GPU
-
     // An EMPTY window pass: no tetrahedron of this partition passes the window's cull (psEarlyWindowOut), so the pass
-    // deposits nothing and its grids would stay zero. The bound walk that the units below take anyway (the CPU exact
+    // deposits nothing and its grids would stay zero. The bound walk that the units below take anyway (the exact
     // deposit, single build: the multiplicity grid always asks for it) runs here first; when its kept list is empty the
     // pass returns before the fixed-point words, the deposit, the normalization and the export, with no grid, and the
     // partition's merge adds nothing. Bytes unchanged: a merged cell only ever holds +0.0 or a non-zero sum, and adding
@@ -612,7 +547,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     // whose window every partition's tets tile, so some other partition sizes the grids (LAMINA_TEST_NO_EMPTY_SKIP=1: off)
     PSFixedBounds preBounds;
     bool preWalked = false;
-    if ( !metalDeposited && keptList.want && fxMomWanted && psExact && deferNorm && userOptions.periodic
+    if ( keptList.want && fxMomWanted && psExact && deferNorm && userOptions.periodic
          && !Env::flag( "LAMINA_TEST_NO_EMPTY_SKIP" ) )
     {
         fx.kept = &keptList;
@@ -641,32 +576,31 @@ void interpolateGrid_phaseSpace(DT &dt,
                         << MESSAGE::Flush;
             psEmptyWindowPasses.fetch_add( 1, std::memory_order_relaxed );
             lap( PS_PH_SETUP );
-            psPhaseReport( passCtx, phaseSec, metalDeposited, deferredOrd );
+            psPhaseReport( passCtx, phaseSec );
             return;
         }
     }
-    if ( !metalDeposited ) fx.kept = &keptList;   // (the bound walk below builds it)
+    fx.kept = &keptList;   // (the bound walk below builds it)
 #if NO_DIM==3
     if ( flat ) { preBounds = flat->bounds; preWalked = true; }
 #endif
-    psCpuFixedUnits( passCtx, gridsCtx, metalDeposited, fx, psVertexMass, preWalked ? &preBounds : nullptr );
+    psCpuFixedUnits( passCtx, gridsCtx, fx, psVertexMass, preWalked ? &preBounds : nullptr );
     fx.kept = nullptr;
-    psDebugFxBoundsCheck( passCtx, fx, metalDeposited, psVertexMass );
-    if ( degreesLazy && !metalDeposited )
+    if ( degreesLazy )
     {
         if ( !keptList.valid )
         {   // no bound walk ran (no fixed-point grid asked for its bounds): the full pass, as without the list
             fullDegreePass();
             degreesLazy = false;
         }
-        else psDebugDegreesCheck( passCtx, degreesLazy, true );   // (LAMINA_TEST_DEGREES: the walk's lazy degrees)
+        else psDebugDegreesCheck( passCtx );   // (LAMINA_TEST_DEGREES)
     }
 
-    // The per-cell scatter. The CPU deposit runs on nDepThreads threads (capped by the memory of their private accumulators):
+    // The per-cell scatter. It runs on nDepThreads threads (capped by the memory of their private accumulators):
     // thread t takes every T-th block of 256 cells into its own copies, summed in thread order (deterministic for a given thread
     // count; LAMINA_DEPOSIT_THREADS pins it). Shared by all threads: the single build's fixed-point mass and moment words, and in
-    // every build the stream count, flags and caustic mask (relaxed atomics). GPU-deferred cells and --ps-caustic-cusps (CGAL's
-    // incident_cells marks visited cells: not re-entrant) stay on one thread; after a GPU deposit only deferredOrd runs here.
+    // every build the stream count, flags and caustic mask (relaxed atomics). --ps-caustic-cusps (CGAL's incident_cells
+    // marks visited cells: not re-entrant) stays on one thread.
     struct DepositThread
     {
         Quantities *q = nullptr;
@@ -703,7 +637,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     accBytes += vecBytes(quantities->scalar) + vecBytes(quantities->scalar_gradient);
 #endif
     // (the thread setup below -- slab binning, private copies -- is booked to the deposit it serves)
-    lap( metalDeposited ? PS_PH_COPY : PS_PH_SETUP );
+    lap( PS_PH_SETUP );
     int nDepThreads = 1;
     // SLAB MODE. When private copies would cut the threads below what the cores allow, each thread instead OWNS a slab of local
     // x planes and writes only its cells straight into the real arrays, walking the slab's tets in the loop's order: every
@@ -719,12 +653,12 @@ void interpolateGrid_phaseSpace(DT &dt,
     bool dynamicTeam = false, teamGrows = false;   // the dynamic team (PSBlockClaim; psDepositThreadMode says when)
     PSLayoutCtx const layoutCtx{ nDepThreads, slabMode, dynamicTeam, teamGrows, nSlabs, slabXLo, slabXHi, slabTetLists,
                                  slabTets, slabFirst };
-    psDepositThreadMode( passCtx, layoutCtx, metalDeposited, accBytes, massAudit, deferredOrd );
+    psDepositThreadMode( passCtx, layoutCtx, accBytes, massAudit );
 #if NO_DIM==3
     // The shared-face deposit (mesh_pass.cc) takes the pass where it can make every sum asked for; the loop below then deposits
     // only the tetrahedra it left out, by the kept list's way in
     PSMeshPass meshPass;
-    if ( psMeshEligible( passCtx, gridsCtx, fx, metalDeposited, massAudit, slabMode ) && accBytes == 0. )
+    if ( psMeshEligible( passCtx, gridsCtx, fx, massAudit, slabMode ) && accBytes == 0. )
     {
         psMeshDeposit( passCtx, gridsCtx, fx, psVertexMass, nDepThreads, teamGrows, meshPass, flat );
         keptList.cells.swap( meshPass.left );
@@ -733,15 +667,15 @@ void interpolateGrid_phaseSpace(DT &dt,
         dynamicTeam = true;
     }
     else if ( flat ) throwError( "internal: a grid pass of a flat partition that the shared-face deposit cannot make (psFlatWanted)." );
-    engineNote::deposit( meshPass.on ? "shared faces" : userOptions.psMap ? "map" : psExact ? "cell by cell" : "samples", metalDeposited );
+    engineNote::deposit( meshPass.on ? "shared faces" : userOptions.psMap ? "map" : psExact ? "cell by cell" : "samples" );
 #else
-    engineNote::deposit( psExact ? "cell by cell" : "samples", metalDeposited );
+    engineNote::deposit( psExact ? "cell by cell" : "samples" );
 #endif
-    psSlabBinning( passCtx, layoutCtx, metalDeposited, deferredOrd );
+    psSlabBinning( passCtx, layoutCtx );
 #if NO_DIM==3
     // --ps-map (map_sweep.h): sums of its own stand in for the mass and multiplicity words. (A pass without those, a mass with
     // no unit, has the exact deposit)
-    bool const psMapOn = userOptions.psMap && psExact && massFxOn && !fxg[PS_FX_SV].w.empty() && !metalDeposited;
+    bool const psMapOn = userOptions.psMap && psExact && massFxOn && !fxg[PS_FX_SV].w.empty();
     mapSweep::Sums mapSums;
     std::atomic<size_t> mapDone{ 0 }, mapThin{ 0 };   // its tetrahedra, and those too thin for it
     if ( psMapOn )
@@ -756,15 +690,15 @@ void interpolateGrid_phaseSpace(DT &dt,
     std::vector<DepositThread> depT( static_cast<size_t>(nDepThreads) );
     psDepositThreadsInit( passCtx, gridsCtx, depT, nDepThreads, slabMode );
 
-    // One thread's share of the deposit: the loop over the cells, whose body is the serial loop's (its accumulators and scratch
-    // are this thread's under the SAME names; the do/while(false) keeps 'continue' meaning "skip the rest of this tet").
-    // Thread th of nT takes every nT-th block of 256 cells, or the deferred ordinals after a GPU deposit. The loop sits INSIDE
-    // the lambda: a call per tetrahedron would slow the single-thread path.
+    // One thread's share of the deposit: the loop over the cells, whose body is the serial loop's (its accumulators and
+    // scratch are this thread's under the SAME names; the do/while(false) keeps 'continue' meaning "skip the rest of
+    // this tet"). Thread th of nT takes every nT-th block of 256 cells. The loop sits INSIDE the lambda: a call per
+    // tetrahedron would slow the single-thread path.
     size_t const DEP_BLOCK = 256;
     using PSCellIt = decltype( PS_FINITE_CELLS_BEGIN );
     PSBlockClaim<PSCellIt> *blockClaim = nullptr;   // the dynamic team's block counter, while it deposits
     PSBlockClaim<Cell_handle const*> *keptClaim = nullptr;   // ... or its chunks of the kept list (PSKeptList)
-    auto depositLoop = [&](DepositThread &TH, size_t th, size_t nT, bool deferred, int const slab)
+    auto depositLoop = [&](DepositThread &TH, size_t th, size_t nT, int const slab)
     {
         Quantities *quantities = TH.q;
         std::vector<int> &streamCount = *TH.streamCount;
@@ -840,14 +774,14 @@ void interpolateGrid_phaseSpace(DT &dt,
         // and --ps-halo-release (whose count of released tets stays the partition's).
         bool const earlyRejectL = windowModeL && !auditL && !( psHaloRelease > 0. );
         bool const flipNearL = NO_DIM == 3 && psExact;
-        bool const flagsL = !metalDeposited && psFlagsWanted( userOptions );   // (a GPU deposit's host loop marked them)
+        bool const flagsL = psFlagsWanted( userOptions );
         std::vector<int> &flipPieces = TH.flipPieces;
         std::vector<int> &flipZ = TH.flipZ;
         // the fixed-point mass grid (null: the float density) and how this thread adds to it: atomically when
         // the copy mode's threads share it, plainly when this thread owns its cells (one thread, or a slab); its
         // handle (psFxAdd: the unit, the cap and this thread's carry list)
         int64_t *const massFxL = TH.massFx;
-        PSFxSink const massSinkL = massFx.sink( th );
+        PSFxSink const massSinkL = massFx.sink();
         bool massFxAtomicL = nT > 1 && slab < 0;
         // the stream count, the two flags and the caustic mask: the same rule (psAddCount, psSetFlag, psOrMask)
         bool countAtomicL = massFxAtomicL;
@@ -855,9 +789,9 @@ void interpolateGrid_phaseSpace(DT &dt,
         // thread, added exactly as the mass words are (the same atomic rule); each share is the float product the
         // Real grid would have added. DW is not accumulated while the mass words are this pass's (massFxOn): it
         // becomes the density after the loop.
-        int64_t *fxWL[PS_FX_CPU_N];
-        PSFxSink fxSinkL[PS_FX_CPU_N];
-        for (int g = 0; g < PS_FX_CPU_N; ++g) { fxSinkL[g] = fxg[g].sink( th ); fxWL[g] = fxSinkL[g].w; }
+        int64_t *fxWL[PS_FX_N];
+        PSFxSink fxSinkL[PS_FX_N];
+        for (int g = 0; g < PS_FX_N; ++g) { fxSinkL[g] = fxg[g].sink(); fxWL[g] = fxSinkL[g].w; }
         bool const dwOffL = massFxOn;
         // the exact deposit's cell volumes and moments from the faces in projection (exact_proj.h; LAMINA_TEST_EXACT_R3D=1:
         // r3d's clipping, the tests' reference)
@@ -866,15 +800,12 @@ void interpolateGrid_phaseSpace(DT &dt,
         int64_t const *const svPfL = fxSinkL[PS_FX_SV].w;
         auto fxAddL = [&](int const g, size_t const at, Real const v)
         { psFxAdd( fxSinkL[g], at, double(v), g, massFxAtomicL ); };
-        // --face-gradient: the face sums' words (null: off), shared by every thread like the moments' (psDepositFaces).
-        // Not under a GPU deposit: psFaceWalk then sums every kept tetrahedron's faces, the deferred ones this loop
-        // deposits included
-        bool const faceHereL = fx.face && !metalDeposited;
-        PSFxSink const faceSL = faceHereL ? fx.faceS.sink( th ) : PSFxSink();
-        PSFxSink const faceNL = faceHereL ? fx.faceN.sink( th ) : PSFxSink();
-        PSFxSink const facePL = faceHereL ? fx.faceP.sink( th ) : PSFxSink();
-        PSFxSink const faceRL = faceHereL ? fx.faceR.sink( th ) : PSFxSink();   // ('densityGradient_a')
-        PSFxSink const faceML = faceHereL ? fx.faceM.sink( th ) : PSFxSink();   // (the density-weighted derivatives)
+        // --face-gradient: the face sums' words (null: off), shared by every thread like the moments' (psDepositFaces)
+        PSFxSink const faceSL = fx.face ? fx.faceS.sink() : PSFxSink();
+        PSFxSink const faceNL = fx.face ? fx.faceN.sink() : PSFxSink();
+        PSFxSink const facePL = fx.face ? fx.faceP.sink() : PSFxSink();
+        PSFxSink const faceRL = fx.face ? fx.faceR.sink() : PSFxSink();   // ('densityGradient_a')
+        PSFxSink const faceML = fx.face ? fx.faceM.sink() : PSFxSink();   // (the density-weighted derivatives)
         int64_t *const faceSWL = faceSL.w ? faceSL.w : faceRL.w;   // (non-null: this loop makes face sums)
         double const avgDensityL = userOptions.rhoBar();   // rho_bar in double (User_options::rhoBar)
 #if NO_DIM==3
@@ -903,12 +834,12 @@ void interpolateGrid_phaseSpace(DT &dt,
         size_t planeL = 1;                                   // cells per local x plane
         for (int d = 1; d < NO_DIM; ++d) planeL *= subDims[d];
         size_t slabK = 0, curOrd = 0;
-        size_t idx = 0, cellOrdCounter = 0, nextDeferred = 0;
+        size_t idx = 0;
         uint64_t const *const fileOrdL = passCtx.cellOrd;   // (null: the cells' own ordinals)
         auto itC = PS_FINITE_CELLS_BEGIN;
         auto const itEnd = PS_FINITE_CELLS_END;
-        PSBlockClaim<PSCellIt> *const claimL = deferred ? nullptr : blockClaim;   // the dynamic team: claimed blocks
-        PSBlockClaim<Cell_handle const*> *const keptClaimL = deferred ? nullptr : keptClaim;   // ... of the kept list
+        PSBlockClaim<PSCellIt> *const claimL = blockClaim;   // the dynamic team: claimed blocks
+        PSBlockClaim<Cell_handle const*> *const keptClaimL = keptClaim;   // ... of the kept list
         Cell_handle const *keptIt = nullptr;
         size_t inBlockL = 0;                                                       // cells left in the claimed block
         // the dynamic team's first thread adds PLAINLY while it is the team's only thread: it alone starts the helpers (before
@@ -959,14 +890,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                 if ( itC == itEnd ) break;
                 cell = itC;
                 ++itC;
-                if ( deferred )
-                {
-                    size_t const cellOrd = cellOrdCounter++;
-                    if ( nextDeferred == deferredOrd.size() ) break;   // every deferred cell done
-                    if ( size_t(deferredOrd[nextDeferred]) != cellOrd ) continue;
-                    ++nextDeferred;
-                }
-                else if ( ( ( ( fileOrdL ? size_t( fileOrdL[idx++] ) : idx++ ) / DEP_BLOCK ) % nT ) != th )
+                if ( ( ( ( fileOrdL ? size_t( fileOrdL[idx++] ) : idx++ ) / DEP_BLOCK ) % nT ) != th )
                     continue;   // (a window-loaded partition: the block of the cell's file ordinal, as the full load's)
             }
         do {
@@ -992,7 +916,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             }
             if ( profL ) ++profL->n[PSCpuProfile::KEPT];
             profG.mark( PSCpuProfile::MASS );
-            // a folded tet's flipped cells (GPU-deferred tets: the host loop marked them). One the exact
+            // a folded tet's flipped cells. One the exact
             // deposit clips tests only the cells near its pieces, after the clip (psMarkFlippedNear); any tet that leaves
             // before (no piece, released, outside the window or grid) still walks its whole hull, at its end (flipPending)
             bool const flipLater = flagsL && flipNearL && geo.cellDet < 0.;
@@ -1163,9 +1087,8 @@ void interpolateGrid_phaseSpace(DT &dt,
             if (released && (!slabList || int(slabFirst[curOrd]) == slab)) ++nReleased;   // once per tet
             profG.mark( PSCpuProfile::SPAN );
 
-            // Eulerian bounding box of this cell (from the wrapped positions). psLoopSpanReaches repeats this block's
-            // span, "outsideGrid" and window test for psFaceWalk, and psOwnsUpperBoundarySection its face-only case:
-            // KEEP THEM IN STEP.
+            // Eulerian bounding box of this cell (from the wrapped positions). psOwnsUpperBoundarySection repeats this
+            // block's span for the face-only case: KEEP THEM IN STEP.
             PosReal eMin[NO_DIM], eMax[NO_DIM];
             for (int d = 0; d < NO_DIM; ++d)
             {
@@ -1191,7 +1114,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                 // no sample beyond it (a one-cell margin would flag every tet within a cell of a region
                 // face, all for nothing)
                 if (!periodicL && (iMin[d] < 0 || iMax[d] > (int)nGridL[d])) straddle = true;
-                // No one-cell sample margin (as in the GPU kernels): a sub-sample sits >= 1/(2 nSub) inside its cell, so every
+                // No one-cell sample margin: a sub-sample sits >= 1/(2 nSub) inside its cell, so every
                 // sample in the bbox lies in a cell of this window; a ring's samples would all be outside the tet.
                 iMinU[d] = iMin[d]; iMaxU[d] = iMax[d];
                 if (!periodicL)
@@ -1205,7 +1128,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             {
     #if NO_DIM==3
                 // --face-gradient: outside the grid but owning its section in an upper boundary plane (the upper face of the last
-                // layer, which no tetrahedron inside owns: psOwnsUpperBoundarySection, as psFaceWalk asks): that section only, no
+                // layer, which no tetrahedron inside owns: psOwnsUpperBoundarySection): that section only, no
                 // volume, stream or moment share.
                 if ( faceSWL
                      && psOwnsUpperBoundarySection( eulerPos, boxL, dxL, nGridL, periodicL, windowModeL ) )
@@ -1480,10 +1403,9 @@ void interpolateGrid_phaseSpace(DT &dt,
                 if ( profL && !( sumW > 0. ) ) ++profL->n[PSCpuProfile::EMPTY];
     #if NO_DIM==3
                 // --face-gradient: this tetrahedron's face sums (psDepositFaces). Ahead of the volume gate below, not
-                // under it: psFaceWalk forms the same sums beside a GPU deposit and knows no clipped volume, so both take
-                // every tetrahedron that passed the filter and the span test above (and the span block's face-only
-                // case, outside the grid with an upper boundary section). (A face share needs the tetrahedron
-                // on both sides of its plane, so the gate would only withhold the sections of a sliver r3d loses.)
+                // under it: every tetrahedron that passed the filter and the span test above has its sections (and the span
+                // block's face-only case, outside the grid with an upper boundary section). (A face share needs the
+                // tetrahedron on both sides of its plane, so the gate would only withhold those of a sliver r3d loses.)
                 if ( faceSWL )
                 {
                     double v0[noVelComp];
@@ -1995,11 +1917,8 @@ void interpolateGrid_phaseSpace(DT &dt,
         if ( profL ) profL->loopSec += PSCpuProfile::now() - profT0;
     };
 
-    double const auditGridBefore = ( massAudit && field.density ) ? gridSum() : 0.;   // the CPU loop's starting grid
-    auto const tCpuLoop0 = std::chrono::steady_clock::now();
-    if ( metalDeposited && !deferredOrd.empty() && !slabMode )
-        depositLoop( depT[0], 0, 1, true, -1 );
-    else if ( dynamicTeam )
+    double const auditGridBefore = ( massAudit && field.density ) ? gridSum() : 0.;   // the loop's starting grid
+    if ( dynamicTeam )
     {   // the dynamic team (PSBlockClaim): depT holds a thread's state for every thread it may grow to
         size_t const nT = size_t(nDepThreads);
         PSBlockClaim<PSCellIt> claim;
@@ -2031,7 +1950,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         std::vector<std::exception_ptr> errors( nT );
         auto run = [&](size_t const th)
         {
-            try { depositLoop( depT[th], th, nT, false, -1 ); }
+            try { depositLoop( depT[th], th, nT, -1 ); }
             catch (...) { errors[th] = std::current_exception(); }
         };
         // a helper's core comes from the pool (unless pinned) and goes back the moment it runs out of blocks
@@ -2082,7 +2001,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         for (std::exception_ptr const &e : errors)
             if ( e ) std::rethrow_exception( e );
     }
-    else if ( !metalDeposited || slabMode )   // (after a GPU deposit, slab mode means its deferred cells)
+    else
     {
         size_t const nT = size_t(nDepThreads);
         std::vector<std::exception_ptr> errors( nT );
@@ -2093,9 +2012,9 @@ void interpolateGrid_phaseSpace(DT &dt,
             {
                 if ( slabMode )      // whole slabs, picked up as threads come free
                     for (int sl = nextSlab++; sl < nSlabs; sl = nextSlab++)
-                        depositLoop( depT[th], th, nT, false, sl );
+                        depositLoop( depT[th], th, nT, sl );
                 else
-                    depositLoop( depT[th], th, nT, false, -1 );
+                    depositLoop( depT[th], th, nT, -1 );
             }
             catch (...) { errors[th] = std::current_exception(); }
         };
@@ -2174,7 +2093,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         nReleased += D.nReleased;
         audit.cpuTets += D.auditTets; audit.cpuShares += D.auditShares; audit.nCpuTets += D.auditNTets;
     }
-    lap( metalDeposited ? PS_PH_DEFERRED : PS_PH_CPU );
+    lap( PS_PH_CPU );
     if ( massAudit && field.density ) audit.cpuGain = gridSum() - auditGridBefore;
 #if NO_DIM==3
     if ( massAudit && psMapOn ) audit.cpuShares = audit.cpuGain;   // (no share is written cell by cell: only the grid's gain tells)
@@ -2183,33 +2102,6 @@ void interpolateGrid_phaseSpace(DT &dt,
     std::vector<Cell_handle>().swap( slabTets );
     std::vector< std::vector<uint32_t> >().swap( slabTetLists );
     std::vector<uint8_t>().swap( slabFirst );
-    if ( metalDeposited && !deferredOrd.empty() && not userOptions.psSuppressGridStats )
-        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " deposited the "
-                << MESSAGE::cMagenta() << deferredOrd.size() << MESSAGE::cReset() << " GPU-deferred tetrahedra on the CPU in "
-                << std::chrono::duration<double>(std::chrono::steady_clock::now() - tCpuLoop0).count() << " s ("
-                << nDepThreads << ( nDepThreads == 1 ? " thread" : " threads" ) << ").\n" << MESSAGE::Flush;
-
-#if NO_DIM==3
-    // --face-gradient beside the GPU deposit: the face sums of every kept tetrahedron from one CPU walk -- here,
-    // after the deposit, or (the default: fx.faceWalked) already made while the device call ran
-    if ( metalDeposited && fx.face && ( !fx.faceS.w.empty() || !fx.faceR.w.empty() ) )
-    {
-        double faceSec = fx.faceWalkSec;
-        if ( !fx.faceWalked )
-        {
-            auto const tFace0 = std::chrono::steady_clock::now();
-            psFaceWalk( passCtx, fx, psVertexMass, psDepositThreads(), nullptr );
-            lap( PS_PH_CPU );
-            faceSec = std::chrono::duration<double>( std::chrono::steady_clock::now() - tFace0 ).count();
-        }
-        if ( not userOptions.psSuppressGridStats )
-            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset()
-                    << " face sums (--face-gradient) of the GPU-deposited tetrahedra on the CPU in "
-                    << faceSec << " s" << ( fx.faceWalked ? " (beside the GPU deposit)" : "" ) << ".\n"
-                    << MESSAGE::Flush;
-    }
-#endif
-
     // Whichever deposit ran, its last read of dt is behind us: for the final call on an internally-owned dt, free the
     // triangulation NOW (during the normalization and the caller's merge) and hand the allocator's kept blocks back to the system
     // (dtfeReleaseTessellationMemory).
@@ -2288,7 +2180,7 @@ void interpolateGrid_phaseSpace(DT &dt,
 
     // this pass's phase split and the run's totals so far (psPhaseTotalUs)
     lap( PS_PH_NORM );
-    psPhaseReport( passCtx, phaseSec, metalDeposited, deferredOrd );
+    psPhaseReport( passCtx, phaseSec );
 }
 
 #endif // PHASE_SPACE

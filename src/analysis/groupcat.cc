@@ -9,6 +9,7 @@
 #include <hdf5.h>
 
 #include "h5util.h"
+#include "util.h"
 
 namespace lamina {
 
@@ -18,11 +19,6 @@ namespace {
 
 constexpr int kDM = 1;                              // PartType1, the only species of the -Dark runs
 constexpr hsize_t kBlock = hsize_t(1) << 20;        // rows read at a time when a column is streamed
-
-int64_t snap_number(const std::string& s) {
-    if (s.empty() || !std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; })) return -1;
-    return std::stoll(s);
-}
 
 std::string nnn(int64_t snap) {
     char b[32];
@@ -143,7 +139,7 @@ std::map<int64_t, double> redshift_table(const fs::path& root) {
             const h5::Id h = h5::open_group(file, "Header");
             if (groupcat)
                 for (const char* a : {"BoxSize", "HubbleParam", "Time"})
-                    if (!h5::has_attr(h, a)) return false;
+                    if (!h5::snapshot_value(file, a)) return false;
             z = h5::attr_doubles(h, "Redshift").at(0);
             return true;
         } catch (const std::exception&) {
@@ -213,9 +209,7 @@ double box_ckpc_h(const fs::path& root, const fs::path& snapdir, int64_t snap) {
         return names.empty() ? fs::path() : dir / names[0];
     };
     auto attr = [](const fs::path& p, const std::string& name) {
-        const h5::Id file = h5::open_file(p.generic_string());
-        const h5::Id h = h5::open_group(file, "Header");
-        return h5::attr_doubles(h, name).at(0);
+        return h5::need_value(h5::open_file(p.generic_string()), name);
     };
     fs::path p = first(snapdir, "snap_" + nnn(snap) + ".", ".hdf5");
     if (!p.empty()) return attr(p, "BoxSize");
@@ -246,7 +240,7 @@ GroupcatHeader groupcat_header(const fs::path& root, int64_t snap) {
     const h5::Id h = h5::open_group(f, "Header");
     GroupcatHeader g;
     g.redshift = h5::attr_doubles(h, "Redshift").at(0);
-    g.hubble = h5::attr_doubles(h, "HubbleParam").at(0);
+    g.hubble = h5::need_value(f, "HubbleParam");
     g.box_ckpc_h = h5::attr_doubles(h, "BoxSize").at(0);
     if (h5::has_attr(h, "HFreeUnits")) g.box_ckpc_h *= h5::attr_doubles(h, "HFreeUnits").at(0);   // merged: h-free ckpc
     g.time = h5::attr_doubles(h, "Time").at(0);
@@ -365,7 +359,7 @@ SnapshotParticles::SnapshotParticles(const fs::path& snapdir, int64_t snap) {
                               " (download with download_snapshots.sh -c?)");
         files_.push_back(combined.generic_string());
         const h5::Id f = open_or_missing(combined.generic_string());
-        h_rescale_ = h5::attr_doubles(h5::open_group(f, "Header"), "HubbleParam").at(0);
+        h_rescale_ = h5::need_value(f, "HubbleParam");
     }
     count_.assign(files_.size(), -1);
 }

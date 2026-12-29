@@ -18,11 +18,11 @@ inline int psLastSplit(User_options const &u, double const N)
     return u.psParticlesOnDisk ? std::max( n, std::min( kPSSpanSplits, int( std::pow( N, 1. / double(NO_DIM) ) / 64. + 1.e-6 ) ) ) : n;
 }
 
-/* The cells of the largest partition sub-grid of each n^NO_DIM split, n = 1 .. nMost (cells[n]), and of the user's own split k[]
-   when not cubic (cellsUser), from the particles (0: not known), and the mean over the split's partitions: the lane share's
-   floor (laneSpread). Partitions crop their grids to the Eulerian span of their kept tets (psSubgridBox); a single domain never
-   crops. Partitions are equal slices of the Lagrangian box (periodic: [seam - L, seam), psPeriodicSeam replayed below), owned by
-   the tets' centroids: particles binned on a B^NO_DIM grid, each bin's Eulerian extent per axis widened, then psSubgridBox's rule. */
+/* The cells of the largest partition sub-grid of each n^NO_DIM split, n = 1 .. nMost (cells[n]), and of the user's own
+   split k[] when not cubic (cellsUser), from the particles (0: not known). Partitions crop their grids to the Eulerian
+   span of their kept tets (psSubgridBox); a single domain never crops. Partitions are equal slices of the Lagrangian
+   box (periodic: [seam - L, seam), psPeriodicSeam replayed below), owned by the tets' centroids: particles binned on a
+   B^NO_DIM grid, each bin's Eulerian extent per axis widened, then psSubgridBox's rule. */
 /* With 'window' (--grid-window, a split that crops each partition's grid: psOccupancyWindowCrop from a cached map, or
    psOccupancyAfterBuild from the map its tessellation makes): the cells of each partition's crop of the window instead,
    its span widened as the crop is made from the 64-bucket map (a bucket below, two above, two cells each side), and 0
@@ -31,13 +31,10 @@ inline int psLastSplit(User_options const &u, double const N)
    is what the extents it finds can miss. 'nMost': the finest split measured. */
 inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &u, double const padFrac[NO_DIM],
                              int const *userK, double (&cells)[kPSSpanSplits + 1], double &cellsUser,
-                             double (&mean)[kPSSpanSplits + 1], double &meanUser, bool const window, double const noAll,
-                             int const nMost)
+                             bool const window, double const noAll, int const nMost)
 {
     for (double &c : cells) c = 0.;
     cellsUser = 0.;
-    for (double &c : mean) c = 0.;
-    meanUser = 0.;
 #ifdef PHASE_SPACE
     if ( p.empty() ) return;
     double const N = double( p.size() );
@@ -171,8 +168,8 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
     // partition and into the padding alike
     double const spacingBins = double(B) / std::pow( N, 1. / double(NO_DIM) );   // a particle spacing in bin widths
     std::vector<int> diff[NO_DIM];
-    // the largest sub-grid of the split k[] (partitions per axis), and the mean over its partitions (avg)
-    auto spanOf = [&](int const (&k)[NO_DIM], double &avg) -> double {
+    // the largest sub-grid of the split k[] (partitions per axis)
+    auto spanOf = [&](int const (&k)[NO_DIM]) -> double {
         double dLo[NO_DIM], dLen[NO_DIM];
         for (int d=0; d<NO_DIM; ++d) domainOf( d, k[d], dLo[d], dLen[d] );
         bool same = binned;
@@ -185,7 +182,7 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
         }
         size_t nParts = 1;
         for (int d=0; d<NO_DIM; ++d) nParts *= size_t( k[d] );
-        double most = 0., sum = 0.;
+        double most = 0.;
         for (size_t pi=0; pi<nParts; ++pi)
         {
             int idx[NO_DIM], b0[NO_DIM], b1[NO_DIM];
@@ -283,25 +280,23 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
                 c *= span;
             }
             most = std::max( most, c );
-            sum += c;
         }
-        avg = sum / double(nParts);
         return most;
     };
     for (int n=1; n<=nMost; ++n)
     {
         int k[NO_DIM];
         for (int d=0; d<NO_DIM; ++d) k[d] = n;
-        cells[n] = spanOf( k, mean[n] );
+        cells[n] = spanOf( k );
     }
     if ( userK != nullptr )
     {
         int k[NO_DIM];
         for (int d=0; d<NO_DIM; ++d) k[d] = std::max( 1, userK[d] );
-        cellsUser = spanOf( k, meanUser );
+        cellsUser = spanOf( k );
     }
 #else
-    (void)p; (void)u; (void)padFrac; (void)userK; (void)mean; (void)meanUser; (void)window; (void)noAll; (void)nMost;
+    (void)p; (void)u; (void)padFrac; (void)userK; (void)window; (void)noAll; (void)nMost;
 #endif
 }
 
@@ -445,8 +440,6 @@ inline double autoTunePSCopyCell(User_options &u, AutoTunePS &ps)
    machine. Values, set by name there; the planner (auto_tune/ps_planner.cc) only reads them. */
 struct AutoTunePSInputs
 {
-    bool metalActive = false;        // the GPU deposit will run (flag given AND compiled in)
-    bool mixed = false;              // ... on the GPU share's partitions only, the rest on the CPU ('--gpu-share' < 1)
     bool autoPart = false;           // --partition left to the tuner
     bool userPartitionOn = false;    // a user's split that runs the partition path ('--partition 1 2 2' too)
     bool autoConc = false;           // --max-concurrent left to the tuner
@@ -461,11 +454,9 @@ struct AutoTunePSInputs
     size_t outGrid[NO_DIM] = {};     // the cells allocated and written (--grid-window: the window's)
     double gridTotal = 0.;           // ... their product
     double spanCells[kPSSpanSplits + 1] = {};   // the largest partition sub-grid of an n^3 split (psPartitionSpans; 0: unknown)
-    double spanMean[kPSSpanSplits + 1] = {};    // ... and the mean of the split's partition sub-grids (psPartitionSpans; 0: unknown)
     int userK[NO_DIM] = {};          // the user's --partition per axis ...
     bool userNonCubic = false;       // ... when its counts differ (the planner's n is then u.partition[0]: partsOf)
     double spanUser = 0.;            // ... and its largest sub-grid (psPartitionSpans; 0: unknown)
-    double spanMeanUser = 0.;        // ... and the mean of its sub-grids
     bool windowCrop = false;         // --grid-window and its partitions crop the window: the spans above are the crops
     AutoTunePS ps;                   // the PS flags
     double bCellDeposit = 0.;        // full-grid bytes per cell during the deposit (both passes)
@@ -483,17 +474,12 @@ struct AutoTunePSInputs
     double largestGridBytes = 0.;    // the largest pre-sized full grid (autoTuneLargestGridBytesPerCell x the cells)
     double scratchMinBytes = 0.;     // --scratch-dir's threshold: grids of at least this are scratch-backed (0: no scratch)
     double fixed = 0.;               // the irreducible term: particles + grids + points
-    bool psVel = false, psDisp = false, psGrad = false, psExact = false;   // the GPU deposit's grid selection
-    double gridB = 0.;               // the GPU grids' bytes per cell and copy
-    bool psDensity = false;          // a density grid is selected
+    bool psExact = false;            // the exact deposit
     double fxCell = 0.;              // the fixed-point mass words' extra bytes per sub-grid cell
     double mapCell = 0.;             // '--ps-map': what its sums take beyond the words, per sub-grid cell
     double fxMom = 0.;               // ... the moment words' (the larger pass; without the face sums)
     double faceR = 0.;               // '--face-gradient': the face sums' Real grids per sub-grid cell (the larger pass)
     double fxFace = 0.;              // ... and what their words, int64 in EVERY build, take beyond those
-    double earlyFace = 0.;           // ... those words (faceR + fxFace) where the face walk runs beside the GPU
-                                     // deposit (ps_interpolation.cc PSEarlyFaceWalk): held through the device call;
-                                     // 0 else
     double normR = 0.;               // ... what the normalization makes beside the deposit phase's grids, per
                                      // full-grid cell: the regular part's twins (autoTuneStreamsTwinBytes) and the
                                      // stream average's divergence (autoTuneFaceOutputBytes)

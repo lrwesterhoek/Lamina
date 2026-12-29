@@ -1,6 +1,6 @@
 /* The auto-tuner's model (interface and machine queries: auto_tune.h): the memory model of a PS-DTFE and a standard-DTFE
-   run, the planners choosing --partition / --max-concurrent, the '--serve' split and the automatic GPU share. Seen
-   outside: autoTunePartitioning, autoTuneServe, stdLookAheadBytes, autoTuneGpuShare. The parts in auto_tune/ are included below. */
+   run, the planners choosing --partition / --max-concurrent and the '--serve' split. Seen outside: autoTunePartitioning,
+   autoTuneServe. The parts in auto_tune/ are included below. */
 
 #include "auto_tune.h"
 
@@ -202,65 +202,9 @@ inline bool tuneDebug(User_options const &u) { return not u.tunePlanOnly and Env
 }  // namespace
 #endif
 
-/* '--gpu-share auto' (auto_tune.h): the per mille of a partitioned PS-DTFE GPU run's exact deposits that run on the GPU, the
-   rest on the free cores (DTFE.cpp psResolveGpuShare). Only performance mixes the devices, unless everyMode ('mixed'); the
-   double build, LAMINA_MASS_AUDIT, a small set (below LAMINA_AUTO_MINN) and too few cores keep every partition on the GPU. Else
-   the GPU takes 1/(1 + rho c), rounded to 0.05, in [0.5, 1]: c = N - 1.8 threads beside the GPU lanes (N = the start-up
-   threads N0 in performance, else the mode's own, at most N0), rho = 0.09 (CPU/GPU deposit rate, fitted on the M1 Max). */
-long autoTuneGpuShare(User_options const &u, double const nParticles, std::string &why, bool const everyMode)
-{
-    char buf[160];
-    std::string const mode = runModeName( u.runMode );
-    bool const performance = u.runMode == RunMode::Performance;
-    if ( not performance and not everyMode )
-    {
-        why = mode + ": every partition on the GPU";
-        return 1000;
-    }
-    if ( sizeof(Real) != 4 )
-    {
-        why = mode + ", the double build: every partition on the GPU";
-        return 1000;
-    }
-    if ( Env::flag( "LAMINA_MASS_AUDIT" ) )
-    {
-        why = mode + ", LAMINA_MASS_AUDIT: every partition on the GPU";
-        return 1000;
-    }
-    // the tuner's small-set threshold, read as autoTunePartitioning reads it
-    double minN = kAutoMinN;
-    if ( double const v = Env::real( "LAMINA_AUTO_MINN", 0. ); v > 0. )
-        minN = v;
-    if ( nParticles < minN )
-    {
-        snprintf( buf, sizeof(buf), "%s, %.3g particles (below %.3g): every partition on the GPU",
-                  mode.c_str(), nParticles, minN );
-        why = buf;
-        return 1000;
-    }
-    // the run's threads: performance's start-up threads, else the mode's own (an OMP_NUM_THREADS kept counts), at
-    // most the start-up threads -- in either case never a '--max-concurrent' raise, so it moves no share
-    int const n0 = runModeState().ompDefault;
-    int const threads = performance ? n0 : std::min( n0, u.coreBudgetOwn );
-    double const c = double(threads) - 1.8;
-    if ( c < 2. )
-    {
-        snprintf( buf, sizeof(buf), "%s, %d threads: every partition on the GPU", mode.c_str(), threads );
-        why = buf;
-        return 1000;
-    }
-    constexpr double rho = 0.09;
-    double const x = 1. / ( 1. + rho * c );
-    long const share = std::max( 500L, std::min( 1000L, 50L * std::lround( 20. * x ) ) );
-    snprintf( buf, sizeof(buf), "%s, %d threads, rho %g", mode.c_str(), threads, rho );
-    why = buf;
-    return share;
-}
-
 AutoTuneReport autoTunePartitioning(User_options &u,
                                     size_t const nParticles,
                                     bool const userSampling,
-                                    bool const metalActive,
                                     std::vector<Particle_data> const *particles)
 {
     if ( u.psServe )
@@ -276,8 +220,8 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     bool const userPartitionOn = u.partitionOn;
     bool const autoConc = not u.maxConcurrentOn;
     AutoTuneReport report;
-    // a plan given in full still gets its prediction: the run's memory gate, RAM parking room and look-ahead room
-    // come from this report; the planners change only the knobs left to them
+    // a plan given in full still gets its prediction: the run's memory gate and RAM parking room come from this
+    // report; the planners change only the knobs left to them
     if ( u.partNo>=0 or u.redshiftConeOn or userSampling or u.psServe )
         return report;  // a mode where partitioning is unavailable
                         // (--serve keeps its single triangulation alive for every request)
@@ -343,7 +287,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // '--parallel-triangulation' (TBB; PS-DTFE's default): the sorted point+payload copy and CGAL's own copy outlive the
     // particle copy during the insert (kParInsertBytes per vertex in flight; autoTuneServe's kBuild 330 holds it there).
     // It runs in parallel only where cores / concurrency leave >= 2 threads (triangulation.cpp), so it is booked per count
-    // in flight (parInsertBytes: the split search, laneSharePeak, finishReport), not per vertex.
+    // in flight (parInsertBytes: the split search, finishReport), not per vertex.
     double const kParInsert = 0.;
     // --scratch-dir (already armed by DTFE_setup when set): the full-grid accumulators live in
     // mmap'ed files, so they leave the RAM model -- the kernel pages them against the disk and
@@ -407,35 +351,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // --partition value can help: partitions sum into the shared full grid, and the search would end at its first
     // candidate (the COARSEST split), blaming the split.
 
-    // The per-tet/per-cell GPU-deposit pieces this field selection needs (unselected moment grids are not allocated; tet
-    // velocities are extracted only for a velocity-derived grid). The velocity derivatives fold into the gradient after
-    // auto-tune runs, so they count here as gradient requests.
-
-    // the dispersion implies no velocity/mom grid (it carries its own mass-weighted mean beside the volume-weighted
-    // velocity moments); the '_a' pass of a '--face-gradient' run deposits the mean velocity, selected or not
-    // (autoTuneFaceVelocity)
-    bool const psVel  = u.uField.velocity or u.aField.velocity
-                        or autoTuneFaceVelocity( u.uField, ps ) or autoTuneFaceVelocity( u.aField, ps );
-    bool const psDisp = u.uField.velocity_dispersion or u.aField.velocity_dispersion;
-    bool const psGrad = u.uField.velocity_gradient or u.uField.selectedVelocityDerivatives()
-                        or u.aField.velocity_gradient or u.aField.selectedVelocityDerivatives();
-    bool const psScal  = u.uField.scalar or u.aField.scalar;                       // (gpu_host.h out.scal, out.sgrad)
-    bool const psSGrad = u.uField.scalar_gradient or u.aField.scalar_gradient;
-    // flags gating the remaining GPU buffers (ps_metal_host.cc)
-    bool const psCaust = ps.caustics;
     bool const psExact = ps.exactDeposit;
-
-    // Every buffer in PSGpuGrids, per cell and copy (the GPU deposit's host and device grids): mass 4 + streams 4 = the 8;
-    // the momw, caustic and streamvol terms count too -- 20 B/cell/copy = 40 after the x2 in partitionBytes(). The moment
-    // grids are 64-bit fixed-point sums (ps_metal_host.cc, fxUnits): 8 B per component on the device and in the host's
-    // copy (the 2 x); dispw is not deposited (the mass grid stands for it).
-    double const gridB  = 8. + 2. * ( (psVel ? 12. : 0.) + (psDisp ? 24. : 0.) + (psGrad ? 36. : 0.)
-                                    + 4.                                  // momw
-                                    + (psExact ? 4. : 0.)                 // streamvol
-                                    + (psDisp ? 12. : 0.)                 // dispvel
-                                    + (psScal ? 4.*noScalarComp : 0.)     // scal
-                                    + (psSGrad ? 4.*noScalarGradComp : 0.) )   // sgrad
-                        + (psCaust ? 4. : 0.);                            // caustic
 
     // The single build's fixed-point MASS grid (ps_interpolation.cc 'massFx'): a pass with density selected accumulates 8 B
     // words per sub-grid cell in place of the 4 B float density (atomics, no private copies) and converts once after the
@@ -459,13 +375,6 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // single build, nothing in the double build, whose grids are as wide as the words)
     double const faceR   = std::max( autoTuneFaceBytes(u.uField, ps), autoTuneFaceBytes(u.aField, ps) );
     double const fxFace  = faceR * ( 8./double(sizeof(Real)) - 1. );
-    // ... and where the face walk runs beside the GPU deposit (ps_interpolation.cc PSEarlyFaceWalk), its words (psFaceUnits:
-    // faceS NO_DIM x 3 int64 per sub-grid cell, faceN and faceP NO_DIM each, 120 B in 3D, in a periodic box without a
-    // window; twice that otherwise; no faceP with '--ps-no-mass-flux') exist from BEFORE the
-    // pass's device call until their conversion or a failed call. Only under earlyWalk's conditions (single build, GPU
-    // deposit, face pass, no NaN test hook); 0 otherwise.
-    double const earlyFace = ( NO_DIM == 3 and metalActive and faceR > 0. and sizeof(Real) == 4
-                               and Env::integer( "LAMINA_TEST_NAN_SHARE", 0 ) <= 0 ) ? faceR + fxFace : 0.;
     // One private copy of the CPU deposit's copy mode, per sub-grid cell: the Real accumulators of ONE pass (the passes
     // run one after the other, each copying only its grids that are not fixed-point sums: ps_interpolation.cc accBytes).
     // Subtracting the fixed-point and shared terms from both passes would be wrong both ways with u and a selected, and
@@ -480,8 +389,6 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     double const threadScratch = double(cores) * 16. * 128. * gridTotal * sampleCube / ( 6. * std::max( 1., N ) );
 
     AutoTunePSInputs in;
-    in.metalActive     = metalActive;
-    in.mixed           = metalActive and u.psGpuShareMille < 1000;   // (DTFE.cpp psResolveGpuShare, before the plan)
     in.autoPart        = autoPart;
     in.userPartitionOn = userPartitionOn;
     in.autoConc        = autoConc;
@@ -519,7 +426,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     {
         auto const t0 = std::chrono::steady_clock::now();
         psPartitionSpans( *particles, u, padFrac, in.userNonCubic ? in.userK : nullptr, in.spanCells, in.spanUser,
-                          in.spanMean, in.spanMeanUser, in.windowCrop, N, nMeasured );
+                          in.windowCrop, N, nMeasured );
         if ( tuneDebug( u ) )
         {
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS sub-grid spans (%.3f s), largest partition's cells per n^3 split "
@@ -531,13 +438,6 @@ AutoTuneReport autoTunePartitioning(User_options &u,
                 std::fprintf( stderr, " %d: %.4g / %.4g", n, in.spanCells[n], c );
             }
             if ( in.userNonCubic ) std::fprintf( stderr, " user split: %.4g", in.spanUser );
-            std::fprintf( stderr, "\n" );
-            // the lane share's floor (laneSpread)
-            std::fprintf( stderr, "AUTO-TUNE-DEBUG PS span spread (mean over largest) per n^3 split:" );
-            for (int n=2; n<=nMeasured; ++n)
-                std::fprintf( stderr, " %d: %.3f", n, in.spanCells[n] > 0. ? in.spanMean[n] / in.spanCells[n] : 1. );
-            if ( in.userNonCubic and in.spanUser > 0. )
-                std::fprintf( stderr, " user split: %.3f", in.spanMeanUser / in.spanUser );
             std::fprintf( stderr, "\n" );
         }
     }
@@ -556,27 +456,19 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     in.ptsOutputBytes  = ptsOutputBytes;
     in.particleBytes   = particleBytes;
     in.fixed           = fixed;
-    in.psVel           = psVel;
-    in.psDisp          = psDisp;
-    in.psGrad          = psGrad;
     in.psExact         = psExact;
-    in.gridB           = gridB;
-    in.psDensity       = psDensity;
     in.fxCell          = fxCell;
     in.mapCell         = mapCell;
     in.fxMom           = fxMom;
     in.faceR           = faceR;
     in.fxFace          = fxFace;
-    in.earlyFace       = earlyFace;
     in.normR           = normR;
     in.copyCell        = copyCell;
     in.threadScratch   = threadScratch;
 #if NO_DIM == 3
     // (with a padding set below 3 spacings most partitions go to CGAL: ps_flat_partition.h)
-    in.flat            = not metalActive and u.psLagPadding >= Real(3.) and psFlatWanted( u );
-#endif
-#if NO_DIM == 3
-    if ( not metalActive and N >= kFlatMinN and u.psLagPadding >= Real(3.) ) report.slower = psSlowerBecause( u );
+    in.flat            = u.psLagPadding >= Real(3.) and psFlatWanted( u );
+    if ( N >= kFlatMinN and u.psLagPadding >= Real(3.) ) report.slower = psSlowerBecause( u );
 #endif
     AutoTunePSPlanner const planner{ in, u, report, message };
     return planner.choose();
@@ -632,39 +524,6 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     double const fixed = partBytes*N + (scratchOn ? heapPost : gridTotal*bCell) + ptsBytes;
     // ... and while the partition loop runs: its own grids only, the derived ones come after it (stdPeak)
     double const fixedLoop = partBytes*N + (scratchOn ? heapGrids : gridTotal*bCellDeposit) + ptsBytes;
-    /* The GPU deposit of the '_a' pass (averaged_interpolation_1.cc -> dtfe_metal_host.cc), sampled and exact average alike.
-       Per tetrahedron it extracts (std_plan.cc stdTetsOfBox) the flat arrays -- vertices 48 B, densities 16, vertex velocities 48
-       where a velocity grid is deposited, the scalar 16, volume, sample count and flat index 4 each, the base cell 12 -- and the
-       Morton order holds (key, index) pairs (8) and one gathered array copy (<= 48). Per sub-grid cell: the host grid (bGpuCell)
-       and the device grids in words of 2 or 4 floats (deviceWordFactor: sampled, exact). The face pass supplies the gradient. */
-    bool gpuVel = false, gpuScal = false;
-    double bGpuCell = 0.;
-    bool const gpuDeposit = metalActive and u.aField.selected();
-    if ( gpuDeposit )
-    {
-        bool const den  = u.aField.density;
-        bool const grad = u.aField.velocity_gradient or u.aField.selectedVelocityDerivatives();
-        bool const faceSupplies = NO_DIM == 3 and grad and u.faceGradient and not Env::flag( "LAMINA_FACE_CHECK" );
-        bool const gradDeposited = grad and not faceSupplies;
-        gpuVel  = u.aField.velocity or gradDeposited;
-        gpuScal = u.aField.scalar or u.aField.scalar_gradient;
-        bGpuCell = ( den ? 4. : 0. ) + ( u.aField.velocity ? 12. : 0. ) + ( gradDeposited ? 36. : 0. )
-                 + ( u.aField.scalar ? 4. : 0. ) + ( u.aField.scalar_gradient ? 12. : 0. );
-    }
-    double const perTet = gpuDeposit ? 48. + 16. + ( gpuVel ? 48. : 0. ) + ( gpuScal ? 16. : 0. ) + 4. + 4. + 4. + 12.
-                                       + 8. + 48. : 0.;
-    /* The GPU deposit's host SNAPSHOT (PS's snapshotBytes, ps_planner.cc): the standard deposit resumes a failed command buffer
-       from a host copy of the batch's device grids (dtfe_metal_host.cc runBatch, GpuSnapshot), in 8-B fixed-point words per
-       4-B component, of ONE thread sub-domain at a time: one copy of the largest sub-grid, added once to the busiest
-       partition's bytes (StdPlan::snapshot). An exact run's batches sum in 128-bit words (dtfe_gpu_fixed.h): 4 x bGpuCell per
-       cell; planOf books two batches of the largest sub-grid for the device grids (deviceWordFactor). */
-    bool const runWideWords = u.exactAverage;
-    double const snapWordFactor = runWideWords ? 4. : 2.;
-    double const deviceWordFactor = snapWordFactor;
-    // the look-ahead (DTFE.cpp) runs with the GPU deposit when more than one partition is computed
-    bool const lookAheadPossible = gpuDeposit and u.DTFE and u.method == 1
-                                   and not u.stdNoOverlap and not u.redshiftConeOn;
-
     // the count grid of the particles (StdTuneDensity: one pass); without particles in memory, the uniform count
     auto const tuneStart = std::chrono::steady_clock::now();
     StdTuneDensity dens;
@@ -685,7 +544,6 @@ AutoTuneReport autoTunePartitioning(User_options &u,
                                         ? u.partition : std::vector<size_t>( NO_DIM, 1 );
 
     AutoTuneStdInputs in;
-    in.metalActive       = metalActive;
     in.autoPart          = autoPart;
     in.autoConc          = autoConc;
     in.N                 = N;
@@ -707,20 +565,18 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     in.ptsWalkBytes      = ptsWalkBytes;
     in.fixed             = fixed;
     in.fixedLoop         = fixedLoop;
-    in.gpuDeposit        = gpuDeposit;
-    in.bGpuCell          = bGpuCell;
     // the face pass (averaged_interpolation_1.cc avg1FacePass): its accumulator over the cells of the sub-domain the
     // '_a' interpolation runs on, one per concurrent sub-domain call, which together cover the partition
     in.faceCell = ( NO_DIM == 3 and u.faceGradient and u.aField.selected()
                     and ( u.aField.velocity_gradient or u.aField.velocity_divergence or u.aField.velocity_shear
                           or u.aField.velocity_vorticity ) ) ? 9. * double(sizeof(double)) : 0.;
-    /* The CPU exact average's run-wide words (averaged_interpolation_1.cc Avg1Words): 8 B per component of each grid its loop
+    /* The exact average's run-wide words (averaged_interpolation_1.cc Avg1Words): 8 B per component of each grid its loop
        deposits, over the cells of the sub-domain, beside the Real grids until the loop ends; one set per concurrent sub-domain
        call (together covering the partition, as faceCell). Only for a grid with a run-wide unit (RunUnits::has: not the scalar
-       and its gradient under '--approx-phase-space-density'), and only where the CPU deposits the '_a' grids (a GPU fall-back is
-       booked by planOf at 2 x bGpuCell); the gradient only where the face pass does not supply it. 0 in double and MY_SCALAR builds. */
+       and its gradient under '--approx-phase-space-density'); the gradient only where the face pass does not supply it. 0 in
+       double and MY_SCALAR builds. */
 #ifndef MY_SCALAR
-    bool const cpuWords = not metalActive and u.DTFE and u.method == 1 and u.exactAverage and sizeof(Real) == 4
+    bool const cpuWords = u.DTFE and u.method == 1 and u.exactAverage and sizeof(Real) == 4
                           and u.aField.selected();
     // (the gradient's words under '--per-tet-gradient', for the warning's way out below: the loop's own test)
     bool const cpuGradWords = cpuWords and u.runUnits.has( RU_GRADIENT );
@@ -746,15 +602,9 @@ AutoTuneReport autoTunePartitioning(User_options &u,
 #endif
     // ... and what '--per-tet-gradient' would book less per sub-domain cell, for the 'no split fits' warning's way out
     // (text only): the face sums, less the gradient words that route deposits in their place (the face default without
-    // LAMINA_FACE_CHECK=1 skips them). None on the GPU deposit: without the face pass it deposits the gradient (host and
-    // device grids, snapshot) and extracts the velocities for it, which books more
-    in.faceWayOutCell = gpuDeposit ? 0. : in.faceCell - ( ( in.faceCell > 0. and cpuGradWords
-                                                            and not Env::flag( "LAMINA_FACE_CHECK" ) )
-                                                          ? 8. * double(noGradComp) : 0. );
-    in.perTet            = perTet;
-    in.snapWordFactor    = snapWordFactor;
-    in.deviceWordFactor  = deviceWordFactor;
-    in.lookAheadPossible = lookAheadPossible;
+    // LAMINA_FACE_CHECK=1 skips them)
+    in.faceWayOutCell = in.faceCell - ( ( in.faceCell > 0. and cpuGradWords and not Env::flag( "LAMINA_FACE_CHECK" ) )
+                                        ? 8. * double(noGradComp) : 0. );
     /* The start-up peak under --scratch-dir (macOS): Quantities::reserveMemory sizes each full grid at the loop's start
        and ScratchAlloc::zeroResize zero-fills a scratch-backed one in anonymous memory before its file is mapped over it
        (ZeroFillScope), one grid at a time: the particles, the grids left on the heap and the largest file-backed grid

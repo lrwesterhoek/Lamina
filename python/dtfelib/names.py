@@ -46,10 +46,6 @@ HSW_PARAMS = ("delta_c", "r_s", "alpha", "beta")
 RAW_STEP_CELLS = 0.5        # radial step in cells (the raw field is cell-resolved; the crossing is interpolated)
 RAW_REACH_FRAC = 0.45       # reach as a fraction of the box (N cells); the R_v search range's margin below L/2
 
-# ---- the size function's thresholds (theory)
-DELTA_V_LINEAR = -2.71        # SvdW's linear shell-crossing threshold (Sheth & van de Weygaert 2004)
-DELTA_C = 1.686               # the linear collapse threshold (the void-in-cloud barrier)
-
 # ---- the fate links' cache format (lagrangian; cache.py's prune check): 2 = descendants from the whole pool; a version-1
 # link (descendants = the followed sample only) counts the matter in unfollowed minima as vanished, never served
 LINK_VERSION = 2

@@ -21,3 +21,6 @@ dependencies = ["numpy", "h5py", "scipy", "matplotlib"]
 
 [tool.setuptools]
 packages = ["dtfelib"]
+
+[tool.setuptools.package-data]
+dtfelib = ["*.json"]          # field_table.json, which dtfelib.io reads at import

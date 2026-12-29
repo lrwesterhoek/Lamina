@@ -121,6 +121,7 @@ struct SlabParts {
 void keep_slab_rows(const std::string& path, const std::string& read_as, int axis, std::shared_ptr<const SlabParts> parts);
 std::shared_ptr<const SlabRows> kept_slab_rows(const std::string& path, int axis, const std::function<void()>& check);
 
+int64_t particle_rows_held();                // the bytes kept
 int64_t drop_particle_rows();                // all of it let go of (a sort under way stops); the bytes given back
 
 }  // namespace lamina::explore::flow

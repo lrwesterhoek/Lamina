@@ -28,6 +28,7 @@
 #include "../posix_compat.h"
 
 #include "cli.h"
+#include "constants.h"
 #include "h5util.h"
 #include "manifest.h"
 #include "tools.h"
@@ -42,7 +43,6 @@ namespace {
 
 const std::string kBar(60, '=');
 const std::vector<int> kSnapshotNumbers = {0, 4, 17, 33, 50};
-constexpr double kHValue = 0.6774;
 constexpr hsize_t kBlock = hsize_t(1) << 22;   // rows a pass over a dataset handles at a time
 constexpr hsize_t kIcChunk = 8000000;          // particles per IO chunk of the IC conversion
 
@@ -109,7 +109,6 @@ struct DiskError : std::runtime_error {
 };
 
 std::string first_line(const std::string& s) { return s.substr(0, s.find('\n')); }
-std::string name_of(const std::string& path) { return fs::path(path).filename().generic_string(); }
 std::string join(const std::string& a, const std::string& b) { return py_path(a + "/" + b); }
 std::string snap3(int n) {
     char b[16];
@@ -1501,7 +1500,7 @@ bool merge_groupcat_body(const std::string& s, const std::string& gdir, const st
                 h5::Id hd = h5::open_group(first, "Header");
                 expected_g = h5::attr_ints(hd, "Ngroups_Total").at(0);
                 expected_s = h5::attr_ints(hd, "Nsubgroups_Total").at(0);
-                h = h5::attr_doubles(hd, "HubbleParam").at(0);
+                h = h5::need_value(first, "HubbleParam");
             });
         }
         for (const char* grp : {"Group", "Subhalo"}) {
@@ -1594,8 +1593,7 @@ double find_h(const std::string& base, double fallback) {
     for (const auto& p : cands) {
         try {
             h5::Id f = h5::open_file(p);
-            h5::Id hd = h5::open_group(f, "Header");
-            return h5::attr_doubles(hd, "HubbleParam").at(0);
+            return h5::need_value(f, "HubbleParam");
         } catch (const std::exception&) {
         }
     }
@@ -1730,7 +1728,7 @@ int convert_ic_units(const std::string& input, const std::string& output) {
     try {
         h5::Id src = h5::open_file(input);
         h5::Id sh = h5::open_group(src, "Header");
-        const double h = h5::attr_doubles(sh, "HubbleParam").at(0);
+        const double h = h5::need_value(src, "HubbleParam");
         if (!(0.5 < h && h < 1.0)) {
             std::cerr << "HubbleParam " << py_float_repr(h) << " looks wrong; refusing to convert." << std::endl;
             return 1;
@@ -1853,7 +1851,7 @@ int run_merge(int argc, char** argv) {
     std::vector<int> snaps;
     std::string data_dir;
     int num_subfiles = 0;
-    double hubble = kHValue;
+    double hubble = kTngH;
     bool snapshots_too = false, groupcats = false, trees = false, ics = false, add_fields = false, verify = false,
          del = false, drop_types = false;
     po::options_description opts(
@@ -1932,10 +1930,9 @@ int run_merge(int argc, char** argv) {
             if (fs::exists(first)) {
                 try {
                     h5::Id f = open_chunk(first);
-                    h = in_chunk(first, [&] {
-                        h5::Id hd = h5::open_group(f, "Header");
-                        return h5::has_attr(hd, "HubbleParam") ? h5::attr_doubles(hd, "HubbleParam").at(0) : hubble;
-                    });
+                    const auto own = in_chunk(first, [&] { return h5::snapshot_value(f, "HubbleParam"); });
+                    if (!own) say("  WARNING: no HubbleParam in " + first + "; using h = " + py_float_repr(hubble));
+                    h = own.value_or(hubble);
                 } catch (const ChunkError& e) {
                     say("\n" + kBar + "\nProcessing snapshot " + snap3(n) + "\n" + e.what() + "\n" + kBar);
                     failed.push_back("snapshot " + snap3(n));

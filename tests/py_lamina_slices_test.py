@@ -284,7 +284,7 @@ def t_arrows():
     from dtfelib import fieldmaps as P
     from dtfelib import FieldSet
     from dtfelib import figures as style
-    from dtfelib.fields import extract_2d_slice, extract_velocity_slice, block_mean_slice
+    from dtfelib.gridtools import extract_2d_slice, extract_velocity_slice, block_mean_slice
     n, step = 20, 8                                             # 20 = 2 x 8 + 4: remainder blocks at the edge
     assert [P.arrow_step(m) for m in (16, 64, 256, 512, 2048)] == [1, 1, 4, 8, 32]
     rng = np.random.default_rng(6)
@@ -328,7 +328,7 @@ def t_ps_raw_fields():
     need_lamina()
     from scipy.ndimage import gaussian_filter
     from dtfelib import FieldSet
-    from dtfelib.fields import extract_2d_slice
+    from dtfelib.gridtools import extract_2d_slice
     n, sm = 24, 1.5
     rng = np.random.default_rng(8)
     data = TMP / "psraw"
@@ -401,7 +401,7 @@ def t_raw_fields_unsmoothed():
     need_lamina()
     from scipy.ndimage import gaussian_filter
     from dtfelib import FieldSet
-    from dtfelib.fields import extract_2d_slice
+    from dtfelib.gridtools import extract_2d_slice
     n = 22
     rng = np.random.default_rng(12)
     for dtype, snap in ((np.float32, 68), (np.float64, 69)):

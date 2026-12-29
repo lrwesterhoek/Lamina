@@ -8,6 +8,7 @@
 #include "../analysis/ascii.h"
 #include "../analysis/explore_data.h"
 #include "../analysis/jobs_detail.h"
+#include "../analysis/json_get.h"
 #include "../analysis/run_layout.h"
 #include "../analysis/util.h"
 #include "widgets.h"
@@ -69,8 +70,7 @@ Data data(const std::string& sim, const std::string& root) {
 static int planes_of(const std::string& sidecar) {
     const auto side = read_json_file(sidecar);
     if (!side || !side->is_object()) return 0;
-    const json::value* n = side->as_object().if_contains("planes");
-    return n && n->is_number() ? n->to_number<int>() : 0;
+    return int(jget::num(side->as_object(), "planes"));
 }
 
 PlotChoices plot_choices(const std::string& sim, const std::string& root) {

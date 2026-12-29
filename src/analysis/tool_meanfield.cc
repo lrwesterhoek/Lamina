@@ -3,9 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
 #include <functional>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -65,15 +63,7 @@ void components_in_memory(const std::string& vel_path, size_t n, double box, con
 
 void mean_field_components(const std::string& vel_path, int64_t n, double box_mpc, int bytes, const std::string& name,
                            const std::function<void(int, const void*)>& sink, const std::atomic<bool>* cancel) {
-    const double cube = double(n) * double(n) * double(n);
-    const double need = 4.0 * cube * double(bytes) + double(kSlabBytes);
-    const double avail = available_memory_bytes();
-    if (avail > 0 && need > avail) {
-        char b[256];
-        std::snprintf(b, sizeof b, "the mean-field %s of a %lld^3 grid needs about %.1f GB of memory and %.1f GB is "
-                      "available", name.c_str(), static_cast<long long>(n), need / gb::kMemory, avail / gb::kMemory);
-        throw std::runtime_error(b);
-    }
+    blocks_or_refuse({"the mean-field " + name + " needs", n, 4.0 * bytes, double(kSlabBytes)}, free_memory_room());
     if (bytes == 8) return components_in_memory<double>(vel_path, size_t(n), box_mpc, name, sink, cancel);
     components_in_memory<float>(vel_path, size_t(n), box_mpc, name, sink, cancel);
 }

@@ -10,7 +10,7 @@
 #   J --help/--version/DRY_RUN, no default data root or sim, driver_options   K the binaries' help lists the options the scripts and launcher use
 #   L install_lib.sh keeps a user's binaries through a failed rebuild   M run-log names (.partial, .runlog, .failed)   N Makefile stamps in the object dirs
 #   O single-instance lock and preflight   P run_ps_pipeline.sh freshness test against the run log   R PS_MERGE, SAMPLE_POINTS, --resume from a checkpoint
-#   T switches read 0/false/no/off as off   S production defaults, device banner, FACE_GRADIENT, rerun hygiene (.superseded)   U run mode and GPU share passing
+#   T switches read 0/false/no/off as off   S production defaults, FACE_GRADIENT, rerun hygiene (.superseded)   U run mode passing
 #   V the void catalogue after a run that wrote the density (VOIDS, ./lamina voids)
 
 set -euo pipefail
@@ -20,9 +20,9 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}"
 source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the drivers run the double pair
 precision_double && export LAMINA_PRECISION=double     # the drivers' own switch (run_ps_dtfe.sh / run_dtfe.sh)
-# tests/lib.sh pins the run mode and device for the suites; this suite tests what the drivers hand the binaries
+# tests/lib.sh pins the run mode for the suites; this suite tests what the drivers hand the binaries
 # (unset reaches them unset), so it unsets both and a case that wants one sets it itself
-unset LAMINA_RUN_MODE LAMINA_GPU
+unset LAMINA_RUN_MODE
 unset SCALAR_DATASET                    # (a developer's export would add a particle field to every driver run here)
 
 export PYTHON="${PY}"                   # (tests/lib.sh) run_ps_pipeline.sh reads a plane's sidecar with the same python
@@ -61,8 +61,8 @@ fails=0
 # check_rc <0 = pass> <text> (it counts a failure in fails), has01 <file> <pattern> (echoes 0 when the extended
 # regex matches, else 1): tests/lib.sh. lacks <file> <pattern>: the opposite of has01
 lacks() { grep -aqE -e "$2" "$1" && echo 1 || echo 0; }
-# the drivers' banner words when they were given no device and no run mode (lamina run device_given, run_mode_given)
-PICK="the program's pick"; MODE_DEFAULT="the program's default"
+# the drivers' banner words when they were given no run mode (lamina run run_mode_given)
+MODE_DEFAULT="the program's default"
 
 rm -rf "${TMP}"
 mkdir -p "${TMP}/HASIC/snapdir_099" "${TMP}/NOIC/snapdir_099" "${TMP}/PARTIAL/snapdir_099"
@@ -168,7 +168,7 @@ echo ""
 echo "(F) no macOS-only command sits on the critical path (so Linux/CI can run this driver)."
 # Test the INVOCATION, not the mention: lamina run resolves its time wrapper once (it probes '/usr/bin/time -l' and
 # '-v' on purpose) and runs the binary through it; time(1) never sits directly in front of the binary
-check_rc "$(has01 src/analysis/tool_run.cc 'run_piped\(joined\(TIME_WRAP, joined\(cmd, copies\)\)')" \
+check_rc "$(has01 src/analysis/tool_run.cc 'run_piped\(chained\(TIME_WRAP, chained\(cmd, copies\)\)')" \
       "the binary is invoked through the resolved-once TIME_WRAP (tool_run.cc; the pair chosen by LAMINA_PRECISION)"
 check_rc "$(grep -lE "sed .*-i +''" scripts/*.sh >/dev/null && echo 1 || echo 0)" \
       "no script uses the BSD-only \"sed -i ''\" (GNU sed reads the '' as the script, not as the suffix)"
@@ -197,35 +197,32 @@ mkdir -p "${FAMROOT}/FAM-3-Dark"
 flat="$(LAMINA_DATA_ROOT="${FAMROOT}" bash -c 'source scripts/config.sh; sim_dir FAM-3-Dark')"
 check_rc "$([ "${flat}" = "${FAMROOT}/FAM-3-Dark" ] && echo 0 || echo 1)" \
       "an existing flat <root>/FAM-3-Dark wins (got '${flat}')"
-G_AVG=(-u LAMINA_EXACT_AVERAGE -u SUBSAMPLES -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID)   # the deposit's and the run mode's knobs: the defaults here
+G_AVG=(-u LAMINA_EXACT_AVERAGE -u SUBSAMPLES -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID)   # the deposit's and the run mode's knobs: the defaults here
 rc=0; env "${G_AVG[@]}" DRY_RUN=1 SIMS=all LAMINA_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipeline.log" 2>&1 || rc=$?
 check_rc "$(has01 "${TMP}/g_pipeline.log" '^Simulations:.* FAM-1-Dark')" \
       "run_ps_pipeline.sh discovers the nested FAM-1-Dark"
 check_rc "$([ "${rc}" = "0" ] && echo 0 || echo 1)" "... and a dry run with a snapshot to plan exits 0 (${rc})"
 # the pipeline's knobs: the plane's geometry reaches 'lamina plane', and a plane whose sidecar has another
-# geometry is regenerated; its run_ps_dtfe.sh call passes the deposit but neither the device nor the run mode
+# geometry is regenerated; its run_ps_dtfe.sh call passes the deposit but not the run mode
 env "${G_AVG[@]}" DRY_RUN=1 SUBSAMPLES=2 SIMS=all LAMINA_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipeline_s.log" 2>&1 || true
 check_rc "$([ "$(has01 "${TMP}/g_pipeline.log" '^\+ env .* LAMINA_EXACT_AVERAGE=1 .*run_ps_dtfe\.sh -s FAM-1-Dark -g [0-9]+ 99$')" = 0 ] \
-         && [ "$(lacks "${TMP}/g_pipeline.log" '^\+ env .*( LAMINA_GPU=| LAMINA_RUN_MODE=| -m( |$))')" = 0 ] \
+         && [ "$(lacks "${TMP}/g_pipeline.log" '^\+ env .* LAMINA_RUN_MODE=')" = 0 ] \
          && [ "$(has01 "${TMP}/g_pipeline.log" '^Slice: .* deposit: exact  ')" = 0 ] \
-         && grep -aqF "   GPU: ${PICK}   deposit: " "${TMP}/g_pipeline.log" \
          && grep -aqxF "Run mode: ${MODE_DEFAULT}" "${TMP}/g_pipeline.log" && echo 0 || echo 1)" \
-      "the pipeline's default run_ps_dtfe.sh call: the exact deposit (LAMINA_EXACT_AVERAGE=1), no -m, no LAMINA_GPU or LAMINA_RUN_MODE word; the header: the exact deposit, '${PICK}', '${MODE_DEFAULT}'"
+      "the pipeline's default run_ps_dtfe.sh call: the exact deposit (LAMINA_EXACT_AVERAGE=1), no LAMINA_RUN_MODE word; the header: the exact deposit, '${MODE_DEFAULT}'"
 check_rc "$([ "$(has01 "${TMP}/g_pipeline_s.log" '^\+ env .* LAMINA_EXACT_AVERAGE=0 .*run_ps_dtfe\.sh -s FAM-1-Dark -g [0-9]+ 99$')" = 0 ] \
-         && [ "$(lacks "${TMP}/g_pipeline_s.log" '^\+ env .*( LAMINA_GPU=| LAMINA_RUN_MODE=| -m( |$))')" = 0 ] && echo 0 || echo 1)" \
-      "... SUBSAMPLES=2 alone: the sampled deposit (LAMINA_EXACT_AVERAGE=0 handed on), no -m"
+         && [ "$(lacks "${TMP}/g_pipeline_s.log" '^\+ env .* LAMINA_RUN_MODE=')" = 0 ] && echo 0 || echo 1)" \
+      "... SUBSAMPLES=2 alone: the sampled deposit (LAMINA_EXACT_AVERAGE=0 handed on)"
 check_rc "$(has01 "${TMP}/g_pipeline.log" 'lamina plane .*--planes 1 --thickness 2 --supersample 1 -o ')" \
       "... and makes a single plane without sub-sampling"
-DRY_RUN=1 LAMINA_GPU=0 PTS_VEL_GRAD=0 PLANES=4 THICKNESS=3 SUPERSAMPLE=2 PLANE_WINDOW="0 50 0 25" CENTER=40 \
+DRY_RUN=1 PTS_VEL_GRAD=0 PLANES=4 THICKNESS=3 SUPERSAMPLE=2 PLANE_WINDOW="0 50 0 25" CENTER=40 \
     SIMS=all LAMINA_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipeline2.log" 2>&1 || true
-check_rc "$([ "$(has01 "${TMP}/g_pipeline2.log" '^\+ env .*PTS_VEL_GRAD=0 .*run_ps_dtfe\.sh -s FAM-1-Dark -g [0-9]+ 99$')" = 0 ] \
-         && [ "$(lacks "${TMP}/g_pipeline2.log" '^\+ env .* LAMINA_GPU=')" = 0 ] \
-         && grep -aqF '   GPU: LAMINA_GPU=0   deposit: ' "${TMP}/g_pipeline2.log" && echo 0 || echo 1)" \
-      "PTS_VEL_GRAD=0 is passed on; LAMINA_GPU=0 is no word of the call (the environment carries it), the header names it"
+check_rc "$(has01 "${TMP}/g_pipeline2.log" '^\+ env .*PTS_VEL_GRAD=0 .*run_ps_dtfe\.sh -s FAM-1-Dark -g [0-9]+ 99$')" \
+      "PTS_VEL_GRAD=0 is passed on"
 check_rc "$(has01 "${TMP}/g_pipeline2.log" 'lamina plane .*--axis z --nu [0-9]+ --planes 4 --thickness 3 --supersample 2 --center 40 --plane-window 0 50 0 25 -o ')" \
       "PLANES, THICKNESS, SUPERSAMPLE, CENTER and PLANE_WINDOW reach 'lamina plane'"
 # run_ps_dtfe.sh's other knobs, which reach it in the environment: a dry run plans its call and makes no cache folder
-DRY_RUN=1 LAMINA_GPU=0 PTS_VEL_GRAD=0 PLANES=4 THICKNESS=3 SUPERSAMPLE=2 PLANE_WINDOW="0 50 0 25" CENTER=40 \
+DRY_RUN=1 PTS_VEL_GRAD=0 PLANES=4 THICKNESS=3 SUPERSAMPLE=2 PLANE_WINDOW="0 50 0 25" CENTER=40 \
     SUBSAMPLES=2 PS_MERGE=index-order LAMINA_RESUME=0 TESSELLATION_CACHE="${TMP}/g_tc" PARALLEL_TRIANGULATION=1 \
     PS_LAGRANGIAN_PADDING=4 PS_LAGRANGIAN_INPUT= SIMS=all LAMINA_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh \
     >"${TMP}/g_pipeline2n.log" 2>&1 || true
@@ -344,7 +341,7 @@ if [ -x "${DTFE_BIN}" ]; then
              && [ ! -e "${TMP}/BADIN/snapdir_099/output.runlog.partial" ] && echo 0 || echo 1)" \
           "... its log is output.runlog.failed: no output.runlog claims grids it never wrote"
     check_rc "$([ -f "${TMP}/HASIC/snapdir_099/output.a_den" ] && echo 0 || echo 1)" "its density grid was written"
-    env -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=1 scripts/run_dtfe.sh -s HASIC -g 16 99 >"${TMP}/h_env.log" 2>&1 || true
+    env -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=1 scripts/run_dtfe.sh -s HASIC -g 16 99 >"${TMP}/h_env.log" 2>&1 || true
     # run_dtfe.sh reports failures in its exit status, passes the
     # launcher's scratch folder, and the binaries refuse --redshiftSpace
     rc_none=0; scripts/run_dtfe.sh -s HASIC -g 16 123 >"${TMP}/h_none.log" 2>&1 || rc_none=$?
@@ -356,7 +353,7 @@ if [ -x "${DTFE_BIN}" ]; then
     check_rc "$(has01 "${TMP}/h_scratch.log" "RUNNING: .*--scratch-dir $(native_path "${SCR_DIR}")")" "... and hands the folder to the binary (--scratch-dir)"
     # standard DTFE pads with 15 spacings by default (complete at z = 0 on TNG50/100/300), not the PS-DTFE 50
     # (run_ps_dtfe.sh's); a caller's PADDING still wins
-    pad_of() { env -u PADDING -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID "$@" DRY_RUN=1 "${PAD_DRIVER}" -s HASIC -g 16 99 2>&1 \
+    pad_of() { env -u PADDING -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID "$@" DRY_RUN=1 "${PAD_DRIVER}" -s HASIC -g 16 99 2>&1 \
                    | grep -oE -e '--padding +[0-9]+' | head -1 | grep -oE '[0-9]+$'; }
     PAD_DRIVER=scripts/run_dtfe.sh
     pad_def="$(pad_of)"; pad_p="$(pad_of PADDING=12)"
@@ -450,31 +447,25 @@ PYEOF
     check_rc "$(has01 "${TMP}/h_rs.log" 'not implemented in this version')" "... with a message saying the transform is not implemented"
     check_rc "$(has01 "${TMP}/h_env.log" 'RUNNING: .*--exact( |$)')" "LAMINA_EXACT_AVERAGE=1 does the same"
     # the exact average is the default (the production standard); LAMINA_EXACT_AVERAGE=0 is the sampled one
-    rc_pl=0; env -u LAMINA_EXACT_AVERAGE -u SUBSAMPLES -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID scripts/run_dtfe.sh -s HASIC -g 16 99 \
+    rc_pl=0; env -u LAMINA_EXACT_AVERAGE -u SUBSAMPLES -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID scripts/run_dtfe.sh -s HASIC -g 16 99 \
         >"${TMP}/h_plain.log" 2>&1 || rc_pl=$?
     check_rc "$([ "${rc_pl}" = "0" ] && [ "$(has01 "${TMP}/h_plain.log" 'RUNNING: .*--exact( |$)')" = 0 ] \
              && [ "$(has01 "${TMP}/h_plain.log" 'RUNNING: .*--field density_a velocity_a gradient_a divergence_a shear_a vorticity_a ')" = 0 ] \
              && [ "$(has01 "${TMP}/h_plain.log" 'volume averaging +: EXACT cell-tetrahedron integration')" = 0 ] \
              && echo 0 || echo 1)" "a plain run passes --exact and the six analysis fields (the production defaults; exit ${rc_pl})"
-    env -u SUBSAMPLES -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=0 scripts/run_dtfe.sh -s HASIC -g 16 99 >"${TMP}/h_mc.log" 2>&1 || true
+    env -u SUBSAMPLES -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=0 scripts/run_dtfe.sh -s HASIC -g 16 99 >"${TMP}/h_mc.log" 2>&1 || true
     check_rc "$([ "$(lacks "${TMP}/h_mc.log" 'RUNNING: .*--exact( |$)')" = 0 ] && [ "$(has01 "${TMP}/h_mc.log" 'RUNNING: .*--sampled( |$)')" = 0 ] \
              && [ "$(has01 "${TMP}/h_mc.log" 'volume averaging +: SAMPLED \(--sampled\)')" = 0 ] \
-             && [ "$(has01 "${TMP}/h_mc.log" "'_a' interpolation +: CPU \((the default for the sampled average; --gpu runs it on the GPU|this binary was built without GPU support)\)")" = 0 ] \
              && echo 0 || echo 1)" \
-          "LAMINA_EXACT_AVERAGE=0 passes --sampled, not --exact: the Monte-Carlo cell mean, said in the run log; on the CPU, the binary's own pick (LAMINA_GPU unset: the driver passes no device), which its device line names"
-    # a LAMINA_GPU the caller sets reaches the binary as given (the driver does not read or rewrite it)
-    env -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=0 LAMINA_GPU=off \
-        scripts/run_dtfe.sh -s HASIC -g 16 99 >"${TMP}/h_mc_off.log" 2>&1 || true
-    check_rc "$(has01 "${TMP}/h_mc_off.log" "'_a' interpolation +: CPU \(LAMINA_GPU=off\)")" \
-          "... LAMINA_GPU=off: the binary's device line names the caller's own word, 'CPU (LAMINA_GPU=off)'"
+          "LAMINA_EXACT_AVERAGE=0 passes --sampled, not --exact: the Monte-Carlo cell mean, said in the run log"
     # a run-mode word the binary does not know: the driver passes it on, the binary refuses it and the snapshot fails
-    rc_rm=0; env -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=0 \
+    rc_rm=0; env -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=0 \
         scripts/run_dtfe.sh -s HASIC -g 16 --run-mode fast 99 >"${TMP}/h_rm_bad.log" 2>&1 || rc_rm=$?
     check_rc "$([ "${rc_rm}" = "1" ] && [ "$(has01 "${TMP}/h_rm_bad.log" "Unknown value 'fast' for '--run-mode'")" = 0 ] \
              && echo 0 || echo 1)" \
           "... '--run-mode fast': the binary refuses the word, the snapshot fails and the driver exits 1 (exit ${rc_rm})"
     # SUBSAMPLES (-n) reaches the Monte-Carlo mean as --subsamples, only when set
-    env -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=0 DRY_RUN=1 scripts/run_dtfe.sh -s HASIC -g 16 -n 2 99 >"${TMP}/h_mc_n.log" 2>&1 || true
+    env -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=0 DRY_RUN=1 scripts/run_dtfe.sh -s HASIC -g 16 -n 2 99 >"${TMP}/h_mc_n.log" 2>&1 || true
     check_rc "$([ "$(has01 "${TMP}/h_mc_n.log" '--sampled +--subsamples +2$')" = 0 ] && [ "$(lacks "${TMP}/h_mc.log" '--subsamples')" = 0 ] \
              && echo 0 || echo 1)" "... -n 2 (SUBSAMPLES) passes --subsamples 2; unset, nothing (the binary's own count)"
     # the rule (lamina run average_resolve): -e / --exact or --sampled, then LAMINA_EXACT_AVERAGE, then a SUBSAMPLES count,
@@ -484,7 +475,7 @@ PYEOF
         shift
         while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do e+=("$1"); shift; done
         [ "$#" -gt 0 ] && shift
-        env -u LAMINA_EXACT_AVERAGE -u SUBSAMPLES -u FACE_GRADIENT -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID \
+        env -u LAMINA_EXACT_AVERAGE -u SUBSAMPLES -u FACE_GRADIENT -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID \
             ${e[@]+"${e[@]}"} DRY_RUN=1 scripts/run_dtfe.sh -s HASIC -g 16 "$@" 99 >"${log}" 2>&1 || true
         sed -n '/would run:/{n;p;}' "${log}"
     }
@@ -507,7 +498,7 @@ PYEOF
     h_le0="$(hplan "${TMP}/h_le0.log" LAMINA_EXACT_AVERAGE=0 -- -e)"
     check_rc "$([ -n "${h_def}" ] && [ "${h_lex}" = "${h_def}" ] && [ "${h_lsa}" = "${h_off}" ] && [ "${h_le0}" = "${h_def}" ] && echo 0 || echo 1)" \
           "--exact is -e; --sampled beats LAMINA_EXACT_AVERAGE=1 and -e LAMINA_EXACT_AVERAGE=0"
-    rc=0; env -u LAMINA_EXACT_AVERAGE -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID DRY_RUN=1 scripts/run_dtfe.sh -s HASIC -g 16 -e --sampled 99 >"${TMP}/h_both.log" 2>&1 || rc=$?
+    rc=0; env -u LAMINA_EXACT_AVERAGE -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID DRY_RUN=1 scripts/run_dtfe.sh -s HASIC -g 16 -e --sampled 99 >"${TMP}/h_both.log" 2>&1 || rc=$?
     check_rc "$([ "${rc}" = "1" ] && [ "$(has01 "${TMP}/h_both.log" "^Error: '-e' \('--exact'\) and '--sampled' exclude each other")" = 0 ] \
              && [ "$(has01 "${TMP}/h_both.log" '^Usage: ')" = 0 ] && [ "$(lacks "${TMP}/h_both.log" 'would run:')" = 0 ] && echo 0 || echo 1)" \
           "-e and --sampled together are refused with the usage, exit 1, nothing planned (${rc})"
@@ -1163,22 +1154,23 @@ for scr in scripts/run_dtfe.sh scripts/run_ps_dtfe.sh scripts/download_snapshots
 done
 check_rc "$([ "${rc_o}" = " 1/1/0 1/1/0 1/1/0" ] && echo 0 || echo 1)" \
       "an unknown option or a missing value: the usage, exit 1; -h after other options: the usage, exit 0 (${rc_o# })"
-# a driver's own options mix with the shared ones in any order, clustered too (-me); -m asks for the GPU through the
-# binary's environment (LAMINA_GPU=1), so the planned command names no '--gpu' and the banner says '-m'
+# a driver's own options mix with the shared ones in any order, clustered too (-me); -m asked for the GPU deposit: one line
+# says that it was removed, the planned command does not name it
+GPU_GONE="the GPU deposit was removed: this runs on the CPU"
 rc=0; env "${COMMON_ENV[@]}" DRY_RUN=1 "${DRIVER}" -g 16 -n 2 -d "${TMP}/HASIC" -me -s HASIC 99 >"${TMP}/j_opt4.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${TMP}/j_opt4.log" 'HASIC/snapdir_099/combined_099\.hdf5 .*--grid +16 .*--exact( |$)')" = 0 ] \
          && [ "$(lacks "${TMP}/j_opt4.log" '^ +\./PS-DTFE.*( --subsamples| --gpu( |$))')" = 0 ] \
-         && grep -aqF 'Deposit: the GPU (-m)   caustics: ' "${TMP}/j_opt4.log" \
+         && [ "$(grep -axcF "${GPU_GONE}" "${TMP}/j_opt4.log")" = 1 ] \
          && [ "$(grep -c '^Note: SUBSAMPLES=2 is ignored: -e asks for the exact deposit' "${TMP}/j_opt4.log")" = 1 ] \
-         && echo 0 || echo 1)" "... -g, -n, -m and -e mix with -d and -s in any order, -me clustered: -e keeps the exact deposit, -n 2 said ignored, -m named in the banner and not on the command (exit ${rc})"
-# the long forms are the letters (lamina run's, as config.sh driver_long_options): the same planned command, token for token, and the
-# same device in the banner (--gpu is -m)
+         && echo 0 || echo 1)" "... -g, -n, -m and -e mix with -d and -s in any order, -me clustered: -e keeps the exact deposit, -n 2 said ignored, -m said removed and not on the command (exit ${rc})"
+# the long forms are the letters (lamina run's, as config.sh driver_long_options): the same planned command, token for token
+# (--gpu is -m)
 rc=0; env "${COMMON_ENV[@]}" DRY_RUN=1 "${DRIVER}" --grid 16 --subsamples=2 --sim-dir "${TMP}/HASIC" --gpu --exact --sim HASIC 99 \
     >"${TMP}/j_opt5.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "0" ] && [ "$(sed -n '/would run:/{n;p;}' "${TMP}/j_opt5.log")" = "$(sed -n '/would run:/{n;p;}' "${TMP}/j_opt4.log")" ] \
          && [ -n "$(sed -n '/would run:/{n;p;}' "${TMP}/j_opt5.log")" ] \
-         && [ "$(grep -a '^Deposit: ' "${TMP}/j_opt5.log")" = "$(grep -a '^Deposit: ' "${TMP}/j_opt4.log")" ] && echo 0 || echo 1)" \
-      "... --grid, --subsamples=K, --sim-dir, --gpu, --exact and --sim plan the same command and banner as the letters (exit ${rc})"
+         && [ "$(grep -axcF "${GPU_GONE}" "${TMP}/j_opt5.log")" = 1 ] && echo 0 || echo 1)" \
+      "... --grid, --subsamples=K, --sim-dir, --gpu, --exact and --sim plan the same command as the letters (exit ${rc})"
 # --sampled: the sampled deposit, named; with a count, the count too (in place of -e's --exact)
 rc=0; env "${COMMON_ENV[@]}" DRY_RUN=1 "${DRIVER}" --grid 16 --subsamples=2 --sim-dir "${TMP}/HASIC" --gpu --sampled --sim HASIC 99 \
     >"${TMP}/j_opt5s.log" 2>&1 || rc=$?
@@ -1240,25 +1232,25 @@ if [ -x "${DTFE_BIN}" ]; then
 fi
 
 echo ""
-echo "(K) the binaries' --help (-h) lists the two modes' options, --full-help the phase-space, GPU-share,"
+echo "(K) the binaries' --help (-h) lists the two modes' options, --full-help the phase-space,"
 echo "    point-evaluation and server options that are not in -h; no known misspelling."
 "${PS_BIN}" --help >"${TMP}/k_help_ps.log" 2>&1 || true
 "${DTFE_BIN}" --help >"${TMP}/k_help_dtfe.log" 2>&1 || true
 # an entry is boost's line '  --name ...' (two blanks); a wrapped description line that starts with the name (the
 # 80-column wrap indents it further) does not count. The short help (-h): the options a run of the two modes needs
-for o in gpu exact sampled full-help ps-merge mpc-unit ps-vertex-mass auto-tune-report run-mode; do
+for o in exact sampled full-help ps-merge mpc-unit ps-vertex-mass auto-tune-report run-mode; do
     check_rc "$(has01 "${TMP}/k_help_ps.log" "^  --${o}( |$)")" "PS-DTFE --help lists --${o}"
 done
-for o in gpu exact sampled full-help mpc-unit auto-tune-report run-mode; do
+for o in exact sampled full-help mpc-unit auto-tune-report run-mode; do
     check_rc "$(has01 "${TMP}/k_help_dtfe.log" "^  --${o}( |$)")" "DTFE --help lists --${o}"
 done
 "${PS_BIN}" --full-help >"${TMP}/k_full_ps.log" 2>"${TMP}/k_full_ps.err" || true
 "${DTFE_BIN}" --full-help >"${TMP}/k_full_dtfe.log" 2>&1 || true
 # the options the scripts and the launcher use that are not in -h: in --full-help (whichever of its groups holds them)
-for o in no-overlap grid-window subsamples ps-per-stream ps-caustics sample-points serve serve-progress tessellation-cache gpu-share; do
+for o in grid-window subsamples ps-per-stream ps-caustics sample-points serve serve-progress tessellation-cache; do
     check_rc "$(has01 "${TMP}/k_full_ps.log" "^  --${o}( |$)")" "PS-DTFE --full-help lists --${o}"
 done
-for o in no-overlap average-method subsamples sample-points serve; do
+for o in average-method subsamples sample-points serve; do
     check_rc "$(has01 "${TMP}/k_full_dtfe.log" "^  --${o}( |$)")" "DTFE --full-help lists --${o}"
 done
 check_rc "$([ "$(lacks "${TMP}/k_help_dtfe.log" '^ *--(ps-per-stream|ps-merge|ps-vertex-mass|ps-lagrangian-input)')" = 0 ] \
@@ -1271,8 +1263,8 @@ check_rc "$(lacks "${TMP}/k_full_ps.log" 'encompasing|documenation|vortivity|chu
       "the full help carries none of the known misspellings"
 check_rc "$(has01 "${TMP}/k_full_ps.log" "'MPC_UNIT'")" "... and names the Makefile's MPC_UNIT, not DMPC_UNIT"
 # a --config file's value gives way to the command line's for the same option ('grid = 8' in the file under
-# '--grid 16' runs at 16^3). These runs start the binaries directly, so tests/lib.sh's pins apply until (K) ends
-export LAMINA_RUN_MODE=performance LAMINA_GPU=0
+# '--grid 16' runs at 16^3). These runs start the binaries directly, so tests/lib.sh's pin applies until (K) ends
+export LAMINA_RUN_MODE=performance
 KS="${TMP}/HASIC/snapdir_099/combined_099.hdf5"
 KC=(--periodic --input-format 105 --mpc-unit 1 --verbose 1 --field density_a velocity_a)
 k_same() {   # <tag a> <tag b>: every output file of the two runs byte-identical (the logs aside)
@@ -1293,7 +1285,7 @@ k_run() {   # <binary> <tag> <options...>: run on the K snapshot, stdout in k_<t
 }
 printf 'grid = 8\n' > "${TMP}/k_lam.cfg"
 for b in ps dtfe; do
-    if [ "${b}" = ps ]; then bin="${PS_BIN}"; extra=(--exact --no-overlap)
+    if [ "${b}" = ps ]; then bin="${PS_BIN}"; extra=(--exact)
     else bin="${DTFE_BIN}"; extra=(); fi
     r0="$(k_run "${bin}" "${b}_ref" ${extra[@]+"${extra[@]}"} --grid 16)"
     r1="$(k_run "${bin}" "${b}_lfile" ${extra[@]+"${extra[@]}"} --config "${TMP}/k_lam.cfg")"
@@ -1302,7 +1294,7 @@ for b in ps dtfe; do
              && k_same "${b}_ref" "${b}_lcmd" && echo 0 || echo 1)" \
           "${b}: '--grid 16' on the command line over a --config file's 'grid = 8' runs at 16^3; the file alone at 8^3 (${r0} ${r1} ${r2})"
 done
-unset LAMINA_RUN_MODE LAMINA_GPU     # (unset again, as at the top)
+unset LAMINA_RUN_MODE     # (unset again, as at the top)
 
 echo ""
 echo "(L) scripts/install_lib.sh: the binaries kept through a failed rebuild."
@@ -1334,22 +1326,22 @@ sed -n '/^EXTRA_SETS=()/,/also to be rebuilt/p' scripts/install.sh > "${TMP}/l_e
 check_rc "$(grep -q '^EXTRA_SETS=()' "${TMP}/l_extra_sets.sh" && grep -q 'DIM=2 DOUBLE=1' "${TMP}/l_extra_sets.sh" \
          && grep -q 'also to be rebuilt' "${TMP}/l_extra_sets.sh" && echo 0 || echo 1)" \
       "install.sh's extra-set block is found (EXTRA_SETS=() ... also to be rebuilt): a moved marker fails here, not silently"
-extra_sets() {   # <PREC_ARG> <GPU_ARG> <binaries present...>: the make arguments of each set, one [..] per line
+extra_sets() {   # <PREC_ARG> <binaries present...>: the make arguments of each set, one [..] per line
     local d="${TMP}/l_sets"; rm -rf "${d}"; mkdir -p "${d}"
-    ( cd "${d}" && PREC_ARG="$1" && GPU_ARG="$2" && shift 2 && for b in DTFE PS-DTFE "$@"; do : > "${b}"; done
+    ( cd "${d}" && PREC_ARG="$1" && shift && for b in DTFE PS-DTFE "$@"; do : > "${b}"; done
       info() { :; }
       source "${TMP}/l_extra_sets.sh" || true                   # its last line is false when there is no extra set
       for s in ${EXTRA_SETS[@]+"${EXTRA_SETS[@]}"}; do printf '[%s]' "${s}"; done )
 }
-got="$(extra_sets "" "METAL=1")"
+got="$(extra_sets "")"
 check_rc "$([ -z "${got}" ] && echo 0 || echo 1)" "... the single pair alone: no extra set (${got:-none})"
-got="$(extra_sets "" "METAL=1" DTFE-2d DTFE-double DTFE-2d-double)"
-check_rc "$([ "${got}" = "[METAL=1 DOUBLE=1][DIM=2][DIM=2 DOUBLE=1]" ] && echo 0 || echo 1)" \
-      "... DTFE-double, DTFE-2d and DTFE-2d-double present: the double set with the GPU backend, then DIM=2 and DIM=2 DOUBLE=1 (${got})"
-got="$(extra_sets "" "" PS-DTFE-2d-double)"
+got="$(extra_sets "" DTFE-2d DTFE-double DTFE-2d-double)"
+check_rc "$([ "${got}" = "[DOUBLE=1][DIM=2][DIM=2 DOUBLE=1]" ] && echo 0 || echo 1)" \
+      "... DTFE-double, DTFE-2d and DTFE-2d-double present: DOUBLE=1, then DIM=2 and DIM=2 DOUBLE=1 (${got})"
+got="$(extra_sets "" PS-DTFE-2d-double)"
 check_rc "$([ "${got}" = "[DIM=2 DOUBLE=1]" ] && echo 0 || echo 1)" "... either binary of a pair is enough: PS-DTFE-2d-double alone (${got})"
-got="$(extra_sets "DOUBLE=1" "")"
-check_rc "$([ "${got}" = "[ DOUBLE=1]" ] && echo 0 || echo 1)" "... --double with no double pair yet builds it, CPU-only here (${got})"
+got="$(extra_sets "DOUBLE=1")"
+check_rc "$([ "${got}" = "[DOUBLE=1]" ] && echo 0 || echo 1)" "... --double with no double pair yet builds it (${got})"
 
 echo ""
 echo "(M) the run-log contract: a failed, stopped or killed re-run keeps the .runlog of the grids on disk."
@@ -1361,7 +1353,7 @@ cp scripts/run_dtfe.sh scripts/run_ps_dtfe.sh "${MREPO}/scripts/"   # (they hand
 cat > "${MREPO}/DTFE" <<'FEOF'
 #!/usr/bin/env bash
 # stand-in binary. FAKE_MODE: ok, fail, hang (until killed), report, write ('.part.<pid>' renamed into place, then
-# '<out>.badGridPoints0' rewritten in place). FAKE_ENV=1 prints the LAMINA_GPU and LAMINA_RUN_MODE it got; every run prints 'run mode'.
+# '<out>.badGridPoints0' rewritten in place). FAKE_ENV=1 prints the LAMINA_RUN_MODE it got; every run prints 'run mode'.
 # The disk preflight's question ('--list-outputs'): a stand-in lists nothing, so the drivers keep their estimate. FAKE_COPIES=1: it
 # lists a grid, so it is one that makes the copies too; FAKE_COPIES=0: it does not know their options.
 case " $* " in *" --list-outputs "*)
@@ -1372,10 +1364,7 @@ esac
 echo "RUNNING: $0 $*"
 printf '\t run mode               : performance (the stand-in)\n'
 printf 'fake attempt %s \033[1mcoloured\033[0m\n' "${FAKE_TAG:-}"
-if [ -n "${FAKE_ENV:-}" ]; then
-    echo "fake environment: LAMINA_GPU=${LAMINA_GPU-unset}"
-    echo "fake environment: LAMINA_RUN_MODE=${LAMINA_RUN_MODE-unset}"
-fi
+[ -z "${FAKE_ENV:-}" ] || echo "fake environment: LAMINA_RUN_MODE=${LAMINA_RUN_MODE-unset}"
 case "${FAKE_MODE:-ok}" in
     ok)     echo "total wall time : 1 s"; exit 0 ;;
     write)  sleep 1
@@ -1645,8 +1634,8 @@ cp "${ROOT_DIR}/lamina" "${MREPO}/lamina"
 pdrive() {   # <log> [VAR=value ...]: the copied pipeline on SIM (the deposit's knobs unset first); echoes its exit status
     local log="$1"; shift
     local rc=0
-    env -u LAMINA_EXACT_AVERAGE -u SUBSAMPLES -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID \
-        LAMINA_DATA_ROOT="${PDATA}" SIMS=SIM NU=8 GRID_SIZE=16 FIELDS="density_a velocity_a" LAMINA_GPU=0 FAKE_MODE=ok \
+    env -u LAMINA_EXACT_AVERAGE -u SUBSAMPLES -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID \
+        LAMINA_DATA_ROOT="${PDATA}" SIMS=SIM NU=8 GRID_SIZE=16 FIELDS="density_a velocity_a" FAKE_MODE=ok \
         "$@" "${MREPO}/scripts/run_ps_pipeline.sh" >"${log}" 2>&1 || rc=$?
     echo "${rc}"
 }
@@ -1700,8 +1689,6 @@ rc=$(pdrive "${TMP}/p_sub.log" FIELDS=density_a DRY_RUN=1)
 check_rc "$(has01 "${TMP}/p_sub.log" 'up to date \(same settings\)')" "fewer fields than the grids on disk carry: still up to date"
 rc=$(pdrive "${TMP}/p_more.log" FIELDS="density_a velocity_a dispersion_a" DRY_RUN=1)
 check_rc "$(has01 "${TMP}/p_more.log" 'settings differ')" "... a field the grids lack: recomputed"
-rc=$(pdrive "${TMP}/p_gpu.log" LAMINA_GPU=1 DRY_RUN=1)
-check_rc "$(has01 "${TMP}/p_gpu.log" 'up to date \(same settings\)')" "the GPU/CPU choice alone does not make grids stale"
 # a run log whose command carries '--ps-volume-weighted' after the deposit flag (run_settings does not read the token):
 # up to date for the same settings
 cp "${SD}/ps_output.runlog" "${SD}/ps_output.runlog.keep"
@@ -1724,7 +1711,7 @@ mv "${SD}/ps_output.runlog.keep" "${SD}/ps_output.runlog"
 # run_settings (lamina run settings) on command lines: an exact log with a count and
 # '--ps-volume-weighted' equals the planned '--exact' command; another grid size does not
 rs_xlog="$(run_settings 'RUNNING: ./PS-DTFE in.hdf5 out --grid 64 --subsamples 3 --field density_a --exact --ps-volume-weighted --ps-caustics')"
-rs_new="$(run_settings './PS-DTFE in.hdf5 out --grid 64 --field density_a --exact --no-overlap --ps-caustics')"
+rs_new="$(run_settings './PS-DTFE in.hdf5 out --grid 64 --field density_a --exact --ps-caustics')"
 rs_other="$(run_settings 'RUNNING: ./PS-DTFE in.hdf5 out --grid 32 --field density_a --exact --ps-caustics')"
 check_rc "$([ -n "${rs_new}" ] && [ "${rs_xlog}" = "${rs_new}" ] && printf '%s\n' "${rs_new}" | grep -qx -e '--exact' \
          && ! printf '%s\n' "${rs_new}" | grep -q -e '^--subsamples' \
@@ -1824,28 +1811,20 @@ sdrive() {   # <driver> <log> [VAR=value ...] [-- driver options]: the copied dr
     shift 2
     while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do e+=("$1"); shift; done
     [ "$#" -gt 0 ] && shift
-    env -u LAMINA_GPU -u LAMINA_EXACT_AVERAGE -u PS_CAUSTICS -u FIELDS -u OUTPUT_PREFIX \
-        -u SUBSAMPLES -u PS_MERGE -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID \
+    env -u LAMINA_EXACT_AVERAGE -u PS_CAUSTICS -u FIELDS -u OUTPUT_PREFIX \
+        -u SUBSAMPLES -u PS_MERGE -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID \
         -u FACE_GRADIENT -u LAMINA_PRECISION -u OMP_NUM_THREADS -u THREADS -u PS_ELEMENTS -u PS_SMOOTH_SITES -u PS_STARTS_AS_GIVEN LAMINA_DATA_ROOT="${SDATA}" ${e[@]+"${e[@]}"} \
         "${MREPO}/scripts/${scr}" -s SIM -g 16 "$@" 99 >"${log}" 2>&1 || rc=$?
     echo "${rc}"
 }
 sline() { grep -aE -e '^ +\./(PS-)?DTFE(-double)? ' "$1" | head -1; }      # the DRY RUN's planned command
-# dev_line <log>: the device word of a driver's banner (run_dtfe.sh's "'_a' interpolation: ", run_ps_dtfe.sh's
-# 'Deposit: ', the 'GPU: ' of run_ps_pipeline.sh's Slice line)
-dev_line() {
-    sed -n -e "s/^'_a' interpolation: //p" -e 's/^Deposit: \(.*\)   caustics: .*/\1/p' \
-        -e 's/^Slice: .*   GPU: \(.*\)   deposit: .*/\1/p' "$1" | head -1
-}
-# pass_fields <log>: '<LAMINA_GPU>/<LAMINA_RUN_MODE>/<options>|<device word>|<run-mode word>': what the stand-in received
-# (FAKE_ENV=1; 'unset' for a variable not set), its --gpu, --run-mode and --gpu-share options, and the banner's words
+# pass_fields <log>: '<LAMINA_RUN_MODE>/<options>|<run-mode word>': what the stand-in received (FAKE_ENV=1; 'unset' for a
+# variable not set), its --run-mode and GPU options, and the banner's word
 pass_fields() {
-    printf '%s/%s/%s|%s|%s' "$(sed -n 's/^fake environment: LAMINA_GPU=//p' "$1" | head -1)" \
-        "$(sed -n 's/^fake environment: LAMINA_RUN_MODE=//p' "$1" | head -1)" \
+    printf '%s/%s|%s' "$(sed -n 's/^fake environment: LAMINA_RUN_MODE=//p' "$1" | head -1)" \
         "$(awk '/^RUNNING: / { for (i = 3; i <= NF; i++)
-                                   if ($i == "--gpu") o = o " " $i; else if ($i ~ /^--(run-mode|gpu-share)$/) o = o " " $i " " $(i + 1)
-                               sub(/^ /, "", o); print o; exit }' "$1")" \
-        "$(dev_line "$1")" "$(sed -n 's/^Run mode: //p' "$1" | head -1)"
+                                   if ($i ~ /^--gpu/) o = o " " $i; else if ($i == "--run-mode") o = o " " $i " " $(i + 1)
+                               sub(/^ /, "", o); print o; exit }' "$1")" "$(sed -n 's/^Run mode: //p' "$1" | head -1)"
 }
 pass_of() {   # <driver> [VAR=value ...] [-- driver options]: pass_fields of a run of the copied driver (sdrive)
     local scr="$1"
@@ -1853,23 +1832,20 @@ pass_of() {   # <driver> [VAR=value ...] [-- driver options]: pass_fields of a r
     sdrive "${scr}" "${TMP}/s_pass.log" FAKE_MODE=ok FAKE_ENV=1 "$@" >/dev/null
     pass_fields "${TMP}/s_pass.log"
 }
-# the device: no driver resolves it or passes '--gpu'. LAMINA_GPU reaches the binary as the caller set it, -m exports
-# LAMINA_GPU=1 and wins; the banner names what the driver was given. Real runs of the stand-ins, run logs removed after
+# what an old call asked of the GPU deposit: -m says that it was removed, LAMINA_GPU=1 and GPU_SHARE=0.5 do nothing, and no
+# binary gets an option for it. Real runs of the stand-ins, run logs removed after
 s_bad=""
 for scr in run_dtfe.sh run_ps_dtfe.sh; do
-    # '<what pass_fields gives>|<the knobs and options>'
-    for c in "unset/unset/|${PICK}|${MODE_DEFAULT}|" "0/unset/|LAMINA_GPU=0|${MODE_DEFAULT}|LAMINA_GPU=0" \
-             "1/unset/|LAMINA_GPU=1|${MODE_DEFAULT}|LAMINA_GPU=1" "off/unset/|LAMINA_GPU=off|${MODE_DEFAULT}|LAMINA_GPU=off" \
-             "1/unset/|the GPU (-m)|${MODE_DEFAULT}|-- -m" "1/unset/|the GPU (-m)|${MODE_DEFAULT}|LAMINA_GPU=0 -- -m" \
-             "1/unset/|LAMINA_GPU=1|${MODE_DEFAULT}|LAMINA_GPU=1 FAKE_MODE=report AUTO_TUNE_REPORT=1"; do
+    for c in "0|" "0|LAMINA_GPU=1 GPU_SHARE=0.5" "1|-- -m"; do
         # shellcheck disable=SC2086
         got="$(pass_of "${scr}" ${c##*|})"
-        [ "${got}" = "${c%|*}" ] || s_bad="${s_bad} [${scr} ${c##*|}: ${got}]"
+        [ "${got}" = "unset/|${MODE_DEFAULT}" ] && [ "$(grep -axcF "${GPU_GONE}" "${TMP}/s_pass.log" || true)" = "${c%%|*}" ] \
+            || s_bad="${s_bad} [${scr} ${c##*|}: ${got}]"
     done
 done
 rm -rf "${SSD}/output."* "${SSD}/ps_output."*
 check_rc "$([ -z "${s_bad}" ] && echo 0 || echo 1)" \
-      "both drivers pass no '--gpu': LAMINA_GPU unset, 0, 1 and off, -m (beside LAMINA_GPU=0 too) and an auto-tune report reach the binary as given, the banner naming '${PICK}', 'LAMINA_GPU=<value>' or 'the GPU (-m)'${s_bad:+ -- differ:${s_bad}}"
+      "both drivers pass nothing for the removed GPU deposit: -m is said removed in one line, LAMINA_GPU=1 and GPU_SHARE=0.5 do nothing${s_bad:+ -- differ:${s_bad}}"
 rc=$(sdrive run_ps_dtfe.sh "${TMP}/s_psdef.log" DRY_RUN=1)
 check_rc "$([ "${rc}" = "0" ] && sline "${TMP}/s_psdef.log" | grep -qE -e '--field +density_a +velocity_a +gradient_a +divergence_a +shear_a +vorticity_a +--exact +.*--ps-caustics' \
          && sline "${TMP}/s_psdef.log" | grep -qE -e ' --ps-no-stream-average( |$)' \
@@ -1889,21 +1865,19 @@ check_rc "$([ "${rc}${rc2}${rc3}" = "000" ] && sline "${TMP}/s_pssam.log" | grep
          && echo 0 || echo 1)" \
       "... LAMINA_EXACT_AVERAGE=0: --sampled (no count); SUBSAMPLES=2 alone: --sampled --subsamples 2; LAMINA_EXACT_AVERAGE=1 beside it: --exact, the count said ignored (${rc} ${rc2} ${rc3})"
 # FACE_GRADIENT=1 passes --face-gradient in both drivers; run_ps_dtfe.sh refuses it with the sampled deposit (exit 2
-# before any snapshot); under LAMINA_GPU=1 it plans the same command
+# before any snapshot)
 rc=$(sdrive run_ps_dtfe.sh "${TMP}/s_psface.log" DRY_RUN=1 FACE_GRADIENT=1 LAMINA_EXACT_AVERAGE=1)
 rc2=$(sdrive run_ps_dtfe.sh "${TMP}/s_psface2.log" DRY_RUN=1 FACE_GRADIENT=1)
-rc4=$(sdrive run_ps_dtfe.sh "${TMP}/s_psface4.log" DRY_RUN=1 FACE_GRADIENT=1 LAMINA_EXACT_AVERAGE=1 LAMINA_GPU=1)
 rc5=$(sdrive run_dtfe.sh "${TMP}/s_dtface.log" DRY_RUN=1 FACE_GRADIENT=1)
 rc6=$(sdrive run_ps_dtfe.sh "${TMP}/s_psface6.log" DRY_RUN=1 FACE_GRADIENT=1 LAMINA_EXACT_AVERAGE=0)
 rc7=$(sdrive run_ps_dtfe.sh "${TMP}/s_psface7.log" DRY_RUN=1 FACE_GRADIENT=1 SUBSAMPLES=2)
 check_rc "$([ "${rc}" = "0" ] && sline "${TMP}/s_psface.log" | grep -qE -e '--exact .*--face-gradient' \
          && [ "${rc2}" = "0" ] && sline "${TMP}/s_psface2.log" | grep -qE -e '--exact .*--face-gradient' \
-         && [ "${rc4}" = "0" ] && [ "$(sline "${TMP}/s_psface4.log")" = "$(sline "${TMP}/s_psface.log")" ] \
          && [ "${rc5}" = "0" ] && sline "${TMP}/s_dtface.log" | grep -qE -e '--exact +--face-gradient$' \
          && [ "${rc6}" = "2" ] && grep -aqxF 'Error: FACE_GRADIENT=1 needs the exact deposit (the default): LAMINA_EXACT_AVERAGE=0 asks for the sampled one.' "${TMP}/s_psface6.log" \
          && [ "${rc7}" = "2" ] && grep -aqxF 'Error: FACE_GRADIENT=1 needs the exact deposit (the default): SUBSAMPLES=2 asks for the sampled one.' "${TMP}/s_psface7.log" \
          && echo 0 || echo 1)" \
-      "FACE_GRADIENT=1 passes --face-gradient in both drivers, alone (the exact deposit, the default) and under LAMINA_GPU=1 (the same command); PS with the sampled deposit (LAMINA_EXACT_AVERAGE=0, SUBSAMPLES=2): exit 2 (${rc} ${rc2} ${rc4} ${rc5} ${rc6} ${rc7})"
+      "FACE_GRADIENT=1 passes --face-gradient in both drivers, alone (the exact deposit, the default) and with LAMINA_EXACT_AVERAGE=1; PS with the sampled deposit (LAMINA_EXACT_AVERAGE=0, SUBSAMPLES=2): exit 2 (${rc} ${rc2} ${rc5} ${rc6} ${rc7})"
 rc=$(sdrive run_dtfe.sh "${TMP}/s_dtpertet.log" DRY_RUN=1 FACE_GRADIENT=0)
 check_rc "$([ "${rc}" = "0" ] && sline "${TMP}/s_dtpertet.log" | grep -qE -e '--exact +--per-tet-gradient$' && echo 0 || echo 1)" \
       "FACE_GRADIENT=0 passes --per-tet-gradient to run_dtfe.sh (the face gradient is the standard binary's default) (${rc})"
@@ -2016,22 +1990,22 @@ check_rc "$([ "${rc}" = 2 ] && grep -q 'set NU=0' "${TMP}/t_pipe_slice.log" && t
       "... the pipeline makes the smooth sheet's grids, and refuses its slice (exit ${rc})"
 
 echo ""
-echo "(U) the run mode and the GPU share: passed on as given; the pipeline hands the caller's own words on."
+echo "(U) the run mode: passed on as given; the pipeline hands the caller's own words on."
 # Real runs of the copied drivers beside the stand-ins of (M), on SDATA's SIM 99: '--run-mode MODE' is passed only
 # when the option names one ('auto' passes nothing); LAMINA_RUN_MODE reaches the binary as set; the banner names both
 u_bad=""
 for scr in run_dtfe.sh run_ps_dtfe.sh; do
     # '<what pass_fields gives>|<the knobs and options>'
-    for c in "unset/unset/--run-mode gentle|${PICK}|--run-mode gentle|-- --run-mode gentle" \
-             "unset/unset/--run-mode performance|${PICK}|--run-mode performance|-- --run-mode=performance" \
-             "unset/unset/|${PICK}|${MODE_DEFAULT}|-- --run-mode auto" \
-             "unset/unset/--run-mode fast|${PICK}|--run-mode fast|-- --run-mode fast" \
-             "unset/GENTLE/|${PICK}|LAMINA_RUN_MODE=GENTLE|LAMINA_RUN_MODE=GENTLE" \
-             "unset/auto/|${PICK}|LAMINA_RUN_MODE=auto|LAMINA_RUN_MODE=auto" \
-             "unset/fast/|${PICK}|LAMINA_RUN_MODE=fast|LAMINA_RUN_MODE=fast" \
-             "unset/gentle/--run-mode performance|${PICK}|--run-mode performance|LAMINA_RUN_MODE=gentle -- --run-mode performance" \
-             "unset/gentle/|${PICK}|LAMINA_RUN_MODE=gentle|LAMINA_RUN_MODE=gentle -- --run-mode auto" \
-             "unset/unset/|${PICK}|${MODE_DEFAULT} (OMP_NUM_THREADS=3)|THREADS=3"; do
+    for c in "unset/--run-mode gentle|--run-mode gentle|-- --run-mode gentle" \
+             "unset/--run-mode performance|--run-mode performance|-- --run-mode=performance" \
+             "unset/|${MODE_DEFAULT}|-- --run-mode auto" \
+             "unset/--run-mode fast|--run-mode fast|-- --run-mode fast" \
+             "GENTLE/|LAMINA_RUN_MODE=GENTLE|LAMINA_RUN_MODE=GENTLE" \
+             "auto/|LAMINA_RUN_MODE=auto|LAMINA_RUN_MODE=auto" \
+             "fast/|LAMINA_RUN_MODE=fast|LAMINA_RUN_MODE=fast" \
+             "gentle/--run-mode performance|--run-mode performance|LAMINA_RUN_MODE=gentle -- --run-mode performance" \
+             "gentle/|LAMINA_RUN_MODE=gentle|LAMINA_RUN_MODE=gentle -- --run-mode auto" \
+             "unset/|${MODE_DEFAULT} (OMP_NUM_THREADS=3)|THREADS=3"; do
         # shellcheck disable=SC2086
         got="$(pass_of "${scr}" ${c##*|})"
         [ "${got}" = "${c%|*}" ] || u_bad="${u_bad} [${scr} ${c##*|}: ${got}]"
@@ -2039,44 +2013,25 @@ for scr in run_dtfe.sh run_ps_dtfe.sh; do
 done
 check_rc "$([ -z "${u_bad}" ] && echo 0 || echo 1)" \
       "both drivers pass '--run-mode MODE' as given (=MODE too; any word; auto: nothing) and LAMINA_RUN_MODE in the environment as given (GENTLE, auto, fast; beside --run-mode too), the banner naming '--run-mode MODE', 'LAMINA_RUN_MODE=<value>' or '${MODE_DEFAULT}', and a kept OMP_NUM_THREADS${u_bad:+ -- differ:${u_bad}}"
-# the GPU share: run_ps_dtfe.sh passes '--gpu-share GPU_SHARE' exactly when GPU_SHARE is not auto, whatever the device
-# and the deposit; run_dtfe.sh passes none
-u_bad=""
-for c in "unset/unset/--gpu-share 0.5|${PICK}|${MODE_DEFAULT}|GPU_SHARE=0.5" \
-         "unset/unset/--gpu-share mixed|${PICK}|${MODE_DEFAULT}|GPU_SHARE=mixed" "unset/unset/|${PICK}|${MODE_DEFAULT}|GPU_SHARE=auto" \
-         "0/unset/--gpu-share 0.5|LAMINA_GPU=0|${MODE_DEFAULT}|LAMINA_GPU=0 GPU_SHARE=0.5" \
-         "unset/unset/--gpu-share 0.5|${PICK}|${MODE_DEFAULT}|LAMINA_EXACT_AVERAGE=0 GPU_SHARE=0.5"; do
-    # shellcheck disable=SC2086
-    got="$(pass_of run_ps_dtfe.sh ${c##*|})"
-    [ "${got}" = "${c%|*}" ] || u_bad="${u_bad} [${c##*|}: ${got}]"
-done
-got="$(pass_of run_dtfe.sh GPU_SHARE=0.5)"
-[ "${got}" = "unset/unset/|${PICK}|${MODE_DEFAULT}" ] || u_bad="${u_bad} [run_dtfe.sh GPU_SHARE=0.5: ${got}]"
 rm -rf "${SSD}/output."* "${SSD}/ps_output."*
-check_rc "$([ -z "${u_bad}" ] && echo 0 || echo 1)" \
-      "run_ps_dtfe.sh passes '--gpu-share' for GPU_SHARE=0.5 and mixed (beside LAMINA_GPU=0 and the sampled deposit too), none for auto or unset; run_dtfe.sh none${u_bad:+ -- differ:${u_bad}}"
-# run_ps_pipeline.sh: real runs (FORCE=1) of the copy, on (P)'s SIM and plane, beside the stand-ins. It resolves neither
-# the device nor the run mode: the caller's LAMINA_GPU, LAMINA_RUN_MODE and GPU_SHARE reach run_ps_dtfe.sh in the environment
+# run_ps_pipeline.sh: real runs (FORCE=1) of the copy, on (P)'s SIM and plane, beside the stand-ins. It does not
+# resolve the run mode: the caller's LAMINA_RUN_MODE reaches run_ps_dtfe.sh in the environment
 ppass_of() {   # [VAR=value ...]: pass_fields of a pipeline run, its output in u_ppass.log
-    env -u LAMINA_GPU -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID -u LAMINA_EXACT_AVERAGE \
+    env -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID -u LAMINA_EXACT_AVERAGE \
         -u SUBSAMPLES -u LAMINA_PRECISION -u OMP_NUM_THREADS -u THREADS LAMINA_DATA_ROOT="${PDATA}" \
         SIMS=SIM NU=8 GRID_SIZE=16 FIELDS="density_a velocity_a" FORCE=1 FAKE_MODE=ok FAKE_ENV=1 "$@" \
         "${MREPO}/scripts/run_ps_pipeline.sh" >"${TMP}/u_ppass.log" 2>&1 || true
     pass_fields "${TMP}/u_ppass.log"
 }
 u_bad=""
-for c in "unset/unset/|${PICK}|${MODE_DEFAULT}|" "0/unset/|LAMINA_GPU=0|${MODE_DEFAULT}|LAMINA_GPU=0" \
-         "1/unset/|LAMINA_GPU=1|${MODE_DEFAULT}|LAMINA_GPU=1" \
-         "unset/gentle/|${PICK}|LAMINA_RUN_MODE=gentle|LAMINA_RUN_MODE=gentle" \
-         "unset/unset/--gpu-share 0.5|${PICK}|${MODE_DEFAULT}|GPU_SHARE=0.5" \
-         "unset/unset/--gpu-share mixed|${PICK}|${MODE_DEFAULT}|GPU_SHARE=mixed" "unset/unset/|${PICK}|${MODE_DEFAULT}|GPU_SHARE=auto"; do
+for c in "unset/|${MODE_DEFAULT}|" "gentle/|LAMINA_RUN_MODE=gentle|LAMINA_RUN_MODE=gentle"; do
     # shellcheck disable=SC2086
     got="$(ppass_of ${c##*|})"
-    grep -aqE -e '^\+ env .*( LAMINA_GPU=| LAMINA_RUN_MODE=| -m( |$))' "${TMP}/u_ppass.log" && got="${got} (a device or run-mode word in its call)"
+    grep -aqE -e '^\+ env .* LAMINA_RUN_MODE=' "${TMP}/u_ppass.log" && got="${got} (a run-mode word in its call)"
     [ "${got}" = "${c%|*}" ] || u_bad="${u_bad} [${c##*|}: ${got}]"
 done
 check_rc "$([ -z "${u_bad}" ] && echo 0 || echo 1)" \
-      "run_ps_pipeline.sh hands LAMINA_GPU (unset, 0, 1), LAMINA_RUN_MODE and GPU_SHARE (0.5, mixed, auto) to run_ps_dtfe.sh and its binary as given, no -m and no LAMINA_GPU or LAMINA_RUN_MODE word in its call; the header names '${PICK}', 'LAMINA_GPU=<value>', '${MODE_DEFAULT}' or 'LAMINA_RUN_MODE=<value>'${u_bad:+ -- differ:${u_bad}}"
+      "run_ps_pipeline.sh hands LAMINA_RUN_MODE to run_ps_dtfe.sh and its binary as given, no LAMINA_RUN_MODE word in its call; the header names '${MODE_DEFAULT}' or 'LAMINA_RUN_MODE=<value>'${u_bad:+ -- differ:${u_bad}}"
 rm -rf "${SDATA}"
 
 echo ""
@@ -2240,7 +2195,7 @@ echo ""
 echo "(N) the Makefile stamps BUILD_MODE, ARCH_FLAGS and EXTRA_FLAGS in the object dirs."
 # Without the stamp, 'make DTFE BUILD_MODE=debug' after a release build would find every object up to date. The stamp's
 # name carries the mode and a checksum of the three, so a switch wipes the objects. A dry run (make -n -p) builds nothing.
-stamp() { make -n -p ps_gpu_mode_check "$@" 2>/dev/null | sed -n 's/^FLAGS_STAMP := //p' | head -1 || true; }
+stamp() { make -n -p ps_mode_check "$@" 2>/dev/null | sed -n 's/^FLAGS_STAMP := //p' | head -1 || true; }
 s_rel="$(stamp)"; s_dbg="$(stamp BUILD_MODE=debug)"
 s_ext="$(stamp EXTRA_FLAGS=-DDTFE_STAMP_PROBE)"; s_arch="$(stamp ARCH_FLAGS=-mtune=stamp-probe)"
 s_quote="$(stamp "EXTRA_FLAGS=-DQ='1'")"
@@ -2256,6 +2211,43 @@ if [ -d "${OBJ_PS}" ]; then
     stamps="$(ls -A "${OBJ_PS}" | grep -E '^\.flags_' || true)"
     check_rc "$([ "$(printf '%s\n' "${stamps}" | grep -cE '^\.flags_[a-z]+_[0-9]+$')" = "1" ] && [ "$(printf '%s\n' "${stamps}" | grep -c .)" = "1" ] \
              && echo 0 || echo 1)" "the build of ${PS_BIN} left exactly one such stamp in ${OBJ_PS} (${stamps:-none})"
+fi
+# lamina and lamina-app in a folder of their own, by a stand-in for the compiler that only makes the files it is asked for: other
+# flags compile every object again, the same flags none, also with half the objects from other flags (lamina-app's share of them)
+if ! on_windows; then
+    FREPO="${TMP}/flags_repo"; rm -rf "${FREPO}"; mkdir -p "${FREPO}"
+    cp Makefile "${FREPO}/"
+    for d in src metal third_party; do ln -s "${ROOT_DIR}/$d" "${FREPO}/$d"; done
+    cat > "${FREPO}/cc" <<'SH'
+#!/bin/sh
+[ "$1" = --version ] && exit 0
+compiles=0
+while [ $# -gt 0 ]; do
+    case "$1" in -c) compiles=1 ;; -o) out="$2"; shift ;; esac
+    shift
+done
+: > "$out"
+case "$compiles$out" in 0*|*/build_info.o) ;; *) echo "$out" >> compiled ;; esac
+SH
+    chmod +x "${FREPO}/cc"
+    compiled() {   # a make of $1 with the flags after it: how many objects it compiled
+        local target="$1" out; shift
+        sleep 1.1       # (macOS's make compares times in whole seconds, and this compiler needs one second for them all)
+        rm -f "${FREPO}/compiled"; : > "${FREPO}/compiled"
+        out="$(make -C "${FREPO}" -j2 "$target" CC_OVERRIDE=./cc ARCH_FLAGS=-mtune=generic "$@" 2>&1)" || { echo "make failed: $(printf '%s' "$out" | tail -2)"; return; }
+        grep -c . "${FREPO}/compiled" || true
+    }
+    all="$(compiled lamina)"
+    got="$(compiled lamina) $(compiled lamina EXTRA_FLAGS=-fsanitize=address) $(compiled lamina EXTRA_FLAGS=-fsanitize=address) $(compiled lamina BUILD_MODE=debug) $(compiled lamina ARCH_FLAGS=-march=native) $(compiled lamina) $(compiled lamina)"
+    check_rc "$([ "${all}" -gt 100 ] 2>/dev/null && [ "${got}" = "0 ${all} 0 ${all} ${all} ${all} 0" ] && echo 0 || echo 1)" \
+          "make lamina: all ${all} objects, then again / other flags / again / debug / other ARCH_FLAGS / the first flags / again: ${got}"
+    if pkg-config --exists Qt6Widgets 2>/dev/null || [ "$(uname -s)" = Darwin ]; then
+        app="$(compiled lamina-app)"; app="$(compiled lamina-app BUILD_MODE=debug)"
+        got="$(compiled lamina-app BUILD_MODE=debug) $(compiled lamina) $(compiled lamina) $(compiled lamina-app | awk -v a="${app}" '{print ($1 > 0 && $1 < a)}') $(compiled lamina-app) $(compiled lamina)"
+        check_rc "$([ "${app}" -gt 100 ] 2>/dev/null && [ "${got}" = "0 ${all} 0 1 0 0" ] && echo 0 || echo 1)" \
+              "make lamina-app BUILD_MODE=debug: ${app} objects; again, then lamina twice, lamina-app twice (its own), lamina, with the first flags: ${got}"
+    fi
+    rm -rf "${FREPO}"
 fi
 
 echo ""

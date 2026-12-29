@@ -4,7 +4,7 @@ generator (the script's module-level default_rng(CORRELATION_SEED)), set by the 
 
 import numpy as np
 
-from dtfelib import fields as dtfe
+from dtfelib import gridtools as dtfe
 
 RNG = np.random.default_rng(42)
 

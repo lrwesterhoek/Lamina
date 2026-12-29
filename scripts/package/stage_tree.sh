@@ -39,10 +39,10 @@ for b in DTFE-double PS-DTFE-double DTFE-2d PS-DTFE-2d; do
     if [ -x "$REPO/$b$X" ]; then cp "$REPO/$b$X" "$DEST/$b$X"; else echo "note: $b not built, left out" >&2; fi
 done
 
-# what each pair was built with, as the app reads it (jobs.cc gpu_built / tbb_built: the build's stamp files in its
-# object folder; Metal GPU code, parallel triangulation)
+# what each pair was built with, as the app reads it (jobs.cc tbb_built: the build's stamp file in its object folder; the
+# parallel triangulation)
 for d in o o_ps o_d o_ps_d o_2d o_ps_2d; do
-    for f in "$REPO/$d"/.gpu_mode_* "$REPO/$d"/.tbb_*; do
+    for f in "$REPO/$d"/.tbb_*; do
         [ -e "$f" ] || continue
         mkdir -p "$DEST/$d" && cp "$f" "$DEST/$d/"
     done

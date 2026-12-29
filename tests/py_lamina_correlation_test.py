@@ -5,6 +5,9 @@ them with (tests/_correlation_ref.py), on a synthetic snapshot folder (lognormal
     over the same 200 reassignments (numpy's default_rng(seed).permutation) to rounding;
   * --max-sep and another seed reach the table; a catalogue with fewer than 10 marked voids is refused; the seed
     moves the bands only;
+  * windows of a few pairs, or of one void's (no spread), are empty where the reference's are; the same table on one
+    and on three threads;
+  * 3000 voids: a few bytes a pair, and a second for 100 reassignments;
   * plot_marked_correlation_BBKS draws the table: its four panels and its summary, the numbers from the table.
 Usage:  python3 tests/py_lamina_correlation_test.py      (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
@@ -13,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, peak_bytes, setup, summary
 
 TMP = Path(setup("lamina_correlation_", paths=("python", "python/plot", "tests"), mpl_agg=True))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
@@ -72,6 +75,7 @@ def reference(t, seed=92, r_max=None):
     R.BOX_SIZE = BOX
     R.R_MAX = float(3 ** 0.5 / 2 * BOX) if r_max is None else r_max
     R.N_PERM = PERM
+    R.MIN_PAIRS = t["@min_pairs"]
     pos, e, p, major = R.void_sample(cat)
     n = len(pos)
     ii, jj, dist = R.pair_geometry(pos)
@@ -141,6 +145,52 @@ def t_seed():
         assert np.array_equal(a[stem], b[stem], equal_nan=True), stem
 
 
+def t_few_pairs():
+    need_lamina()
+    t = table("--max-sep", "9", "--min-pairs", "1", name="near.h5")
+    assert 1 <= t["pairs"][t["pairs"] > 0].min() <= 2, f"{t['pairs']}: no window of a pair or two"
+    same_curves(t, reference(t, r_max=9.0))
+
+
+def t_threads():
+    need_lamina()
+    a, b = table("--threads", "1", name="t1.h5"), table("--threads", "3", name="t3.h5")
+    for k in a:
+        assert np.array_equal(a[k], b[k]) or np.array_equal(a[k], b[k], equal_nan=True), f"{k} depends on the threads"
+
+
+def t_many_voids():
+    """A catalogue of 3000 voids in the place of the small one: its voids drawn again, at places drawn at random."""
+    need_lamina()
+    import shutil
+    import time
+
+    import h5py
+    few = Path(table(name="few.h5")["@catalogue"])
+    kept, peak, took, rng = TMP / "kept.h5", {}, {}, np.random.default_rng(3)
+    shutil.copy(few, kept)
+    try:
+        for n in (300, 3000):
+            with h5py.File(few, "r+") as f:
+                g = f["voids"]
+                take = rng.integers(0, len(g["coords"]), n)
+                for k in list(g):
+                    new = (rng.random((n, 3)) * BOX).astype(np.float32) if k == "positions_mpc" else g[k][()][take]
+                    del g[k]
+                    g[k] = new
+            t0 = time.perf_counter()
+            peak[n] = peak_bytes([LAMINA, "correlation", SNAP / "ps_output", "-o", TMP / "many.h5", "--smooth-cells", repr(SIGMA),
+                                  "--footprint", str(FOOTPRINT), "--permutations", "100", "--threads", "2"], TMP)
+            took[n] = time.perf_counter() - t0
+            with h5py.File(TMP / "many.h5") as f:
+                assert f.attrs["n_voids"] == n, f"{f.attrs['n_voids']} voids: the catalogue was built anew"
+    finally:
+        shutil.copy(kept, few)
+    a_pair = (peak[3000] - peak[300]) / (3000 * 2999 / 2 - 300 * 299 / 2)
+    assert a_pair < 12, f"{a_pair:.0f} bytes a pair"
+    assert took[3000] < 60, f"{took[3000]:.0f} s"
+
+
 def t_script():
     need_lamina()
     import io as _io
@@ -173,6 +223,9 @@ for name, fn in (("the windows, the marks' statistics exactly; the four curves a
                   t_as_python),
                  ("--max-sep and --seed reach the table; fewer than 10 marked voids: refused", t_options),
                  ("another seed: other bands, the same curves", t_seed),
+                 ("windows of a pair or two: as the old Python's", t_few_pairs),
+                 ("the same table on one and on three threads", t_threads),
+                 ("3000 voids: a few bytes a pair", t_many_voids),
                  ("plot_marked_correlation_BBKS draws the table: four panels and the summary", t_script)):
     check(name, fn)
 raise SystemExit(summary())

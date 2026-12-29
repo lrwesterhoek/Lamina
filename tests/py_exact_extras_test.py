@@ -17,7 +17,6 @@ On a Zel'dovich pancake (tests/generate_ps_test_data.py, 16^3 particles, box 100
     run recorded without them stays up to date and the mean-field step makes them from the grids, one recorded with
     them stays up to date once they are no longer asked for; lamina diskplan counts each once;
   * each extra asked for alone or beside the density only, in one domain and split 2x2x2, gives the full run's grids.
-The GPU side of the flag (a GPU deposit leaves them out) needs a GPU build: docs say how to check it on the Mac.
 Usage:  python3 tests/py_exact_extras_test.py      (exit 0 = pass; needs make DTFE PS-DTFE lamina; LAMINA_TEST_PRECISION=double
         runs it on the double pair)"""
 
@@ -38,7 +37,7 @@ DOUBLE = os.environ.get("LAMINA_TEST_PRECISION", "single") == "double"   # the d
 BINS = {"st": REPO / ("DTFE-double" if DOUBLE else "DTFE"), "ps": REPO / ("PS-DTFE-double" if DOUBLE else "PS-DTFE")}
 BOX = 100.0
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_"))}
-ENV.update({"OMP_NUM_THREADS": "2", "LAMINA_GPU": "0", "LC_ALL": "C", "LAMINA_PRECISION": "double" if DOUBLE else "single"})
+ENV.update({"OMP_NUM_THREADS": "2", "LC_ALL": "C", "LAMINA_PRECISION": "double" if DOUBLE else "single"})
 
 
 def need():
@@ -218,9 +217,6 @@ def t_refusals_and_flag():
         assert "this run leaves out 'momentum_a' and 'densityGradient_a'" in pr.stdout, (b, pr.stdout[-1500:])
         assert not (TMP / f"{b}samp.a_momentum").exists() and not (TMP / f"{b}samp.a_denGrad").exists(), b
         assert (TMP / f"{b}samp.a_den").exists(), b
-        # a CPU build given the GPU: the extras on the CPU all the same
-        pr = run(b, snap, f"{b}gpu", 16, env={"LAMINA_GPU": "1"})
-        assert (TMP / f"{b}gpu.a_momentum").exists(), (b, pr.stdout[-1500:])
     pr = run("ps", snap, "pspt", 16, extra=("--per-tet-gradient",), ok=False)
     assert pr.returncode != 0 and "face sums" in pr.stdout, pr.stdout[-1500:]
     pr = run("ps", snap, "pspt", 16, extra=("--per-tet-gradient", "--exact-extras-cpu-only"))

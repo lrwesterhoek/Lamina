@@ -40,14 +40,13 @@ static void runUnitsSetup(User_options &u, ParticleFacts const &facts)
 #ifdef SCALAR
     // '--approx-phase-space-density' replaces each particle's scalar by f = rho g after this point (DTFE()'s
     // computeVelocitySpaceDensity, then the vertex loop after the tessellation, triangulation.cpp), so smax measured
-    // the file's scalar, not the f the scalar grids sum: those two take no run-wide unit (has() false) and keep the
-    // GPU batch's own unit and the CPU's float sums, whose last bits follow the split
+    // the file's scalar, not the f the scalar grids sum: those two take no run-wide unit (has() false) and keep
+    // float sums, whose last bits follow the split
     if ( u.approxPSD )
     {
         u.runUnits.ok[RU_SCALAR] = u.runUnits.ok[RU_SCALAR_GRADIENT] = false;
-        message << "fixed-point units (run-wide): the scalar and scalar gradient grids keep the GPU batch's own unit "
-                << "and the CPU's float sums ('--approx-phase-space-density' sets the scalar to f = rho g later).\n"
-                << MESSAGE::Flush;
+        message << "fixed-point units (run-wide): the scalar and scalar gradient grids keep float sums "
+                << "('--approx-phase-space-density' sets the scalar to f = rho g later).\n" << MESSAGE::Flush;
     }
 #endif
 }
@@ -81,10 +80,6 @@ static bool psPartitionsPlan(User_options const &userOptions, size_t const N, PS
     o.updateEntries( N, false );
     if ( o.averageDensity < Real(0.) ) o.averageDensity = Real(1.);   // (not known yet, and not the plan's)
     if ( o.psWindowOn ) o.computePsWindow();
-    bool gpuActive = false;
-#if defined(PS_GPU)
-    gpuActive = o.psUseMetal;
-#endif
     if ( o.psResume and not o.partitionGiven and o.partNo < 0 )   // the split a resumed run takes (DTFE_setup, which says what is wrong)
     {
         PartitionCheckpoint::Manifest m;
@@ -95,9 +90,7 @@ static bool psPartitionsPlan(User_options const &userOptions, size_t const N, PS
         }
     }
     if ( o.partitionGiven ) plan.given = o.partition;
-    o.psResume = false;   // (the GPU share is then the mode's, not the checkpoint's: near enough here)
-    psResolveGpuShare( o, N );
-    AutoTuneReport const report = autoTunePartitioning( o, N, false, gpuActive, sample );
+    AutoTuneReport const report = autoTunePartitioning( o, N, false, sample );
     if ( not report.valid ) return false;
     plan.predicted = report.predicted;
     plan.fullGrids = report.fullGrids;
@@ -312,16 +305,6 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 #endif
     if ( not latticeRun and not stackRun )
     {
-        bool gpuActive = false;
-#if defined(PS_GPU)
-        gpuActive = userOptions.psUseMetal;
-#elif defined(DTFE_GPU)
-        gpuActive = userOptions.useMetal;
-#endif
-#ifdef PHASE_SPACE
-        // the GPU share first: the tuner books a mixed run's partitions by it (auto_tune.cc mixedLane)
-        psResolveGpuShare( userOptions, nParticles );
-#endif
         // the particles the run triangulates: a region run's padded crop (in the region's frame, periodic images
         // shifted in), whose counts the standard tuner replays its split on (auto_tune.h StdTuneDensity)
         std::vector<Particle_data> const *tuneParticles = regionCropped ? &particlesRegion : particlePointer;
@@ -330,7 +313,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 #endif
         if ( userOptions.tunePlanOnly ) tuneParticles = nullptr;
         AutoTuneReport report = autoTunePartitioning( regionCropped ? tuneOptions : userOptions, nTune,
-                                                      not samples.empty(), gpuActive, tuneParticles );
+                                                      not samples.empty(), tuneParticles );
 #ifdef PHASE_SPACE
         if ( userOptions.psParticleStore and report.valid and userOptions.psParticleStore->openPeak > report.predicted )
         {
@@ -345,48 +328,24 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
             userOptions.partition      = tuneOptions.partition;
             userOptions.partitionOn    = tuneOptions.partitionOn;
             userOptions.maxConcurrent  = tuneOptions.maxConcurrent;
-#ifndef PHASE_SPACE
-            userOptions.stdLookAheadOffBudget = tuneOptions.stdLookAheadOffBudget;
-            userOptions.stdLookAheadCounted   = tuneOptions.stdLookAheadCounted;
-#endif
         }
         if ( report.valid ) runProgressSetPredicted( report.predicted );   // the SUMMARY's predicted-vs-measured line
-#ifndef PHASE_SPACE
-        // what the budget leaves for the partition loop's look-ahead beside the busiest partition (as PS's)
-        if ( report.valid )
-            userOptions.stdLookAheadRoom = report.budget - ( report.fixedLoop > 0. ? report.fixedLoop : report.fixed )
-                                         - report.gpuSnapshot - report.perPartition;   // the loop's room (stdPeak)
-#endif
 #ifdef PHASE_SPACE
         if ( report.valid )
         {
-            // the partition memory gate (auto_tune.h). It compares ONE partition's need with the free memory, so
-            // the GPU deposit's host snapshot -- one at a time, allocated during a deposit, not yet in the free
-            // memory a partition sees when it starts -- is in each check once. A whole lane: under the lane share
-            // (auto_tune.cc laneShareCut) the first partition's laneOnce is part of it
-            userOptions.psPartitionBytes = report.perPartition + report.laneOnce + report.gpuSnapshot;
-            // A MIXED run's split ('--gpu-share' < 1): that term is the GPU lock holder's device and host grids too,
-            // larger than a lane's own arrays, and still held by one partition whatever the number in flight. The
-            // dynamic concurrency's ledger, which counts every partition in flight, books what the plan books once
-            // (onceBytes) -- that term (in an all-GPU run the snapshot alone) and the lane share's laneOnce -- once,
-            // and every partition at the plan's lane (perPartition)
-            userOptions.psOnceBytes = report.onceBytes;
-            // what the budget leaves for the look-ahead beside one partition (checked against the free memory
-            // only, a budget set low on purpose would be passed by one tessellation)
-            userOptions.psLookAheadRoom = report.budget - report.fixed - report.gpuSnapshot - report.perPartition
-                                        - report.laneOnce;
-            // what the budget leaves beside the predicted peak (predictedWholeLanes: every lane booked whole) for partitions parked by the
+            // the partition memory gate (auto_tune.h): it compares ONE partition's need with the free memory
+            userOptions.psPartitionBytes = report.perPartition;
+            // what the budget leaves beside the predicted peak for partitions parked by the
             // staged ordered merge: the prediction does not count them, and on macOS the free-memory reading alone does not stop them (the
             // compressor and swap keep 'free' above the spill threshold); a lane less for each partition the dynamic concurrency runs beyond
             // the plan's (parkWhere). LAMINA_TEST_PARK_ROOM_GB sets it (tests).
-            userOptions.psParkRoom = report.budget - report.predictedWholeLanes;
+            userOptions.psParkRoom = report.budget - report.predicted;
             userOptions.psPlannedPeak = report.predicted;
             userOptions.psFullGrids = report.fullGrids;
             userOptions.psLoopGrids = report.loopGrids;
             userOptions.psScratchLanes = report.scratchLanes;
             // the partition loop's dynamic concurrency: only over a concurrency the tuner chose
             userOptions.psDynamicConcurrency = report.concChosen;
-            userOptions.psInFlightCap = report.inFlightCap;   // ... and never past the lane share's cap (0: none)
             userOptions.psReserveEnd = report.reserveEnd;
             userOptions.psReserveRecords = report.reserveRecords;
             userOptions.psReserveFirstMerge = report.reserveFirstMerge;
@@ -397,17 +356,6 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         }
         if ( Env::isSet( "LAMINA_TEST_PARK_ROOM_GB" ) )
             userOptions.psParkRoom = std::max( 0., Env::real( "LAMINA_TEST_PARK_ROOM_GB", 0. ) ) * gb::kMemory;
-        // one domain has no partition loop, and so no GPU share: known only now, from the plan (psResolveGpuShare).
-        // Its report is the all-GPU one already (the tuner's mixed lanes are for a split), so the plan stands
-        if ( not userOptions.partitionOn )
-        {
-            if ( ( userOptions.psGpuShareMille < 1000 and userOptions.psGpuShareSpec >= 0 )   // (a number: 'auto' and 'mixed' say nothing here)
-                 or userOptions.psGpuLive or userOptions.psGpuListSet )
-                psGpuShareNote( userOptions, "one domain (no partition loop)", "the GPU" );
-            userOptions.psGpuShareMille = 1000;
-            userOptions.psGpuLive = false;
-            userOptions.psGpuListSet = false;
-        }
 #endif
         if ( not userOptions.autoTuneReport and not userOptions.psServe )
         {
@@ -586,10 +534,7 @@ static void standardPartitionOwnBox(std::vector<size_t> const &range, std::vecto
 }
 
 
-/* DTFE_parallel's thread split, in pieces the standard partition loop's look-ahead shares: it prepares a
-   partition's sub-domains EXACTLY as DTFE_parallel would (the same threads, the same split, the same per-thread
-   options and particles), so these are the one definition of each. */
-// the threads DTFE_parallel may split one call over: every OpenMP thread of the run mode's budget (run_mode.h), at most
+// The threads DTFE_parallel may split one call over: every OpenMP thread of the run mode's budget (run_mode.h), at most
 // '--max-concurrent'
 static int dtfeParallelThreads(User_options const &userOptions)
 {
@@ -644,56 +589,6 @@ static User_options dtfeSubdomainOptions(User_options const &userOptions, int co
     return tempOptions;
 }
 
-#ifndef PHASE_SPACE
-/* The standard look-ahead's PREPARE stage: partition k+1's sub-domains, on the look-ahead thread while partition k deposits. The thread
-   count is the CALLER's (a fresh thread's OpenMP defaults need not be the loop's), the rest is DTFE_parallel's own code above:
-   single-tessellation choice, parallelGrid, optimalPartitionSplit, each sub-domain's options and particles, buildTessellation (with the
-   cache when '--tessellation-cache' is on). The sub-domains are built on a team of their own, as many at once as DTFE_parallel runs, each
-   silently ('verbose 0'). Frees the partition's particles. */
-static void dtfePrepareSubdomains(vector<Particle_data> *partParticles, vector<Sample_point> &samples,
-                                  User_options const &partOptions, int const threads, DTFEPrepared &P)
-{
-    User_options quiet = partOptions;
-    quiet.verboseLevel = 0;
-    P.noTotalParticles = partParticles->size();
-    P.single = dtfeParallelSingle( quiet, samples, threads );
-    if ( P.single )
-    {
-        P.nParticles.assign( 1, partParticles->size() );
-        P.tessellation.assign( 1, std::shared_ptr<void>() );
-        P.tessellation[0] = dtfePrebuildTessellation( partParticles, quiet );   // frees the particles
-        return;
-    }
-    P.pGrid.assign( NO_DIM, 0 );
-    parallelGrid( threads, quiet, &(P.pGrid[0]) );
-    int noProcessors = 1;
-    for (int d=0; d<NO_DIM; ++d) noProcessors *= int( P.pGrid[d] );
-    optimalPartitionSplit( *partParticles, quiet, P.pGrid, &P.subgridList, &P.subgridCoords );
-    P.tessellation.assign( size_t(noProcessors), std::shared_ptr<void>() );
-    P.nParticles.assign( size_t(noProcessors), 0 );
-    std::vector<std::exception_ptr> errors( static_cast<size_t>( noProcessors ), std::exception_ptr() );
-    // over the sub-domain numbers, not the thread numbers: each is built whatever team the runtime gives
-#ifdef OPEN_MP
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(noProcessors)
-#endif
-    for (int t=0; t<noProcessors; ++t)
-    {
-        try
-        {
-            User_options o = dtfeSubdomainOptions( quiet, t, noProcessors, P.pGrid, P.subgridList, P.subgridCoords );
-            vector<Particle_data> particles;
-            findParticlesInBox( *partParticles, &particles, o );
-            P.nParticles[size_t(t)] = particles.size();
-            P.tessellation[size_t(t)] = dtfePrebuildTessellation( &particles, o );
-        }
-        catch ( ... ) { errors[size_t(t)] = std::current_exception(); }
-    }
-    vector<Particle_data>().swap( *partParticles );
-    for (std::exception_ptr const &e : errors)
-        if ( e ) std::rethrow_exception( e );
-}
-#endif
-
 
 #ifdef PHASE_SPACE
 // PS-DTFE, periodic: unwrap the Eulerian positions so each displacement s = pos - lagPos lies in
@@ -730,19 +625,19 @@ static void psUnwrapEulerian(std::vector<Particle_data> &particles, User_options
 static void fixedShareDropsReact(User_options const &userOptions)
 {
 #ifdef PHASE_SPACE
-    // the slots: PSFxGrid, then FX_DROP_MASS / FX_DROP_SUMW (ps_deposit_params.h)
+    // the slots: PSFxGrid, then FixedShareSlot (ps_deposit_params.h)
     static char const *const names[FX_DROP_SLOTS] = {
         "velocity moment", "dispersion second moment", "velocity-gradient moment", "moment weight",
         "exact multiplicity", "dispersion mean", "dispersion weight", "scalar moment", "scalar-gradient moment",
-        "released multiplicity", "mass (density)", "exact-deposit weight totals", "face velocity flux (--face-gradient)",
+        "released multiplicity", "mass (density)", "face velocity flux (--face-gradient)",
         "face stream flux (--face-gradient)", "face mass flux (--face-gradient, also the density-weighted derivatives)",
         "face density (--face-gradient, densityGradient_a)" };
 #else
-    // the standard deposits' grids (the GPU's, dtfe_gpu_fixed.h; the CPU exact average's run-wide words (slots 7, 8: its exact extras),
-    // averaged_interpolation_1.cc Avg1Words), then the face pass's words (avg1FacePass)
+    // the exact average's run-wide words (slots 7, 8: its exact extras; averaged_interpolation_1.cc Avg1Words) and the face
+    // pass's (5: avg1FacePass)
     static char const *const names[FX_DROP_SLOTS] = {
         "density", "velocity", "velocity gradient", "scalar", "scalar gradient", "face velocity flux (--face-gradient)",
-        "", "momentum (momentum_a)", "density gradient (densityGradient_a)", "", "", "", "", "", "", "" };
+        "", "momentum (momentum_a)", "density gradient (densityGradient_a)", "", "", "", "", "", "" };
 #endif
     unsigned long long total = 0;
     std::string what;

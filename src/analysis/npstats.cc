@@ -4,8 +4,10 @@
 
 #include <unordered_set>
 
+#include <algorithm>
 #include <array>
 #include <map>
+#include <stdexcept>
 
 #include <gsl/gsl_eigen.h>
 #include <gsl/gsl_matrix.h>
@@ -65,6 +67,15 @@ std::array<uint64_t, 4> seed_state(uint64_t seed) {
 
 constexpr unsigned __int128 kPcgMult =
     (static_cast<unsigned __int128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
+
+// slope * (x - x0) + y0 as numpy's interp writes it (contracted to a multiply-add on arm64, where its build does).
+inline double interp_step(double slope, double dx, double y0) {
+#if defined(__aarch64__)
+    return std::fma(slope, dx, y0);
+#else
+    return slope * dx + y0;
+#endif
+}
 
 }  // namespace
 
@@ -395,6 +406,86 @@ double np_var(const std::vector<double>& v, int ddof) {
 }
 
 double np_std(const std::vector<double>& v, int ddof) { return std::sqrt(np_var(v, ddof)); }
+
+std::vector<double> np_linspace(double a, double b, int64_t num) {
+    std::vector<double> y(size_t(std::max<int64_t>(num, 0)));
+    if (num <= 0) return y;
+    if (num == 1) {
+        y[0] = a;
+        return y;
+    }
+    const double div = double(num - 1);
+    const double delta = b - a;
+    const double step = delta / div;
+    for (int64_t i = 0; i < num; i++) y[size_t(i)] = step == 0 ? (double(i) / div) * delta + a : double(i) * step + a;
+    y.back() = b;
+    return y;
+}
+
+std::vector<double> np_interp(const std::vector<double>& x, const std::vector<double>& xp, const std::vector<double>& fp) {
+    const size_t n = xp.size();
+    std::vector<double> out(x.size());
+    if (n == 0) throw std::invalid_argument("np_interp: empty xp");
+    const double left = fp.front(), right = fp.back();
+    if (n == 1) {
+        for (size_t i = 0; i < x.size(); i++)
+            out[i] = std::isnan(x[i]) ? x[i] : x[i] < xp[0] ? left : x[i] > xp[0] ? right : fp[0];
+        return out;
+    }
+    for (size_t i = 0; i < x.size(); i++) {
+        const double v = x[i];
+        if (std::isnan(v)) {
+            out[i] = v;
+            continue;
+        }
+        if (v < xp[0]) {
+            out[i] = left;
+            continue;
+        }
+        if (v > xp[n - 1]) {
+            out[i] = right;
+            continue;
+        }
+        // j with xp[j] <= v < xp[j + 1] (j = n - 1 at the last point)
+        const size_t j = size_t(std::upper_bound(xp.begin(), xp.end(), v) - xp.begin()) - 1;
+        if (j == n - 1 || xp[j] == v) {
+            out[i] = fp[j];
+            continue;
+        }
+        const double slope = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j]);
+        double r = interp_step(slope, v - xp[j], fp[j]);
+        if (std::isnan(r)) {
+            r = interp_step(slope, v - xp[j + 1], fp[j + 1]);
+            if (std::isnan(r) && fp[j] == fp[j + 1]) r = fp[j];
+        }
+        out[i] = r;
+    }
+    return out;
+}
+
+bool solve3(std::array<double, 9> M, std::array<double, 3> b, double x[3]) {
+    for (size_t c = 0; c < 3; c++) {
+        size_t piv = c;
+        for (size_t r = c + 1; r < 3; r++)
+            if (std::fabs(M[r * 3 + c]) > std::fabs(M[piv * 3 + c])) piv = r;
+        if (!(std::fabs(M[piv * 3 + c]) > 0)) return false;
+        if (piv != c) {
+            for (size_t k = 0; k < 3; k++) std::swap(M[c * 3 + k], M[piv * 3 + k]);
+            std::swap(b[c], b[piv]);
+        }
+        for (size_t r = c + 1; r < 3; r++) {
+            const double f = M[r * 3 + c] / M[c * 3 + c];
+            for (size_t k = c; k < 3; k++) M[r * 3 + k] -= f * M[c * 3 + k];
+            b[r] -= f * b[c];
+        }
+    }
+    for (size_t r = 3; r-- > 0;) {
+        double s = b[r];
+        for (size_t k = r + 1; k < 3; k++) s -= M[r * 3 + k] * x[k];
+        x[r] = s / M[r * 3 + r];
+    }
+    return std::isfinite(x[0]) && std::isfinite(x[1]) && std::isfinite(x[2]);
+}
 
 void sym3_eigen(const double* h, double ev[3], double vec[3][3]) {
     double a[9] = {h[0], h[1], h[2], h[1], h[3], h[4], h[2], h[4], h[5]};

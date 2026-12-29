@@ -34,9 +34,9 @@ It runs on distributions from 2024 on (glibc 2.39: Ubuntu 24.04, Debian 13, Fedo
 needs a processor with AVX2 (about 2015 or later). If it says FUSE is missing, run it as
 `./Lamina-*-x86_64.AppImage --appimage-extract-and-run`. To remove it, delete the file.
 
-The 3D view and the app's GPU work use the graphics card through Vulkan when a Vulkan driver is installed (most
-desktops have one; on Ubuntu `sudo apt install mesa-vulkan-drivers`); without one the app does that work on the
-CPU, only slower. DTFE and PS-DTFE run on the CPU on Linux.
+The 3D view uses the graphics card through Vulkan when a Vulkan driver is installed (most desktops have one; on
+Ubuntu `sudo apt install mesa-vulkan-drivers`); without one the app draws it on the CPU, only slower. DTFE and
+PS-DTFE run on the CPU on Linux.
 
 ## Windows
 

@@ -19,6 +19,7 @@ namespace lamina {
 struct CatalogueOptions {
     double smooth_mpc = 0, smooth_cells = 0, memory_gb = 0;
     int coarsen = 0, footprint = 0;
+    bool whole = false;               // no averages where 'coarsen' is not given: the grid itself, or a refusal (need_whole_grid)
     // for halos, galaxies and other sparse samples: the "measured" distinct rule and the "sigma" window (voids.h), in a file of
     // its own ('_sparse')
     bool sparse = false;
@@ -70,12 +71,21 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
 void add_catalogue_options(boost::program_options::options_description& opts, CatalogueOptions& o,
                            InputOverrides& ov, std::string& estimator, double& box_mpc);
 
+// The catalogue's smoothing in Mpc for these options (in cells when no box is known).
+double smoothing_mpc(const OutputInput& in, const CatalogueOptions& o);
 // The smoothing in cells of the k-block grid for these options (the catalogue's sigma at that grid).
 double sigma_cells_at(const OutputInput& in, const CatalogueOptions& o, double sigma_mpc, int k);
 
 // The block size of the catalogue itself at a smoothing: the smallest that fits in memory with the smoothing still over 4
 // cells; 0 when none does.
 int catalogue_blocks(const OutputInput& in, const CatalogueOptions& o, double sigma_mpc);
+
+// For a tool that measures the smoothed grid at the voids, in the catalogue's own cells. The options with the block size both
+// take: --coarsen, else the catalogue's own; where averages would be too coarse for the smoothing, the grid itself ('whole').
+CatalogueOptions with_blocks(const OutputInput& in, CatalogueOptions o);
+// Under 'whole', before the grid is read: refuses (std::runtime_error) where a tool's 'per_cell' bytes a cell do not fit in the
+// memory free now (or o.memory_gb). what: 'the critical points need'.
+void need_whole_grid(const OutputInput& in, const CatalogueOptions& o, const std::string& what, double per_cell);
 
 // The smallest block size of 1, 2, 4, 8 (dividing the grid) at which grids of 'bytes_per_cell' fit in the memory free
 // now (or o.memory_gb); 0 when none does.

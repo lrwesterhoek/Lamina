@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
 CXX="${CXX:-$(command -v clang++ || command -v g++)}"
-FLAGS=( -std=c++17 -O2 -Isrc -D_USE_MATH_DEFINES )   # (M_PI under MinGW's strict C++17, as the Makefile passes)
+FLAGS=( -std=c++17 -O2 -Isrc -D_USE_MATH_DEFINES ${EXTRA_FLAGS:-} )   # (M_PI under MinGW's strict C++17, as the Makefile passes)
 if pkg-config --exists fftw3 fftw3f 2>/dev/null; then
     read -r -a PC <<<"$(pkg-config --cflags --libs fftw3 fftw3f)"; FLAGS+=( "${PC[@]}" )
 else

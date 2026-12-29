@@ -1,6 +1,6 @@
 /* THE RUN-WIDE FIXED-POINT UNITS AND WORDS (both binaries): one unit 2^-K per accumulator for the whole run, from global
    quantities only (DTFE.cpp runUnitsSetup, before the planner and any partition), so every split rounds every share to
-   the same integer; the integers add exactly in any order. Plain C++17 (and __int128): no Metal or Objective-C. */
+   the same integer; the integers add exactly in any order. */
 
 // THE RULE. K_g = N_g - e_g, with the accumulator's per-cell scale S_g in [2^(e_g - 1), 2^e_g), from the grid's cell
 // sides, rho_bar and one serial pass over the particles (vmax, smax, total mass, count). N_g: 48 for the density, the
@@ -13,8 +13,8 @@
 // one batch (32), so every partial sum of a 128-bit word stays below 2^126 in any order; a share at or above the cap
 // adds nothing and is counted (psFixedShareOk). The face pass is bounded by 2 vmax A (< 2^61): its cap guards NaN only.
 
-// THE WORDS. GPU: four 32-bit atomic limbs per component (fixed_words.metal.inc). Host (FxWords): an int64 per component
-// plus an exact sparse carry list, value = w[i] + 2^64 carry_i in any add order (fxAddOwned, fxAddShared, fxCarryFinish).
+// THE WORDS (FxWords): an int64 per component plus an exact sparse carry list, value = w[i] + 2^64 carry_i in any add order
+// (fxAddOwned, fxCarryFinish).
 // fxToReal rounds the 128-bit integer once, then scales exactly (a double then a float conversion would round twice).
 
 // LAMINA_TEST_RUN_UNIT_SHIFT=n makes every unit 2^n finer but the vertex star sums'; the checkpoint key names it.
@@ -50,14 +50,13 @@ inline std::string runUnitsKeyLine()
     return std::string( "units=run-wide N=48/61/72 shift=" ) + std::to_string( runUnitShift() );
 }
 
-// The accumulators a run-wide unit is set for (the header comment's table). [RU_DENSITY .. RU_SCALAR_GRADIENT] in the
-// order of the standard GPU's fxScale (dtfe_deposit_params.h).
+// The accumulators a run-wide unit is set for (the header comment's table)
 enum RunUnitGrid
 {
     RU_DENSITY = 0, RU_VELOCITY, RU_GRADIENT, RU_SCALAR, RU_SCALAR_GRADIENT,   // the standard deposits
     RU_FACE,                                                                  // the standard face pass
     RU_VERTEX_VOLUME,                                                         // the vertex star sums
-    RU_MOMENTUM, RU_DENSITY_GRADIENT,   // the exact CPU average's 'momentum_a', 'densityGradient_a' (not in the run log)
+    RU_MOMENTUM, RU_DENSITY_GRADIENT,   // the exact average's 'momentum_a', 'densityGradient_a' (not in the run log)
     RU_N
 };
 
@@ -115,8 +114,7 @@ struct RunUnits
         S[RU_VERTEX_VOLUME]           = pick( double( NO_DIM + 1 ) * meanMass / rhoBar, 1. );
         S[RU_MOMENTUM]                = pick( V * vmax, V );          // (rho/rho_bar) v: the velocity's
         S[RU_DENSITY_GRADIENT]        = pick( V / dxMin, V );         // grad(rho/rho_bar): the density's per cell side
-        // c: 32; the standard face pass's per-cell bound holds its sums, so its cap is the limbs' largest, 2^118 (the
-        // header comment's cap)
+        // c: 32; the standard face pass's per-cell bound holds its sums, so its cap is 2^118 (the header comment's cap)
         for (int g = 0; g < RU_N; ++g)
         {
             N[g] = g == RU_FACE ? 61 : g == RU_VERTEX_VOLUME ? 72 : 48;
@@ -140,13 +138,10 @@ struct RunUnits
     {
         return sizeof(Real) == 4 and has( RU_VERTEX_VOLUME ) and meanDensity == rhoBar;
     }
-    // its unit as the kernels' float factor 2^K, and as a double
-    float  scale(int const g) const { return std::ldexp( 1.f, K[g] ); }
+    // its unit's factor 2^K
     double scaleD(int const g) const { return std::ldexp( 1., K[g] ); }
-    // its cap: in units (the host's compare, fxShare), and as the float bits of 2^capLog2 (the kernels' shareLimbs: a
-    // float product p is below the cap iff (bits(p) & 0x7fffffff) < capBits; NaN and infinity lie above it)
-    double   cap(int const g) const { return std::ldexp( 1., capLog2[g] ); }
-    uint32_t capBits(int const g) const { return uint32_t( 127 + capLog2[g] ) << 23; }
+    // its cap in units (fxShare)
+    double cap(int const g) const { return std::ldexp( 1., capLog2[g] ); }
 
     // the accumulators the run log names: standard DTFE's and the vertex star sums
     static std::vector<int> listed()
@@ -210,7 +205,7 @@ struct FxWords
     int K = 0;           // the unit 2^-K
 };
 
-// The share's integer (the host's twin of the kernels' shareLimbs): product = the share times 2^K, exact (a power of
+// The share's integer: product = the share times 2^K, exact (a power of
 // two), rounded to nearest even -- the integer llrint gives below 2^63 -- or false (q = 0) when it has none below the
 // cap (RunUnits::cap): a NaN, an infinity, |product| >= cap. The caller counts a false in its slot (ps_deposit_params.h
 // fixedShareDropped). A double holding an integer below 2^127 converts to __int128 exactly.
@@ -250,20 +245,6 @@ inline void fxAddOwned64(int64_t &w, int64_t const q, uint64_t const key, FxCarr
     w = r;
 }
 
-// ... into a word other threads add to as well: an atomic add, whose returned old value tells the crossing (the word
-// after the add holds old + low modulo 2^64, formed in unsigned arithmetic; it crossed iff it moved the other way);
-// the atomics of one word form one total order, so every crossing is recorded once, whatever the interleaving
-inline void fxAddShared(int64_t *p, __int128 const q, uint64_t const key, FxCarryList &list)
-{
-    int64_t const lo = int64_t( uint64_t( q ) );
-    int64_t const hi = int64_t( ( q - __int128( lo ) ) >> 64 );
-    if ( hi != 0 ) list.push_back( FxCarry( key, hi ) );
-    if ( lo == 0 ) return;
-    int64_t const old = __atomic_fetch_add( p, lo, __ATOMIC_RELAXED );
-    int64_t const after = int64_t( uint64_t( old ) + uint64_t( lo ) );
-    if ( lo > 0 ? after < old : after > old ) list.push_back( FxCarry( key, lo > 0 ? 1 : -1 ) );
-}
-
 // After a pass: the threads' lists and the carry the words hold already into one carry, sorted by component and
 // summed (in __int128, so the order of the entries cannot matter), zeros dropped; the lists are freed. A component's
 // carry beyond the int64 range (a cell of 2^127 units, far beyond every cap) stops the run, naming 'what'.
@@ -296,14 +277,6 @@ inline void fxCarryFinish(FxWords &f, std::vector<FxCarryList> &lists, char cons
     f.carry.swap( out );
 }
 
-// One component's four 32-bit device limbs (little-endian, fixed_words.metal.inc) as its 128-bit integer
-inline __int128 fxLimbsValue(uint32_t const *l)
-{
-    unsigned __int128 const u = (unsigned __int128)l[0] | ( (unsigned __int128)l[1] << 32 )
-                              | ( (unsigned __int128)l[2] << 64 ) | ( (unsigned __int128)l[3] << 96 );
-    return (__int128)u;   // two's complement
-}
-
 // Component i's exact integer: its word plus 2^64 times its carry
 inline __int128 fxValue(FxWords const &f, size_t const i)
 {
@@ -314,9 +287,8 @@ inline __int128 fxValue(FxWords const &f, size_t const i)
     return v;
 }
 
-// THE conversion (the header comment): one rounding of the integer, then an exact scaling by 2^-K. T = Real, or
-// float where the grids are handed over as floats in every build (the standard GPU deposit's DTFEGpuGrids,
-// dtfe_metal_host.cc): a double rounding and then a float one would round twice in the double build.
+// THE conversion (the header comment): one rounding of the integer, then an exact scaling by 2^-K. T = double where
+// the value goes on in double.
 template<class T = Real>
 inline T fxToReal(__int128 const X, int const K)
 {

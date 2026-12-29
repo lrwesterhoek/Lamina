@@ -11,7 +11,7 @@ import numpy as np
 
 from . import config
 from . import pipeline, catalog, profiles
-from . import fields as dtfe
+from . import gridtools as dtfe
 from .voids import match_catalog_void
 
 FRAME_KEYS = ("FIELD_RESOLUTION", "CELL_SIZE", "SMOOTHING_SIGMA_CELLS", "SMOOTHING_SIGMA_MPC", "FOOTPRINT_SIZE")

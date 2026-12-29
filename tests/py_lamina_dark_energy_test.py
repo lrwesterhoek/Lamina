@@ -293,6 +293,7 @@ rc, log = lamina("twin", TMP / "pm", *wave, "--code", "pm", "--reuse-ics", "--om
 check("--reuse-ics with initial conditions of another matter density: refused", rc != 0 and "is of Omega_m = 0.5" in log, log[-300:])
 rc, log = lamina("twin", TMP / "pm", *small[:-1], "--redshifts", "0", "--code", "pm", "--reuse-ics", *mine)
 check("  and of another start", rc != 0 and "starts at z = 49" in log, log[-300:])
+headers = {}
 for code, step in (("pm", ("--pm-steps", "10")), ("tree", ())):
     go = ("twin", TMP / "pm", *wave[:-2], "--code", code, *step, "--no-dark-energy")
     env = {"LAMINA_JOB_SECONDS_LEFT": "300"}
@@ -302,6 +303,10 @@ for code, step in (("pm", ("--pm-steps", "10")), ("tree", ())):
     logs = [lamina(*go, "--continue", *args) for args in ((), ("--omega-m", "0.4", "--sigma-8", "0.7"), ("--omega-m", "0.5"), mine)]
     check(f"--code {code}: a stopped run goes on with its own matter density and sigma_8 only", rc == 75 and [r for r, _ in logs] == [1, 1, 1, 0]
           and all("other settings: --omega-m 0.5" in x for _, x in logs[:2]) and "other settings: --sigma-8 0.7" in logs[2][1], log[-300:] + str(logs)[-900:])
+    with h5py.File(snap) as f:
+        headers[code] = {k: np.asarray(v).tolist() for k, v in f["Header"].attrs.items()}
+check(f"  the two solvers write the same Header ({len(headers['pm'])} attributes)", headers["pm"] == headers["tree"] and headers["pm"]["Sigma8"] > 0
+      and headers["pm"]["OmegaCurvature"] == 0, headers)
 
 # ---- a tool that takes H(z) and the growth rate from the header ----
 N, Z = 32, 0.5

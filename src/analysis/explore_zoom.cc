@@ -19,6 +19,7 @@
 #include "h5util.h"
 #include "jobs.h"
 #include "proc.h"
+#include "json_get.h"
 #include "util.h"
 
 extern char** environ;
@@ -36,44 +37,13 @@ bool dir_ok(const std::string& p) {
     std::error_code ec;
     return !p.empty() && fs::is_directory(p, ec);
 }
-std::string expand(const std::string& p) {
-    if (!p.empty() && p[0] == '~') {
-        const char* h = std::getenv("HOME");
-        return std::string(h ? h : "") + p.substr(1);
-    }
-    return p;
-}
-const json::value* get(const json::object& o, const char* k) { return o.if_contains(k); }
-double num_or(const json::object& o, const char* k, double d) {
-    const json::value* v = get(o, k);
-    if (!v || v->is_null()) return d;
-    try {
-        return json_num(*v);
-    } catch (...) {
-        return d;
-    }
-}
 bool truthy_of(const json::object& o, const char* k, bool d) {
-    const json::value* v = get(o, k);
+    const json::value* v = o.if_contains(k);
     if (!v || v->is_null()) return d;
     if (v->is_bool()) return v->as_bool();
     if (v->is_number()) return json_num(*v) != 0;
     if (v->is_string()) return !v->as_string().empty();
     return d;
-}
-std::string str_of(const json::object& o, const char* k) {
-    const json::value* v = get(o, k);
-    return v && v->is_string() ? std::string(v->as_string()) : std::string();
-}
-std::string g10(double v) {                     // Python's f"{v:.10g}"
-    char b[64];
-    std::snprintf(b, sizeof b, "%.10g", v);
-    return b;
-}
-std::string gfmt(double v) {                    // f"{v:g}"
-    char b[64];
-    std::snprintf(b, sizeof b, "%g", v);
-    return b;
 }
 std::string exactly(double v) {                 // the fewest digits that read back as v (at least %g's)
     char b[64];
@@ -94,13 +64,13 @@ struct LatticeCells {
 };
 LatticeCells lattice_cells(const json::object& side, const std::string& root) {
     LatticeCells c;
-    if (get(side, "elements")) {
-        c.elements = str_of(side, "elements");
-        if (const std::string s = str_of(side, "lattice_sites"); !s.empty()) c.sites = s;
-        if (const double t = num_or(side, "lattice_tiles", 0); t > 1) c.tiles = std::to_string(int64_t(t));
+    if (side.contains("elements")) {
+        c.elements = jget::str(side, "elements");
+        if (const std::string s = jget::str(side, "lattice_sites"); !s.empty()) c.sites = s;
+        if (const double t = jget::num(side, "lattice_tiles", 0); t > 1) c.tiles = std::to_string(int64_t(t));
         if (c.sites == "ids_auto") c.tiles = "auto";
-        c.subdivide = int(num_or(side, "subdivide", 2));
-        c.smooth_sites = num_or(side, "smooth_sites", 2);
+        c.subdivide = int(jget::num(side, "subdivide", 2));
+        c.smooth_sites = jget::num(side, "smooth_sites", 2);
         if (const auto* v = side.if_contains("starts_as_given")) c.starts_as_given = v->is_bool() && v->as_bool();
     } else {
         std::ifstream in(root + ".runlog");
@@ -134,11 +104,11 @@ LatticeCells lattice_cells(const json::object& side, const std::string& root) {
 std::vector<std::string> ic_search_roots(const std::string& data_root, const std::vector<std::string>& extra) {
     std::vector<std::string> out;
     for (const auto& r : extra)
-        if (r.find_first_not_of(" \t") != std::string::npos) out.push_back(expand(r));
+        if (r.find_first_not_of(" \t") != std::string::npos) out.push_back(runlog::expand_user(r));
 #ifdef __APPLE__
     std::string name = data_root;
     while (name.size() > 1 && name.back() == '/') name.pop_back();
-    name = data_root.find_first_not_of(" \t") == std::string::npos ? "" : fs::path(expand(name)).filename().generic_string();
+    name = data_root.find_first_not_of(" \t") == std::string::npos ? "" : fs::path(runlog::expand_user(name)).filename().generic_string();
     if (!name.empty()) {
         std::error_code ec;
         std::vector<std::string> vols;
@@ -191,27 +161,27 @@ std::optional<ServerSettings> server_settings(const OutputSet& o, const std::str
     if (!snapshot.empty() && !file_ok(snapshot)) return std::nullopt;
     const OutputSet& run = o.parent ? *o.parent : o;
     if (auto s = sidecar(run.root)) {
-        const std::string input = snapshot.empty() ? str_of(*s, "input_file") : snapshot;
+        const std::string input = snapshot.empty() ? jget::str(*s, "input_file") : snapshot;
         if (!file_ok(input)) return std::nullopt;
-        const double dd = num_or(*s, "dim", 3);
+        const double dd = jget::num(*s, "dim", 3);
         const int dim = dd == 2 ? 2 : 3;
         ServerSettings kw;
         kw.snapshot = input;
-        kw.phase_space = (get(*s, "estimator") && get(*s, "estimator")->is_string() ? str_of(*s, "estimator") : "ps") == "ps";
+        kw.phase_space = jget::str(*s, "estimator", "ps") == "ps";
         kw.periodic = truthy_of(*s, "periodic", true);
-        kw.mpc_unit = num_or(*s, "mpc_unit", 1.0);
-        kw.input_type = int(num_or(*s, "input_type", 105));
+        kw.mpc_unit = jget::num(*s, "mpc_unit", 1.0);
+        kw.input_type = int(jget::num(*s, "input_type", 105));
         kw.dim = dim;
-        if (truthy_of(*s, "lagrangian_file", false)) kw.lagrangian_input = str_of(*s, "lagrangian_file");
+        if (truthy_of(*s, "lagrangian_file", false)) kw.lagrangian_input = jget::str(*s, "lagrangian_file");
         if (!ics.empty() && kw.phase_space) kw.lagrangian_input = ics;
-        if (const json::value* b = get(*s, "box"); b && b->is_array() && b->as_array().size() == size_t(2 * dim)) {
+        if (const json::value* b = s->if_contains("box"); b && b->is_array() && b->as_array().size() == size_t(2 * dim)) {
             kw.options.push_back("--box");
             for (const auto& v : b->as_array()) kw.options.push_back(py_float_repr(json_num(v)));
         }
-        const double alpha = num_or(*s, "alpha_shape", 3.0);
+        const double alpha = jget::num(*s, "alpha_shape", 3.0);
         if (!kw.periodic && kw.phase_space && alpha != 3.0) {
             kw.options.push_back("--ps-alpha-shape");
-            kw.options.push_back(gfmt(alpha));
+            kw.options.push_back(fmt_g(alpha));
         }
         return kw;
     }
@@ -265,14 +235,14 @@ std::string user_cache() { return jobs::local_cache_dir() + "/tessellations"; } 
 // the folders a tessellation may be beside or on: the scratch folder, then the data's
 std::vector<std::string> tessellation_places(const std::string& near, const TessFolders& folders) {
     std::vector<std::string> out;
-    for (const auto& d : {blank(folders.scratch) ? std::string() : expand(folders.scratch), near})
+    for (const auto& d : {blank(folders.scratch) ? std::string() : runlog::expand_user(folders.scratch), near})
         if (!blank(d) && dir_ok(d) && canonical_path(d).find("Mobile Documents") == std::string::npos) out.push_back(d);     // (iCloud Drive)
     return out;
 }
 }  // namespace
 
 std::string default_cache_dir(const std::string& near, const TessFolders& folders) {
-    if (!blank(folders.chosen)) return expand(folders.chosen);
+    if (!blank(folders.chosen)) return runlog::expand_user(folders.chosen);
     for (const auto& d : tessellation_places(near, folders))
         if (writable(d)) return tessellation_folder(d);
     return user_cache();
@@ -280,7 +250,7 @@ std::string default_cache_dir(const std::string& near, const TessFolders& folder
 
 std::vector<std::string> kept_cache_dirs(const std::string& near, const TessFolders& folders, const std::vector<std::string>& roots) {
     std::vector<std::string> out;
-    if (!blank(folders.chosen)) out.push_back(expand(folders.chosen));
+    if (!blank(folders.chosen)) out.push_back(runlog::expand_user(folders.chosen));
     const auto both = [&](const std::string& d) {
         for (auto& f : kept_tessellation_folders(d)) out.push_back(std::move(f));
     };
@@ -347,7 +317,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         return plan;
     }
     const bool ps = kw->phase_space, periodic = kw->periodic;
-    const std::string prec0 = str_of(side, "precision");
+    const std::string prec0 = jget::str(side, "precision");
     const std::string precision = prec0 == "single" || prec0 == "double" ? prec0 : "single";
     const bool flat = o.dim == 2;
     const std::string binary = (fs::path(p.repo) / jobs::binary_name(ps ? "ps" : "dtfe", precision, o.dim)).generic_string();
@@ -385,7 +355,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
     }
     const std::string root = out_dir + "/zoom";
     std::vector<std::string> cmd{binary, kw->snapshot, root, "--input-format", std::to_string(kw->input_type)};
-    if (kw->mpc_unit) cmd.insert(cmd.end(), {"--mpc-unit", g10(*kw->mpc_unit)});
+    if (kw->mpc_unit) cmd.insert(cmd.end(), {"--mpc-unit", fmt_g(*kw->mpc_unit, 10)});
     std::array<double, 2> e0{}, e1{};
     if (ps) {
         // the virtual full grid: the run's own cells along the slice axis (the window is the slab's cells), and
@@ -416,8 +386,8 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         cmd.insert(cmd.end(), kw->options.begin(), kw->options.end());
         cmd.push_back("--grid-window");
         for (size_t a = 0; a < grid.size(); a++) {
-            cmd.push_back(g10(window[a][0]));
-            cmd.push_back(g10(window[a][1]));
+            cmd.push_back(fmt_g(window[a][0], 10));
+            cmd.push_back(fmt_g(window[a][1], 10));
         }
         cmd.insert(cmd.end(), {"--field", "density_a", "velocity_a", "dispersion_a", "gradient_a", "--exact", "--ps-caustics"});
         plan.mass_weighted_map = !truthy_of(side, "volume_weighted", true);
@@ -445,14 +415,14 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         // (sites from the IDs alone: the initial conditions are not read, the run checked the IDs against them)
         const bool read_ics = !kw->lagrangian_input.empty() && !(lattice && sites == "ids");
         if (read_ics) cmd.insert(cmd.end(), {"--ps-lagrangian-input", kw->lagrangian_input});
-        const double alpha = num_or(side, "alpha_shape", 3.0);
+        const double alpha = jget::num(side, "alpha_shape", 3.0);
         if (!periodic && alpha != 3.0 && std::find(cmd.begin(), cmd.end(), "--ps-alpha-shape") == cmd.end())
-            cmd.insert(cmd.end(), {"--ps-alpha-shape", gfmt(alpha)});
+            cmd.insert(cmd.end(), {"--ps-alpha-shape", fmt_g(alpha)});
         cmd.insert(cmd.end(), {"--run-mode", "balanced"});
         plan.tess = tess_run(*kw, precision == "double" ? 8 : 4);
         const bool ids = sites == "ids" || sites == "ids_auto";
         const std::string lagrangian = read_ics ? kw->lagrangian_input : "";
-        const std::string cache = expand(!blank(p.cache_dir) ? p.cache_dir
+        const std::string cache = runlog::expand_user(!blank(p.cache_dir) ? p.cache_dir
                                          : lattice ? kept_lattice_dir(kw->snapshot, lagrangian, ids, plan.smooth_sites, plan.starts_as_given, run.dir, p.folders)
                                                    : kept_cache_dir(plan.tess, run.dir, p.folders, p.ic_roots));
         if (lattice) {
@@ -487,8 +457,8 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
             if (free > 0 && needs > free) plan.whole_bytes = 0;
             else if (plan.whole_bytes) part = std::array<int, 3>{1, 1, 1};
         }
-        if (!part && !flat && num_or(side, "partition", 0) > 0) {
-            const int m = int(num_or(side, "partition", 0));
+        if (!part && !flat && jget::num(side, "partition", 0) > 0) {
+            const int m = int(jget::num(side, "partition", 0));
             part = std::array<int, 3>{m, m, m};
         }
         cmd.insert(cmd.end(), {"--tessellation-cache", cache});
@@ -519,8 +489,8 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
             cmd.insert(cmd.end(), {"--padding", "15"});
         cmd.push_back("--region-mpc");
         for (size_t a = 0; a < grid.size(); a++) {
-            cmd.push_back(g10(region[a][0]));
-            cmd.push_back(g10(region[a][1]));
+            cmd.push_back(fmt_g(region[a][0], 10));
+            cmd.push_back(fmt_g(region[a][1], 10));
         }
         const std::string ds = run.scalar_dataset();
         cmd.insert(cmd.end(), {"--field", "density_a", "velocity_a", "gradient_a"});
@@ -529,14 +499,10 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         if (!ds.empty()) cmd.insert(cmd.end(), {"--scalar-dataset", ds});
         cmd.insert(cmd.end(), {"--run-mode", "balanced"});
     }
-    // the device, pinned so a LAMINA_GPU from the login shell does not decide (runspec.zoom_gpu): PS-DTFE's exact cell
-    // averages on the CPU as a grid run's, standard DTFE's the program's pick
     for (char** e = environ; e && *e; e++) {
         const std::string s(*e);
-        if (starts_with(s, "CLICOLOR_FORCE=") || starts_with(s, "LAMINA_GPU=") || starts_with(s, "DTFE_GPU=")) continue;
-        plan.env.push_back(s);
+        if (!starts_with(s, "CLICOLOR_FORCE=")) plan.env.push_back(s);
     }
-    plan.env.push_back(std::string("LAMINA_GPU=") + (ps ? "0" : "auto"));
     plan.cmd = cmd;
     plan.ps = ps;
     plan.out_dir = out_dir;
@@ -619,7 +585,7 @@ void run_exact(const ExactPlan& plan, ExactRun& run, const std::function<void(co
     }
     const int rc = child.wait();
     run.pid = -1;
-    if (run.cancel) throw std::runtime_error(kCancelled);
+    if (run.cancel) throw Cancelled();
     if (rc == -SIGKILL) throw std::runtime_error(fs::path(plan.cmd[0]).filename().generic_string() + " was " + kKilled);
     if (rc != 0) {
         for (const auto& line : tail)
@@ -701,7 +667,7 @@ std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ra
         if (!e.lattice_cached && !plan.cache_dir.empty()) e.new_gb = sites * lattice_site_bytes(plan) / 1e9;
         e.work.particles = e.lattice_cached ? n_part * share : n_part;
         route = plan.elements + " " + std::to_string(cut) + (e.lattice_cached ? ", lattice kept" : ", lattice placed");
-        if (e.smooth) route.insert(route.find(", "), ", " + gfmt(plan.smooth_sites) + " sites");
+        if (e.smooth) route.insert(route.find(", "), ", " + fmt_g(plan.smooth_sites) + " sites");
     } else {
         const bool recorded = globals_recorded(plan.cache_dir, plan.snapshot, plan.lagrangian);
         double load_vert = 0, build_vert = 0;

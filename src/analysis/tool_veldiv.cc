@@ -372,6 +372,9 @@ int run_veldiv(int argc, char** argv) {
         const double om_z = omega_m * p3 / e2;
         const double f_growth = theory::growth_rate(z, cosmo);
         const double slope_theory = -a_scale * H_z * f_growth;
+        // the velocity beside its divergence where that is made here, else the two fields and their masks
+        const double fields = from_velocity && div_file.empty() ? 4 * div_bytes : 2 * div_bytes + 2;
+        blocks_or_refuse({"the two fields need", n, fields}, free_memory_room());
         TableWriter t(out);
         auto run = [&](auto tag) {
             using T = decltype(tag);

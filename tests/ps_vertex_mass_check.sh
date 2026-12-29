@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # PS-DTFE --ps-vertex-mass (vertex mass = sum of particleMass/degree over a tet's vertices; the production default).
-# Checks mass conservation, degree-pass idempotency, the perturbed-IC bias, CPU/GPU parity and dropped tets; runs print their own labels.
+# Checks mass conservation, degree-pass idempotency, the perturbed-IC bias and dropped tets; runs print their own labels.
 # Usage: tests/ps_vertex_mass_check.sh [--no-build]
 
 set -euo pipefail
@@ -25,8 +25,6 @@ echo "============================================================"
 
 build_target "${1:-}" PS-DTFE o_ps
 [ -x "${BIN}" ] || { echo "FAIL: ${BIN} not built"; exit 1; }
-GPU_BUILT=0
-[ -f o_ps/.gpu_mode_off ] || GPU_BUILT=1
 # capture FIRST -- piping the binary straight into grep -q would SIGPIPE it under pipefail
 # a help that fails is a broken binary, not a missing feature (skip_or_fail, tests/lib.sh)
 FULL_HELP="$("${BIN}" --full-help 2>/dev/null)" || { echo "FAIL: ${BIN} --full-help exited non-zero"; exit 1; }
@@ -87,23 +85,17 @@ echo ">> run 4: single-stream pancake, perturbed ICs, default masses (the bias)"
 run "${TMP}/pvm_lin_pic" "${SNAP_PIC}"
 echo ">> run 5: single-stream pancake, perturbed ICs, --ps-vertex-mass (the fix)"
 run "${TMP}/pvm_lin_picvm" "${SNAP_PIC}" --ps-vertex-mass
-if [ "${GPU_BUILT}" -eq 1 ]; then
-    echo ">> run 6: pancake, --ps-vertex-mass --gpu (GPU parity)"
-    run "${TMP}/pvm_pan_vmg" "${SNAP_PAN}" --ps-vertex-mass --gpu
-else
-    echo ">> run 6 skipped (CPU-only build: no GPU parity to check)"
-fi
-echo ">> run 7: crossed waves (DROPS degenerate cells), --ps-vertex-mass"
+echo ">> run 6: crossed waves (DROPS degenerate cells), --ps-vertex-mass"
 run "${TMP}/pvm_crw_vm" "${SNAP_CRW}" --ps-vertex-mass
 
 echo ">> checking the numbers ..."
-"${PY}" - "${TMP}" "${GRID}" "${GPU_BUILT}" "${ALPHA}" <<'PY'
+"${PY}" - "${TMP}" "${GRID}" "${ALPHA}" <<'PY'
 import sys
 
 import numpy as np
 import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
-tmp, grid, gpu, alpha = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+tmp, grid, alpha = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 ncell = grid ** 3
 fails = []
 
@@ -159,23 +151,6 @@ check("C perturbed-IC mass conserved (vertex-mass)", abs((dv + 1).mean() - 1.0) 
 dc = load(f"{tmp}/pvm_crw_vm", ".den")
 check("E crossed-waves mass survives dropped tets", abs(dc.mean() - 1.0) < 5e-5,
       f"mean = {dc.mean():.8f} (counting every tet: ~0.99942)")
-
-# ---------- (D) GPU parity with the flag ----------
-if gpu:
-    dc = load(f"{tmp}/pvm_pan_vm", ".den")
-    dg = load(f"{tmp}/pvm_pan_vmg", ".den")
-    sc = np.fromfile(f"{tmp}/pvm_pan_vm.streams", dtype=REAL)
-    sg = np.fromfile(f"{tmp}/pvm_pan_vmg.streams", dtype=REAL)
-    vc = load(f"{tmp}/pvm_pan_vm", ".vel", 3)
-    vg = load(f"{tmp}/pvm_pan_vmg", ".vel", 3)
-    eq = float((sc == sg).mean())
-    mrel_d = float(np.abs(dc - dg).mean() / (np.abs(dc).max() + 1e-30))
-    mrel_v = float(np.abs(vc - vg).mean() / (np.abs(vc).max() + 1e-30))
-    check("D GPU streams match CPU", eq == 1.0, f"{eq*100:.4f}% equal (exact inside test on both: must be 100%)")
-    check("D GPU density matches CPU", mrel_d < 1e-4, f"mean rel = {mrel_d:.3e}")
-    check("D GPU velocity matches CPU", mrel_v < 1e-4, f"mean rel = {mrel_v:.3e}")
-else:
-    print("   SKIP D GPU parity (CPU-only build)")
 
 print("-" * 60)
 if fails:

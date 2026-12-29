@@ -62,7 +62,9 @@ struct VoidSettings {
     // the raw-density delta08 (raw_radius.py), measured for the well-resolved voids
     bool raw = true;
     double raw_step_cells = 0.5, raw_reach_frac = 0.45, raw_level = -0.8;
-    int raw_dirs = 256, raw_block = 24, raw_algorithm = 1;
+    // 2: the enclosed mean of every cell of the sphere (ball_mean.h). 1: from shells sampled in raw_dirs directions, raw_block
+    // shells at a time (Python): on a 256^3 grid 1 % off for voids of 5 Mpc, 6 % for the largest, 15 % and more for a few
+    int raw_dirs = 256, raw_block = 24, raw_algorithm = 2;
     bool recentre = true;
     double rc_smooth_cells = 1.0, rc_search_frac = 0.5;
     int rc_iter = 8, rc_algorithm = 1;
@@ -200,6 +202,9 @@ struct RawRadii {
 // raw_radii_cells: the enclosed raw_level radius about each cell on the raw rho/rho_bar.
 RawRadii raw_radii(const Grid<float>& rho, const std::vector<Cell>& cells, const Frame& frame,
                    const VoidSettings& s);
+// The same from sums over the grid that are kept from call to call (raw_algorithm 2).
+class BallMean;
+RawRadii raw_radii(BallMean& balls, const std::vector<Cell>& cells, const Frame& frame, const VoidSettings& s);
 
 // distinct_voids: deepest first, a centre inside the sphere a kept void claims (its radius in cells; NaN: neither claims
 // nor counts) is not distinct. One flag per void; by: the void whose sphere holds each one that is not (-1: none).

@@ -42,19 +42,7 @@ namespace {
 namespace po = boost::program_options;
 namespace fs = std::filesystem;
 
-// a TNG snapshot name ('050') as a number; -1 when it is none
-int64_t snap_number(const std::string& s) {
-    if (s.empty() || !std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; })) return -1;
-    return std::stoll(s);
-}
-
 void say(const std::string& s) { std::cerr << s << std::endl; }
-
-std::string gfmt(double v, int digits = 6) {
-    char b[64];
-    std::snprintf(b, sizeof b, "%.*g", digits, v);
-    return b;
-}
 
 constexpr double kSurviveFrac = 0.5;      // the shared fraction that makes a descendant THE descendant
 constexpr double kSplitFrac = 0.25;       // the fraction each of >= 2 descendants needs for a split
@@ -734,13 +722,7 @@ void set_voids(Snap& s, const VoidCatalogue& cat) {
     s.box = cat.frame.box_mpc();
     s.sigma_cells = cat.settings.sigma_cells;
     const double cap = kFateMaxSigma * std::max(s.sigma_cells, 1.0);
-    const std::vector<double> rv = r_v_mpc_of(cat, "crossing");
-    std::vector<uint8_t> sel(cat.size());
-    for (size_t i = 0; i < sel.size(); i++) sel[i] = cat.well_resolved[i] && std::isfinite(rv[i]);
-    const std::vector<uint8_t> keep = distinct_mask(cat, sel);
-    s.rows.clear();
-    for (size_t i = 0; i < keep.size(); i++)
-        if (keep[i]) s.rows.push_back(int64_t(i));
+    s.rows = distinct_rows(cat);
     // the pool: the followed rows first (their R_v), then every other row with a usable claim, ascending
     const float fcell = float(s.cell);
     std::vector<uint8_t> in_sample(cat.size(), 0);
@@ -1061,7 +1043,7 @@ int run_fate(int argc, char** argv) {
                                          int64_t(s.rows.size()), chunk);
             s.members = std::move(r.kept);
             say("lamina fate:   snapshot " + snap_label(s) + ": " + std::to_string(s.rows.size()) + " followed voids, " +
-                std::to_string(s.members.ids.size()) + " member particles read in " + gfmt(omp_get_wtime() - t0, 3) + " s");
+                std::to_string(s.members.ids.size()) + " member particles read in " + fmt_g(omp_get_wtime() - t0, 3) + " s");
         }
         return s.members;
     };
@@ -1102,7 +1084,7 @@ int run_fate(int argc, char** argv) {
                                          int64_t(b.rows.size()), chunk);
             say("lamina fate:   snapshot " + snap_label(b) + ": " + std::to_string(b.rows.size()) + " followed voids of " +
                 std::to_string(b.pool_rows.size()) + " in the pool streamed against " + std::to_string(pm.size()) +
-                " progenitor set(s) in " + gfmt(omp_get_wtime() - t0, 3) + " s (" + std::to_string(r.n_pairs) +
+                " progenitor set(s) in " + fmt_g(omp_get_wtime() - t0, 3) + " s (" + std::to_string(r.n_pairs) +
                 " member pairs)");
             if (keep) b.members = std::move(r.kept);
             for (size_t t = 0; t < todo.size(); t++) {

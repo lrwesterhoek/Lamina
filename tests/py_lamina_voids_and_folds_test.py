@@ -94,7 +94,7 @@ def simulate(sim, rms=2.5, seed=5):
 
 def lamina(*args, env=None, **more):
     e = {k: v for k, v in os.environ.items() if k not in ("LAMINA_DATA_ROOT", "LAMINA_SIM", "EXPLORE_TABLES", "FIELDS")}
-    e.update(LAMINA_DATA_ROOT=str(ROOT), LAMINA_REPO=str(REPO), OMP_NUM_THREADS="2", OMP_WAIT_POLICY="passive", LAMINA_GPU="0", **{k: str(v) for k, v in (env or {}).items()})
+    e.update(LAMINA_DATA_ROOT=str(ROOT), LAMINA_REPO=str(REPO), OMP_NUM_THREADS="2", OMP_WAIT_POLICY="passive", **{k: str(v) for k, v in (env or {}).items()})
     p = subprocess.run([str(LAMINA), *map(str, args)], capture_output=True, text=True, env=e, timeout=600, cwd=REPO, **more)
     return p.returncode, p.stdout + p.stderr
 
@@ -115,7 +115,7 @@ def name(kind, first, files, sigma, m):
     for f in files:
         st = os.stat(f)
         key += f"|{os.path.realpath(f)}|{st.st_size}|{st.st_mtime_ns}"
-    key += f"|{sigma:.9g}|{m}"
+    key += f"|{sigma:.9g}|{m}" + ("|cells" if kind == "fates" else "")
     return CACHE / "tables" / f"{kind}.{Path(first).parent.name}.{sigma:.4g}Mpc.{hashlib.sha1(key.encode()).hexdigest()[:16]}.hdf5"
 
 
@@ -331,7 +331,7 @@ def t_places():
     rc, out = lamina("explore", "tables", link / SIM / "snapdir_001" / "ps_output", "--root", link, "--plan")
     assert {r[1]: (r[2], [Path(x) for x in r[5:] if x.startswith(str(CACHE))]) for r in (ln.split("\t") for ln in out.splitlines())} == {
         t: (v[0], [x for x in v[3] if str(x).startswith(str(CACHE))]) for t, v in plan(grids(1)).items()}, out
-    e = dict(os.environ, LAMINA_REPO=str(REPO), OMP_NUM_THREADS="1", LAMINA_GPU="0")
+    e = dict(os.environ, LAMINA_REPO=str(REPO), OMP_NUM_THREADS="1")
     both = [subprocess.Popen([str(LAMINA), "explore", "tables", str(far / "snapdir_002" / "ps_output"), "--root", str(empty), "--make", "tree,fates"], env=e, cwd=REPO,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(2)]
     said = [p.communicate(timeout=600)[0] for p in both]

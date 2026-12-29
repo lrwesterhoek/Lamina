@@ -91,10 +91,9 @@ std::optional<MarkLayer> sphere_mark(const ex::OutputSet& o, const SliceGeom& g,
 }  // namespace
 
 bool ExploreControls::cosmology_read(bool place) {
-    const std::string file = current_->snapshot_file().value_or("");
-    if (file.empty() || file == cosmology_of_ || ex::flow::cosmology_known(file)) return true;
-    preset_read([file] { ex::flow::read_cosmology(file); }, [this, file, place] {
-        cosmology_of_ = file;
+    if (current_->root == cosmology_of_ || ex::cosmology_known(*current_)) return true;
+    preset_read([o = std::shared_ptr<const ex::OutputSet>(current_)] { (void)ex::cosmology(*o); }, [this, root = current_->root, place] {
+        cosmology_of_ = root;
         if (place) preset_place();
     });
     return false;
@@ -102,7 +101,9 @@ bool ExploreControls::cosmology_read(bool place) {
 
 // the top of a divergence's colours: what a void tends to as it empties
 std::string ExploreControls::divergence_reach() {
-    return std::to_string(std::lround(cosmology_read(true) ? emptied_divergence(*current_).value_or(60) : 60));
+    const bool known = cosmology_read(true);
+    const lamina::LastAnswers last;
+    return std::to_string(std::lround(known ? emptied_divergence(*current_).value_or(60) : 60));
 }
 
 void ExploreControls::add_map_presets(std::vector<ViewPreset>& all) {

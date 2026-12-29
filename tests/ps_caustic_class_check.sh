@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# PS-DTFE caustic stratification ('.causticClass', --ps-caustics on the CPU): the number of negative real eigenvalues of the
+# PS-DTFE caustic stratification ('.causticClass', --ps-caustics): the number of negative real eigenvalues of the
 # deformation tensor J = Ax * Lag^-1 (constant, hence exact, per tetrahedron) is k = 0 uncollapsed, 1 wall, 2 filament, 3 node.
 # Asserted on the crossed-wave snapshot, whose multiplicity structure is known by construction.
 #   A  '.causticClass' is written and uses only the documented bits (0..6).
 #   B  The parity bits agree EXACTLY with '.caustic'
 #   C  k = 0 in every single-stream cell -- no axis can have collapsed where there is one stream.
 #   D  The mean stream count increases strictly with k: uncollapsed < wall < filament < node.
-#   E  The GPU deposit reproduces BOTH '.caustic' and '.causticClass' byte-for-byte.
 #   J  The fold flag is the GEOMETRIC overlap of a folded tetrahedron
 # Usage: tests/ps_caustic_class_check.sh [--no-build]
 
@@ -174,15 +173,7 @@ done
 # and one default run: the opt-in flag must be the ONLY way bit 7 appears
 "${BIN}" "${TMP}/pcc_w1.8.hdf5" "${TMP}/pcc_nocusp" --grid 48 --periodic --field density \
          --mpc-unit 1 --max-concurrent 1 --ps-caustics >/dev/null
-# --gpu with the cusp indicator: the deposit runs on the CPU (the stencil needs the triangulation's neighbours),
-# so bits 7 and 8 are the CPU run's, byte for byte -- a GPU deposit left them unset in nearly every cell
-GPUG=0
-[ -d o_ps ] && [ ! -f o_ps/.gpu_mode_off ] && grep -q "METAL=1" o_ps/.build_mode 2>/dev/null && GPUG=1
-if [ "${GPUG}" = 1 ]; then
-    "${BIN}" "${TMP}/pcc_w1.0.hdf5" "${TMP}/pcc_c1.0_gpu" --grid 48 --periodic --field density \
-             --mpc-unit 1 --max-concurrent 1 --ps-caustics --ps-caustic-cusps --gpu > "${TMP}/pcc_c1.0_gpu.log" 2>&1
-fi
-"${PY}" - "${TMP}" "${GPUG}" <<'PYEOF' || py_rc=1
+"${PY}" - "${TMP}" <<'PYEOF' || py_rc=1
 import sys
 import numpy as np
 import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
@@ -211,17 +202,6 @@ check(rate < 0.01, f"A*k=1.8 (no cusps exist): false-positive rate {rate*100:.3f
 t = mask("pcc_c1.0")
 tang = int((((t >> 7) & 1) != 0).sum())
 check(tang > 0, f"A*k=1.0 (fold exactly tangent): {tang} cells flagged on the tangency plane")
-
-if len(sys.argv) > 2 and sys.argv[2] == "1":
-    import filecmp
-    log = open(f"{tmp}/pcc_c1.0_gpu.log").read()
-    gt = mask("pcc_c1.0_gpu")
-    check(filecmp.cmp(f"{tmp}/pcc_c1.0.causticClass", f"{tmp}/pcc_c1.0_gpu.causticClass", shallow=False)
-          and "needs the CPU deposit" in log,
-          f"--gpu with --ps-caustic-cusps deposits on the CPU: '.causticClass' byte-identical to the CPU run "
-          f"({int((((gt >> 7) & 1) != 0).sum())} cusp cells)")
-else:
-    print("   SKIP  --gpu with --ps-caustic-cusps (CPU-only build)")
 
 sys.exit(1 if fails else 0)
 PYEOF
@@ -337,9 +317,7 @@ echo "    J2 folds the samples missed ARE flagged (non-vacuous), and are exactly
 echo "    J3 the flag does not depend on the deposit (nSub 1 == nSub 3 == the exact deposit) and is exactly the"
 echo "       cells the exact deposit gives more than one stream (r3d volumes: shares no code with the flag);"
 echo "    J4 bit 0 (per sample) is present in every fold cell, so '(bits & 3) == 3' loses none;"
-echo "    J5 '--partition 2 2 2' and the GPU deposit give byte-identical '.caustic'."
-GPUJ=0
-[ -d o_ps ] && [ ! -f o_ps/.gpu_mode_off ] && grep -q "METAL=1" o_ps/.build_mode 2>/dev/null && GPUJ=1
+echo "    J5 '--partition 2 2 2' gives a byte-identical '.caustic'."
 for geo in pan crw; do
     if [ "${geo}" = pan ]; then gen=(--amplitude-factor 1.05); else gen=(--amplitude-factor 1.3 --crossed-waves); fi
     "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${TMP}/pcj_input_${geo}.hdf5" --n 27 --box "${BOX}" \
@@ -351,18 +329,14 @@ for geo in pan crw; do
     "${BIN}" "${J[@]}" "${TMP}/pcj_${geo}_a3"  "${JO[@]}" --max-concurrent 1 --field density_a --subsamples 3 >/dev/null
     "${BIN}" "${J[@]}" "${TMP}/pcj_${geo}_ex"  "${JO[@]}" --max-concurrent 1 --field density --exact >/dev/null
     "${BIN}" "${J[@]}" "${TMP}/pcj_${geo}_par" "${JO[@]}" --field density density_a --subsamples 3 --partition 2 2 2 >/dev/null
-    if [ "${GPUJ}" = 1 ]; then
-        "${BIN}" "${J[@]}" "${TMP}/pcj_${geo}_gpu" "${JO[@]}" --max-concurrent 1 --field density density_a \
-                 --subsamples 3 --gpu >/dev/null
-    fi
 done
-"${PY}" - "${TMP}" "${ROOT}/python" "${GPUJ}" <<'PYEOF' || py_rc=1
+"${PY}" - "${TMP}" "${ROOT}/python" <<'PYEOF' || py_rc=1
 import filecmp
 import sys
 import numpy as np
 import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
-tmp, pydir, gpu = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+tmp, pydir = sys.argv[1], sys.argv[2]
 sys.path.insert(0, pydir)
 from dtfelib.io import STREAM_TOL, caustic_is_fold, single_stream_mask
 
@@ -411,50 +385,8 @@ for geo, title in (("pan", "pancake"), ("crw", "crossed waves")):
     check(neg_only == 0 and bool((cc[fold] & 1).all()), f"J4 bit 0 set in every fold cell ({neg_only} det<0-only cells)")
     check(filecmp.cmp(f"{tmp}/{s}.caustic", f"{tmp}/pcj_{geo}_par.caustic", shallow=False),
           "J5 '--partition 2 2 2' '.caustic' byte-identical")
-    if gpu:
-        check(filecmp.cmp(f"{tmp}/{s}.caustic", f"{tmp}/pcj_{geo}_gpu.caustic", shallow=False),
-              "J5 GPU '.caustic' byte-identical (the host marks the GPU's folded tetrahedra)")
-    else:
-        print("   SKIP  J5 GPU (CPU-only build)")
 sys.exit(1 if fails else 0)
 PYEOF
-
-echo ""
-echo "(E) GPU behaviour: BOTH the fold flag and the full stratification must match the CPU exactly"
-echo "    (the double build, whose GPU works on float copies, to 1e-4 of the cells)."
-echo "    The per-tet mask reaches the kernel through the otherwise-unused 'dens' buffer."
-# GPU grid == CPU grid ($1 = extension): byte for byte in the single build. The double build hands the GPU
-# float copies of its double tetrahedra (ps_double_check D5), so a sample on a face may count differently there:
-gpu_matches() {
-    cmp -s "${OUT}.$1" "${OUT}_gpu.$1" && return 0
-    precision_double || return 1
-    "${PY}" - "${OUT}.$1" "${OUT}_gpu.$1" <<'EOF2'
-import sys
-import numpy as np
-a, b = (np.fromfile(f, dtype=np.float64) for f in sys.argv[1:3])
-fr = float(np.mean(a != b)) if a.size == b.size and a.size else 1.0
-print(f"         (double build: {fr:.1e} of the cells differ -- the GPU's float copies of the tetrahedra; <= 1e-4 passes)")
-sys.exit(0 if fr <= 1e-4 else 1)
-EOF2
-}
-if [ -d o_ps ] && [ ! -f o_ps/.gpu_mode_off ]; then   # a GPU build (the Metal stamp)
-    msg="$("${BIN}" "${SNAP}" "${OUT}_gpu" --grid "${GRID}" --periodic --field density --mpc-unit 1 \
-            --max-concurrent 1 --ps-caustics --gpu 2>&1 || true)"
-    if gpu_matches caustic; then
-        echo "   PASS  GPU '.caustic' matches the CPU (byte for byte; the double build to 1e-4 of the cells)"
-    else
-        echo "   FAIL  GPU '.caustic' differs from the CPU"
-        py_rc=1
-    fi
-    if gpu_matches causticClass; then
-        echo "   PASS  GPU '.causticClass' matches the CPU (mask rides in the dens buffer; byte for byte, the double build to 1e-4 of the cells)"
-    else
-        echo "   FAIL  GPU '.causticClass' differs from the CPU"
-        py_rc=1
-    fi
-else
-    echo "   SKIP  (CPU-only build)"
-fi
 
 echo ""
 echo "------------------------------------------------------------"

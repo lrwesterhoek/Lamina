@@ -16,10 +16,10 @@ from pathlib import Path
 from . import config
 from .io import FieldSet
 from .cli import require_sim, sim_dir
-from . import fields as dtfe
+from . import gridtools as dtfe
 from .settings import (VOID_GATES, void_gate, set_smoothing, add_smoothing_mpc_arg,  # noqa: F401 (re-exported)
-                       apply_smoothing_args, smoothing_tag, smoothing_length_mpc, ellipsoid_cuts_mpc,
-                       gate_cuts_mpc, _param_hash, cache_dir, canonical_snapshot_id, save_global_limits,
+                       apply_smoothing_args, smoothing_tag, smoothing_length_mpc,
+                       _param_hash, cache_dir, canonical_snapshot_id, save_global_limits,
                        load_snapshot_limits, record_limits, load_global_limits, series_vmax, _limits_path,
                        _snapshot_limits_path)
 
@@ -158,6 +158,26 @@ def build_void_catalog(delta_s: np.ndarray, hessian: dict) -> dict:
     cat['cuts_mpc'] = _cuts_array()                     # the cuts (in Mpc) the well_resolved flag was taken with
     cat['deep_threshold'] = np.float64(config.DEEP_VOID_THRESHOLD)   # the threshold 'deep' was taken at
     return cat
+
+
+def ellipsoid_cuts_mpc() -> dict[str, float]:
+    """config.ELLIPSOID_CUT_RULES in Mpc for the current simulation and smoothing, read at CALL time (the plot
+    scripts' --smooth sets config.SMOOTHING_SIGMA_CELLS after import, so an import-time value would hold the
+    gate at 100 cells): min_axis_mpc = rule x cell, max_axis_mpc = min(rule x sigma, rule x box), the ratio."""
+    r, cell = config.ELLIPSOID_CUT_RULES, float(config.CELL_SIZE)
+    return {'min_axis_mpc': float(r['min_axis_cells']) * cell,
+            'max_axis_mpc': min(float(r['max_axis_sigma']) * smoothing_length_mpc(),
+                                float(r['max_axis_box_frac']) * float(config.BOX_SIZE)),
+            'max_axis_ratio': float(r['max_axis_ratio'])}
+
+
+def gate_cuts_mpc() -> dict[str, float]:
+    """The cuts the returned catalogue's well_resolved is taken with under void_gate(): ellipsoid_cuts_mpc(), with
+    max_axis_mpc = inf under 'none'."""
+    cuts = ellipsoid_cuts_mpc()
+    if void_gate() == 'none':
+        cuts['max_axis_mpc'] = float('inf')
+    return cuts
 
 
 def gate_view(cat: dict) -> dict:
@@ -611,3 +631,12 @@ def products(snapshot: int | str, redshift: float | None = None, sim: str | None
     set through the environment. coarsen: SnapshotProducts' (the launcher's voids of a large grid)."""
     return SnapshotProducts(snapshot, redshift, sim=sim, method=method, prefix=prefix, data_root=data_root,
                             coarsen=coarsen)
+
+
+def fields_of(products, tidal: bool = False, say=print) -> dict:
+    """lamina.fields_at for a SnapshotProducts (its simulation, snapshot, estimator, prefix, data root and blocks)."""
+    from . import lamina
+    p = products
+    method = getattr(p.fs, "method", None) or p.method
+    return lamina.fields_at(p.sim, p.snapshot, method, p.prefix, p.data_root, tidal=tidal, coarsen=int(getattr(p, "coarsen", 1)),
+                            say=say)

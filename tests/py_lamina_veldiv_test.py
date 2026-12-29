@@ -111,7 +111,7 @@ def same(t, ref, exact_div=True):
     assert t["@density_mean"] == float(ref["mean"])
     assert np.array_equal(t["sample_delta"], ref["ds"].astype(float)), "the scatter sample's contrasts"
     assert np.array_equal(t["sample_divergence"], ref["vs"].astype(float)), "the scatter sample's divergences"
-    from dtfelib import fields as dtfe
+    from dtfelib import gridtools as dtfe
     for ax in (0, 1, 2):
         assert np.array_equal(t[f"delta_slice{ax}"], dtfe.extract_2d_slice(ref["delta"], ax)), f"delta plane {ax}"
         assert np.array_equal(t[f"divergence_slice{ax}"], dtfe.extract_2d_slice(ref["div"], ax)), f"div plane {ax}"

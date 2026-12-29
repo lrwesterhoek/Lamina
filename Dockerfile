@@ -1,5 +1,5 @@
-# DTFE / PS-DTFE build image (Ubuntu). Builds BOTH binaries (CPU-only; the Metal GPU path is
-# macOS-only) and runs the fast test battery as a build sanity stage, so a successful
+# DTFE / PS-DTFE build image (Ubuntu). Builds BOTH binaries
+# and runs the fast test battery as a build sanity stage, so a successful
 # `docker build` is a known-good toolchain + build + smoke-tested binaries.
 #
 #   docker build -t dtfe .

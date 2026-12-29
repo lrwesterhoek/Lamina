@@ -11,6 +11,7 @@
 
 #include "../analysis/ascii.h"
 #include "../analysis/jobs_detail.h"
+#include "../analysis/json_get.h"
 #include "../analysis/preset_needs.h"
 #include "../analysis/run_plan.h"
 #include "../analysis/util.h"
@@ -22,10 +23,6 @@ namespace {
 std::string n3(int64_t n) { return jobs::detail::snap3(n); }
 std::string plural(int64_t n) { return n != 1 ? "s" : ""; }
 
-double num_of(const json::object& r, const char* k) {
-    const json::value* v = r.if_contains(k);
-    return v && v->is_number() ? v->to_number<double>() : 0.0;
-}
 std::string number(double gigabytes) {               // of 2^30 bytes, without the unit
     std::string t = gb::memory(gigabytes * gb::kMemory);
     return t.substr(0, t.size() - 3);
@@ -213,13 +210,12 @@ bool ShownJob::checkable() const {
 bool ShownJob::custom_checkable() const {
     // the check of a file of one's own needs the estimator's binary and the file (the standard binary reports too)
     return !custom.input_file.empty() && jobs::detail::is_file(jobs::detail::expanded(custom.input_file)) &&
-           jobs::detail::is_file(custom.binary());
+           is_program(custom.binary());
 }
 
 std::optional<times::Expected> ShownJob::cpu_time() const {
     if (job != GRIDS || spec.is_stack()) return std::nullopt;
     auto q = jobs::earlier_runs_query(spec, spec.sim, spec.grid, double(jobs::plane_points(spec.slice_plane)));
-    q.gpu = false;
     q.sliced = !spec.slice_plane.empty();
     q.run_mode = "";
     return runlog::time_estimate(records(), q);
@@ -255,7 +251,7 @@ std::string ShownJob::estimate(const std::vector<jobs::Step>& steps, const std::
         std::vector<std::string> parts;
         if (const std::string d = disk_text(disk); !d.empty()) parts.push_back(d);
         const std::string input = jobs::detail::expanded(custom.input_file);
-        auto q = runlog::query_of(custom.command(), custom.run_mode, custom.mode().gpu);
+        auto q = runlog::query_of(custom.command(), custom.run_mode);
         q.sim = input;
         if (jobs::detail::is_file(input)) q.particles = jobs::particles_in(input);
         if (q.sliced) q.points = double(jobs::plane_points(custom.sample_points));
@@ -351,7 +347,7 @@ std::vector<ShownJob::Planned> ShownJob::to_plan() const {
                     const std::string key = plan_key(pipe, sim, nu);
                     out.push_back({key, n, jobs::plan_steps(pipe, pipe.check_step(sim, {n}, nu))});
                     const json::object* plan = plan_of(key);
-                    if (!plan || num_of(*plan, "predicted_gb") <= memory_room() || nu / 2 < jobs::kAdaptiveMinNu) break;      // (0: no slice)
+                    if (!plan || jget::num(*plan, "predicted_gb") <= memory_room() || nu / 2 < jobs::kAdaptiveMinNu) break;      // (0: no slice)
                 }
         }
     }
@@ -373,7 +369,7 @@ double ShownJob::memory_room() const { return jobs::memory_room_gb(job_spec(), r
 ShownJob::MemoryFit ShownJob::memory_fit(const jobs::JobSpec& s, const json::object& plan, const std::string& sim, int64_t grid,
                                        const std::string& points) const {
     MemoryFit f;
-    f.need = num_of(plan, "predicted_gb");
+    f.need = jget::num(plan, "predicted_gb");
     f.room = memory_room();
     f.sure = !plan.contains("quick");
     const double alone = jobs::memory_room_gb(s, true);
@@ -384,7 +380,7 @@ ShownJob::MemoryFit ShownJob::memory_fit(const jobs::JobSpec& s, const json::obj
     f.alone = f.need <= alone;
     // (the grids that find no room in the scratch folder stay in memory)
     const std::string& scratch = s.is_custom() ? custom.scratch_dir : s.kind() == "pipeline" ? pipe.scratch_dir : spec.scratch_dir;
-    if (const double bytes = num_of(plan, "scratch_b"); bytes > 0) {
+    if (const double bytes = jget::num(plan, "scratch_b"); bytes > 0) {
         const double free = disk_free_bytes(nearest_folder(jobs::detail::expanded(scratch)));
         if (free > 0 && 1.05 * bytes + std::min(2e9, bytes) > free) f.scratch = bytes, f.scratch_free = free;
     }
@@ -426,8 +422,8 @@ jobs::Problems ShownJob::memory_lines() const {
     auto checked = [&](const jobs::JobSpec& s, const std::string& sub) -> const json::object* {
         const json::value* all = mem_results.if_contains(s.memory_key());
         const json::value* r = all && all->is_object() ? all->as_object().if_contains(sub) : nullptr;
-        if (!r || !r->is_object() || !(num_of(r->as_object(), "predicted_gb") > 0)) return nullptr;
-        const double need = num_of(r->as_object(), "predicted_gb"), made = num_of(r->as_object(), "budget_gb"), room = memory_room();
+        if (!r || !r->is_object() || !(jget::num(r->as_object(), "predicted_gb") > 0)) return nullptr;
+        const double need = jget::num(r->as_object(), "predicted_gb"), made = jget::num(r->as_object(), "budget_gb"), room = memory_room();
         return need <= room || (made <= 1.02 * room && room <= 1.05 * made) ? &r->as_object() : nullptr;
     };
     auto sub_key = [](const std::string& sim, int64_t n, int64_t nu) {      // (nu 0: without a new slice)
@@ -437,7 +433,7 @@ jobs::Problems ShownJob::memory_lines() const {
     };
     // the grids alone are too large for the memory, of one simulation and of several alike: said once
     auto grids_too_large = [&](const jobs::JobSpec& s, const json::object& plan, const MemoryFit& f, const std::string& folder) {
-        const double grids = num_of(plan, "run_b");
+        const double grids = jget::num(plan, "run_b");
         if (f.fits || f.alone || !folder.empty() || !(grids > f.room * gb::kMemory) || s.estimator() != "ps" || s.smooth()) return false;
         const std::pair<std::string, std::string> line{"warning", gb::memory(grids) + " of grids do not fit in " + gb::memory(f.room * gb::kMemory) +
                                                                       ": set a scratch folder (Settings) or choose Slice stack"};
@@ -460,7 +456,7 @@ jobs::Problems ShownJob::memory_lines() const {
                 put(fit(spec, *r, spec.sim, spec.grid, points), "Snapshot " + jobs::detail::snap3(n), instead);
             else planned.push_back(n);
         }
-        if (plan && num_of(*plan, "predicted_gb") > 0 && !planned.empty()) {
+        if (plan && jget::num(*plan, "predicted_gb") > 0 && !planned.empty()) {
             const MemoryFit f = fit(spec, *plan, spec.sim, spec.grid, points);
             if (!grids_too_large(spec, *plan, f, spec.scratch_dir))
                 put(f, planned.size() == 1 ? "Snapshot " + jobs::detail::snap3(planned[0]) : "Each snapshot", instead);
@@ -472,9 +468,9 @@ jobs::Problems ShownJob::memory_lines() const {
         std::vector<std::string> ways = {"a smaller grid", "fewer fields"};
         offer_fewer_sites(ways, custom);
         if (custom.scratch_dir.empty()) ways.push_back("a scratch folder (Settings)");
-        if (r && num_of(*r, "predicted_gb") > 0)
+        if (r && jget::num(*r, "predicted_gb") > 0)
             put(fit(custom, *r, "", custom.grid, custom.sample_points), "This run", use_one_of(ways));
-        else if (r) out.emplace_back("info", num_of(*r, "run_b") > 0 ? "No memory prediction for this run" : "Memory not checked");
+        else if (r) out.emplace_back("info", jget::num(*r, "run_b") > 0 ? "No memory prediction for this run" : "Memory not checked");
     } else if (job == PIPELINE && (!pipe.snapshots.empty() || pipe.own_snapshots)) {
         for (const auto& sim : pipe.sims) {
             if (!jobs::detail::is_dir(jobs::sim_dir(sim, pipe.data_root))) continue;
@@ -494,7 +490,7 @@ jobs::Problems ShownJob::memory_lines() const {
                 for (int64_t k = nu / 2; k >= jobs::kAdaptiveMinNu; k /= 2) {
                     const json::object* r = checked(pipe, sub_key(sim, n, k));
                     if (!r) r = plan_of(plan_key(pipe, sim, k));
-                    if (!r || !(num_of(*r, "predicted_gb") > 0)) return use_one_of(ways);
+                    if (!r || !(jget::num(*r, "predicted_gb") > 0)) return use_one_of(ways);
                     if (fit_at(*r, k).fits) return "use " + squared(k);
                 }
                 if (nu / 2 >= jobs::kAdaptiveMinNu) ways.erase(ways.begin());              // (none of the sizes fits)
@@ -511,7 +507,7 @@ jobs::Problems ShownJob::memory_lines() const {
             }
             for (const auto& [nu, snaps] : planned) {
                 const json::object* plan = plan_of(plan_key(pipe, sim, nu));
-                if (plan && num_of(*plan, "predicted_gb") > 0) {
+                if (plan && jget::num(*plan, "predicted_gb") > 0) {
                     const MemoryFit f = fit_at(*plan, nu);
                     if (nu || !grids_too_large(pipe, *plan, f, pipe.scratch_dir))
                         put(f, (snaps.size() == 1 ? name + jobs::detail::snap3(snaps[0]) : pipe.sims.size() > 1 ? sim : "Each snapshot") + at(nu),
@@ -554,10 +550,10 @@ JobNeeds ShownJob::needs() const {
     const std::string key = job == GRIDS && !spec.is_stack() ? spec.memory_key() : job == OWN ? custom.memory_key() : job == PIPELINE ? pipe.memory_key() : "";
     if (const json::value* v = key.empty() ? nullptr : mem_results.if_contains(key); v && v->is_object())
         for (const auto& kv : v->as_object())
-            if (kv.value().is_object()) needs.memory_gb = std::max(needs.memory_gb, num_of(kv.value().as_object(), "predicted_gb"));
+            if (kv.value().is_object()) needs.memory_gb = std::max(needs.memory_gb, jget::num(kv.value().as_object(), "predicted_gb"));
     if (!(needs.memory_gb > 0) && !key.empty())
         for (const auto& ask : to_plan())
-            if (const json::object* plan = plan_of(ask.key)) needs.memory_gb = std::max(needs.memory_gb, num_of(*plan, "predicted_gb"));
+            if (const json::object* plan = plan_of(ask.key)) needs.memory_gb = std::max(needs.memory_gb, jget::num(*plan, "predicted_gb"));
     if (const auto t = cpu_time()) needs.seconds = t->seconds * double(std::max<size_t>(1, to_compute().todo.size()));
     return needs;
 }
@@ -567,7 +563,7 @@ std::optional<ShownJob::DiskNeed> ShownJob::disk_need() const {
     DiskNeed d;
     auto add = [&](const jobs::JobSpec& s, const std::string& key, int64_t snaps, const std::string& folder, double once = 0) {
         const json::object* plan = plan_of(key);
-        if (!plan || !(num_of(*plan, "run_b") > 0) || snaps <= 0) return;
+        if (!plan || !(jget::num(*plan, "run_b") > 0) || snaps <= 0) return;
         const jobs::WriteNeed w = jobs::write_need(s, *plan);
         d.free = disk_free_bytes(nearest_folder(folder));
         d.first = std::max(d.first, once + w.sure);
@@ -621,7 +617,7 @@ void ShownJob::table_problems(jobs::Problems& problems) const {
     for (const auto& ask : ticked.empty() ? std::vector<Planned>{} : to_plan())
         if (const json::object* plan = plan_of(ask.key))
             for (const auto& t : explore::needs::tables())
-                if (const double memory = num_of(*plan, (std::string(t.name) + "_memory").c_str()); memory > 0 && explore::needs::has(ticked, t.name) && said.insert(t.name).second)
+                if (const double memory = jget::num(*plan, (std::string(t.name) + "_memory").c_str()); memory > 0 && explore::needs::has(ticked, t.name) && said.insert(t.name).second)
                     problems.emplace_back("warning", std::string(t.label) + ": skipped, needs " + gb::memory(memory) + " of memory");
 }
 

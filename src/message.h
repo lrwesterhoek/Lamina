@@ -104,6 +104,42 @@ inline std::string formatDuration( double seconds )
 }
 
 
+// What this thread has said since its last line end or Flush. It goes out in one piece: another partition's thread may be writing a line of its own.
+struct Held
+{
+    std::string text;
+    ~Held() { write(); }
+    void write()
+    {
+        if ( text.empty() ) return;
+        OUT.write( text.data(), std::streamsize( text.size() ) );
+        text.clear();
+    }
+    void add(std::string const &piece, bool const endsLine)
+    {
+        text += piece;
+        if ( endsLine ) write();
+    }
+    void flush()
+    {
+        write();
+        OUT << std::flush;
+    }
+};
+inline Held &held() { static thread_local Held h; return h; }
+
+// 'x' as OUT would write it (a manipulator changes OUT for what follows)
+template <typename T>
+std::string asWritten(T const &x)
+{
+    std::ostringstream text;
+    text.copyfmt( OUT );
+    text << x;
+    OUT.copyfmt( text );
+    return text.str();
+}
+
+
 // Sentinel ending an error message; printing it terminates the program (must be sent).
 struct EndErrorMessage
 {
@@ -162,7 +198,10 @@ struct Error
     inline Error& operator << (T right)
     {
         if ( (iterationNo++)==0 )
+        {
+            held().write();
             OUT << "\n\n" << cRed() << "~~~ ERROR ~~~ " << cReset();
+        }
         OUT << right;
         return *this;
     }
@@ -192,8 +231,16 @@ struct Warning
         if ( _verboseLevel<1 )
             return *this;
         if ( (iterationNo++)==0 )
-            OUT << "\n\n" << cYellow() << "~~~ WARNING ~~~ " << cReset();
-        OUT << right;
+            held().text += std::string( "\n\n" ) + cYellow() + "~~~ WARNING ~~~ " + cReset();
+        held().text += asWritten( right );
+        return *this;
+    }
+    inline Warning& operator << (EndWarningMessage)
+    {
+        if ( _verboseLevel<1 )
+            return *this;
+        held().text += "\n\n";
+        held().flush();
         return *this;
     }
 };
@@ -229,24 +276,17 @@ struct Message
     template <typename T>
     inline Message& operator << (T right)
     {
-        if ( _verboseLevel>=bothLogs )
-        {
-            // (marks and text in one write: another thread may be writing too)
-            std::ostringstream text;
-            text.copyfmt( OUT );
-            text << right;
-            OUT.copyfmt( text );
-            std::string const s = splitLog::marked( text.str(), _verboseLevel==onlyShort );
-            OUT.write( s.data(), std::streamsize( s.size() ) );
-        }
-        else if ( _verboseLevel>=2 )
-            OUT << right;
+        if ( _verboseLevel<2 )
+            return *this;
+        std::string const text = asWritten( right );
+        held().add( _verboseLevel>=bothLogs ? splitLog::marked( text, _verboseLevel==onlyShort ) : text,
+                    not text.empty() and text.back()=='\n' );
         return *this;
     }
     inline Message& operator << (FlushMessage)
     {
         if ( _verboseLevel>=2 )
-            OUT << std::flush;
+            held().flush();
         return *this;
     }
     
@@ -256,6 +296,7 @@ struct Message
             return;
         _percentangeDone = percentageDone;
         char const del[4] = "\b\b\b";
+        held().write();
         OUT << std::setw(2) << _percentangeDone << "\%" << std::flush << del;
     }
 };

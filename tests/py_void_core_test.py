@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _harness import REPO, Skip, check as _check, data_root, setup, summary
+from _harness import REPO, Skip, _renamed_reference, check as _check, data_root, setup, summary
 
 setup("void_core_figs_", paths=("python",), mpl_agg=False)
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
@@ -112,7 +112,7 @@ class _FieldFixture:
     """Two compensated voids on a 48^3 grid (one deep, one shallow), smoothed: a field with real minima."""
 
     def __init__(self):
-        from dtfelib import fields as dtfe, pipeline
+        from dtfelib import gridtools as dtfe, pipeline
         n = self.n = 48
         idx = np.indices((n, n, n)).astype(np.float64)
         delta = np.zeros((n, n, n))
@@ -552,6 +552,7 @@ def t_setup_wizard_cache_offer():
     assert config.icloud_cache_offer(repo_icloud, Path("/tmp/elsewhere")) is None          # already moved
     assert config.icloud_cache_offer(Path("/opt/DTFE"), Path("/opt/DTFE/python/cache")) is None
     assert config.local_cache_dir() == (config.legacy_cache_dir() or config.lamina_cache_root())
+    _renamed_reference()
     sys.path.insert(0, str(_PY.parent / "tests" / "reference" / "gui"))
     import setup_wizard as SW
     app = QApplication.instance() or QApplication([])

@@ -43,7 +43,7 @@ const char* kUsage =
     "it runs, their checks and steps. 'lamina job figure-sets' prints the Plots tab's table of figure sets;\n"
     "'lamina job progress' reads a JSON list of output texts (and numbers of seconds) and prints how the run panel\n"
     "reads each: its progress, the line as the log keeps it (and the clock texts); 'lamina job queue' reads a JSON\n"
-    "list of saved queue entries and prints each as the Queue tab shows it (its line, tooltip and details);\n"
+    "list of saved queue entries and prints each as the Queue tab shows it (its line, tooltip and details) and saves it;\n"
     "'lamina job presets' reads a JSON list of {spec, settings, planes} and prints each job with the preset in it.\n\n"
     "  --python PY   the analysis Python the commands name (default: python3 on PATH)\n"
     "  --now TEXT    the time an exported script says it was exported at (default: now)";
@@ -80,7 +80,6 @@ json::object grids_report(const json::object& d, const std::string& now) {
     r["script"] = jb::export_script(steps, s.summary(), nullptr, now);
     r["summary"] = s.summary();
     r["precision"] = jb::job_precision(s);
-    r["mixes"] = jb::job_mixes(s);
     r["partition"] = jb::job_partition(s);
     r["concurrency"] = jb::job_concurrency(s);
     r["memory_budget"] = jb::job_memory_budget(s);
@@ -322,6 +321,10 @@ int run_job(int argc, char** argv) {
                 read.push_back(j);
                 e = {{"ok", true}, {"dict", j.to_dict()}, {"line", jobqueue::queue_line(j, read.size())},
                      {"tip", jobqueue::queue_tip(j)}, {"detail", jobqueue::queue_detail(j)}};
+                try {
+                    e["saved"] = j.build().to_dict();       // what the job that it starts would save
+                } catch (const std::exception&) {           // (settings that cannot be read: the details say so)
+                }
             } catch (const std::exception&) {
                 e = {{"ok", false}};
             }

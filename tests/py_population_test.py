@@ -26,11 +26,10 @@ _trapz = getattr(np, "trapezoid", None) or np.trapz
 
 # ---------------------------------------------------------------- theory
 def t_sigma8_growth():
-    """sigma(8/h Mpc, z=0) = config's sigma_8; D(0) = 1; D(z)(1+z) flat in the matter era; D(1) of Planck 2015."""
-    from dtfelib import config
+    """sigma(8/h Mpc, z=0) = the simulation's sigma_8; D(0) = 1; D(z)(1+z) flat in the matter era; D(1) of Planck 2015."""
     from dtfelib import theory
-    s8 = theory.sigma_tophat(8.0 / config.HUBBLE_H)
-    assert abs(s8 / config.COSMOLOGY["sigma8"] - 1.0) < 1e-4, s8
+    s8 = theory.sigma_tophat(8.0 / theory.HUBBLE_H)
+    assert abs(s8 / theory.COSMOLOGY["sigma8"] - 1.0) < 1e-4, s8
     assert abs(float(theory.growth(0.0)) - 1.0) < 1e-12
     d50, d100 = float(theory.growth(50.0)), float(theory.growth(100.0))
     assert abs(d50 * 51.0 / (d100 * 101.0) - 1.0) < 2e-3, (d50 * 51, d100 * 101)

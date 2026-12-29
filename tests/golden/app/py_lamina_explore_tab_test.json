@@ -478,7 +478,7 @@
   "  button Export…",
   "  button Hide",
   "  lines",
-  "    | LAMINA_DATA_ROOT=<TMP>/data SCALAR_DATASET='' SUBSAMPLES='' FIELDS='density_a velocity_a gradient_a divergence_a shear_a vorticity_a' PS_VERTEX_MASS=1 PS_CAUSTICS=1 PS_CAUSTIC_CUSPS=0 FACE_GRADIENT=1 LAMINA_FACE_GRADIENT='' OUTPUT_PREFIX=ps_output LAMINA_GPU=auto PARALLEL_TRIANGULATION=0 PS_MERGE=index-order LAMINA_RESUME=1 LAMINA_RUN_MODE=balanced GPU_SHARE=auto LAMINA_EXACT_AVERAGE=1 scripts/run_ps_dtfe.sh -s TNG50-3-Dark -g 512 -e",
+  "    | LAMINA_DATA_ROOT=<TMP>/data SCALAR_DATASET='' SUBSAMPLES='' FIELDS='density_a velocity_a gradient_a divergence_a shear_a vorticity_a' PS_VERTEX_MASS=1 PS_CAUSTICS=1 PS_CAUSTIC_CUSPS=0 FACE_GRADIENT=1 LAMINA_FACE_GRADIENT='' OUTPUT_PREFIX=ps_output PARALLEL_TRIANGULATION=0 PS_MERGE=index-order LAMINA_RESUME=1 LAMINA_RUN_MODE=balanced LAMINA_EXACT_AVERAGE=1 scripts/run_ps_dtfe.sh -s TNG50-3-Dark -g 512 -e",
   "text <b>Checks</b>",
   "list",
   "  - [ ] →  Tick the snapshots to run",
@@ -853,7 +853,7 @@
   "- row  (hidden)",
   "-   text   (hidden)",
   "+ row",
-  "+   text 2 snapshots · median move 0.0 Mpc in the plane, 0.0 Mpc across it",
+  "+   text 2 snapshots · median move 0.0 Mpc in the plane, 0.0 Mpc across it · no Omega0 in the snapshot's header: Planck 2015's",
   "- row Velocity frame",
   "-   list box",
   "+ row Velocity frame  (hidden)",
@@ -991,8 +991,8 @@
   "from z = 2.00",
   "streamlines:  (key: velocity across the slice (+: along x))",
   "by speed:  (key: speed)",
-  "path lines: 2 snapshots · median move 0.0 Mpc in the plane, 0.0 Mpc across it (key: distance from the slice (+: along x))",
-  "streaklines: Released at the dots · 2 snapshots (key: distance from the slice (+: along x))"
+  "path lines: 2 snapshots · median move 0.0 Mpc in the plane, 0.0 Mpc across it · no Omega0 in the snapshot's header: Planck 2015's (key: distance from the slice (+: along x))",
+  "streaklines: Released at the dots · 2 snapshots · no Omega0 in the snapshot's header: Planck 2015's (key: distance from the slice (+: along x))"
  ],
  "flow lines: the number of particle paths, after it": [
   "256/side",
@@ -1049,7 +1049,7 @@
  "particle paths: no particles, none in the earlier snapshot, drawn": [
   "No particle paths: combined_004.hdf5 has no dark-matter positions and IDs",
   "No flow lines: combined_003.hdf5 has no dark-matter positions and IDs at z = 2.00",
-  "2 snapshots · median move 0.2 Mpc in the plane, 0.1 Mpc across it",
+  "2 snapshots · median move 0.2 Mpc in the plane, 0.1 Mpc across it · no Omega0 in the snapshot's header: Planck 2015's",
   "distance from the slice (+: along x)"
  ],
  "figure grid: the panels' labels, what it shows": [

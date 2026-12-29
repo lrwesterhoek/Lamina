@@ -8,7 +8,7 @@
 static bool psFlatRun(User_options &u)
 {
     if ( Env::tristate( "LAMINA_FLAT_PARTITION" ) == 0 ) return false;
-    if ( !u.periodic || !u.psExactDeposit || u.psUseMetal || u.psWindowOn || u.psServe || u.Voronoi || !u.aField.selected() ) return false;
+    if ( !u.periodic || !u.psExactDeposit || u.psWindowOn || u.psServe || u.Voronoi || !u.aField.selected() ) return false;
     if ( u.psLagAlphaRadius > 0. || u.psMap || u.psTetTouchOut() || u.aField.triangulation ) return false;
     // (the tests' and the debugger's ways into the loop over CGAL's cells)
     if ( Env::tristate( "LAMINA_MESH_DEPOSIT" ) == 0 || PSMassAudit::on() || fixedShareTestNanEvery() || !PSCpuProfile::projVolumes() ) return false;

@@ -14,8 +14,7 @@ from dtfelib import spectra
 
 
 def _cosmo_dict(omega_m=0.3089, omega_l=0.6911):
-    from dtfelib import config
-    return dict(config.COSMOLOGY, Omega_m=omega_m, Omega_Lambda=omega_l)
+    return dict(spectra.COSMOLOGY, Omega_m=omega_m, Omega_Lambda=omega_l)
 
 
 def scale(z: float, omega_m=0.3089, omega_l=0.6911, h=0.6774):

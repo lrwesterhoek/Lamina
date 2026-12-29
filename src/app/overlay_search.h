@@ -6,7 +6,6 @@
 #include <QObject>
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -17,40 +16,11 @@
 #include <thread>
 #include <vector>
 
+#include "overlay_finds.h"
+
 class QWidget;
 
 namespace lamina::app {
-
-// the memory free now, and the DTFE run going (its name, '' for none)
-struct MemoryNow {
-    std::optional<double> free_gb;
-    std::string run;
-};
-
-struct OverlaySearch {
-    enum class End {
-        read,              // 'read' has taken the answer
-        failed,            // 'error' says why
-        memory_short,      // not started: the person is asked first ('memory')
-        no_room            // one ahead that a run or the memory leaves no room for
-    };
-    // what is asked for
-    std::string command;                                       // 'voids', 'critical'
-    std::vector<std::string> argv, env;                        // the program and its arguments; 'NAME=value' entries
-    std::optional<double> need_gb;
-    bool ahead = false;                                        // nobody waits for it: on a lower priority, never beside a run
-    bool agreed = false;                                       // the person was asked about the memory
-    int rest_ms = 0;                                           // a result not on disk is searched for this long after 'asked'
-    std::chrono::steady_clock::time_point asked = std::chrono::steady_clock::now();
-    std::function<void(const std::string& line)> read;         // takes the answer, on the search's thread; throws why not
-    // while it runs
-    std::atomic<bool> stop{false};
-    std::atomic<double> share{0}, read_share{-1}, read_s{0};   // its progress lines: the share done, the grid's read (share, s)
-    // once it has ended
-    End end = End::failed;
-    std::string error;
-    MemoryNow memory;
-};
 
 class OverlaySearcher : public QObject {
 public:

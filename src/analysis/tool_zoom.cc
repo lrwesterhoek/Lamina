@@ -48,7 +48,6 @@ namespace {
 namespace fs = std::filesystem;
 const RunLines say;
 
-constexpr double kOb = 0.0486, kNs = 0.9667;     // lamina twin's (they shape the power beyond the parent's)
 constexpr int kExitTimeLimit = 75;               // stopped at a batch job's time limit with a restart file
 constexpr int64_t kMinParticles = 100;           // of a cluster in the parent
 constexpr double kIcsBytes = 68., kSnapshotBytes = 56., kRestartBytes = 56.;   // a particle, on the disk
@@ -84,13 +83,9 @@ std::vector<fs::path> snapshots_in(const fs::path& output) {
 }
 
 double time_of(const fs::path& file) {
-    {
-        h5::Id f = h5::open_file(file.string());
-        if (const auto a = h5::swift_header_value(f, "Time")) return *a;
-    }
-    const auto v = h5_attr(file.string(), "Header", "Time");
-    if (!v || v->empty()) throw std::runtime_error(file.string() + ": no Header/Time");
-    return v->at(0);
+    const auto a = h5::header_value(h5::open_file(file.string()), "Time");
+    if (!a) throw std::runtime_error(file.string() + ": no Header/Time");
+    return *a;
 }
 
 // the parent's snapshot of a number, or (-1) the one closest to today
@@ -155,7 +150,7 @@ std::vector<SoHalo> clusters_of(const fs::path& parent, const fs::path& snapshot
         }
     }
     say("lamina zoom: looking for clusters in " + snapshot.string());
-    const SoSnapshot s = read_so_snapshot(snapshot, parent / "ics" / "ics.hdf5");
+    const SoSnapshot s = read_so_snapshot(snapshot, theory::twin_cosmology(snapshot.string(), (parent / "ics" / "ics.hdf5").string()));
     const std::vector<SoHalo> found = find_clusters(s, most, kMinParticles, down_to);
     json::object o;
     o["made_by"] = "lamina zoom --list";
@@ -209,7 +204,7 @@ std::vector<int64_t> traced_sites(const fs::path& snapshot, const ZoomParent& p,
 // the parent's linear power (its shape is all that is used: the amplitude is measured in the parent's own waves)
 std::function<double(double)> linear_power(const ZoomParent& p) {
     theory::Cosmo c;
-    c.h = p.h, c.omega_m = p.omega_m, c.omega_l = p.omega_l, c.omega_b = kOb, c.n_s = kNs;
+    c.h = p.h, c.omega_m = p.omega_m, c.omega_l = p.omega_l, c.omega_b = kTngOmegaB, c.n_s = kTngNs;     // (lamina twin's: they shape the power beyond the parent's)
     return [c](double k) {
         const double t = theory::transfer(k * c.h, c);
         return std::pow(k, c.n_s) * t * t;
@@ -316,7 +311,7 @@ void report(const fs::path& root, int number, bool as_json) {
     for (size_t d = 0; d < 3; ++d) c[d] = json_num(target.at("x_mpc_h").as_array().at(d));
     const double r = json_num(target.at("radius_mpc_h"));
     const fs::path ics = root / "ics" / "ics.hdf5";
-    const SoSnapshot s = read_so_snapshot(file, ics);
+    const SoSnapshot s = read_so_snapshot(file, theory::twin_cosmology(file.string(), ics.string()));
     json::object out;
     out["snapshot"] = file.filename().string();
     out["redshift"] = 1. / s.a - 1.;
@@ -363,7 +358,7 @@ void report(const fs::path& root, int number, bool as_json) {
             for (const fs::path& f : snapshots_in(from.parent_path()))
                 if (const double d = std::abs(time_of(f) / s.a - 1.); d < (f == from ? 0.01 : best)) at = f, best = f == from ? -1. : d;
             if (!at.empty()) {
-                const SoSnapshot ps = read_so_snapshot(at, pics);
+                const SoSnapshot ps = read_so_snapshot(at, theory::twin_cosmology(at.string(), pics.string()));
                 if (at == from) {
                     parent = chosen;
                 } else {
@@ -410,7 +405,7 @@ void report(const fs::path& root, int number, bool as_json) {
         }
         out["nearest_coarse_particle_mpc_h"] = near;
         out["coarse_mass_within_radius"] = m > 0. ? big / m : 0.;
-        out["density_over_mean"] = m / (4. / 3. * M_PI * r * r * r * kRhoCrit10 * s.omega_m);
+        out["density_over_mean"] = m / (4. / 3. * M_PI * r * r * r * kRhoCrit10 * s.c.omega_m);
         if (as_json) std::cout << py_json_dumps(out, 1) << std::endl;
         else say("lamina zoom: at z = " + gn(1. / s.a - 1.) + " the nearest larger particle is " + gn(near) + " Mpc/h from the centre; within " + gn(r) +
                  " Mpc/h " + gn(m > 0. ? 100. * big / m : 0., 2) + "% of the mass is in larger particles");
@@ -651,10 +646,9 @@ int run_zoom(int argc, char** argv) {
             throw std::runtime_error("give one of --list, --halo N, --mass M and --at x,y,z");
         if (!o.at.empty() && !(o.radius > 0.)) throw std::runtime_error("--at goes with --radius");
         const fs::path snapshot = pick_snapshot(root, o.snapshot);
-        const double hubble = [&] {
-            const auto v = h5_attr(parent_ics.string(), "Header", "HubbleParam");
-            return v && !v->empty() ? v->at(0) : 0.6774;
-        }();
+        // the parent's own expansion: a twin with other dark energy starts from the Lambda twin's initial conditions
+        const theory::Cosmo universe = theory::twin_cosmology(snapshot.string(), parent_ics.string());
+        const double hubble = universe.h;
         if (o.list) {
             const auto l = clusters_of(root, snapshot, size_t(o.number), hubble);
             if (o.as_json) {
@@ -702,8 +696,6 @@ int run_zoom(int argc, char** argv) {
         }
         const double radius = o.radius > 0. ? o.radius : o.trace * cluster->r200;
         ZoomParent p = read_zoom_parent(parent_ics);
-        // the parent's own expansion: a twin with other dark energy starts from the Lambda twin's initial conditions
-        const SoSnapshot universe = read_so_header(snapshot, parent_ics);
         p.omega_l = universe.omega_l;
         if (o.code == "gadget4" && (!universe.de.lambda() || p.omega_l == 0.))
             throw std::runtime_error("the parent's dark energy is not Gadget-4's cosmological constant: use the built-in solver (--code tree)");
@@ -820,7 +812,7 @@ int run_zoom(int argc, char** argv) {
         z["particles_by_type"] = counts;
         z["fine_particle_mass_msun"] = hm * 1e10 / hubble;
         json::object cj;
-        cj["Omega_m"] = p.omega_m, cj["Omega_b"] = kOb, cj["Omega_L"] = p.omega_l, cj["w0"] = universe.de.w0, cj["wa"] = universe.de.wa, cj["h"] = p.h, cj["n_s"] = kNs;
+        cj["Omega_m"] = p.omega_m, cj["Omega_b"] = kTngOmegaB, cj["Omega_L"] = p.omega_l, cj["w0"] = universe.de.w0, cj["wa"] = universe.de.wa, cj["h"] = p.h, cj["n_s"] = kTngNs;
         z["cosmology"] = cj;
         json::object s;
         s["mesh"] = mesh, s["softening"] = o.soft, s["eta"] = o.eta, s["max_step"] = o.max_step, s["alpha"] = o.alpha;

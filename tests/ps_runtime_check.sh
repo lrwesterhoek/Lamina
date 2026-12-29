@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The partition loop's run-time features (merge order, look-ahead, crash-safe outputs, progress sidecar, memory model), on small synthetic snapshots.
+# The partition loop's run-time features (merge order, point answers from the tessellation cache, crash-safe outputs, progress sidecar, memory model), on small synthetic snapshots.
 # Checks R1-R7 and later print their own labels.
 # Usage: tests/ps_runtime_check.sh [--no-build]   (--no-build is accepted and ignored)
 set -uo pipefail
@@ -61,9 +61,9 @@ mwait() { sed -n 's/.*merge time: .*waiting for their turn: \([0-9.]*\) s parked
 read -r stp _ <<< "$(mwait "$TMP/st.log")"; read -r s0p s0h <<< "$(mwait "$TMP/st0.log")"
 awk -v a="${stp:-0}" -v b="${s0p:--1}" -v h="${s0h:-0}" 'BEGIN { exit !(a > 0 && b == 0 && h > 0) }'
 check "R7 the 'merge time:' line: ${stp:-?} s parked behind partition 0; LAMINA_MERGE_STAGE_GB=0: ${s0p:-?} s parked, ${s0h:-?} s holding a thread" $?
-# THE SPILL: the reference is the same split at --max-concurrent 1 on ONE thread (the double build's CPU sums
+# THE SPILL: the reference is the same split at --max-concurrent 1 on ONE thread (the double build's sums
 # match between thread counts only to rounding)
-OMP_NUM_THREADS=1 "$BIN" "$SNAP" "$TMP/m1" "${C[@]}" --partition 3 3 3 --max-concurrent 1 --no-overlap > "$TMP/m1.log" 2>&1 \
+OMP_NUM_THREADS=1 "$BIN" "$SNAP" "$TMP/m1" "${C[@]}" --partition 3 3 3 --max-concurrent 1 > "$TMP/m1.log" 2>&1 \
     || { echo "FAIL: m1 (see $TMP/m1.log)"; exit 1; }
 nspill() { sed -n 's/.*ordered merge: .* \([0-9]*\) spilled to disk.*/\1/p' "$1"; }
 SPD="$TMP/spill"; mkdir -p "$SPD"
@@ -155,7 +155,7 @@ grep -q "the memory budget leaves beside the plan" "$TMP/sgr.log" && [ "${nsgr:-
 check "R7 ... and no room in the memory budget (LAMINA_TEST_PARK_ROOM_GB=0): all ${nsgr:-?} parked partition(s) spilled, byte-identical" $?
 # ... and that room a lane less for each partition the dynamic concurrency runs beyond the plan's (LAMINA_TEST_PLAN_MC=1
 # plans one at a time, the dynamic run starts 4). The thresholds below follow the timing: tune them from a run's log.
-R7_ROOM_LANES=0.9      # the RAM room, in lanes (the dynamic start line's partition less its once part)
+R7_ROOM_LANES=0.9      # the RAM room, in lanes (the dynamic start line's partition)
 R7_PLAN_RAM_MIN=3      # the plan's own run (sgp): at least this many waited in memory
 R7_DYN_RAM_MAX=2       # the dynamic run (sgd): at most this many waited in memory ...
 R7_DYN_SPILL_MIN=2     # ... and at least this many spilled to disk
@@ -173,8 +173,8 @@ elif [ -n "${R7_SW}" ]; then
 else
     LAMINA_TEST_PLAN_MC=1 LAMINA_AUTO_TUNE_DEBUG=1 "${GA[@]}" "$TMP/sgl" "${C[@]}" --partition 3 3 3 > "$TMP/sgl.log" 2>&1 \
         || { echo "FAIL: sgl (see $TMP/sgl.log)"; exit 1; }
-    room="$(sed -n 's/^AUTO-TUNE-DEBUG PS dynamic start: partition \([0-9]*\) B, once \([0-9]*\) B,.*/\1 \2/p' \
-            "$TMP/sgl.log" | head -n 1 | awk -v f="$R7_ROOM_LANES" 'NF == 2 { printf "%.6f", f * ($1 - $2) / 1073741824 }')"
+    room="$(sed -n 's/^AUTO-TUNE-DEBUG PS dynamic start: partition \([0-9]*\) B,.*/\1/p' "$TMP/sgl.log" \
+            | head -n 1 | awk -v f="$R7_ROOM_LANES" '{ printf "%.6f", f * $1 / 1073741824 }')"
     LAMINA_TEST_PLAN_MC=1 LAMINA_TEST_PARK_ROOM_GB="${room:-0}" LAMINA_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgd" "${C[@]}" \
         --partition 3 3 3 > "$TMP/sgd.log" 2>&1 || { echo "FAIL: sgd (see $TMP/sgd.log)"; exit 1; }
     LAMINA_TEST_PARK_ROOM_GB="${room:-0}" LAMINA_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgp" "${C[@]}" \
@@ -193,45 +193,15 @@ else
     check "R7 ... and that room a lane less for each partition in flight beyond the plan's (${r7}); byte-identical" $?
 fi
 
-echo ">> R2: the look-ahead on the CPU deposit (LAMINA_OVERLAP=1) against --no-overlap"
-"$BIN" "$SNAP" "$TMP/n1" "${C[@]}" --partition 3 3 3 --max-concurrent 1 --no-overlap > "$TMP/n1.log" 2>&1 \
-    || { echo "FAIL: n1 (see $TMP/n1.log)"; exit 1; }
-LAMINA_OVERLAP=1 "$BIN" "$SNAP" "$TMP/l1" "${C[@]}" --partition 3 3 3 --max-concurrent 1 > "$TMP/l1.log" 2>&1 \
-    || { echo "FAIL: l1 (see $TMP/l1.log)"; exit 1; }
-grep -q "look-ahead on" "$TMP/l1.log" && ! grep -q "look-ahead on" "$TMP/n1.log"; check "R2 the look-ahead ran (and not with --no-overlap)" $?
-same "$TMP/n1" "$TMP/l1"; check "R2 look-ahead vs --no-overlap: every output byte-identical" $?
-# the production shape: point evaluation and the tessellation cache (built and saved by the look-ahead thread,
-# then a second run whose look-ahead only loads)
+echo ">> R2: --sample-points and --tessellation-cache: a run without a cache, one that builds it, one that loads it"
 "$PY" -c "import sys, numpy as np; np.random.default_rng(3).uniform(0, 100, (2000, 3)).astype(np.float64).tofile(sys.argv[1])" "$TMP/pts.bin"
-mkdir -p "$TMP/cache_n" "$TMP/cache_l"
+mkdir -p "$TMP/cache"
 S2=(--sample-points "$TMP/pts.bin" --pts-vel-grad --partition 3 3 3 --max-concurrent 1)
-"$BIN" "$SNAP" "$TMP/n2" "${C[@]}" "${S2[@]}" --tessellation-cache "$TMP/cache_n" --no-overlap > "$TMP/n2.log" 2>&1 \
-    || { echo "FAIL: n2 (see $TMP/n2.log)"; exit 1; }
-for r in l2 l3; do LAMINA_OVERLAP=1 "$BIN" "$SNAP" "$TMP/$r" "${C[@]}" "${S2[@]}" --tessellation-cache "$TMP/cache_l" \
+"$BIN" "$SNAP" "$TMP/n2" "${C[@]}" "${S2[@]}" > "$TMP/n2.log" 2>&1 || { echo "FAIL: n2 (see $TMP/n2.log)"; exit 1; }
+for r in l2 l3; do "$BIN" "$SNAP" "$TMP/$r" "${C[@]}" "${S2[@]}" --tessellation-cache "$TMP/cache" \
     > "$TMP/$r.log" 2>&1 || { echo "FAIL: $r (see $TMP/$r.log)"; exit 1; }; done
-[ -s "$TMP/l2.pts_den" ] && grep -q "look-ahead on" "$TMP/l3.log" && grep -q "cached" "$TMP/l3.log"
-check "R2 with --sample-points and --tessellation-cache: the look-ahead ran, the second run from the cache" $?
-same "$TMP/n2" "$TMP/l2" && same "$TMP/n2" "$TMP/l3"
-check "R2 ... grids and '.pts_*' byte-identical (look-ahead building, look-ahead loading, no look-ahead)" $?
-
-echo ">> R3: the look-ahead of a --gpu run"
-OBJ="$PS_OBJ"
-if [ ! -d "$OBJ" ] || [ -f "$OBJ/.gpu_mode_off" ] || [ ! -f "$OBJ/.gpu_mode_metal" ]; then
-    echo "  SKIP R3: $OBJ is not a Metal GPU build"
-else
-    G=("${C[@]}" --partition 3 3 3 --max-concurrent 1 --gpu)
-    "$BIN" "$SNAP" "$TMP/gn" "${G[@]}" --no-overlap > "$TMP/gn.log" 2>&1 || { echo "FAIL: gn (see $TMP/gn.log)"; exit 1; }
-    "$BIN" "$SNAP" "$TMP/gl" "${G[@]}" > "$TMP/gl.log" 2>&1 || { echo "FAIL: gl (see $TMP/gl.log)"; exit 1; }
-    grep -q "look-ahead on: .* on the GPU" "$TMP/gl.log" \
-        && ! grep -q "using the CPU deposit\|deposit unavailable\|ran on the CPU instead" "$TMP/gl.log" "$TMP/gn.log"
-    check "R3 a --gpu run at --max-concurrent 1 looks ahead by default (and neither run fell back to the CPU)" $?
-    ok=0
-    # the velocity too: every PS grid of a GPU deposit is an exact fixed-point sum
-    for e in den a_den streams a_streams hidden_streams a_hidden_streams vel; do
-        cmp -s "$TMP/gn.$e" "$TMP/gl.$e" || { echo "    differs: .$e"; ok=1; }
-    done
-    check "R3 GPU look-ahead vs --no-overlap: every grid (the velocity included) byte-identical" $ok
-fi
+[ -s "$TMP/l2.pts_den" ] && grep -q "cached" "$TMP/l3.log" && same "$TMP/n2" "$TMP/l2" && same "$TMP/n2" "$TMP/l3"
+check "R2 the second run from the cache; grids and '.pts_*' byte-identical in all three" $?
 
 echo ">> R4: crash-safe outputs"
 OUT="$TMP/safe"; mkdir -p "$OUT"
@@ -314,7 +284,7 @@ wait "$BPID"; rc=$?
 "$PY" - "$P5.snaps" "$BWPID" "$P5.runlog.progress" <<'PYEOF'
 import json, os, sys
 snaps = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-keys = {"pid", "phase", "done", "total", "elapsed_s", "eta_s", "rss_gb", "gpu_retries", "predicted_gb", "peak_gb",
+keys = {"pid", "phase", "done", "total", "elapsed_s", "eta_s", "rss_gb", "predicted_gb", "peak_gb",
         "updated"}
 parts = [s for s in snaps if s.get("phase") == "partitions"]
 # the binary's pid: on Windows MSYS2's $! names another process than the Windows one the binary writes (its

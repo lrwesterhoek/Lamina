@@ -33,11 +33,6 @@ enum
     BIT_DEGENERATE  = 1 << 6,  // two eigenvalues coincide (umbilic/D4 INDICATOR, not a D4 label)
     BIT_CUSP        = 1 << 7,  // A3 cusp INDICATOR: D1 = 0, the fold is tangent to its null direction
     BIT_SWALLOWTAIL = 1 << 8,  // A4 INDICATOR: D1 = D2 = 0 as well (see the header note on codim 3)
-
-    /* Everything the GPU deposit can produce: the host builds its per-tet mask without the cusp
-       stencil, so bits 7..8 never come back and the merge masks them off. */
-    BITS_GPU_MAX    = BIT_PARITY_POS | BIT_PARITY_NEG | BIT_COLLAPSE_0 | BIT_COLLAPSE_1
-                    | BIT_COLLAPSE_2 | BIT_COLLAPSE_3 | BIT_DEGENERATE
 };
 
 /* D4 (umbilic) thresholds: two eigenvalues of J vanish TOGETHER, so the pair must coincide AND sit at zero (coincidence

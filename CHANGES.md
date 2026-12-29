@@ -1,0 +1,101 @@
+# Changes of results
+
+Which commit changed which numbers, how large the change is and what to make again, newest first. What is not listed here left
+the results as they were, but for the last digits of single precision. New commands and options are not listed either.
+
+## After 17a0763 (28 December 2026)
+
+- **Velocities of `dtfelib.Estimator` from binary Gadget and SWIFT snapshots.** It read the expansion factor a from Gadget's
+  HDF5 header only and took a = 1 for binary files and the cosmic time for SWIFT's: velocities and their gradients too large by
+  1/√a and dispersions by 1/a (binary; a factor 2 and 4 at a = 0.25). *Redo* what was computed from such snapshots with
+  `Estimator`; the grids of DTFE and PS-DTFE and everything `lamina` makes are not touched.
+- **Radii at δ = −0.8 on the unsmoothed density** (`raw08_r_cells` and `raw08rc_r_cells` of `lamina voids`, `basin_r08_mpc` of
+  `lamina basins`, `lamina population --size-rv delta08raw`, the presets' circles and spheres): every cell of the sphere counts
+  now, not 256 directions. The old ones were 1 to 17% off (rms), up to 54% in one void. *Redo* tables and figures of these
+  radii; kept void lists are made again by themselves. R_v, R_eff and the smoothed radii stay.
+- **Linear theory of Gadget-4 and SWIFT snapshots** in every table: Ω_b is the snapshot's own now (`/Parameters`,
+  `/Cosmology`), no longer Planck 2015's 0.0486 where the header itself has none. The excursion set's void counts, for one, move
+  by 2.5% at Ω_b = 0.03. TNG and the twins of `lamina twin` keep theirs. *Redo* the tables that go into one figure together.
+- **Explore's flow lines and cluster preset, and the meshes of the caustic skeleton**, for Gadget-4 and SWIFT snapshots and twins
+  with another cosmology than Planck 2015's: Ω_m, Ω_Λ, h and w0 are the snapshot's own now. At Ω_m = 0.25 and h = 0.7 the
+  preset's R200c was 5% too large and the skeleton's growth factor 3%. *Redo* their pictures and meshes.
+- **Grids too large for the memory** in `lamina fields`, `phi-voids` and `convergence`: they measure the 2³ block averages now, as
+  `lamina voids` did already (`n_grid` halved, `_avg2` in the names): 512³ on 8 GB, 1024³ on 32 GB; on 64 GB from about 1080³ on.
+  `fields` and `phi-voids` took the grid's own cells before; `--coarsen 1` still does. *Redo* the tables that go into one figure
+  together.
+- **The void marks of `plot_phi_delta.py`** are those within half the table's footprint of the plane: about 10 cells instead of 5
+  on a 1024³ grid, as before on 512³.
+- **`lamina merge` of Gadget-4 snapshots** whose h is in `/Parameters` alone took h = 0.6774 without a word: box, positions and
+  masses over the wrong h where the run has another. *Redo* such merged snapshots and their grids.
+- **DTFE and PS-DTFE grids**: faster deposits, other last digits. In units of a field's rms: DTFE 1e-11 to 1e-10 (rms), 6e-7
+  (one cell); PS-DTFE 1e-9, and 5e-8 (rms), 1e-4 (one cell) where a run took partitions before and goes in one sweep now. *Redo*
+  nothing.
+
+## de155a2 (25 December 2026)
+
+- **Linear theory** (`v_linear`, `slope_theory`, the means of `lamina box-set`): f = dlnD/dlna is exact, no longer a power of
+  Ω_m. At most 0.5% at z ≥ 0, 5.8% at a = 2, 25% at a = 5. *Redo* the tables that go into one figure together.
+- **Twins with other dark energy made by `lamina runs grids`**: the theory curves and Explore's path lines took Planck 2015's Λ
+  (dt/da at a = 2 off by 1.2 for w0 = −0.8, by 4.3 without dark energy). *Redo* those tables; `lamina profiles --restack` keeps
+  the old table's cosmology.
+- **`velocity_linear` grids**, and the potential and acceleration of runs whose Ω_m or h is not Planck 2015's.
+  `lamina meanfield --extra velocity_linear` makes the first again by itself; the other two need `--force`.
+- **The figure of void statistics against smoothing** (`plot_smoothing_comparison.py`) on grids that are not 512³: its 10-cell
+  point was measured at 10 cells of a 512³ grid and drawn at 10 of the grid at hand (half the smoothing on 1024³). *Redo* those.
+- **`PS-DTFE --ps-cell-streams`, stopped and resumed**: the records of the partitions before the stop were missing. *Redo* such
+  runs.
+- **Thick slices of the density-weighted velocity** are averaged by mass, no longer by volume.
+- **`lamina slices`** writes `streams_multi` (a mean count of 2 and more) and `streams_touched` (above 1) in place of
+  `streams_multi_percent`.
+- **`lamina phase-halos` on R200c**: the published splashback curves lay about 40% too low at z = 0; the halos' own R200m/R200c
+  lifts them now. With M200m nothing changes.
+- **Error bars** of shares that are 0 or 1, and of the halo mass function in voids over the box's.
+- **`--ps-vertex-mass` in a box that is not periodic**: the density was too large by a constant factor. *Redo* such runs.
+- **`--ps-elements`** on lattices half a spacing off the box edge with sites taken from the initial positions: the curved cells
+  are always cut one way. *Redo* pairs of such runs that are compared.
+- **`DTFE --voronoi` and `--sph`** gave other quantities than they said. *Redo* such runs. Particles at exactly one place keep
+  their mass on every route of standard DTFE.
+
+## 467f79a (24 December 2026)
+
+- **`--serve --ps-flat-tets`**: small requests missed streams of the tetrahedra that this option thickens. *Redo* those.
+- **`--sample-points`** gave a point with an infinite coordinate a stream count; it is refused now.
+
+## 8dec900 and c3c60c8 (23 and 24 December 2026)
+
+- **Smoothing in Explore**: 2e-7 of the map's highest value, then 1e-6 of each cell (1e-5 for widths of 3.3 to 3.7 cells). Empty
+  cells were up to 7e-4 of their value off before. *Redo* nothing.
+
+## b52dbc3 (23 December 2026)
+
+- **`--ps-elements`**: the same grids to 1e-6; a tetrahedron pressed flat, which could lose or add mass, is deposited where it
+  lies. *Redo* a run whose log did not give the total mass back.
+
+## a26c6b5 (23 December 2026)
+
+- **The void figures on grids that are not 512³**: every script finds the voids with lamina's own window (about 1.1 smoothing
+  lengths), not with as many cells as on a 512³ grid. *Redo* those figures.
+
+## cba2323 (22 December 2026)
+
+- **Voids of any size are kept** (`--gate none` is the default of every void command). Before, one with a semi-axis over 10
+  smoothing lengths or half the box was left out, as `--gate ellipsoid` still does. *Redo* void tables that are compared with
+  newer ones.
+
+## aa1f73c (17 December 2026)
+
+- **PS-DTFE keeps the particles' positions in double** also in the single-precision program. Before, 0.24% of the cells of a
+  TNG100-3 map were off by more than 1e-3 and 0.003% by more than 10%, in streaks in the caustics; now they agree with
+  `PS-DTFE-double` to the last digits. *Redo* maps of caustics seen from close by; means and profiles do not notice. Its
+  tessellation caches of before are built again.
+
+## 3d90216 (15 December 2026)
+
+- **Voids come from `lamina voids`, with rules of its own.** Semi-axes √(|δ|/λ) in place of 2/√λ, so √|δ|/2 times the old sizes
+  (0.42 at δ = −0.7); no minima above the mean density; the ridge is the first maximum beyond R_v, not the highest anywhere; the
+  Hessian in double. *Redo* every void table from before; `lamina voids --python` still gives the old lists.
+
+## 61ed6d3 and 249053a (14 December 2026)
+
+- **`PS-DTFE-double`**: the density no longer depends in its last digits on the other fields that are asked for. *Redo* nothing.
+- **Face gradients on the graphics card** in the last digits of single precision. *Redo* nothing.

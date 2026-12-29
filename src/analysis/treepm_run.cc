@@ -13,17 +13,13 @@
 #include <cstdio>
 #include <stdexcept>
 
-#if !defined(_WIN32)
-#include <fcntl.h>
-#include <unistd.h>
-#endif
-
 #include <omp.h>
 
 #include "../env_knobs.h"
 #include "h5util.h"
 #include "spectral.h"
 #include "treepm_gpu_tree.h"
+#include "twin_files.h"
 #include "util.h"
 #include "../gb_units.h"
 
@@ -48,22 +44,6 @@ std::string fmt(const char* f, double v) {
     return b;
 }
 std::string secs(double t) { return fmt(t < 100. ? "%.1f s" : "%.0f s", t); }
-
-void sync_file(const fs::path& file) {
-#if !defined(_WIN32)
-    const int fd = ::open(file.c_str(), O_RDONLY);
-    if (fd < 0) return;
-    ::fsync(fd);
-    ::close(fd);
-#else
-    (void)file;
-#endif
-}
-
-// everything of an open file handed to the system, or an error: closing it hides a full disk while its groups are open
-void on_disk(const h5::Id& file, const fs::path& name) {
-    if (H5Fflush(file, H5F_SCOPE_GLOBAL) < 0) throw h5::Error("cannot write " + name.string() + " (disk full?)");
-}
 
 // int f(a) d ln a from ln a = u to v: Gauss-Legendre with 6 points (the steps are at most a few percent long)
 template <class F>
@@ -183,7 +163,7 @@ bool run_treepm(const TreeRun& r, const RunLines& say) {
         }
     }
     // a mass is the volume it fills at the mean density (the header's Omega0 only fixes its unit)
-    const double mean = 27.7536627 * om * box * box * box;   // 1e10 Msun/h
+    const double mean = kRhoCrit10 * om * box * box * box;   // 1e10 Msun/h
     if (std::abs(mass_sum / mean - 1.) > 1e-2)
         say("  tree: WARNING: the particles' total mass is " + fmt("%.4f", mass_sum / mean) + " of Omega_m's (scaled to it)");
 #pragma omp parallel for schedule(static)
@@ -275,18 +255,7 @@ bool run_treepm(const TreeRun& r, const RunLines& say) {
         {
             h5::Id of = h5::create_file(tmp.string());
             h5::Id hdr = h5::create_group(of, "Header");
-            h5::copy_attrs(ihdr, hdr);
-            h5::set_attr_f64(hdr, "Time", a);
-            h5::set_attr_f64(hdr, "Redshift", 1. / a - 1.);
-            h5::set_attr_f64(hdr, "Omega0", om);
-            h5::set_attr_f64(hdr, "OmegaLambda", ol);
-            if (!r.de.lambda()) {
-                h5::set_attr_f64(hdr, "DarkEnergyW0", r.de.w0);
-                h5::set_attr_f64(hdr, "DarkEnergyWa", r.de.wa);
-            }
-            if (r.sigma8 > 0.) h5::set_attr_f64(hdr, "Sigma8", r.sigma8);
-            if (ol == 0.) h5::set_attr_f64(hdr, "OmegaCurvature", 0.);
-            if (h5::has_attr(hdr, "Flag_DoublePrecision")) h5::set_attr_i64(hdr, "Flag_DoublePrecision", r.double_coords ? 1 : 0);
+            write_twin_header(hdr, ihdr, a, om, ol, r.de, r.sigma8, r.double_coords);
             if (h5::exists(icf, "Zoom")) h5::copy_object(icf, "Zoom", of, "Zoom");
             const double vfac = 100. / std::pow(a, 1.5);
             const float fbox = float(box);
@@ -348,28 +317,7 @@ bool run_treepm(const TreeRun& r, const RunLines& say) {
     double write_s = kRestartBytes * double(np) / 1e8;
     const auto write_restart = [&](bool stop) {
         const double t = seconds();
-        fs::create_directories(r.restart_file.parent_path());
-        const fs::path tmp = r.restart_file.string() + ".part";
-        std::error_code ec;
-        fs::remove(tmp, ec);
-        const double need = kRestartBytes * double(np) * 1.01 + 1e6;
-        auto room = fs::space(r.restart_file.parent_path(), ec);
-        // no room for two: when the run stops here the old one goes first (nothing else would be left of the steps since
-        // it); on the way the old one stays and this one is left out
-        bool gone = false;
-        if (stop && !ec && double(room.available) < need) {
-            std::error_code e2;
-            const auto old = fs::file_size(r.restart_file, e2);
-            if (!e2 && double(room.available) + double(old) >= need) {
-                gone = fs::remove(r.restart_file, e2);
-                room = fs::space(r.restart_file.parent_path(), ec);
-            }
-        }
-        try {
-            if (!ec && double(room.available) < need)
-                throw std::runtime_error("no room for the restart file (" + gb::disk(need) + ", " +
-                                         gb::disk(double(room.available)) + " free)");
-            h5::Id f = h5::create_file(tmp.string());
+        replace_restart_file(r.restart_file, kRestartBytes * double(np), stop, "starts again from its initial conditions", [&](hid_t f) {
             h5::Id g = h5::create_group(f, "Run");
             const std::pair<const char*, int64_t> ints[] = {{"Version", kVersion}, {"TreeSolver", 1}, {"Particles", int64_t(np)}, {"Mesh", fp.mesh},
                 {"Steps", base_steps}, {"SubSteps", sub_steps}, {"MeshForces", n_mesh}, {"Outputs", out_no}, {"OutputsDone", int64_t(next_out)}};
@@ -386,15 +334,7 @@ bool run_treepm(const TreeRun& r, const RunLines& say) {
             h5::write_rows(h5::create_dataset(f, "Mass", H5T_NATIVE_FLOAT, {np}), 0, np, H5T_NATIVE_FLOAT, s.m.data());
             h5::write_rows(h5::create_dataset(f, "Order", H5T_NATIVE_UINT32, {np}), 0, np, H5T_NATIVE_UINT32, s.orig.data());
             h5::write_rows(h5::create_dataset(f, "Force", H5T_NATIVE_FLOAT, {3 * np}), 0, 3 * np, H5T_NATIVE_FLOAT, s.as.data());
-            on_disk(f, tmp);
-        } catch (const std::exception& e) {
-            fs::remove(tmp, ec);
-            if (gone) throw std::runtime_error(std::string(e.what()) + "; the restart file before it had to make room and is gone, so the "
-                                               "run starts again from its initial conditions");
-            throw;
-        }
-        sync_file(tmp);
-        put_in_place(tmp.string(), fs::path(r.restart_file).string());
+        });
         write_s = seconds() - t;
         say.detail("  tree: restart file at z = " + fmt("%.4g", std::exp(-lna) - 1.) + " (" + fmt("%.1f", write_s) + " s)");
     };

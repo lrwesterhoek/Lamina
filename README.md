@@ -14,9 +14,9 @@ at any set of points. It has two estimators, both built on Delaunay tessellation
   velocity dispersion and the caustics besides the density and velocity. It needs every particle's initial
   position.
 
-Around the two programs: exact cell averages, zoom regions and point evaluation, GPU deposits
-(Metal, Apple Silicon), an automatic split of large boxes to fit the memory, resumable runs, a tessellation cache,
-batch drivers for IllustrisTNG snapshots, the Python package `dtfelib` and a desktop app.
+Around the two programs: exact cell averages, zoom regions and point evaluation, an automatic split of large
+boxes to fit the memory, resumable runs, a tessellation cache, batch drivers for IllustrisTNG snapshots, the Python
+package `dtfelib` and a desktop app.
 
 The programs read any Gadget (binary or HDF5) or text particle file. The batch drivers, the figure scripts in
 `python/plot/` and the void analysis (voids from the density minima, their profiles, size function and fate) are
@@ -29,8 +29,8 @@ written for the IllustrisTNG dark-matter runs, the worked example throughout; se
 ## Install
 
 You need macOS or Linux, a C++20 compiler with OpenMP, and GSL, Boost, CGAL, MPFR, GMP, HDF5 and FFTW. One script
-installs what is missing, builds both programs (with the GPU path on Apple Silicon) and `./lamina` (voids, slice
-stacks and the other analysis tools) and the app `./lamina-app`, and sets up `dtfelib`:
+installs what is missing, builds both programs, `./lamina` (voids, slice stacks and the other analysis tools) and the
+app `./lamina-app`, and sets up `dtfelib`:
 
 ```bash
 ./scripts/install.sh
@@ -43,7 +43,7 @@ brew install gsl boost cgal mpfr gmp hdf5 fftw llvm libomp                     #
 sudo apt-get install build-essential libgsl-dev libboost-all-dev libcgal-dev \
     libmpfr-dev libhdf5-dev libgmp-dev libfftw3-dev                            # Ubuntu, Debian
 
-make DTFE PS-DTFE -j8              # add METAL=1 on Apple Silicon for the GPU path
+make DTFE PS-DTFE -j8
 make lamina -j8                    # voids, slice stacks, coarse copies, hi-res slices, merges (C++20)
 python3 -m pip install -e python   # dtfelib (Python 3.10+, numpy, h5py, scipy, matplotlib)
 ```
@@ -100,7 +100,8 @@ and offers a demo run. [docs/launcher.md](docs/launcher.md) is its guide.
 | [docs/quijote.md](docs/quijote.md) | Quijote's 1000 Mpc/h boxes: download, set-up, running on them |
 | [docs/cluster.md](docs/cluster.md) | Slurm clusters (Snellius, Hábrók): setup with EESSI, job scripts, twins over several jobs |
 | [docs/launcher.md](docs/launcher.md) | The app: what each tab does, keys and mouse |
-| [docs/developing.md](docs/developing.md) | Tests, conventions, how Explore works and developer switches |
+| [docs/developing.md](docs/developing.md) | Tests, conventions, how to add a command, how Explore works and developer switches |
+| [CHANGES.md](CHANGES.md) | Which commit changed which results, and what to make again |
 
 ## Tests
 
@@ -122,7 +123,7 @@ and the DTFE public software it builds on, [Cautun & van de Weygaert (2011)][cau
   software, code and documentation.
 * **Rien van de Weygaert** (Kapteyn Astronomical Institute): discussions about the method and implementation.
 * **Luuk Westerhoek** (Kapteyn Astronomical Institute, University of Groningen): the phase-space DTFE, the exact
-  and point evaluation methods, automatic memory management, the Metal GPU backend and the analysis pipeline.
+  and point evaluation methods, automatic memory management and the analysis pipeline.
 
 ## Licence
 

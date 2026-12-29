@@ -50,7 +50,6 @@ FIELDS = {
     "dispTrace": ("dispTrace.f32", "<f4", 1, "km/s",        "sigma_3D, the square root of the dispersion tensor's trace"),
     "velDiv":    ("velDiv.f32",    "<f4", 1, "km/s/Mpc",    "the divergence of the streams' mean velocity gradient"),
 }
-DEFAULT_FIELDS = ("density", "streams", "caustic")
 COLUMNS = "columns.json"             # the column copies' record ('lamina columns')
 COLUMN_SUFFIX = ".cols"              # '<field file>.cols': the field in (nu, slices, nv[, components]) order
 STREAMS_MAX = 65535                  # the largest count streams.u16 holds; larger ones go to its overflow file
@@ -70,12 +69,6 @@ EXACT_MEANING = {
 def meaning(name: str, method: str = "point") -> str:
     """What field 'name' holds in a stack made by 'method' ("point" or "exact")."""
     return EXACT_MEANING[name] if method == "exact" else FIELDS[name][4]
-
-
-def plane_axes(axis: str) -> tuple[int, int, int]:
-    """(w, u, v) axis indices of a plane perpendicular to 'axis': cyclic, as 'lamina plane' (z -> x, y)."""
-    w = AXES[axis]
-    return w, (w + 1) % 3, (w + 2) % 3
 
 
 def slice_coords(w0: float, w1: float, n: int) -> np.ndarray:

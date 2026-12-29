@@ -7,7 +7,7 @@
   M4  split into partitions
   M5  an undisturbed lattice, whose tetrahedra have sides along z and corners on the cells' faces, and nearly flat ones
   M6  a cloud without periodic edges, and a region that cuts it
-  M7  refusals, and a GPU request falls back to the CPU
+  M7  refusals
   M8  the memory plan books its 32 B a cell
 Usage: tests/ps_map_test.py [--no-build] [--binary PS-DTFE]"""
 
@@ -141,12 +141,10 @@ def main():
         p = subprocess.run([ps, waves, os.path.join(TMP, "m7"), "--input-format", "105", "--mpc-unit", "1", "--periodic", "--grid", "8", "--ps-map", *fields, *options],
                            capture_output=True, text=True)
         check(f"M7 refuses {' '.join(options)}", p.returncode != 0 and "--ps-map" in p.stdout + p.stderr, "" if p.returncode else "it ran")
-    d = deposit(waves, "m7_gpu", *box, "--ps-map", "--gpu", "--grid", 96, 96, 3)
-    check("M7 with --gpu it runs on the CPU, the same bytes", d is not None and all((x == y).all() for x, y in zip(d, whole["long"])))
 
     def planned(*options):
         p = subprocess.run([ps, waves, os.path.join(TMP, "m8"), "--input-format", "105", "--mpc-unit", "1", "--field", "density_a", *box, "--ps-no-diagnostics",
-                            "--grid", "1000", "600", "200", "--auto-tune-report", *options], capture_output=True, text=True, env={**os.environ, "LAMINA_MEM_BUDGET_GB": "60"})
+                            "--grid", "1000", "600", "200", "--auto-tune-report", *options], capture_output=True, text=True, env={**os.environ, "LAMINA_MEM_BUDGET_GB": "60", "LAMINA_FREE_GB": "60"})
         found = re.search(r"^AUTO-TUNE-REPORT .*predicted_gb=([\d.]+)", p.stdout + p.stderr, re.M)
         return float(found.group(1)) if found else 0.0
     for split in ((), ("--partition", "2", "1", "1", "--max-concurrent", "1")):

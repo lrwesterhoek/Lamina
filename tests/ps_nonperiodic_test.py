@@ -35,7 +35,7 @@ REGION_N = 24
 FULL_BOX, FULL_GRID = (40.0, 60.0), 80
 REGION_BOX, REGION_GRID = (46.0, 54.0), 32
 REGION_OFF = 24          # (46 - 40) / 0.25
-CPU_TOL, GPU_TOL = 1e-5, 1e-4   # max |region - full| / peak (CPU: equal but for summation order)
+REGION_TOL = 1e-5        # max |region - full| / peak (equal but for summation order)
 
 # Part 3, --partition: the same clump split 2x2x2 must equal the single triangulation (the partial sums differ only in
 # summation order). The convex hull of a finite cloud is a GLOBAL object -- the flat slivers on a nearly planar face
@@ -76,7 +76,7 @@ def main():
     print("=" * 60)
 
     if not args.no_build and not args.binary and not DOUBLE:
-        # rebuild in the current GPU mode (see o_ps/.build_mode; a plain make strips GPU support)
+        # rebuild in the current mode (o_ps/.build_mode)
         try:
             mode = open(os.path.join(ROOT, "o_ps", ".build_mode")).read().strip()
         except OSError:
@@ -144,16 +144,9 @@ def region_faces(binary):
          "--crossed-waves", "--amplitude-factor", "1.8", "--jitter-frac", str(JITTER), "--seed", str(SEED)])
     h = subprocess.run([binary, "--full-help"], capture_output=True, text=True)
     helptext = h.stdout + h.stderr
-    try:
-        mode = open(os.path.join(ROOT, "o_ps", ".build_mode")).read()
-        gpu = "METAL=1" in mode
-    except OSError:
-        gpu = False
     variants = [("sampled", [])]
     if "--sampled" in helptext:                # the exact deposit ('--exact', listed beside '--sampled')
         variants.append(("exact", ["--exact"]))
-    if gpu:
-        variants += [(name + " GPU", extra + ["--gpu"]) for name, extra in list(variants)]
     # one triangulation: a partitioned non-periodic run differs from a single one at the Lagrangian
     # partition seams (a separate, known issue), and this part tests the region faces only
     common = ["--input-format", "105", "--mpc-unit", "1", "--verbose", "0", "--subsamples", "3",
@@ -166,7 +159,6 @@ def region_faces(binary):
     face[:, :, [0, -1]] = True
     fails = []
     for name, extra in variants:
-        tol = GPU_TOL if "GPU" in name else CPU_TOL
         full, reg = os.path.join(TMP, "ps_np_full"), os.path.join(TMP, "ps_np_region")
         run([binary, snap, full, "--grid", str(FULL_GRID), "--box"] + [str(x) for x in FULL_BOX * 3] + common + extra,
             log=log_of(full, name))
@@ -183,12 +175,12 @@ def region_faces(binary):
                 continue
             d = float(np.abs(r - f)[ok].max() / max(float(np.abs(f[ok]).max()), 1e-30))
             worst.append((d, ext))
-            if d > tol:
-                fails.append(f"{name}: '.{ext}' region differs from the full grid by {d:.1e} of peak (tol {tol:g})")
+            if d > REGION_TOL:
+                fails.append(f"{name}: '.{ext}' region differs from the full grid by {d:.1e} of peak (tol {REGION_TOL:g})")
             if ext in ("den", "a_den"):
                 ratio = float(r[face].sum() / f[face].sum())
-                if abs(ratio - 1.0) > tol:
-                    fails.append(f"{name}: '.{ext}' face-layer mass region/full = {ratio:.4f} (tol {tol:g})")
+                if abs(ratio - 1.0) > REGION_TOL:
+                    fails.append(f"{name}: '.{ext}' face-layer mass region/full = {ratio:.4f} (tol {REGION_TOL:g})")
         d, ext = max(worst) if worst else (float("nan"), "-")
         print(f"    {name:12s} worst |region - full| / peak = {d:.1e} ('.{ext}')")
         for base in (full, reg):

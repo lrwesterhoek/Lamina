@@ -54,7 +54,7 @@ struct PSGridsCtx
     std::vector<size_t> &insideFlat;
     std::vector<Real> &insideRel;
     std::vector<double> &exMom, &exW;
-    bool const (&fxSel)[PS_FX_CPU_N];
+    bool const (&fxSel)[PS_FX_N];
     bool massFxWanted, fxMomWanted, haveVel, needWeight, dispNeedsOwnWeight, deferNorm, psExact, psCaustics;
 };
 
@@ -191,7 +191,7 @@ static inline void psLazyDegrees(DT const &dt, User_options &userOptions, Box &b
 // ---- the pass's per-tetrahedron tests ----
 
 // --grid-window: a tetrahedron whose Eulerian footprint misses the window on some axis deposits
-// nothing: skipped before extraction / sampling. The one-cell ring kept here for nSub > 1 is only
+// nothing: skipped before the sampling. The one-cell ring kept here for nSub > 1 is only
 // generous (the deposits have no sample margin: no sample lies in it). 'margin': so many cells wider
 static inline bool psWindowTouched(PSPassCtx const &passCtx, PosReal const (&ep)[NO_DIM+1][NO_DIM], long const margin = 0)
 {
@@ -215,42 +215,11 @@ static inline bool psWindowTouched(PSPassCtx const &passCtx, PosReal const (&ep)
     return true;
 }
 
-// The exact CPU deposit loop's own test of whether a tetrahedron reaches the grid (and, under --grid-window, the window), on
-// its wrapped positions: the loop's bounding-box cell span formed in Real exactly as its "iMin / iMax" block (KEEP THE TWO IN
-// STEP). psFaceWalk rejects on this test, not psWindowTouched: that one divides in double, and the loop's float quotient can
-// round onto a grid plane where the double one does not, and it has no rule for a tet wholly outside a non-periodic grid.
-// So the face sums beside a GPU deposit come from exactly the tets the CPU loop deposits faces for.
-static inline bool psLoopSpanReaches(PosReal const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL,
-                                     size_t const *nGridL, bool const periodic, bool const windowMode,
-                                     size_t const *subOriginL, size_t const *subDimsL)
-{
-    if ( periodic && !windowMode ) return true;   // (a periodic grid without a window: every kept tetrahedron reaches it)
-    int iMinU[NO_DIM], iMaxU[NO_DIM];
-    for (int d = 0; d < NO_DIM; ++d)
-    {
-        PosReal eMin = ep[0][d], eMax = ep[0][d];
-        for (int v = 1; v <= NO_DIM; ++v)
-        {
-            if (ep[v][d] < eMin) eMin = ep[v][d];
-            if (ep[v][d] > eMax) eMax = ep[v][d];
-        }
-        iMinU[d] = int(floor((eMin - boxL[2*d]) / dxL[d]));
-        iMaxU[d] = int(floor((eMax - boxL[2*d]) / dxL[d])) + 1;
-        // the loop's "outsideGrid" (it tests the clamped span, which says the same)
-        if ( !periodic && ( iMinU[d] >= (int)nGridL[d] || iMaxU[d] <= 0 ) ) return false;
-    }
-    if ( windowMode )
-        for (int d = 0; d < NO_DIM; ++d)
-            if ( !psSpanTouches(iMinU[d], iMaxU[d], long(nGridL[d]), periodic, long(subOriginL[d]), long(subDimsL[d])) )
-                return false;
-    return true;
-}
-
 // --face-gradient in a non-periodic run without a window: does a tet the span test puts OUTSIDE the grid own the grid's section in
 // an UPPER boundary plane (the upper face of the last layer, which no tet inside owns: face_sweep.h's half-open rule)? True when,
 // on every axis where the span starts at the grid's end, the lowest vertex lies in or below the plane (in double, against the same
 // rounded nGrid * dx as psDepositFaces' first plane test) and on every other axis the span reaches the grid. Not under
-// --grid-window. KEEP IN STEP with the loop's span block and psLoopSpanReaches.
+// --grid-window. KEEP IN STEP with the loop's span block (iMin / iMax).
 static inline bool psOwnsUpperBoundarySection(PosReal const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL,
                                               size_t const *nGridL, bool const periodic, bool const windowMode)
 {
@@ -277,8 +246,8 @@ static inline bool psOwnsUpperBoundarySection(PosReal const (&ep)[NO_DIM+1][NO_D
 }
 
 // The centroid-fallback cell of a tetrahedron: its Eulerian centroid (Real) and that centroid's flat sub-grid index; false when
-// outside this partition region. ONE definition for the CPU fallback, the released tets and the GPU record: all three must put
-// the mass in the same cell. The cell is found in double from the vertices' differences from vertex 0 and its offset from the box
+// outside this partition region. ONE definition for the fallback and the released tets: both must put the mass in the same
+// cell. The cell is found in double from the vertices' differences from vertex 0 and its offset from the box
 // corner, reduced by the Real box length where periodic, so it is the same in every periodic image (a Real sum of the four
 // positions rounds at the image's own ulp and could move a centroid near a plane). The returned centroid stays the Real one.
 static inline bool psCentroidCell(PSPassCtx const &passCtx, PosReal const (&ep)[NO_DIM+1][NO_DIM], Real (&centroid)[NO_DIM],

@@ -691,6 +691,33 @@ rc, log = twin(TMP / "trr", *tree, "--redshifts", "40,30", "--reuse-ics", "--res
 rc2, log2 = twin(TMP / "trr", *[a if a != "1" else "777" for a in tree], "--redshifts", "40,30", "--continue", env=short)
 check("refused: --continue of a tree run with another seed", rc == 75 and (TMP / "trr/tree/restart.hdf5").exists() and rc2 == 1
       and "other settings: --seed 1 " in log2, log[-300:] + log2[-300:])
+# a disk with room for one restart file (a small library tells how much is free): the old one goes first where the run stops,
+# and stays where there is no room for one either
+if sys.platform.startswith("linux") and shutil.which("cc"):
+    (TMP / "disk.c").write_text("""#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+int statvfs(const char* path, struct statvfs* s) {
+    struct stat old;
+    const int r = ((int (*)(const char*, struct statvfs*))dlsym(RTLD_NEXT, "statvfs"))(path, s);
+    const long long left = atoll(getenv("ROOM")) - (stat(getenv("RESTART"), &old) ? 0 : old.st_size);
+    s->f_bavail = left > 0 ? left / s->f_frsize : 0;
+    return r;
+}
+""")
+    subprocess.run(["cc", "-shared", "-fPIC", str(TMP / "disk.c"), "-o", str(TMP / "disk.so"), "-ldl"], check=True)
+    for tag, code, args, each in (("pmr", "pm", pmc[:pmc.index("--pm-steps")], 24), ("trr", "tree", (*tree, "--redshifts", "40,30"), 56)):
+        file = TMP / tag / code / "restart.hdf5"
+        was, need = file.read_bytes(), 1.01 * each * n**3 + 1e6
+        disk = {**short, "LD_PRELOAD": str(TMP / "disk.so"), "RESTART": str(file)}
+        rc, log = twin(TMP / tag, *args, "--continue", env={**disk, "ROOM": str(len(was) + 8192)})
+        kept = file.read_bytes() == was
+        rc2, log2 = twin(TMP / tag, *args, "--continue", env={**disk, "ROOM": str(int(need + len(was) / 2))})
+        check(f"--code {code}: no room for a second restart file at the stop: the old one makes room; for none at all: it stays",
+              rc == 1 and "no room for the restart file" in log and "gone" not in log and kept and rc2 == 75 and "no room" not in log2
+              and file.read_bytes() != was and not list(file.parent.glob("*.part")), f"{rc} {kept} {log[-300:]} {rc2} {log2[-300:]}")
 jobs = 1
 rc = 75
 while rc == 75 and jobs < 30:   # (--continue takes the steps and outputs from the restart file)

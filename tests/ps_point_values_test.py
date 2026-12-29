@@ -134,7 +134,7 @@ def main():
     def program(snap, tag, *options, **env):
         root = os.path.join(TMP, tag)
         p = subprocess.run([ps, snap, root, "--input-format", "105", "--mpc-unit", "1", "--periodic", *map(str, options)],
-                           capture_output=True, text=True, env={**os.environ, "LAMINA_GPU": "0", **env})
+                           capture_output=True, text=True, env={**os.environ, **env})
         with open(root + ".log", "w") as f:
             f.write(p.stdout + p.stderr)
         return p

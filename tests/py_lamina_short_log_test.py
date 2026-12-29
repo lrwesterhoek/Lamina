@@ -6,11 +6,13 @@
   * what a user must know is in the short log too: cells the tessellation does not cover, a method, a store or a file asked for
     and not used, a checkpoint replaced; LAMINA_VERBOSE never takes the header and the summary out of it;
   * lamina stack, twin and box-set: steps on the screen, the details in the run's own log file;
+  * lines that several partitions' threads write at once stay whole, in both logs;
   * -h of both programs: one line per option.
 Usage:  python3 tests/py_lamina_short_log_test.py      (exit 0 = pass; needs ./lamina ./PS-DTFE ./DTFE, h5py, numpy)"""
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -19,14 +21,15 @@ from _monofonic import stand_in
 
 TMP = Path(setup("lamina_short_log_", paths=("tests",)))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-ENV = {k: v for k, v in os.environ.items() if k != "LAMINA_VERBOSE"} | {"LAMINA_GPU": "0", "OMP_NUM_THREADS": "2"}
-# (what the user has set is said back: LAMINA_GPU, and LAMINA_RUN_MODE, which tests/lib.sh sets for the whole CI list)
-INSIDES = re.compile(r">>>|memory model|before post-proc|canonical vertex|ns/tet|LAMINA_(?!GPU=|RUN_MODE=)|\(internal")
+ENV = {k: v for k, v in os.environ.items() if k != "LAMINA_VERBOSE"} | {"OMP_NUM_THREADS": "2"}
+# (what the user has set is said back: LAMINA_RUN_MODE, which tests/lib.sh sets for the whole CI list)
+INSIDES = re.compile(r">>>|memory model|before post-proc|canonical vertex|ns/tet|LAMINA_(?!RUN_MODE=)|\(internal")
 
 
-def run(*cmd, code=0, level=None):
-    pr = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600, cwd=TMP,
-                        stdin=subprocess.DEVNULL, env=ENV | ({"LAMINA_VERBOSE": level} if level else {}))
+def run(*cmd, code=0, level=None, stdin=os.devnull):
+    with open(stdin) as said:
+        pr = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600, cwd=TMP,
+                            stdin=said, env=ENV | ({"LAMINA_VERBOSE": level} if level else {}))
     assert pr.returncode == code, (cmd, pr.returncode, pr.stdout[-900:])
     return pr.stdout
 
@@ -310,6 +313,51 @@ def box_set():
     assert "RUNNING:" in everything and "transforms" in everything and INSIDES.search(everything), sorted(logs)
 
 
+THREADS = r"""
+#include "message.h"
+#include <thread>
+#include <vector>
+int main()
+{
+    std::vector<std::thread> team;
+    for (int t=0; t<4; ++t) team.emplace_back( [t]()
+    {
+        MESSAGE::Message whole( LEVEL ), both( MESSAGE::brief( LEVEL ) );
+        for (int i=0; i<2000; ++i)
+        {
+            whole << "whole " << t << ": " << i << " of " << 2000 << ".\n";
+            both << "both " << t << ": " << i << " of " << 2000 << ".\n" << MESSAGE::Flush;
+        }
+    } );
+    for (auto &t : team) t.join();
+    std::thread( []() { MESSAGE::Message( LEVEL ) << "the last words, without a line's end"; } ).join();
+}
+"""
+
+
+def threads_lines():
+    cxx = os.environ.get("CXX") or shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+    if not cxx:
+        raise Skip("no C++ compiler")
+    (TMP / "threads.cpp").write_text(THREADS)
+    every = [str(i) for i in range(2000)]
+
+    def numbers(word, t, log):
+        return re.findall(rf"^{word} {t}: (\d+) of 2000\.$", log, re.M)
+
+    for level in (3, 4):
+        run(*cxx.split(), "-std=c++17", "-pthread", f"-DLEVEL={level}", f"-I{REPO / 'src'}", "threads.cpp", "-o", "threads")
+        log = run(TMP / "threads")
+        if level == 4:
+            (TMP / "marked").write_text(log)
+            short = run(LAMINA, "split-log", "whole.log", stdin=TMP / "marked")
+            log = (TMP / "whole.log").read_text()
+            assert "whole" not in short and all(numbers("both", t, short) == every for t in range(4)), short[-900:]
+        for t in range(4):
+            assert numbers("whole", t, log) == numbers("both", t, log) == every, (level, t)
+        assert "the last words, without a line's end" in log, (level, log[-900:])
+
+
 FIELDS = ("--field", "density_a", "velocity_a", "divergence_a")
 check("PS-DTFE: the short and the whole log, the same grids and the same record", lambda: program("PS-DTFE", *FIELDS, "--partition", 2, 2, 2))
 check("DTFE: the short and the whole log, the same grids and the same record", lambda: program("DTFE", *FIELDS))
@@ -327,6 +375,7 @@ check("LAMINA_VERBOSE of another value: the short log; a large budget in digits"
 check("partitions that wait for memory: in the whole log alone", memory_gate)
 check("PS-DTFE: the short log says how many points there were, and that the tessellation was loaded", points_and_cache)
 check("a snapshot that is not there: the error names it", errors)
+check("lines of several threads at once stay whole, in both logs", threads_lines)
 check("-h: one line per option", short_help)
 check("lamina stack: the slices on the screen, the details in stack.log", stack)
 check("lamina twin: the steps on the screen, the details in pm/run.log", twin)

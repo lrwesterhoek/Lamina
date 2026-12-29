@@ -26,6 +26,7 @@
 #include <omp.h>
 
 #include "../analysis/explore_view.h"
+#include "overlay_style.h"
 #include "quiver.h"
 #include "stroke_fill.h"
 #include "vector_arrows.h"
@@ -351,7 +352,7 @@ void paint_voids(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRe
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setBrush(Qt::NoBrush);
-    const QColor edge(0, 0, 0, 170), amber(255, 196, 0);
+    const QColor edge(0, 0, 0, 170), amber = look::amber();
     auto ring = [&](const VoidLayer::Ring& o, const std::array<QPen, 2>& pens) {
         p.save();
         p.translate(at(o.x, o.y));
@@ -369,7 +370,7 @@ void paint_voids(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRe
     };
     for (const auto& o : voids.outlines) {
         if (off(at(o.x, o.y), std::max(o.rx, o.ry) * s + 4)) continue;
-        const Qt::PenStyle st = o.dashed ? Qt::DashLine : Qt::SolidLine;
+        const Qt::PenStyle st = o.dashed ? look::kScreenDash : Qt::SolidLine;
         p.save();
         clip(o.clip);
         ring(o, {QPen(o.dark ? QColor(255, 255, 255, 170) : edge, 1.4 + 1.2 * o.width, st), QPen(QColor(o.dark ? Qt::black : Qt::white), 1.2 * o.width, st)});
@@ -382,7 +383,7 @@ void paint_voids(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRe
         clip(m.clip);
         p.setPen(QPen(edge, 1.0));
         p.setBrush(m.own ? QBrush(Qt::white) : QBrush(Qt::NoBrush));
-        p.drawEllipse(c, 3.2, 3.2);
+        p.drawEllipse(c, look::kCentrePx, look::kCentrePx);
         if (!m.own) {
             p.setPen(QPen(QColor(Qt::white), 1.4));
             p.drawEllipse(c, 2.4, 2.4);
@@ -391,11 +392,11 @@ void paint_voids(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRe
     }
     p.setBrush(Qt::NoBrush);
     for (const auto& o : voids.regions)
-        if (!off(at(o.x, o.y), std::max(o.rx, o.ry) * s + 4)) ring(o, {QPen(edge, 2.4, Qt::DotLine), QPen(amber, 1.2, Qt::DotLine)});
+        if (!off(at(o.x, o.y), std::max(o.rx, o.ry) * s + 4)) ring(o, {QPen(edge, 2.4, look::kScreenDots), QPen(amber, 1.2, look::kScreenDots)});
     for (const auto& m : voids.points) {
         const QPointF c = at(m.x, m.y);
         if (off(c, 8)) continue;
-        const double r = m.own ? 4.5 : 3.0;
+        const double r = look::kExtremumPx.of(m.own);
         for (const QPen& pen : {QPen(edge, m.own ? 3.0 : 2.4), QPen(amber, m.own ? 1.6 : 1.0)}) {
             p.setPen(pen);
             p.drawLine(QPointF(c.x() - r, c.y()), QPointF(c.x() + r, c.y()));
@@ -412,17 +413,17 @@ void paint_critical(QPainter& p, const CritLayer& crit, const QRectF& t, const Q
     p.setBrush(Qt::NoBrush);
     const QColor dark(0, 0, 0, 170);
     for (const auto& c : crit.points) {
-        const double cx = f.left() + c.x * s, cy = f.top() + c.y * s, r = c.own ? 5.0 : 3.2;
+        const double cx = f.left() + c.x * s, cy = f.top() + c.y * s, r = look::kCriticalPx.of(c.own);
         if (cx + 8 < t.left() || cx - 8 > t.right() || cy + 8 < t.top() || cy - 8 > t.bottom()) continue;
-        const auto& k = kCritColour[size_t(c.kind)];
-        for (const QPen& pen : {QPen(dark, c.own ? 3.2 : 2.4), QPen(QColor(k[0], k[1], k[2]), c.own ? 1.8 : 1.0)}) {
+        const char marker = look::kCritical[size_t(c.kind)].marker;
+        for (const QPen& pen : {QPen(dark, c.own ? 3.2 : 2.4), QPen(look::critical(c.kind), c.own ? 1.8 : 1.0)}) {
             p.setPen(pen);
-            if (c.kind == 0) {
+            if (marker == 'o') {
                 p.drawEllipse(QPointF(cx, cy), r, r);
-            } else if (c.kind == 3) {
+            } else if (marker == '+') {
                 p.drawLine(QPointF(cx - r, cy), QPointF(cx + r, cy));
                 p.drawLine(QPointF(cx, cy - r), QPointF(cx, cy + r));
-            } else if (c.kind == 1) {
+            } else if (marker == 'x') {
                 const double q = 0.8 * r;
                 p.drawLine(QPointF(cx - q, cy - q), QPointF(cx + q, cy + q));
                 p.drawLine(QPointF(cx - q, cy + q), QPointF(cx + q, cy - q));
@@ -556,7 +557,7 @@ bool paint_over(QPainter& p, const MarkLayer& m, const QRectF& t, const QRectF& 
             if (edge && !l.edge) continue;
             QPen pen(edge ? QColor(0, 0, 0, 150) : l.colour, (l.width_pt + (edge ? 1.0 : 0.0)) * pt, Qt::SolidLine,
                      l.dashed ? Qt::FlatCap : Qt::RoundCap, Qt::RoundJoin);
-            if (l.dashed) pen.setDashPattern({4.0 * l.width_pt / (l.width_pt + (edge ? 1.0 : 0.0)), 3.0 * l.width_pt / (l.width_pt + (edge ? 1.0 : 0.0))});
+            if (l.dashed) pen.setDashPattern(look::dashes(look::kDash, l.width_pt, l.width_pt + (edge ? 1.0 : 0.0)));
             p.setPen(pen);
             p.setBrush(Qt::NoBrush);
             QPolygonF run;
@@ -1226,7 +1227,7 @@ void MapCanvas::draw_void_mark(QPainter& p, const QRectF& t) {
     };
     const bool solid = std::any_of(void_mark_->outlines.begin(), void_mark_->outlines.end(), [](const auto& o) { return !o.dashed; });
     for (const auto& o : void_mark_->outlines) {
-        const Qt::PenStyle st = o.dashed ? Qt::DashLine : Qt::SolidLine;
+        const Qt::PenStyle st = o.dashed ? look::kScreenDash : Qt::SolidLine;
         const QPointF c = at(o.x, o.y);
         p.save();
         p.translate(c);
@@ -1932,7 +1933,7 @@ QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey
         for (size_t k = 0; k < layers.size(); k++) {
             const ContourLayer& c = layers[k];
             StrokeSet& s = sets[k];
-            s.pen = QPen(c.colour, std::max(0.6, c.width_pt * key.pt), c.dashed ? Qt::DashLine : Qt::SolidLine,
+            s.pen = QPen(c.colour, std::max(0.6, c.width_pt * key.pt), c.dashed ? look::kScreenDash : Qt::SolidLine,
                          Qt::RoundCap, Qt::RoundJoin);
             all = all && fills_strokes(layer, to_device, s.pen);
             s.pts.reserve(size_t(c.path.elementCount()));
@@ -1964,7 +1965,7 @@ QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey
     std::vector<StrokeLevel> levels;
     for (const auto& c : layers) {
         StrokeLevel L;
-        L.pen = QPen(c.colour, std::max(0.6, c.width_pt * pt), c.dashed ? Qt::DashLine : Qt::SolidLine, Qt::RoundCap,
+        L.pen = QPen(c.colour, std::max(0.6, c.width_pt * pt), c.dashed ? look::kScreenDash : Qt::SolidLine, Qt::RoundCap,
                      Qt::RoundJoin);
         L.dashed = c.dashed;
         L.reach = 0.5 * L.pen.widthF() * dpr + 3.0;

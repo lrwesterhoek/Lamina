@@ -26,6 +26,7 @@
 #include <hdf5.h>
 
 #include "cli.h"
+#include "h5util.h"
 #include "fieldset.h"
 #include "numpy_ops.h"
 #include "tools.h"
@@ -83,9 +84,9 @@ Header read_header(const std::string& combined, double mpc_unit) {
         if (!got) return out;
     }
     if (!h5_attr_exists(combined, "Header", "HFreeUnits")) {   // pre-unification files: 1e10 Msun/h
-        const auto h = h5_attr(combined, "Header", "HubbleParam");
-        if (!h || h->empty()) return out;
-        mass /= (*h)[0];
+        const auto h = h5::snapshot_value(h5::open_file(combined), "HubbleParam");
+        if (!h) return out;
+        mass /= *h;
     }
     if (npart > 0 && mass > 0) out.rho_bar = double(npart) * mass / std::pow(out.box, 3.0);
     return out;

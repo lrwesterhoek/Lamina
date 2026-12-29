@@ -22,45 +22,16 @@ constexpr double kFlatReachBytes = 50.;
 // ... and with '--flat-mesh' (ps_flat_select.cc: 4 spacings, one layer more whole stars) also each point's ID, scalar, density and
 // mass ratio and the sums these are made of
 constexpr double kFlatKeepBytes = 60., kFlatKeepPadding = 4.5;
-// the PS GPU deposit's flat arrays per tetrahedron: the 16-float record (64 B), the mass and the finite-cell ordinal
-// (4 B each)
-constexpr double kGpuTetBytes = 72.;
-// ... + the tetrahedron's vertex velocities, extracted only when a velocity-derived grid is selected
-constexpr double kGpuTetVelBytes = 48.;
-// ... and the allocator's slack on those arrays
-constexpr double kGpuTetSlack = 1.3;
-// the standard GPU deposit's tetrahedra crossing a box's faces: a shell about one mean spacing deep on its 6 faces,
-// booked this many times (std_plan.cc stdTetsOfBox)
-constexpr double kStdFaceShell = 2.;
 // a split for speed must predict less than this share of the best wall time so far: a clear gain only
 constexpr double kSpeedSplitGain = 0.85;
 // the '--sample-points' HitSink block one point-walk thread fills before handing it over (ps_point_eval.cc's size)
 constexpr double kHitSinkBlockBytes = double(16 << 20);
 // below this many particles a split is chosen for speed only (LAMINA_AUTO_MINN overrides; see the header comment)
 constexpr double kAutoMinN = 2.e6;
-// the GPU kernels number a partition's sub-grid cells with 32 bits: a larger sub-grid deposits on the CPU
-constexpr double kGpuCellCap = double(UINT32_MAX);
 // the Eulerian padding rule's floor, in partition widths (DTFE.cpp's PSPartitionPlan; autoTunePadWidths)
 constexpr double kPartitionPadFloor = 0.3;
-// PS-DTFE LANE SHARE (memorySplit's plans only, AutoTunePSPlanner::laneShareOn): beside the first partition in flight, booked
-// whole, each other lane books this share of its own sub-grid state (a CPU deposit's sub-grids and words, a face pass's state
-// after the GPU hold). FITTED on 9 TNG100-3-Dark z=0 runs at 512^3 (6^3, exact, sample points; mixed and all-GPU, 3 to 6 in
-// flight). Never below the split's mean sub-grid over its largest (laneSpread).
-constexpr double kPSLaneShare = 0.55;
-// ... and the share of the GPU hold grids (gpuCellBytes) each other all-GPU lane books: one deposit holds the device at a time
-// (ctxMutex), a lane after its hold keeps its own sub-grids (bCellDeposit). FITTED on the 7 all-GPU TNG runs with points.
-constexpr double kPSLaneShareHold = 0.30;
-// ... and, where the face walk runs beside the GPU deposit with every deposit on the GPU (the production command), the share of
-// its whole grid state each other lane books (tessellation, tet arrays and HitSink blocks stay whole). FITTED with freed memory
-// handed back (main.cpp dtfeAllocatorReexec) on TNG100-3-Dark z=0 at 512^3 in 6^3, the 4096^2 plane, 1, 2 and 4 lanes in flight.
-// The two shares above stay for the runs without the walk and the mixed runs.
-constexpr double kPSLaneShareFace = 0.25;
-// the most partitions in flight the shares hold for (mixed runs 6, all-GPU runs 4: the most measured). Above it every lane is
-// booked whole, and the dynamic concurrency stops there (DTFE.cpp psInFlightCap)
-constexpr int kPSLaneShareMax = 6;
-constexpr int kPSLaneShareMaxGpu = 4;
 // under --scratch-dir the full grids below its threshold stay in RAM and 'fixed' books none of them: in units of the threshold
-// (scratchMinBytes, 1 GB by default), fitted on the TNG100-3-Dark 512^3 production selection. The lane share books them (laneShareCover)
+// (scratchMinBytes, 1 GB by default), fitted on the TNG100-3-Dark 512^3 production selection (reserveZeroFillPeak)
 constexpr double kPSScratchRamGrids = 3.8;
 
 // Number of query points a '--sample-points' file holds, WITHOUT reading it (auto-tune runs long before psPointEvalInit): raw
@@ -180,9 +151,9 @@ struct AutoTunePS
 };
 
 // '--face-gradient' in PS-DTFE: the pass deposits the face sums (ps_interpolation.cc fx.faceS, faceN, faceP; 2 x NO_DIM x
-// (3 + 1 + 1) components per sub-grid cell) as int64 words in EVERY build, shared by the deposit threads and made only after a
-// GPU lane's hold of the device; they become Real grids (Quantities::face_velocity, face_coverage, face_momentum) after the
-// moment grids. So the planner books them on their own (AutoTunePSInputs::faceR and fxFace), not with the moment words.
+// (3 + 1 + 1) components per sub-grid cell) as int64 words in EVERY build, shared by the deposit threads; they become Real
+// grids (Quantities::face_velocity, face_coverage, face_momentum) after the moment grids. So the planner books them on their
+// own (AutoTunePSInputs::faceR and fxFace), not with the moment words.
 inline bool autoTuneFaceOn(Field &f, AutoTunePS const &ps)
 {
     return f.selected() and ps.phaseSpace and ps.faceGradient and ps.exactDeposit

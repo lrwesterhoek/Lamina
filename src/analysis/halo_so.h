@@ -10,17 +10,15 @@
 #include <utility>
 #include <vector>
 
-#include "expansion.h"
+#include "theory.h"
 
 namespace lamina {
-
-constexpr double kRhoCrit10 = 27.7536627;            // the critical density today, 1e10 h^2 Msun / Mpc^3
 
 // A snapshot's particles, lengths in Mpc/h and masses in 1e10 Msun/h.
 struct SoSnapshot {
     std::filesystem::path file;
-    double box = 0., a = 0., omega_m = 0., omega_l = 0.;
-    DarkEnergy de;
+    double box = 0., a = 0.;
+    theory::Cosmo c;
     std::array<int64_t, 7> first{};                  // where each type's particles start (first[6]: how many in all)
     std::vector<float> x;                            // 3 a particle, in [0, box)
     std::array<double, 6> mass{};                    // a type's particle mass (0: in 'm')
@@ -29,9 +27,8 @@ struct SoSnapshot {
     double mass_of(int type, int64_t i) const { return mass[size_t(type)] > 0. ? mass[size_t(type)] : double(m[size_t(i - first[size_t(type)])]); }
     double rho_crit() const;                         // at the snapshot's time in comoving units, 1e10 h^2 Msun / Mpc^3
 };
-// 'cosmology': a file whose header has Omega0 and OmegaLambda where the snapshot's has none (Gadget-4 keeps them elsewhere)
-SoSnapshot read_so_snapshot(const std::filesystem::path& file, const std::filesystem::path& cosmology);
-SoSnapshot read_so_header(const std::filesystem::path& file, const std::filesystem::path& cosmology);   // its box, time and cosmology only
+// 'c': its cosmology (theory.h's readers)
+SoSnapshot read_so_snapshot(const std::filesystem::path& file, const theory::Cosmo& c);
 
 struct SoHalo {
     int64_t particles = 0;                           // in the friends-of-friends group (0: not from one)

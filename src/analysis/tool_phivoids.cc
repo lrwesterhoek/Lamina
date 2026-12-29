@@ -35,6 +35,7 @@
 #include "spectral.h"
 #include "spectrum3d.h"
 #include "table_io.h"
+#include "theory.h"
 #include "tools.h"
 #include "util.h"
 #include "void_source.h"
@@ -45,6 +46,7 @@ namespace lamina {
 namespace {
 
 constexpr const char* kFormat = "lamina-phi-voids-1";
+constexpr double kPerCell = 25.0;        // bytes a cell at the most: the contrast, the potential, the transform and its work copy
 const double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 void say(const std::string& s) { std::cerr << s << std::endl; }
@@ -244,12 +246,6 @@ std::pair<double, double> spearman(const std::vector<double>& a, const std::vect
     return {r, p};
 }
 
-// the spherical top-hat's window W(x) = 3 (sin x - x cos x) / x^3 (1 at x <= 1e-6)
-inline double tophat(double x) {
-    if (!(x > 1e-6)) return 1.0;
-    return 3.0 * (std::sin(x) - x * std::cos(x)) / std::pow(x, 3.0);
-}
-
 // The largest index along an axis that a sphere of R cells needs of the contrast's modes ('square': its mean square by the
 // modes' largest index). The smoothing empties the high modes and a wide sphere leaves little of them: |W(x)| is at most
 // 3 (1 + x) / x^3. The modes beyond hold less than 3e-8 of the contrast's rms after the window, which also at a dense
@@ -272,11 +268,11 @@ int64_t reach_of(const std::vector<double>& square, int64_t n, double R) {
     return reach;
 }
 
-// The catalogue's maxima of the potential, where it was built on this very field (the grid itself, scipy's smoothing, the
+// The catalogue's maxima of the potential, where it was built on this very field (the same cells, scipy's smoothing, the
 // same sigma and footprint) and lists them; nullptr otherwise
 const std::vector<Cell>* maxima_of(const CatalogueResult& cr, int64_t n, double sigma, int footprint) {
     const VoidSettings& s = cr.cat.settings;
-    if (cr.k != 1 || cr.cat.frame.n != n || s.smoothing != "real" || s.sigma_cells != sigma || s.footprint != footprint) return nullptr;
+    if (cr.cat.frame.n != n || s.smoothing != "real" || s.sigma_cells != sigma || s.footprint != footprint) return nullptr;
     for (const Extrema& x : cr.extrema) {
         if (x.field != "potential" || x.kind != "maxima" || x.coords.empty()) continue;
         for (const Cell& c : x.coords)
@@ -308,7 +304,7 @@ int run_phi_voids(int argc, char** argv) {
         ("out,o", po::value(&out), "the table to write (HDF5)")
         ("seed", po::value(&seed), "the random draws' seed (default 42; the script adds the snapshot number)")
         ("match-rv", po::value(&match_rv), "a maximum is in a void within this many R_v of its centre (default 1)")
-        ("match-cells", po::value(&match_cells), "instead: the nearest void centre within this many cells")
+        ("match-cells", po::value(&match_cells), "instead: the nearest void centre within this many cells of the output's grid")
         ("null-draws", po::value(&null_draws), "random samples for the bands (default 1000)")
         ("rmax-mpc", po::value(&rmax_mpc), "the profile's outer radius, Mpc (default 20)")
         ("shells", po::value(&shells), "the profile's shells (default 30)")
@@ -329,7 +325,6 @@ int run_phi_voids(int argc, char** argv) {
     }
     if (path.empty() || out.empty()) return say("lamina phi-voids: give the output and -o <table.h5> ('lamina phi-voids --help')"), 2;
     if (o.smooth_mpc > 0 && o.smooth_cells > 0) return say("lamina phi-voids: give --smooth-mpc or --smooth-cells, not both"), 2;
-    if (o.coarsen > 1) return say("lamina phi-voids: the potential is measured on the grid itself (no --coarsen)"), 2;
     if (vm.count("match-cells") && vm.count("match-rv"))
         return say("lamina phi-voids: give --match-rv or --match-cells, not both"), 2;
     const bool by_cells = vm.count("match-cells") > 0;
@@ -348,10 +343,10 @@ int run_phi_voids(int argc, char** argv) {
             say("lamina phi-voids: " + in.root + ": the potential's maxima need a periodic 3D grid set");
             return 1;
         }
-        CatalogueOptions co = o;
+        // the voids in the cells of the potential: both of the same block average where the grid does not fit in memory
+        CatalogueOptions co = with_blocks(in, o);
         co.out.clear();
         co.force = false;
-        co.coarsen = 1;          // the voids in the cells of the potential, also where memory would ask for a block average
         CatalogueResult cr;
         try {
             cr = catalogue_for(in, co, "lamina phi-voids, catalogue", say);
@@ -359,15 +354,16 @@ int run_phi_voids(int argc, char** argv) {
             say(std::string("lamina phi-voids: ") + e.what());
             return 1;
         }
-        const int64_t n = in.n;
+        need_whole_grid(in, co, "the potential's maxima need", kPerCell);
+        const int k = cr.k;
+        const int64_t n = in.n / k;
         const double cell = in.full_box_mpc / double(n);         // plot_phi_delta's CELL_SIZE (box / grid)
+        match_cells /= k;                                        // (given in the stored grid's cells)
         // the smoothed contrast and the potential's maxima, as 'lamina fields' (pipeline.delta_smoothed, pipeline.phi)
-        const double sigma_mpc = o.smooth_cells > 0 ? o.smooth_cells * in.frame.cell_mpc
-                               : o.smooth_mpc > 0 ? o.smooth_mpc : 10.0 * (in.full_box_mpc / 512.0);
-        const double sigma = sigma_cells_at(in, o, sigma_mpc, 1);
+        const double sigma = sigma_cells_at(in, o, smoothing_mpc(in, o), k);
         const int fp = o.footprint > 0 ? o.footprint : (o.smooth_cells > 0 ? 11 : footprint_for(sigma));
         StageClock clock;
-        Grid<float> delta = read_density(in, 1);
+        Grid<float> delta = read_density(in, k);
         clock.mark("read");
         const float rho_mean = density_contrast_inplace(delta);
         gaussian_smooth(delta, sigma, Edge::wrap);
@@ -376,13 +372,13 @@ int run_phi_voids(int argc, char** argv) {
         Grid<float> phi;
         if (o.python) {
             Spectrum spec(delta);
-            phi = potential(spec, in.frame.cell_mpc, double(rho_mean));
+            phi = potential(spec, in.frame.cell_mpc * k, double(rho_mean));
         }
         Fourier3D modes(delta);
         clock.mark("transform");
         if (!o.python) {
             phi = large_grid<float>(3, n, n, n);
-            potential_of(modes, n, n, n, in.frame.cell_mpc, double(rho_mean), phi.v.data(), false);
+            potential_of(modes, n, n, n, in.frame.cell_mpc * k, double(rho_mean), phi.v.data(), false);
         }
         clock.mark("potential");
         const std::vector<Cell>* const known = maxima_of(cr, n, sigma, fp);
@@ -399,6 +395,7 @@ int run_phi_voids(int argc, char** argv) {
         t.attr("method", in.method);
         t.attr("prefix", in.prefix);
         t.attr("n_grid", n);
+        if (k > 1) t.attr("coarsen", k);
         t.attr("box_mpc", in.full_box_mpc);
         t.attr("cell_mpc", cell);
         t.attr("sigma_cells", sigma);
@@ -568,7 +565,7 @@ int run_phi_voids(int argc, char** argv) {
             window.resize(size_t(3 * reach * reach + 1));
 #pragma omp parallel for schedule(static)
             for (int64_t k = 0; k < int64_t(window.size()); k++)
-                window[size_t(k)] = tophat(2.0 * M_PI / double(n) * std::sqrt(double(k)) * R);
+                window[size_t(k)] = theory::tophat_w(2.0 * M_PI / double(n) * std::sqrt(double(k)) * R);
             const std::vector<double> at = modes.at_cells(of_window, cells, reach);
             sphere[size_t(j)] = np_mean(at.data(), n_phi);
 #pragma omp parallel for schedule(static)

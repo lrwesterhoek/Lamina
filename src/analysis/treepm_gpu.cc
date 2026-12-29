@@ -55,7 +55,7 @@ class MetalGravity : public GravityGpu {
     MTL::ComputePipelineState *moments_ = nullptr, *forces_ = nullptr;
     MTL::Buffer* mem_[kBuffers] = {};
     std::vector<Work> work_;
-    // the test hook of the deposits' hosts (gpu_metal_retry.h): the k-th command buffer counts as failed, with
+    // the test hook LAMINA_GPU_FAULT_AT=k: the k-th command buffer counts as failed, with
     // ':persist' every one from it on
     long fail_at_ = 0, seen_ = 0;
     bool fail_on_ = false;

@@ -63,13 +63,9 @@ def python_status() -> tuple[bool, str]:
 
 
 def build_command(double: bool = False, dim: int = 3) -> list[str]:
-    """make for both binaries -- with the GPU backend this machine can build (Metal on a Mac; elsewhere
-    CPU-only), as scripts/install.sh does, plus ./lamina (voids, stacks, coarse copies, image planes; CPU only);
-    double=True builds the double-precision pair (DTFE-double, PS-DTFE-double) instead, same backend."""
+    """make for both binaries, as scripts/install.sh does, plus ./lamina (voids, stacks, coarse copies, image planes);
+    double=True builds the double-precision pair (DTFE-double, PS-DTFE-double) instead."""
     cmd = ["make", "DTFE", "PS-DTFE"] + (["lamina"] if not double and dim == 3 else []) + [f"-j{os.cpu_count() or 4}"]
-    gpu = rs.gpu_compiler() if dim == 3 else ""
-    if gpu:
-        cmd.append(gpu)
     if double:
         cmd.append("DOUBLE=1")
     if dim == 2:

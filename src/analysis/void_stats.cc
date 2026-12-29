@@ -9,6 +9,7 @@
 #include <gsl/gsl_vector.h>
 
 #include "numpy_ops.h"
+#include "sample_stats.h"
 #include "shells.h"
 
 namespace lamina {
@@ -27,15 +28,6 @@ inline double np_dot3(const double* a, const double* b) {
     return std::fma(a[2], b[2], a[0] * b[0]) + a[1] * b[1];
 #else
     return (a[0] * b[0] + a[2] * b[2]) + a[1] * b[1];
-#endif
-}
-
-// slope * (x - x0) + y0 as numpy's interp writes it (contracted to a multiply-add on arm64, where its build does).
-inline double interp_step(double slope, double dx, double y0) {
-#if defined(__aarch64__)
-    return std::fma(slope, dx, y0);
-#else
-    return slope * dx + y0;
 #endif
 }
 
@@ -158,62 +150,6 @@ std::vector<double> enclosed_of_delta(const std::vector<double>& x, const std::v
 }
 
 }  // namespace
-
-std::vector<double> np_linspace(double a, double b, int64_t num) {
-    std::vector<double> y(size_t(std::max<int64_t>(num, 0)));
-    if (num <= 0) return y;
-    if (num == 1) {
-        y[0] = a;
-        return y;
-    }
-    const double div = double(num - 1);
-    const double delta = b - a;
-    const double step = delta / div;
-    for (int64_t i = 0; i < num; i++) y[size_t(i)] = step == 0 ? (double(i) / div) * delta + a : double(i) * step + a;
-    y.back() = b;
-    return y;
-}
-
-std::vector<double> np_interp(const std::vector<double>& x, const std::vector<double>& xp, const std::vector<double>& fp) {
-    const size_t n = xp.size();
-    std::vector<double> out(x.size());
-    if (n == 0) throw std::invalid_argument("np_interp: empty xp");
-    const double left = fp.front(), right = fp.back();
-    if (n == 1) {
-        for (size_t i = 0; i < x.size(); i++)
-            out[i] = std::isnan(x[i]) ? x[i] : x[i] < xp[0] ? left : x[i] > xp[0] ? right : fp[0];
-        return out;
-    }
-    for (size_t i = 0; i < x.size(); i++) {
-        const double v = x[i];
-        if (std::isnan(v)) {
-            out[i] = v;
-            continue;
-        }
-        if (v < xp[0]) {
-            out[i] = left;
-            continue;
-        }
-        if (v > xp[n - 1]) {
-            out[i] = right;
-            continue;
-        }
-        // j with xp[j] <= v < xp[j + 1] (j = n - 1 at the last point)
-        const size_t j = size_t(std::upper_bound(xp.begin(), xp.end(), v) - xp.begin()) - 1;
-        if (j == n - 1 || xp[j] == v) {
-            out[i] = fp[j];
-            continue;
-        }
-        const double slope = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j]);
-        double r = interp_step(slope, v - xp[j], fp[j]);
-        if (std::isnan(r)) {
-            r = interp_step(slope, v - xp[j + 1], fp[j + 1]);
-            if (std::isnan(r) && fp[j] == fp[j + 1]) r = fp[j];
-        }
-        out[i] = r;
-    }
-    return out;
-}
 
 std::vector<double> default_shell_bins() {
     std::vector<double> b = np_linspace(0.1, 3.0, 30);
@@ -361,7 +297,6 @@ Stack stack_profiles(const Profiles& p, const std::vector<double>& r, const std:
         f.out->hi.assign(nbin * nb, kNaN);
     }
     NumpyRng rng(seed);
-    std::vector<int64_t> draws;
     for (size_t i = 0; i < nbin; i++) {
         std::vector<int64_t> sel;
         for (size_t t = 0; t < r.size(); t++)
@@ -370,19 +305,15 @@ Stack stack_profiles(const Profiles& p, const std::vector<double>& r, const std:
         if (st.count[i] < min_count) continue;
         for (auto& f : fields) {
             over_rows(*f.v, nb, sel, &f.out->mean[i * nb]);
-            const int64_t n = int64_t(sel.size());
-            if (n < 2) continue;                     // _band: NaN, no draws
-            draws.clear();
-            rng.below(n, int64_t(n_boot) * n, draws);
-            std::vector<double> means(size_t(n_boot) * nb);
-            std::vector<int64_t> rows(static_cast<size_t>(n));
-            for (int b = 0; b < n_boot; b++) {
-                for (int64_t k = 0; k < n; k++) rows[size_t(k)] = sel[size_t(draws[size_t(b * n + k)])];
-                over_rows(*f.v, nb, rows, &means[size_t(b) * nb]);
-            }
+            if (sel.size() < 2) continue;            // _band: NaN, no draws
+            const std::vector<std::vector<double>> means = bootstrap(sel, n_boot, rng, [&](const std::vector<int64_t>& rows) {
+                std::vector<double> m(nb);
+                over_rows(*f.v, nb, rows, m.data());
+                return m;
+            });
             std::vector<double> col(static_cast<size_t>(n_boot));
             for (size_t j = 0; j < nb; j++) {
-                for (int b = 0; b < n_boot; b++) col[size_t(b)] = means[size_t(b) * nb + j];
+                for (size_t b = 0; b < means.size(); b++) col[b] = means[b][j];
                 const std::vector<double> q = np_nanpercentiles(col, {16.0, 84.0});
                 f.out->lo[i * nb + j] = q[0];
                 f.out->hi[i * nb + j] = q[1];
@@ -792,29 +723,41 @@ Environment measure_environment(const Grid<float>& density, const std::vector<st
 }
 
 std::array<double, 3> vic_fraction(const std::vector<uint8_t>& vic, int n_boot, uint64_t seed) {
-    const int64_t n = int64_t(vic.size());
-    if (!n) return {kNaN, kNaN, kNaN};
+    if (vic.empty()) return {kNaN, kNaN, kNaN};
     NumpyRng rng(seed);
-    std::vector<int64_t> draws;
-    rng.below(n, int64_t(n_boot) * n, draws);
-    std::vector<double> boot(static_cast<size_t>(n_boot));
-    for (int b = 0; b < n_boot; b++) {
-        int64_t s = 0;
-        for (int64_t k = 0; k < n; k++) s += vic[size_t(draws[size_t(b * n + k)])] ? 1 : 0;
-        boot[size_t(b)] = double(s) / double(n);
-    }
-    int64_t tot = 0;
-    for (auto v : vic) tot += v ? 1 : 0;
+    const auto fraction = [](const std::vector<uint8_t>& v) {
+        int64_t yes = 0;
+        for (uint8_t x : v) yes += x != 0;
+        return double(yes) / double(v.size());
+    };
+    std::vector<double> boot = bootstrap(vic, n_boot, rng, fraction);
     const std::vector<double> q = np_percentiles(boot, {16.0, 84.0});
-    return {double(tot) / double(n), q[0], q[1]};
+    return {fraction(vic), q[0], q[1]};
 }
 
-std::vector<uint8_t> distinct_mask(const VoidCatalogue& cat, const std::vector<uint8_t>& sample) {
-    std::vector<uint8_t> out(cat.size(), 0);
-    if (std::none_of(sample.begin(), sample.end(), [](uint8_t s) { return s != 0; })) return out;
-    const std::vector<uint8_t> keep = distinct_resolved(cat);
-    for (size_t i = 0; i < out.size(); i++) out[i] = keep[i] && sample[i];
-    return out;
+VoidSample void_sample(const VoidCatalogue& cat, const std::vector<double>& r, bool deep, bool keep_overlaps) {
+    VoidSample s;
+    const std::vector<uint8_t> distinct = keep_overlaps ? std::vector<uint8_t>() : distinct_resolved(cat);
+    for (size_t i = 0; i < cat.size(); i++) {
+        if (!cat.well_resolved[i] || (deep && !cat.deep[i])) continue;
+        s.n_sample++;
+        if (!std::isfinite(r[i])) {
+            s.n_no_radius++;
+        } else if (!keep_overlaps && !distinct[i]) {
+            s.n_overlapping++;
+        } else {
+            s.rows.push_back(int64_t(i));
+            s.r.push_back(r[i]);
+        }
+    }
+    return s;
+}
+
+std::vector<int64_t> distinct_rows(const VoidCatalogue& cat) {
+    std::vector<int64_t> rows;
+    for (size_t i = 0; i < cat.size(); i++)
+        if (cat.distinct[i]) rows.push_back(int64_t(i));
+    return rows;
 }
 
 std::vector<double> r_v_mpc_of(const VoidCatalogue& cat, const std::string& definition) {

@@ -8,6 +8,6 @@ ROOT="$(dirname "$SCRIPT_DIR")"
 if [ "$(uname -s)" = Darwin ]; then CXX="${CXX:-$(command -v clang++ || command -v g++)}"
 else CXX="${CXX:-$(command -v g++ || command -v clang++)}"; fi
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-"${CXX}" -std=c++17 -O2 -Wall -Wextra -I"${ROOT}/src/CGAL_triangulation" "${SCRIPT_DIR}/face_sweep_check.cpp" \
+"${CXX}" -std=c++17 -O2 -Wall -Wextra ${EXTRA_FLAGS:-} -I"${ROOT}/src/CGAL_triangulation" "${SCRIPT_DIR}/face_sweep_check.cpp" \
     -o "${TMP}/face_sweep_check" || { echo "FAIL: face_sweep_check.cpp does not compile"; exit 1; }
 "${TMP}/face_sweep_check"

@@ -16,6 +16,7 @@
 #include <boost/json.hpp>
 
 #include "run_layout.h"
+#include "theory.h"
 #include "util.h"
 
 namespace lamina::explore {
@@ -191,7 +192,6 @@ public:
     std::pair<double, std::string> scalar_units() const;
     std::optional<std::string> snapshot_file() const;
     std::optional<double> hubble() const;                 // the h of an h-free box (saved figures' Mpc/h)
-    std::optional<double> header_hubble() const;         // the snapshot's HubbleParam
     std::string field_key(const std::string& name) const;
     std::string field_label(const std::string& name, const std::string& family = "",
                             std::optional<bool> qualify = std::nullopt) const;
@@ -208,7 +208,7 @@ private:
     Memo<bool> ps_, face_;
     Memo<std::string> mf_reason_, scalar_ds_, elements_;
     Memo<std::pair<double, std::string>> scalar_units_;
-    Memo<std::optional<double>> hubble_, header_h_;
+    Memo<std::optional<double>> hubble_;
     Memo<std::vector<std::pair<std::string, int>>> derived_;
 };
 
@@ -218,15 +218,22 @@ std::string compared_label(const OutputSet& a, const OutputSet& b, const std::st
 double simulation_box(const OutputSet& o);
 
 std::optional<json::object> sidecar(const std::string& root);               // '<root>.gui.json'
-// A snapshot header attribute's first value (nullopt: unreadable or absent)
+// A snapshot's value by Gadget's name (h5::snapshot_value; nullopt: unreadable or absent), remembered (util.h)
 std::optional<double> header_value(const std::string& file, const std::string& attr);
+// The cosmology of a snapshot as the tools find it (theory::find_cosmology), from what is remembered of its file; 'beside'
+// is where its run's twin.json or zoom.json is looked for when the file is gone
+theory::FoundCosmo cosmology(const std::string& snapshot, const std::string& beside);
+theory::FoundCosmo cosmology(const OutputSet& o);
+std::string cosmology_note(const theory::FoundCosmo& f);      // what a view says where Planck 2015's had to be taken ('': nowhere)
+// whether cosmology() opens no file for this output: for the window's thread, which would wait for whatever else reads with
+// HDF5 (it asks under a LastAnswers then)
+bool cosmology_known(const OutputSet& o);
 std::optional<Box> custom_box(const json::object& settings);
 std::optional<double> custom_redshift(const json::object& settings);
 // the first menu's entries of outputs without a simulation (explore.py GROUP_CUSTOM, GROUP_OPENED)
 inline constexpr const char* kGroupCustom = "Own files";
 inline constexpr const char* kGroupOpened = "Opened files";
 inline constexpr const char* kLog10 = "log₁₀ ";              // before the label of values drawn as their logarithm
-inline constexpr const char* kCancelled = "cancelled";      // what a job that was cancelled throws
 inline constexpr const char* kKilled = "stopped by the system: most likely out of memory";      // a program ended by SIGKILL
 // the first menu's entry an output belongs to: its simulation, else its group (opened by hand), else the custom snapshots
 std::string output_group(const OutputSet& o);

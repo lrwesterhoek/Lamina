@@ -72,7 +72,7 @@ def main():
         for file in os.listdir(TMP):
             if file.startswith(tag + ".") and os.path.isfile(os.path.join(TMP, file)):
                 os.unlink(os.path.join(TMP, file))
-        env = {**os.environ, "LAMINA_GPU": "0", **env}
+        env = {**os.environ, **env}
         env.pop("LAMINA_PS_SWEEP", None)
         if sweep is not None:
             env["LAMINA_PS_SWEEP"] = str(sweep)

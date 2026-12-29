@@ -106,7 +106,7 @@ def catalogue():
 class Products:
     """What profiles.void_profiles and classify.classify_voids read of a snapshot, from the synthetic folder."""
     def __init__(self):
-        from dtfelib import io, fields as dtfe
+        from dtfelib import io, gridtools as dtfe
         self.fs = io.FieldSet(SNAP, method="ps")
         self.redshift = float(self.fs.meta.redshift)
         self.density_raw = self.fs.density(units="mean")

@@ -123,9 +123,16 @@ void set_attr_u32(hid_t obj, const std::string& name, const std::vector<uint32_t
 void copy_attr(hid_t src, const std::string& name, hid_t dst);
 void copy_attrs(hid_t src, hid_t dst);
 
-// A Gadget Header value read from a SWIFT snapshot, which keeps some of them elsewhere: Time is SWIFT's cosmic time and
-// its scale factor 'Scale-factor', BoxSize a 3-vector, HubbleParam/Omega0/OmegaLambda in /Cosmology (h, Omega_m,
-// Omega_lambda). nullopt: not a SWIFT snapshot (no Header/Scale-factor and /Cosmology), or another name.
-std::optional<double> swift_header_value(hid_t file, const std::string& name);
+// A snapshot's value by the name Gadget gives it, wherever the code that wrote the file keeps it (an array's first
+// element; nullopt: the file has none). header_value: from the Header, 'Time' always the scale factor (SWIFT's own is the
+// cosmic time, beside 'Scale-factor'). beside_header: HubbleParam, Omega0, OmegaLambda, OmegaBaryon, DarkEnergyW0 and
+// DarkEnergyWa (cosmology_name) from Gadget-4's /Parameters or SWIFT's /Cosmology (h, Omega_m, ...). snapshot_value: either,
+// the Header first.
+std::optional<double> header_value(hid_t file, const std::string& name);
+std::optional<double> beside_header(hid_t file, const std::string& name);
+std::optional<double> snapshot_value(hid_t file, const std::string& name);
+double need_value(hid_t file, const std::string& name);                       // (an Error without it)
+bool cosmology_name(const std::string& name);
+bool is_swift(hid_t file);                         // by its Scale-factor and /Cosmology
 
 }  // namespace lamina::h5

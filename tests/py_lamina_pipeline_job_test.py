@@ -267,8 +267,8 @@ def t_finished():
     both, none = [50, 99], []
     planned = dict(adaptive=True, plan_key=key, nu=128)
 
-    def favored(by, **more):
-        return json.dumps({**json.loads(key), "favor": by, **more}, sort_keys=True)
+    def saved(**more):
+        return json.dumps({**json.loads(key), **more}, sort_keys=True)
     cases = [({}, none), ({"grid": 256}, both), ({"quality": "fast"}, both), ({"caustics": False}, both),
              ({"fields": ["density_a"]}, none), ({"fields": ["density_a", "dispersion_a"]}, both),
              ({"start_over": True}, both), ({"force": True}, both), ({"run_mode": "gentle"}, none),
@@ -285,10 +285,13 @@ def t_finished():
              ({**planned, "plan": {"done": {"050": 64, "099": 64}}, "plan_nu": 128}, none),
              # a job saved while jobs had a 'favor' (and named keep_tess only where it was off): its plan holds for the devices
              # jobs still run on
-             ({**planned, "plan_key": favored("accuracy"), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
-             ({**planned, "keep_tess": True, "plan_key": favored("accuracy"), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
-             ({**planned, "keep_tess": False, "plan_key": favored("accuracy", keep_tess=False), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
-             ({**planned, "plan_key": favored("speed"), "plan": {"done": {"050": 64, "099": 128}}}, both, "stops"),
+             ({**planned, "plan_key": saved(favor="accuracy"), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
+             ({**planned, "keep_tess": True, "plan_key": saved(favor="accuracy"), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
+             ({**planned, "keep_tess": False, "plan_key": saved(favor="accuracy", keep_tess=False), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
+             ({**planned, "plan_key": saved(favor="speed"), "plan": {"done": {"050": 64, "099": 128}}}, both, "stops"),
+             # ... and one saved with a Device: the CPU's plan holds, the GPU's does not
+             ({**planned, "advanced": {"gpu": False}, "plan_key": saved(advanced={"gpu": False}), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
+             ({**planned, "advanced": {"gpu": True}, "plan_key": saved(advanced={"gpu": True}), "plan": {"done": {"050": 64, "099": 128}}}, both, "stops"),
              ({**planned, "plan": {"done": {"050": 64, "099": 64}}, "plan_nu": 256}, both, "stops"),
              ({**planned, "plan": {"done": {"050": 64, "099": 64}}, "grid": 256}, both, "stops")]
     got = lamina_job([{**base, **c[0]} for c in cases], env)

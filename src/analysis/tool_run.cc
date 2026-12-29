@@ -101,14 +101,6 @@ std::string envd(const char* k, const std::string& d) {  // "${K:-d}"
     return v.empty() ? d : v;
 }
 
-bool is_dir(const std::string& p) {
-    struct stat st {};
-    return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-bool is_file(const std::string& p) {
-    struct stat st {};
-    return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
 #ifdef _WIN32
 bool is_exec(const std::string& p) { return !p.empty() && !spawn_resolve(p, false).empty(); }   // p or p.exe
 #else
@@ -589,15 +581,15 @@ struct Driver {
     std::string DATA_ROOT, SIMULATION, CALLER_PADDING, GRID_SIZE, PADDING;
     std::vector<std::string> SNAPSHOTS{"99"};
     // the drivers'
-    std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD, GPU_SHARE,
+    std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD,
         PARTICLE_STORE, PS_MERGE, LAMINA_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
         PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, TNG_FIELDS, EXPLORE_TABLES, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_FOLDER, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
         DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, PS_ELEMENTS, PS_SMOOTH_SITES, PS_STARTS_AS_GIVEN, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
-        LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP, FORCE;
+        LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, OMP, FORCE;
     std::string MPC_UNIT = "1000";
     std::vector<std::string> scalar_args, run_mode_args, exact_extras_args, exact_extras_added, density_weighted_added;
     std::string avg_flag, average_src;
-    bool gpu_flag = false, run_mode_given_set = false;
+    bool run_mode_given_set = false;
     std::string SPACE_CHECK;
     // a real run's state (runlog_contract_start)
     std::vector<std::string> TIME_WRAP;
@@ -606,7 +598,7 @@ struct Driver {
     std::string pid_text() const { return std::to_string(getpid()); }
 
     void usage() const {
-        out("Usage: " + as + " [-d DATA_DIR] [-s SIMULATION] [-g GRID_SIZE] [-n SUBSAMPLES] [-m] [-e | --sampled] "
+        out("Usage: " + as + " [-d DATA_DIR] [-s SIMULATION] [-g GRID_SIZE] [-n SUBSAMPLES] [-e | --sampled] "
             "[--run-mode MODE] [snapshot ...]");
     }
 
@@ -762,11 +754,7 @@ struct Driver {
                 case 'h': usage(); throw Stop{0};
                 case 'g': GRID_SIZE = arg; break;
                 case 'n': SUBSAMPLES = arg; break;
-                case 'm':
-                    gpu_flag = true;
-                    DTFE_GPU = "1";
-                    setenv("LAMINA_GPU", "1", 1);
-                    break;
+                case 'm': out("the GPU deposit was removed: this runs on the CPU"); break;
                 case 'e':
                 case 'S': average_option(c); break;
                 case 'R':
@@ -894,11 +882,6 @@ struct Driver {
         }
     }
 
-    std::string device_given() const {
-        if (gpu_flag) return "the GPU (-m)";
-        if (!DTFE_GPU.empty()) return "LAMINA_GPU=" + DTFE_GPU;
-        return "the program's pick";
-    }
     std::string run_mode_given() const {
         if (!run_mode_args.empty()) return run_mode_args[0] + " " + run_mode_args[1];
         const std::string m = env("LAMINA_RUN_MODE");
@@ -1419,9 +1402,9 @@ struct Driver {
     }
     // density_weighted_resolve (PS-DTFE, after FIELDS and exact_extras_resolve): PS_DENSITY_WEIGHTED's fields, the
     // density-weighted velocity sum_s rho_s v_s / sum_s rho_s (Hahn, Angulo & Abel 2015) and its derivatives, join FIELDS
-    // as 'velocityRho_a' ... with '--exact-extras-cpu-only': the program makes them where its exact CPU deposit runs
-    // and leaves them out with a note where it cannot (a GPU deposit, the sampled one, the derivatives without the face
-    // sums). A FIELDS that names one itself is the caller's: it stays as given. No other step makes them, so a snapshot
+    // as 'velocityRho_a' ... with '--exact-extras-cpu-only': the program makes them where its exact deposit runs
+    // and leaves them out with a note where it cannot (the sampled deposit, the derivatives without the face sums).
+    // A FIELDS that names one itself is the caller's: it stays as given. No other step makes them, so a snapshot
     // recorded without them is run again when they are asked for (FORCE is not needed).
     void density_weighted_resolve() {
         density_weighted_added.clear();
@@ -1492,10 +1475,10 @@ struct Driver {
     }
     // exact_extras_resolve (both drivers, after FIELDS): the MEAN_FIELD_EXTRA fields the run can deposit exactly itself,
     // 'momentum_a' and 'densityGradient_a', join FIELDS with '--exact-extras-cpu-only': the program makes them where its
-    // exact CPU deposit runs and leaves them out (a note) where the deposit runs on the GPU or cannot make them (sampled;
-    // PS-DTFE's density gradient without the face sums); the mean-field step then makes only what the run left out. A
-    // FIELDS that names either itself is the caller's: it stays as given (strict, no flag). A snapshot whose manifest
-    // records the same run without them stays up to date (up_to_date): the mean-field step makes them from its grids.
+    // exact deposit runs and leaves them out (a note) where it cannot (sampled; PS-DTFE's density gradient without the
+    // face sums); the mean-field step then makes only what the run left out. A FIELDS that names either itself is the
+    // caller's: it stays as given (strict, no flag). A snapshot whose manifest records the same run without them stays
+    // up to date (up_to_date): the mean-field step makes them from its grids.
     void exact_extras_resolve() {
         exact_extras_args.clear();
         exact_extras_added.clear();
@@ -1796,7 +1779,7 @@ struct Driver {
         const std::vector<std::string> args = jobs::copies_args(coarse && COARSE_GRIDS == "1", BRICK_GRIDS);
         if (args.empty()) return {};
         for (const auto& a : report_args()) cmd.erase(std::remove(cmd.begin(), cmd.end(), a), cmd.end());
-        return disk_plan(joined(cmd, args), AfterSteps{}).error.empty() ? args : std::vector<std::string>{};
+        return disk_plan(chained(cmd, args), AfterSteps{}).error.empty() ? args : std::vector<std::string>{};
     }
     // the steps after a good PS-DTFE run, in order: the mean-field grids (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA), TNG's own
     // fields (TNG_FIELDS), the coarse copies Explore previews (COARSE_GRIDS, a grid of 512 and up), the fast-read copies
@@ -1885,7 +1868,7 @@ struct Driver {
             out("  The grids are in the rescue folder: see OUTPUT RESCUE in " + log);
         return false;
     }
-    static std::vector<std::string> joined(const std::vector<std::string>& a, const std::vector<std::string>& b) {
+    static std::vector<std::string> chained(const std::vector<std::string>& a, const std::vector<std::string>& b) {
         std::vector<std::string> r = a;
         r.insert(r.end(), b.begin(), b.end());
         return r;
@@ -1901,7 +1884,6 @@ struct Driver {
         PARTICLE_STORE = envd("PARTICLE_STORE", "auto");
         SAMPLE_POINTS = env("SAMPLE_POINTS");
         PTS_VEL_GRAD = envd("PTS_VEL_GRAD", "0");
-        GPU_SHARE = envd("GPU_SHARE", "auto");
         PS_MERGE = envd("PS_MERGE", "index-order");
         LAMINA_RESUME = envd("LAMINA_RESUME", "1");
         AUTO_TUNE_REPORT = envd("AUTO_TUNE_REPORT", "0");
@@ -1992,7 +1974,7 @@ struct Driver {
         if (smooth_sheet())
             out("Cells: smooth sheet" + (PS_SMOOTH_SITES.empty() ? "" : ", " + PS_SMOOTH_SITES + " sites per spacing") +
                 (PS_STARTS_AS_GIVEN == "1" ? ", starts as given" : ""));
-        out("Deposit: " + device_given() + "   caustics: " + PS_CAUSTICS + "   face gradient: " +
+        out("Caustics: " + PS_CAUSTICS + "   face gradient: " +
             (FACE_GRADIENT.empty() ? "default" : FACE_GRADIENT) + "   prefix: " + OUTPUT_PREFIX);
         out("Run mode: " + run_mode_given() +
             (OMP.empty() ? "" : " (OMP_NUM_THREADS=" + OMP + ")"));
@@ -2073,7 +2055,6 @@ struct Driver {
             if (PARTICLE_STORE != "auto" && !smooth_sheet()) add(part, {"--particle-store", PARTICLE_STORE});
             add(part, {"--ps-merge", PS_MERGE});
             add(part, run_mode_args);
-            if (GPU_SHARE != "auto") add(part, {"--gpu-share", GPU_SHARE});
             auto command = [&](const std::vector<std::string>& resume) {
                 std::vector<std::string> cmd{BIN, input_file, root, "--grid"};
                 add(cmd, words(GRID_SIZE));
@@ -2101,7 +2082,7 @@ struct Driver {
             }
             if (DRY_RUN == "1") {
                 if (current_run) current++;
-                else dry_run_print(input_file, root, run_log, joined(joined(cmd, keep), copies));
+                else dry_run_print(input_file, root, run_log, chained(chained(cmd, keep), copies));
                 planned++;
                 out("");
                 continue;
@@ -2137,7 +2118,7 @@ struct Driver {
                 if (!is_dir(keep[1])) keep.clear();
                 else out("  Tessellation: kept in " + keep[1] + ", a run in partitions writes it as it goes");
             }
-            const int rc = run_piped(joined(TIME_WRAP, joined(joined(cmd, keep), copies)), tee_log, "", !reporting());
+            const int rc = run_piped(chained(TIME_WRAP, chained(chained(cmd, keep), copies)), tee_log, "", !reporting());
             check_stop();
             live_rc = std::to_string(rc);
             if (reporting()) {
@@ -2276,7 +2257,6 @@ struct Driver {
             out("Cell averages: exact");
         else
             out("Cell averages: sampled" + (SUBSAMPLES.empty() ? "" : ", " + SUBSAMPLES + "^3 points per cell"));
-        out("'_a' interpolation: " + device_given());
         out("Run mode: " + run_mode_given() +
             (OMP.empty() ? "" : " (OMP_NUM_THREADS=" + OMP + ")"));
         if (!SCRATCH_DIR.empty()) out("Scratch folder: " + SCRATCH_DIR);
@@ -2348,7 +2328,7 @@ struct Driver {
             }
             if (DRY_RUN == "1") {
                 if (current_run) current++;
-                else dry_run_print(input_file, root, run_log, joined(cmd, copies));
+                else dry_run_print(input_file, root, run_log, chained(cmd, copies));
                 planned++;
                 out("");
                 continue;
@@ -2378,7 +2358,7 @@ struct Driver {
             sup_record(root, run_log);
             live_log = run_log + ".partial";
             live_rc.clear();
-            const int rc = run_piped(joined(TIME_WRAP, joined(cmd, copies)), live_log, "", true);
+            const int rc = run_piped(chained(TIME_WRAP, chained(cmd, copies)), live_log, "", true);
             check_stop();
             live_rc = std::to_string(rc);
             run_finish(rc, root);
@@ -2806,7 +2786,7 @@ std::string script_dir_of(const std::string& as, const std::string& repo) {
 }
 
 struct Pipeline {
-    Driver d;  // the drivers' shared steps (average_resolve, device_given, run_mode_given, sim_dir)
+    Driver d;  // the drivers' shared steps (average_resolve, run_mode_given, sim_dir)
     std::string as, script_dir;
 
     void say(const std::string& s) const { out(s); }
@@ -2995,13 +2975,12 @@ struct Pipeline {
         }
         say("Simulations:" + SIMS);
         const bool slice = NU != "0";
-        if (!slice) say("Slice: none   Grid: " + GRID_SIZE + "^3   GPU: " + d.device_given() + "   deposit: " +
+        if (!slice) say("Slice: none   Grid: " + GRID_SIZE + "^3   deposit: " +
                         (d.LAMINA_EXACT_AVERAGE == "1" ? "exact" : "sampled") + "   force: " + FORCE);
         else say("Slice: axis " + AXIS + ", " + NU + " px, centre " + (CENTER.empty() ? "box/2" : CENTER) + ", planes " +
             PLANES + (PLANES != "1" ? chomp(" over " + THICKNESS + " Mpc") : "") + ", " + SUPERSAMPLE + "x" +
             SUPERSAMPLE + " sub-samples" + (PLANE_WINDOW.empty() ? "" : ", window " + PLANE_WINDOW) + "   Grid: " +
-            GRID_SIZE + "^3   GPU: " + d.device_given() +
-            "   deposit: " + (d.LAMINA_EXACT_AVERAGE == "1" ? "exact" : "sampled") +
+            GRID_SIZE + "^3   deposit: " + (d.LAMINA_EXACT_AVERAGE == "1" ? "exact" : "sampled") +
             "   vel-grad: " + PTS_VEL_GRAD + "   force: " + FORCE);
         say("Run mode: " + d.run_mode_given());
 
@@ -3436,7 +3415,6 @@ int run_run(int argc, char** argv) {
     d.CALLER_PADDING = env("PADDING");
     d.GRID_SIZE = envd("GRID_SIZE", "512");
     d.PADDING = envd("PADDING", "50");
-    d.DTFE_GPU = env("LAMINA_GPU");
     d.SPACE_CHECK = envd("SPACE_CHECK", "1");
     knob_bool(d.SPACE_CHECK);
     const std::vector<std::string> rest(a.begin() + long(i), a.end());

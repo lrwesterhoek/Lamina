@@ -178,8 +178,6 @@ void JobTabs::check_pass_done(QProcess* proc, int code) {
     const MemCheck::Pass pass = mc->current;
     std::map<int64_t, json::object> reports;
     for (auto& [n, r] : jobs::parse_reports(mc->buf)) reports[n] = r;    // (a later report of a snapshot wins)
-    // each record keeps the build it was taken under: under another one its device counts for nothing
-    const bool built = jobs::job_gpu_built(*mc->spec);
     json::object& results = mem_results[mc->key].as_object();
     std::vector<int64_t> over;
     bool any = false;
@@ -188,7 +186,6 @@ void JobTabs::check_pass_done(QProcess* proc, int code) {
         if (it == reports.end()) continue;
         any = true;
         json::object r = it->second;
-        r["gpu_built"] = built;
         const json::value* ob = r.if_contains("over_budget");
         if (ob && ((ob->is_bool() && ob->as_bool()) || (ob->is_number() && ob->to_number<double>() != 0))) over.push_back(n);
         results[check_key(pass.sim, n, pass.nu)] = r;

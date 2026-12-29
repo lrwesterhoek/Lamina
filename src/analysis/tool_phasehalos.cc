@@ -38,6 +38,7 @@
 #include "halo_env.h"
 #include "halocat.h"
 #include "npstats.h"
+#include "sample_stats.h"
 #include "splashback.h"
 #include "sublink.h"
 #include "table_io.h"
@@ -57,13 +58,6 @@ const double kNan = std::numeric_limits<double>::quiet_NaN();
 constexpr int kClasses = 5;                        // none, k = 0, 1, 2, 3
 const char* const kClassNames[kClasses] = {"none", "k0", "k1 (sheet)", "k2 (line)", "k3 (node)"};
 const int64_t kCollapseBit[4] = {1 << 2, 1 << 3, 1 << 4, 1 << 5};
-
-bool increasing(const std::vector<double>& v, size_t at_least) {
-    if (v.size() < at_least) return false;
-    for (size_t i = 0; i + 1 < v.size(); i++)
-        if (!(v[i + 1] > v[i])) return false;
-    return true;
-}
 
 // a raw n^3 grid of float32 or float64 values (by its size) as float32, its parts read side by side
 std::vector<float> read_raw(const std::string& path, int64_t n) {
@@ -115,13 +109,6 @@ int class_of(double v) {                           // caustic_class bitmask -> 0
 // is far narrower than the model's fit to it.
 constexpr double kDK14SigmaFloor = 0.02;
 
-std::array<double, 2> band(std::vector<double> v) {
-    v.erase(std::remove_if(v.begin(), v.end(), [](double x) { return !std::isfinite(x); }), v.end());
-    if (v.size() < 2) return {kNan, kNan};
-    const std::vector<double> q = np_percentiles(v, {16.0, 84.0});
-    return {q[0], q[1]};
-}
-
 // The band of a steepest point over the bootstrap draws: none when the stack itself has no point or fewer than half
 // of the draws find one (the few that do would make a band around nothing, or a narrow one).
 std::array<double, 2> point_band(double point, const std::vector<double>& draws) {
@@ -131,18 +118,10 @@ std::array<double, 2> point_band(double point, const std::vector<double>& draws)
     return band(draws);
 }
 
-double finite_median(const std::vector<float>& a, size_t stride, size_t col, const std::vector<size_t>& idx) {
-    std::vector<double> v;
-    for (size_t i : idx) {
-        const double x = double(a[i * stride + col]);
-        if (std::isfinite(x)) v.push_back(x);
-    }
-    return v.empty() ? kNan : np_median(v);
-}
-double finite_mean(const std::vector<float>& a, size_t stride, size_t col, const std::vector<size_t>& idx) {
+double finite_mean(const std::vector<float>& a, const std::vector<size_t>& rows, size_t stride, size_t col) {
     double s = 0;
     size_t n = 0;
-    for (size_t i : idx) {
+    for (size_t i : rows) {
         const double x = double(a[i * stride + col]);
         if (std::isfinite(x)) {
             s += x;
@@ -223,53 +202,58 @@ int run_phase_halos(int argc, char** argv) {
         "Options");
     opts.add_options()
         ("help,h", "this help")
-        ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("halo-source", po::value(&hr.source), "auto (default), catalogue (the group catalogue) or trees (the merger trees)")
-        ("halos", po::value(&hr.kind), "groups (default), centrals or subhalos (satellites have no R200, so no profile)")
-        ("mass", po::value(&hr.mass), "m200c (default for groups), m200m, fof or subhalo (default for centrals and subhalos)")
-        ("min-particles", po::value(&min_particles), "halos with fewer particles are left out (default 100)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the mass bins in Msun, the last open (default: 1, "
-                                                             "10, 100 x --min-particles)")
-        ("trees-dir", po::value(&hr.trees_dir), "the merger-tree folder (default: the simulation's)")
-        ("streams", po::value(&stream_field), "the stream count: streams (default, the cell average) or cell_streams "
-                                              "(--ps-cell-streams)")
-        ("stream-edges", po::value(&stream_edges)->multitoken(), "edges of the multi-stream bins, the last open (default 3 10 "
-                                                                 "30 100)")
-        ("particles", po::value(&particles), "split the particles into FoF and others: auto (default: when they are there), yes "
-                                             "or no")
-        ("particle-block", po::value(&particle_block), "particles read at a time (default 8388608)")
-        ("x-max", po::value(&x_max), "the outermost profile shell in units of R200 (default 3)")
-        ("x-bins", po::value(&x_bins), "profile shells out to --x-max (default 15)")
-        ("profile-min-cells", po::value(&profile_min_cells), "profiles only where R200 spans this many cells (default 2)")
-        ("n-boot", po::value(&n_boot), "bootstrap resamples over the halos (default 200)")
-        ("seed", po::value(&seed), "the bootstrap's random seed (default 0)")
-        ("min-count", po::value(&min_count), "halos a mass bin needs for its stacked profile (default 5)")
-        ("boundary", po::value(&boundary_method), "the phase-space boundary: steepest (default, where the stream count falls "
-                                                  "most steeply) or fraction (--boundary-level)")
-        ("boundary-level", po::value(&boundary_level), "the multi-stream fraction of --boundary fraction (default 0.5)")
-        ("log-x-min", po::value(&log_x_min), "the log-spaced profiles begin at this many R200 (default 0.1)")
-        ("log-x-max", po::value(&log_x_max), "and out to this many (default 6)")
-        ("log-bins", po::value(&log_bins), "bins of the log-spaced profiles (default 60)")
-        ("sg-window", po::value(&sg_window), "log bins of the Savitzky-Golay filter of the slopes (default 15)")
-        ("sg-order", po::value(&sg_order), "of this polynomial order (default 4)")
-        ("stack-coverage", po::value(&stack_coverage), "keep a stacked bin where this fraction of the halos has it (default 0.8)")
-        ("sp-min", po::value(&sp_min), "look for the steepest slope beyond this many R200 (default 0.8)")
-        ("rho-satellites", po::value(&rho_satellites), "the satellites' particles in the density profiles: keep (default) or "
-                                                       "remove")
-        ("dk14", po::value(&dk14), "R_sp from Diemer & Kravtsov's (2014) profile: fixed (default: beta, gamma, alpha fixed), "
-                                   "free or none")
-        ("rho-min-particles", po::value(&rho_min_particles), "density profiles from particles for halos of at least this many "
-                                                             "(default 1000)")
-        ("accretion", po::bool_switch(&accretion), "also the accretion rates from the merger trees, with everything stacked per "
-                                                   "Gamma bin")
-        ("gamma", po::value(&gamma_def), "the bins' Gamma: dyn (default, over one crossing time) or dlna (over --accretion-dlna)")
-        ("gamma-mass", po::value(&gamma_mass), "the branch's mass: m200m (default, where it is a central) or subhalo")
-        ("accretion-dlna", po::value(&accretion_dlna), "--gamma dlna: the step back in ln a (default 0.405: from z = 0.5)")
-        ("gamma-edges", po::value(&gamma_edges)->multitoken(), "edges of the Gamma bins, the first and last open (default 0.5 "
-                                                               "1.5 3)")
-        ("estimator", po::value(&estimator), "a snapshot folder's grids: ps (default) or dtfe (has no stream count)")
-        ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
-        ("threads", po::value(&threads), "threads (default: all cores)");
+        ("out,o", with_default(out), "the table to write (HDF5)")
+        ("halo-source", choice_of(hr.source, {"auto", "catalogue", "trees"}),
+         "auto (default), catalogue (the group catalogue) or trees (the merger trees)")
+        ("halos", choice_of(hr.kind, {"groups", "centrals", "subhalos"}),
+         "groups (default), centrals or subhalos (satellites have no R200, so no profile)")
+        ("mass", choice_of(hr.mass, {"m200c", "m200m", "fof", "subhalo"}),
+         "m200c (default for groups), m200m, fof or subhalo (default for centrals and subhalos)")
+        ("min-particles", with_default(min_particles), "halos with fewer particles are left out (default 100)")
+        ("mass-edges", with_default(mass_edges), "lower edges of the mass bins in Msun, the last open (default: 1, 10, 100 x "
+                                                 "--min-particles)")
+        ("trees-dir", with_default(hr.trees_dir), "the merger-tree folder (default: the simulation's)")
+        ("streams", choice_of(stream_field, {"streams", "cell_streams"}),
+         "the stream count: streams (default, the cell average) or cell_streams (--ps-cell-streams)")
+        ("stream-edges", with_default(stream_edges), "edges of the multi-stream bins, the last open (default 3 10 30 100)")
+        ("particles", choice_of(particles, {"auto", "yes", "no"}), "split the particles into FoF and others: auto (default: "
+                                                                   "when they are there), yes or no")
+        ("particle-block", with_default(particle_block), "particles read at a time (default 8388608)")
+        ("x-max", with_default(x_max), "the outermost profile shell in units of R200 (default 3)")
+        ("x-bins", with_default(x_bins), "profile shells out to --x-max (default 15)")
+        ("profile-min-cells", with_default(profile_min_cells), "profiles only where R200 spans this many cells (default 2)")
+        ("n-boot", with_default(n_boot), "bootstrap resamples over the halos (default 200)")
+        ("seed", with_default(seed), "the bootstrap's random seed (default 0)")
+        ("min-count", with_default(min_count), "halos a mass bin needs for its stacked profile (default 5)")
+        ("boundary", choice_of(boundary_method, {"steepest", "fraction"}),
+         "the phase-space boundary: steepest (default, where the stream count falls most steeply) or fraction "
+         "(--boundary-level)")
+        ("boundary-level", with_default(boundary_level), "the multi-stream fraction of --boundary fraction (default 0.5)")
+        ("log-x-min", with_default(log_x_min), "the log-spaced profiles begin at this many R200 (default 0.1)")
+        ("log-x-max", with_default(log_x_max), "and out to this many (default 6)")
+        ("log-bins", with_default(log_bins), "bins of the log-spaced profiles (default 60)")
+        ("sg-window", with_default(sg_window), "log bins of the Savitzky-Golay filter of the slopes (default 15)")
+        ("sg-order", with_default(sg_order), "of this polynomial order (default 4)")
+        ("stack-coverage", with_default(stack_coverage), "keep a stacked bin where this fraction of the halos has it "
+                                                         "(default 0.8)")
+        ("sp-min", with_default(sp_min), "look for the steepest slope beyond this many R200 (default 0.8)")
+        ("rho-satellites", choice_of(rho_satellites, {"keep", "remove"}),
+         "the satellites' particles in the density profiles: keep (default) or remove")
+        ("dk14", choice_of(dk14, {"fixed", "free", "none"}), "R_sp from Diemer & Kravtsov's (2014) profile: fixed (default: "
+                                                             "beta, gamma, alpha fixed), free or none")
+        ("rho-min-particles", with_default(rho_min_particles), "density profiles from particles for halos of at least this "
+                                                               "many (default 1000)")
+        ("accretion", po::bool_switch(&accretion), "also the accretion rates from the merger trees, with everything stacked "
+                                                   "per Gamma bin")
+        ("gamma", choice_of(gamma_def, {"dyn", "dlna"}), "the bins' Gamma: dyn (default, over one crossing time) or dlna "
+                                                         "(over --accretion-dlna)")
+        ("gamma-mass", choice_of(gamma_mass, {"m200m", "subhalo"}), "the branch's mass: m200m (default, where it is a "
+                                                                    "central) or subhalo")
+        ("accretion-dlna", with_default(accretion_dlna), "--gamma dlna: the step back in ln a (default 0.405: from z = 0.5)")
+        ("gamma-edges", with_default(gamma_edges), "edges of the Gamma bins, the first and last open (default 0.5 1.5 3)")
+        ("estimator", with_default(estimator), "a snapshot folder's grids: ps (default) or dtfe (has no stream count)")
+        ("box-mpc", with_default(box_mpc), "the box side in Mpc, when the output does not say it")
+        ("threads", with_default(threads), "threads (default: all cores)");
     std::string dk14_check;
     po::options_description hidden;
     hidden.add_options()("path", po::value(&path))("dk14-check", po::value(&dk14_check));
@@ -290,8 +274,6 @@ int run_phase_halos(int argc, char** argv) {
     };
     if (path.empty() || out.empty()) return refuse("give the output and -o <table.h5> ('lamina phase-halos --help')");
     if (const std::string p = halo_request_problem(hr); !p.empty()) return refuse(p);
-    if (stream_field != "streams" && stream_field != "cell_streams") return refuse("--streams must be streams or cell_streams");
-    if (particles != "auto" && particles != "yes" && particles != "no") return refuse("--particles must be auto, yes or no");
     if (!increasing(stream_edges, 1) || !(stream_edges[0] > 1)) return refuse("--stream-edges takes increasing counts above 1");
     if (!(x_max > 0) || x_bins < 1 || !(profile_min_cells >= 0)) return refuse("--x-max must be positive, --x-bins at least 1");
     if (min_particles < 1 || n_boot < 1 || min_count < 1 || particle_block < 1)
@@ -299,7 +281,6 @@ int run_phase_halos(int argc, char** argv) {
     if (!mass_edges.empty() && (!increasing(mass_edges, 1) || !(mass_edges[0] > 0)))
         return refuse("--mass-edges takes increasing positive masses in Msun");
     if (!(accretion_dlna > 0) || !increasing(gamma_edges, 1)) return refuse("--accretion-dlna must be positive and --gamma-edges increasing");
-    if (boundary_method != "steepest" && boundary_method != "fraction") return refuse("--boundary must be steepest or fraction");
     if (!(boundary_level > 0) || !(boundary_level < 1)) return refuse("--boundary-level must be between 0 and 1");
     if (!(log_x_min > 0) || !(log_x_max > log_x_min)) return refuse("--log-x-min must be positive and below --log-x-max");
     if (sg_window < 3 || sg_window % 2 == 0 || sg_order < 1 || sg_order >= sg_window)
@@ -308,10 +289,6 @@ int run_phase_halos(int argc, char** argv) {
     if (!(sp_min > 0)) return refuse("--sp-min must be positive");
     if (!(stack_coverage > 0) || !(stack_coverage <= 1)) return refuse("--stack-coverage must be above 0 and at most 1");
     if (rho_min_particles < 1) return refuse("--rho-min-particles must be at least 1");
-    if (rho_satellites != "keep" && rho_satellites != "remove") return refuse("--rho-satellites must be keep or remove");
-    if (dk14 != "fixed" && dk14 != "free" && dk14 != "none") return refuse("--dk14 must be fixed, free or none");
-    if (gamma_def != "dyn" && gamma_def != "dlna") return refuse("--gamma must be dyn or dlna");
-    if (gamma_mass != "m200m" && gamma_mass != "subhalo") return refuse("--gamma-mass must be m200m or subhalo");
     if (threads > 0) omp_set_num_threads(threads);
     if (accretion) hr.want_subfind = true;
     if (box_mpc > 0) ov.box_mpc = box_mpc;
@@ -325,7 +302,7 @@ int run_phase_halos(int argc, char** argv) {
             say("lamina phase-halos: " + in.root + ": the halos need a periodic 3D box of grids");
             return 1;
         }
-        const SnapshotOf so = snapshot_of(in, "lamina phase-halos");
+        const SnapshotOf so = snapshot_of(in);
         const int64_t n = in.n;
         const size_t cells = size_t(n) * size_t(n) * size_t(n);
         const double box = in.full_box_mpc, cell = box / double(n);
@@ -335,6 +312,8 @@ int run_phase_halos(int argc, char** argv) {
                 (stream_field == "streams" ? "a PS-DTFE run writes one" : "a --ps-cell-streams run or lamina streams writes one") + ")");
             return 1;
         }
+        // (the stream count, the density and the cells' two classes)
+        blocks_or_refuse({"the halos' streams need", n, 10}, free_memory_room());
         HaloSet hs;
         try {
             hs = read_halos(so.sim_root, so.snap, hr);
@@ -356,15 +335,11 @@ int run_phase_halos(int argc, char** argv) {
                 say("lamina phase-halos: no particle mass to set the mass bins from; give --mass-edges");
                 return 1;
             }
-            for (double f : {1.0, 10.0, 100.0}) mass_edges.push_back(f * double(min_particles) * mp);
+            mass_edges = mass_decades(min_particles, mp);
         }
         const size_t nmb = mass_edges.size(), NM = nmb + 1;
         std::vector<int64_t> mbin(nh, -1);
-        for (size_t q = 0; q < nh; q++) {
-            const double m = hs.mass_msun[kept[q]];
-            if (m >= mass_edges[0])
-                mbin[q] = int64_t(std::upper_bound(mass_edges.begin(), mass_edges.end(), m) - mass_edges.begin()) - 1;
-        }
+        for (size_t q = 0; q < nh; q++) mbin[q] = open_bin(mass_edges, hs.mass_msun[kept[q]]);
         say("lamina phase-halos: snapshot " + so.snap_s + ": " + std::to_string(nh) + " of " + std::to_string(hs.size()) +
             " " + hs.kind + " (" + hs.source + ") with at least " + std::to_string(min_particles) + " particles");
 
@@ -641,38 +616,18 @@ int run_phase_halos(int argc, char** argv) {
         const std::vector<float> bnd(boundary.begin(), boundary.end());
         // the median profiles and boundary of the halos 'mem', with bootstrap bands (the next draws of rng)
         auto stack = [&](const std::vector<size_t>& mem, double* mean3, double* multi3, double* bound3) {
-            const int64_t m = int64_t(mem.size());
-            std::vector<int64_t> draws;
-            rng.below(m, int64_t(n_boot) * m, draws);
-            std::vector<double> bmean(size_t(n_boot) * nx), bmulti(size_t(n_boot) * nx), bbound(static_cast<size_t>(n_boot));
-#pragma omp parallel for schedule(dynamic, 4)
-            for (int b = 0; b < n_boot; b++) {
-                std::vector<size_t> pick(static_cast<size_t>(m));
-                for (int64_t k = 0; k < m; k++) pick[size_t(k)] = mem[size_t(draws[size_t(int64_t(b) * m + k)])];
-                for (size_t j = 0; j < nx; j++) {
-                    bmean[size_t(b) * nx + j] = finite_median(prof_mean, nx, j, pick);
-                    bmulti[size_t(b) * nx + j] = finite_mean(prof_multi, nx, j, pick);
-                }
-                bbound[size_t(b)] = finite_median(bnd, 1, 0, pick);
-            }
-            for (size_t j = 0; j < nx; j++) {
-                std::vector<double> v1(static_cast<size_t>(n_boot)), v2(static_cast<size_t>(n_boot));
-                for (int b = 0; b < n_boot; b++) {
-                    v1[size_t(b)] = bmean[size_t(b) * nx + j];
-                    v2[size_t(b)] = bmulti[size_t(b) * nx + j];
-                }
-                const auto b1 = band(v1), b2 = band(v2);
-                mean3[j * 3] = finite_median(prof_mean, nx, j, mem);
-                mean3[j * 3 + 1] = b1[0];
-                mean3[j * 3 + 2] = b1[1];
-                multi3[j * 3] = finite_mean(prof_multi, nx, j, mem);
-                multi3[j * 3 + 1] = b2[0];
-                multi3[j * 3 + 2] = b2[1];
-            }
-            const auto bb = band(bbound);
-            bound3[0] = finite_median(bnd, 1, 0, mem);
-            bound3[1] = bb[0];
-            bound3[2] = bb[1];
+            const auto stats = [&](const std::vector<size_t>& idx) {
+                std::vector<double> v;
+                for (size_t j = 0; j < nx; j++) v.push_back(finite_median(prof_mean, idx, nx, j));
+                for (size_t j = 0; j < nx; j++) v.push_back(finite_mean(prof_multi, idx, nx, j));
+                v.push_back(finite_median(bnd, idx));
+                return v;
+            };
+            const std::vector<double> full = stats(mem);
+            const std::vector<std::vector<double>> boots = bootstrap(mem, n_boot, rng, stats);
+            for (size_t k = 0; k < full.size(); k++)
+                put_with_band(k < nx ? mean3 + k * 3 : k < 2 * nx ? multi3 + (k - nx) * 3 : bound3, full, boots,
+                              [k](const std::vector<double>& v) { return v[k]; });
         };
         for (size_t row = 0; row < NM; row++) {
             std::vector<size_t> mem;
@@ -752,7 +707,7 @@ int run_phase_halos(int argc, char** argv) {
             }
             nu200m = peak_heights(m200m_msun, z0, cosmo);
             // R200m in the profiles' R200 (both comoving; 200 times the mean matter density), for the fits, which are in R200m
-            const double m_mean = 200.0 * 4.0 / 3.0 * M_PI * cosmo.omega_m * 2.77536627e11 * cosmo.h * cosmo.h;  // Msun / Mpc^3
+            const double m_mean = 200.0 * 4.0 / 3.0 * M_PI * cosmo.omega_m * kRhoCrit * cosmo.h * cosmo.h;  // Msun / Mpc^3
             std::vector<float> r200m(nh, std::nanf(""));
             for (size_t q = 0; q < nh; q++)
                 if (m200m_msun[q] > 0 && r200[q] > 0) r200m[q] = float(std::cbrt(m200m_msun[q] / m_mean) / r200[q]);
@@ -764,10 +719,10 @@ int run_phase_halos(int argc, char** argv) {
                 for (size_t q : mem) ac_no_boundary[g] += !std::isfinite(boundary[q]);
                 if (mem.empty()) continue;
                 std::vector<float> gv(gamma.begin(), gamma.end());
-                ac_gamma[g] = finite_median(gv, 1, 0, mem);
+                ac_gamma[g] = finite_median(gv, mem);
                 std::vector<float> nv(nu200m.begin(), nu200m.end());
-                nu_bins[g] = finite_median(nv, 1, 0, mem);
-                r200m_bins[g] = finite_median(r200m, 1, 0, mem);
+                nu_bins[g] = finite_median(nv, mem);
+                r200m_bins[g] = finite_median(r200m, mem);
                 if (int64_t(mem.size()) < min_count) continue;
                 stack(mem, &ac_mean[g * nx * 3], &ac_multi[g * nx * 3], &ac_boundary[g * 3]);
             }
@@ -1116,9 +1071,13 @@ int run_phase_halos(int argc, char** argv) {
             }
             if (K.prof->empty()) continue;
             const std::vector<float>& P = *K.prof;
-            // the median profile of the rows 'rws' and its steepest point
-            auto median_of = [&](const std::vector<int64_t>& rws, double* med) {
-                std::vector<double> v;
+            struct Median {
+                std::vector<double> profile, slope;
+                Steepest at;
+            };
+            // the median profile of the rows 'rws', its slope and steepest point
+            auto median_of = [&](const std::vector<int64_t>& rws) {
+                std::vector<double> med(nl, kNan), y(nl, kNan), v;
                 const double need = stack_coverage * double(rws.size());
                 for (size_t j = 0; j < nl; j++) {
                     v.clear();
@@ -1126,14 +1085,11 @@ int run_phase_halos(int argc, char** argv) {
                         const double x = double(P[size_t(r) * nl + j]);
                         if (std::isfinite(x)) v.push_back(x);
                     }
-                    med[j] = v.empty() || double(v.size()) < need ? kNan : np_median(v);
-                }
-            };
-            auto slope_of = [&](const double* med) {
-                std::vector<double> y(nl, kNan);
-                for (size_t j = 0; j < nl; j++)
+                    if (double(v.size()) >= need) med[j] = np_median(v);
                     if (med[j] > 0) y[j] = std::log(med[j]);
-                return savgol_derivative(y, dlnx, sg_window, sg_order);
+                }
+                const std::vector<double> slope = savgol_derivative(y, dlnx, sg_window, sg_order);
+                return Median{med, slope, steepest_point(lnx, slope, sp_min)};
             };
             for (size_t row = 0; row < NR; row++) {
                 std::vector<int64_t> rws;
@@ -1146,34 +1102,16 @@ int run_phase_halos(int argc, char** argv) {
                 }
                 O.count[row] = int64_t(rws.size());
                 if (int64_t(rws.size()) < min_count) continue;
-                std::vector<double> med(nl);
-                median_of(rws, med.data());
-                const std::vector<double> sl = slope_of(med.data());
-                const Steepest st = steepest_point(lnx, sl, sp_min);
+                const Median full = median_of(rws);
+                const std::vector<Median> boots = bootstrap(rws, n_boot, rng_log, median_of);
                 for (size_t j = 0; j < nl; j++) {
-                    O.prof3[(row * nl + j) * 3] = med[j];
-                    O.slope[row * nl + j] = sl[j];
+                    put_with_band(&O.prof3[(row * nl + j) * 3], full, boots, [j](const Median& m) { return m.profile[j]; });
+                    O.slope[row * nl + j] = full.slope[j];
                 }
-                O.sp3[row * 3] = st.x;
-                O.smin[row] = st.slope;
-                const int64_t m = int64_t(rws.size());
-                std::vector<int64_t> draws;
-                rng_log.below(m, int64_t(n_boot) * m, draws);
-                std::vector<double> bmed(size_t(n_boot) * nl), bsp(static_cast<size_t>(n_boot));
-#pragma omp parallel for schedule(dynamic, 4)
-                for (int b = 0; b < n_boot; b++) {
-                    std::vector<int64_t> pick(static_cast<size_t>(m));
-                    for (int64_t k = 0; k < m; k++) pick[size_t(k)] = rws[size_t(draws[size_t(int64_t(b) * m + k)])];
-                    median_of(pick, &bmed[size_t(b) * nl]);
-                    bsp[size_t(b)] = steepest_point(lnx, slope_of(&bmed[size_t(b) * nl]), sp_min).x;
-                }
-                for (size_t j = 0; j < nl; j++) {
-                    std::vector<double> v(static_cast<size_t>(n_boot));
-                    for (int b = 0; b < n_boot; b++) v[size_t(b)] = bmed[size_t(b) * nl + j];
-                    const auto bb = band(v);
-                    O.prof3[(row * nl + j) * 3 + 1] = bb[0];
-                    O.prof3[(row * nl + j) * 3 + 2] = bb[1];
-                }
+                O.sp3[row * 3] = full.at.x;
+                O.smin[row] = full.at.slope;
+                std::vector<double> bsp;
+                for (const Median& m : boots) bsp.push_back(m.at.x);
                 const auto bs = point_band(O.sp3[row * 3], bsp);
                 O.sp3[row * 3 + 1] = bs[0];
                 O.sp3[row * 3 + 2] = bs[1];
@@ -1226,7 +1164,7 @@ int run_phase_halos(int argc, char** argv) {
                 for (int b = 0; b < n_boot; b++) {
                     std::vector<double> yb(nl, kNan);
                     for (size_t j = 0; j < nl; j++) {
-                        const double v = bmed[size_t(b) * nl + j];
+                        const double v = boots[size_t(b)].profile[j];
                         if (std::isfinite(sg[j]) && v > 0) yb[j] = std::log(v);
                     }
                     const DK14Fit fb = dk14_fit(lnx, yb, sg, fit.p, fixed, {});

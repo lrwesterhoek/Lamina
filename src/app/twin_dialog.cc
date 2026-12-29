@@ -225,7 +225,7 @@ void TwinDialog::fill_boxes() {
     sim_->clear();
     for (const auto& p : lamina::kTwinPresets)
         if (const std::string name = p.name; make() == "set" || name != "Gpc")
-            sim_->addItem(qs((name == "Gpc" ? "1 Gpc" : name) + ", " + std::to_string(std::lround(p.box / 0.6774)) + " Mpc"), QString(p.name));     // (h of TNG's cosmology)
+            sim_->addItem(qs((name == "Gpc" ? "1 Gpc" : name) + ", " + std::to_string(std::lround(p.box / lamina::kTngH)) + " Mpc"), QString(p.name));
     sim_->setCurrentIndex(std::max(0, sim_->findData(qs(was))));
     own_.sim = ss(sim_->currentData().toString());
     filling_ = fill;

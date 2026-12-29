@@ -10,65 +10,20 @@ static inline void psAddMassFixed(int64_t *grid, size_t const flat, int64_t cons
     if ( atomic ) __atomic_fetch_add( grid + flat, q, __ATOMIC_RELAXED );
     else grid[flat] += q;
 }
-// One thread's handle on a grid's words for its adds (PSFxWords::sink): the words (null: the grid has none), the unit
-// 2^K as a double, the share cap (0: the pass's 64-bit words; > 0: the run-wide words, src/fixed_units.h), the bound
-// of the run-wide words' 64-bit add (min(cap, 2^63); 0: none) and this thread's carry list (the run-wide words only)
+// The handle on a grid's words for its adds (PSFxWords::sink): the words (null: the grid has none) and the unit 2^k as a double
 struct PSFxSink
 {
     int64_t *w = nullptr;
     double scale = 0.;
-    double cap = 0.;
-    double fast = 0.;
-    FxCarryList *list = nullptr;
 };
-// The run-wide words' rare cases, out of line to keep the add below small: a crossing of the int64 range into the thread's
-// list, and a share of 2^63 units or more or with no integer (NaN, infinity, beyond the cap): the 128-bit statements.
-__attribute__((noinline, cold)) static void psFxCross(FxCarryList *const list, size_t const at, int64_t const c)
-{
-    list->push_back( FxCarry( uint64_t( at ), c ) );
-}
-__attribute__((noinline)) static void psFxAddWide(int64_t *const w, FxCarryList *const list, double const cap,
-                                                  size_t const at, double const product, int const slot,
-                                                  bool const atomic)
-{
-    __int128 q;
-    if ( !psFixedShareOk( product, cap, slot, q ) || q == 0 ) return;
-    if ( atomic ) fxAddShared( w + at, q, uint64_t( at ), *list );
-    else fxAddOwned( w[at], q, uint64_t( at ), *list );
-}
-// One share into a grid's words, the one add of the CPU deposit: share times unit, its integer by the guard (psFixedShareOk),
+// One share into a grid's words, the one add of the deposit: share times unit, its integer by the guard (psFixedShareOk),
 // added plainly where this thread owns the word and atomically where threads share it, so the sum is exact in any order.
-// A share below 2^63 units takes a 64-bit add (llrint = nearbyint there, same word and list entries as the 128-bit path).
 static inline __attribute__((always_inline))
 void psFxAdd(PSFxSink const &s, size_t const at, double const share, int const slot, bool const atomic)
 {
-    double const product = share * s.scale;
-    if ( s.cap == 0. )
-    {
-        int64_t q;
-        psFixedShareOk( product, slot, q );
-        psAddMassFixed( s.w, at, q, atomic );
-        return;
-    }
-    if ( std::fabs( product ) < s.fast )   // (false for a NaN too)
-    {
-        int64_t const q = psRint64( product );
-        if ( q == 0 ) return;
-        if ( atomic )
-        {
-            int64_t const old = __atomic_fetch_add( s.w + at, q, __ATOMIC_RELAXED );
-            int64_t const after = int64_t( uint64_t( old ) + uint64_t( q ) );
-            if ( q > 0 ? after < old : after > old ) psFxCross( s.list, at, q > 0 ? 1 : -1 );
-        }
-        else
-        {
-            int64_t r;
-            if ( __builtin_add_overflow( s.w[at], q, &r ) ) psFxCross( s.list, at, q > 0 ? 1 : -1 );
-            s.w[at] = r;
-        }
-        return;
-    }
-    psFxAddWide( s.w, s.list, s.cap, at, product, slot, atomic );
+    int64_t q;
+    psFixedShareOk( share * s.scale, slot, q );
+    psAddMassFixed( s.w, at, q, atomic );
 }
 // A grid's fixed-point words (the moment grids' fxg, the mass grid's massFx and the face sums in
 // interpolateGrid_phaseSpace): the pass's own int64 words, in units of 1/scale (a power of two). EMPTY w: the grid has
@@ -83,9 +38,8 @@ struct PSFxWords
         std::vector<int64_t>().swap( w );
         scale = 0.f;
     }
-    // a thread's handle (null words when there are none), the same for every thread: the words and the unit; the
-    // handle's cap, fast and list keep their own initial 0, 0 and null (the 64-bit words: psFxAdd's plain add)
-    PSFxSink sink(size_t)
+    // the handle of its adds (null words when there are none)
+    PSFxSink sink()
     {
         PSFxSink s;
         if ( w.empty() ) return s;

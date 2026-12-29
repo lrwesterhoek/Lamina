@@ -85,6 +85,22 @@ struct TwinSettings : SimJob {
     jobs::Problems problems() const override;
     std::string summary() const override;
     std::string run_folder() const override;
+    template <class F>
+    static void each_option(F&& f) {
+        f("sim", &TwinSettings::sim);
+        f("particles", &TwinSettings::particles);
+        f("folder", &TwinSettings::folder);
+        f("redshifts", &TwinSettings::redshifts);
+        f("code", &TwinSettings::code);
+        f("boxes", &TwinSettings::boxes);
+        f("keep", &TwinSettings::keep);
+        f("grid", &TwinSettings::grid);
+        f("no_dark_energy", &TwinSettings::no_dark_energy);
+        f("check", &TwinSettings::check);
+        f("ics_only", &TwinSettings::ics_only);
+        f("monofonic", &TwinSettings::monofonic);
+        f("gadget", &TwinSettings::gadget);
+    }
     static TwinSettings from_dict(const json::object& d);
 };
 // what the run (twin.json) or the box set (set.json) in 'folder' was started with; nullopt: neither is there
@@ -117,6 +133,16 @@ struct ZoomSettings : SimJob {
     jobs::Problems problems() const override;
     std::string summary() const override;
     std::string run_folder() const override;
+    template <class F>
+    static void each_option(F&& f) {
+        f("twin", &ZoomSettings::twin);
+        f("halo", &ZoomSettings::halo);
+        f("snapshot", &ZoomSettings::snapshot);
+        f("refine", &ZoomSettings::refine);
+        f("folder", &ZoomSettings::folder);
+        f("redshifts", &ZoomSettings::redshifts);
+        f("figures", &ZoomSettings::figures);
+    }
     static ZoomSettings from_dict(const json::object& d);
 };
 // what the zoom in 'folder' was started with (zoom.json); nullopt: none is there
@@ -144,6 +170,14 @@ struct QuijoteSettings : SimJob {
     jobs::Problems problems() const override;
     std::string summary() const override;
     std::string run_folder() const override;
+    template <class F>
+    static void each_option(F&& f) {
+        f("cosmology", &QuijoteSettings::cosmology);
+        f("realization", &QuijoteSettings::realization);
+        f("into", &QuijoteSettings::into);
+        f("data_root", &QuijoteSettings::data_root);
+        f("delete_source", &QuijoteSettings::delete_source);
+    }
     static QuijoteSettings from_dict(const json::object& d);
 };
 

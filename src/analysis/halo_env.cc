@@ -10,6 +10,7 @@
 #include "point_env.h"
 #include "shells.h"
 #include "spectral.h"
+#include "util.h"
 #include "void_stats.h"
 
 namespace lamina {
@@ -18,15 +19,14 @@ namespace fs = std::filesystem;
 
 const char* const kWebNames[4] = {"void", "sheet", "filament", "knot"};
 
-SnapshotOf snapshot_of(const OutputInput& in, const std::string& who) {
+SnapshotOf snapshot_of(const OutputInput& in) {
     SnapshotOf s;
     s.snapdir = fs::path(in.root).parent_path();
     s.snap_s = in.snap;
     const std::string dn = s.snapdir.filename().generic_string();
     if (s.snap_s.empty() && dn.rfind("snapdir_", 0) == 0) s.snap_s = dn.substr(8);
-    const bool digits = !s.snap_s.empty() && std::all_of(s.snap_s.begin(), s.snap_s.end(), [](char c) { return c >= '0' && c <= '9'; });
-    if (!digits) throw std::runtime_error(who + ": " + in.root + ": no snapshot number (a snapdir_NNN folder of a simulation)");
-    s.snap = std::stoll(s.snap_s);
+    s.snap = snap_number(s.snap_s);
+    if (s.snap < 0) throw std::runtime_error("no snapshot number (a snapdir_NNN folder of a simulation)");
     s.sim_root = s.snapdir.parent_path();
     return s;
 }
@@ -54,35 +54,21 @@ size_t HaloCellList::cell_of(const std::array<double, 3>& x) const {
 
 VoidSpheres void_spheres(const VoidCatalogue& cat, double box, const std::string& sample, const std::string& radius,
                          const std::string& definition, bool keep_overlaps, double x_out) {
+    const VoidSample s = void_sample(cat, radius == "r_v" ? r_v_mpc_of(cat, definition) : r_eff_mpc_of(cat), sample == "deep", keep_overlaps);
     VoidSpheres v;
-    const size_t ncat = cat.size();
-    const int64_t n_cat = cat.frame.n;
-    std::vector<uint8_t> sel(ncat);
-    for (size_t i = 0; i < ncat; i++) sel[i] = cat.well_resolved[i] && (sample != "deep" || cat.deep[i]);
-    const std::vector<double> r_all = radius == "r_v" ? r_v_mpc_of(cat, definition) : r_eff_mpc_of(cat);
-    int64_t n_with = 0;
-    for (size_t i = 0; i < ncat; i++) {
-        v.n_sample += sel[i];
-        sel[i] = sel[i] && std::isfinite(r_all[i]) && r_all[i] > 0;
-        n_with += sel[i];
-    }
-    v.n_no_radius = v.n_sample - n_with;
-    if (!keep_overlaps) sel = distinct_mask(cat, sel);
-    int64_t n_sel = 0;
-    for (size_t i = 0; i < ncat; i++) {
-        if (!sel[i]) continue;
-        n_sel++;
-        if (x_out * r_all[i] > 0.5 * box) {
+    v.n_sample = s.n_sample, v.n_no_radius = s.n_no_radius, v.n_overlapping = s.n_overlapping;
+    for (size_t t = 0; t < s.rows.size(); t++) {
+        if (x_out * s.r[t] > 0.5 * box) {
             v.n_wrap++;
             continue;
         }
+        const size_t i = size_t(s.rows[t]);
         v.rows.push_back(i);
         std::array<double, 3> c;
-        for (int a = 0; a < 3; a++) c[size_t(a)] = (double(cat.coords[i][size_t(a)]) + 0.5) / double(n_cat) * box;
+        for (int a = 0; a < 3; a++) c[size_t(a)] = (double(cat.coords[i][size_t(a)]) + 0.5) / double(cat.frame.n) * box;
         v.centre.push_back(c);
-        v.r.push_back(r_all[i]);
+        v.r.push_back(s.r[t]);
     }
-    v.n_overlapping = n_with - n_sel;
     return v;
 }
 

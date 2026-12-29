@@ -3,12 +3,14 @@
   * python/plot/*.py import from dtfelib only the drawing side (DRAWING: config, cli, figures, lamina, settings,
     names, pointeval, fieldmaps, drawn), anywhere in the file, and none of scipy, h5py or sklearn;
   * those modules import nothing else of dtfelib, so the scripts cannot reach the analysis code through them;
-  * importing each script loads no other dtfelib module (dtfelib's own __init__ loads FieldSet and the rest lazily).
+  * importing each script loads no other dtfelib module (dtfelib's own __init__ loads FieldSet and the rest lazily);
+  * dtfelib holds no module and no function that only the tests use: those are tests/oracle/dtfelib's.
 Usage:  python3 tests/py_plot_imports_test.py      (exit 0 = pass)"""
 
 import ast
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -131,12 +133,33 @@ def t_no_test_only_module():
     assert not (REPO / "python" / "tools").exists(), "python/tools is gone: its void_outlines.py is tests/oracle/tools'"
 
 
+# functions nothing in python/ calls, kept for whoever imports dtfelib: a caustic mask's A4 bit, the slice stacks of a
+# folder; and what the setup window asks about a cache in iCloud Drive (its twin is jobs_setup.cc's)
+FOR_USERS = {"caustic_is_swallowtail", "find_stacks", "icloud_cache_offer"}
+
+
+def t_no_test_only_function():
+    """Every top-level function of python/dtfelib is named somewhere in python/ outside its own definition."""
+    text = {p: p.read_text(encoding="utf-8") for p in (REPO / "python").rglob("*.py")}
+    unused = set()
+    for p in DTFELIB.glob("*.py"):
+        lines = text[p].splitlines()
+        for f in ast.parse(text[p], str(p)).body:
+            if isinstance(f, ast.FunctionDef) and not f.name.startswith("__"):
+                rest = "\n".join(lines[:f.lineno - 1] + lines[f.end_lineno:] + [t for q, t in text.items() if q != p])
+                if not re.search(rf"\b{f.name}\b", rest):
+                    unused.add(f.name)
+    assert unused == FOR_USERS, f"only the tests use {sorted(unused - FOR_USERS)} (move them to tests/oracle/dtfelib); " \
+                                f"used after all: {sorted(FOR_USERS - unused)}"
+
+
 def main():
     print("figure scripts: drawing only")
     check("python/plot imports only dtfelib's drawing side, and no scipy / h5py", t_scripts_static)
     check("the drawing modules import no analysis module", t_drawing_modules_static)
     check("importing each figure script loads no analysis module", t_scripts_loaded)
     check("python/dtfelib holds no module only the tests use (those are tests/oracle/dtfelib's)", t_no_test_only_module)
+    check("python/dtfelib holds no function only the tests use", t_no_test_only_function)
     return summary()
 
 

@@ -13,7 +13,7 @@
 #include <tuple>
 
 #include "jobs.h"
-#include "jobs_detail.h"
+#include "job_options.h"
 #include "proc.h"
 #include "tng_columns.h"
 #include "util.h"
@@ -27,17 +27,6 @@ using runlog::py_strip;
 
 namespace {
 
-std::vector<std::string> list_dir(const std::string& d) {
-    std::vector<std::string> out;
-    if (DIR* dir = ::opendir(d.c_str())) {
-        while (const dirent* e = ::readdir(dir)) {
-            const std::string n = e->d_name;
-            if (n != "." && n != "..") out.push_back(n);
-        }
-        ::closedir(dir);
-    }
-    return out;
-}
 // entries of d named <prefix>*<suffix> (a glob's single '*')
 int64_t count_glob(const std::string& d, const std::string& prefix, const std::string& suffix) {
     int64_t n = 0;
@@ -116,11 +105,6 @@ Chunks chunks_in(const std::string& dir, const std::string& prefix, const char* 
     return c;
 }
 
-std::string joined(const std::vector<std::string>& v, const std::string& sep) {
-    std::string out;
-    for (size_t k = 0; k < v.size(); k++) out += (k ? sep : "") + v[k];
-    return out;
-}
 std::optional<double> disk_free(const std::string& p) {     // shutil.disk_usage(p).free
     struct statvfs st;
     if (::statvfs(p.c_str(), &st) != 0) return std::nullopt;
@@ -287,48 +271,9 @@ DataSpec::DataSpec() {
     data_root = r ? r : "";
 }
 
-DataSpec DataSpec::from_dict(const json::object& d) {
-    DataSpec s;
-    auto boolean = [&](const char* k, bool& out) {
-        if (const json::value* v = d.if_contains(k)) out = truthy(*v);
-    };
-    if (const json::value* v = d.if_contains("data_root"); v && v->is_string()) s.data_root = std::string(v->as_string());
-    if (const json::value* v = d.if_contains("sim"); v && v->is_string()) s.sim = std::string(v->as_string());
-    if (const json::value* v = d.if_contains("snapshots"); v && v->is_array()) {
-        s.snapshots.clear();
-        for (const auto& x : v->as_array())
-            if (const auto i = runlog::py_int(x)) s.snapshots.push_back(*i);
-    }
-    boolean("download_snapshots", s.download_snapshots);
-    boolean("download_groupcats", s.download_groupcats);
-    boolean("download_trees", s.download_trees);
-    boolean("download_ics", s.download_ics);
-    boolean("merge_snapshots", s.merge_snapshots);
-    boolean("merge_groupcats", s.merge_groupcats);
-    boolean("merge_trees", s.merge_trees);
-    boolean("convert_ics", s.convert_ics);
-    boolean("delete_chunks", s.delete_chunks);
-    boolean("tng_fields", s.tng_fields);
-    return s;
-}
+DataSpec DataSpec::from_dict(const json::object& d) { return read_options<DataSpec>(d); }
 
-json::object DataSpec::to_dict() const {
-    json::array sn;
-    for (const auto n : snapshots) sn.emplace_back(n);
-    return {{"data_root", data_root},
-            {"sim", sim},
-            {"snapshots", sn},
-            {"download_snapshots", download_snapshots},
-            {"download_groupcats", download_groupcats},
-            {"download_trees", download_trees},
-            {"download_ics", download_ics},
-            {"merge_snapshots", merge_snapshots},
-            {"merge_groupcats", merge_groupcats},
-            {"merge_trees", merge_trees},
-            {"convert_ics", convert_ics},
-            {"delete_chunks", delete_chunks},
-            {"tng_fields", tng_fields}};
-}
+json::object DataSpec::to_dict() const { return saved_options(*this); }
 
 // the merge of this job deletes the gas and the stars with the chunks
 static bool drops_gas(const DataSpec& s) { return s.merge_snapshots && s.delete_chunks && !dark_run(s.sim); }

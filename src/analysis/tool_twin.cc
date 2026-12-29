@@ -98,7 +98,7 @@ void drop_earlier(const fs::path& output) {
 }
 
 bool same_dark_energy(const DarkEnergy& a, const DarkEnergy& b) { return std::abs(a.w0 - b.w0) < 1e-5 && std::abs(a.wa - b.wa) < 1e-5; }
-constexpr double kOm = kTwinOmegaM, kOb = 0.0486, kOl = 0.6911, kH = 0.6774, kS8 = kTwinSigma8, kNs = 0.9667;
+constexpr double kOm = kTwinOmegaM, kOb = kTngOmegaB, kOl = kTngOmegaL, kH = kTngH, kS8 = kTwinSigma8, kNs = kTngNs;
 
 std::vector<double> parse_list(const std::string& s) {
     std::vector<double> v;
@@ -388,15 +388,16 @@ LastSnapshot last_snapshot(const fs::path& output, double box, double n3, double
     if (l.number < 0) throw std::runtime_error("no restart file, and no snapshot in " + output.string() + ", to continue from");
     h5::Id f = h5::open_file(l.file.string());
     h5::Id hdr = h5::open_group(f, "Header");
-    l.a = h5::attr_doubles(hdr, "Time").at(0);
+    const auto a = h5::header_value(f, "Time");
+    if (!a) throw std::runtime_error(l.file.string() + ": no Header/Time");
+    l.a = *a;
     const double b = h5::attr_doubles(hdr, "BoxSize").at(0);
     const double n = double(h5::shape_of(h5::open_dataset(f, "PartType1/Coordinates")).rows());
     if (std::abs(b / box - 1.) > 1e-5 || n != n3)
         throw std::runtime_error(l.file.string() + " is not of this twin (its box is " + std::to_string(b) + " with " +
                                  std::to_string(int64_t(n)) + " particles): give the options the twin was made with");
-    if (h5::has_attr(hdr, "Omega0") && std::abs(h5::attr_doubles(hdr, "Omega0").at(0) - om) > 1e-4)
-        throw std::runtime_error(l.file.string() + " has another Omega_m than this run");
-    auto get = [&](const char* k, double none) { return h5::has_attr(hdr, k) ? h5::attr_doubles(hdr, k).at(0) : none; };
+    auto get = [&](const char* k, double none) { return h5::snapshot_value(f, k).value_or(none); };
+    if (std::abs(get("Omega0", om) - om) > 1e-4) throw std::runtime_error(l.file.string() + " has another Omega_m than this run");
     if (std::abs(get("OmegaLambda", ol) - ol) > 1e-4 || std::abs(get("DarkEnergyW0", -1.) - de.w0) > 1e-9 ||
         std::abs(get("DarkEnergyWa", 0.) - de.wa) > 1e-9)
         throw std::runtime_error(l.file.string() + " was made with other dark energy than this run: give the --w0 and --wa "

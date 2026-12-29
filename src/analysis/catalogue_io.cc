@@ -183,7 +183,7 @@ std::vector<double> settings_record(const VoidSettings& s) {
     return {s.sigma_cells, double(s.footprint), s.deep_threshold, s.min_axis_cells, s.max_axis_sigma,
             s.max_axis_box_frac, s.max_axis_ratio, s.rv_step_sigma, s.rv_max_sigma, double(s.rv_dirs),
             double(s.rv_algorithm), s.rv_delta08, double(s.raw), s.raw_step_cells, s.raw_reach_frac,
-            double(s.raw_dirs), s.raw_level, double(s.raw_block), double(s.raw_algorithm), double(s.recentre),
+            double(s.raw_dirs), s.raw_level, double(s.raw_block), double(s.raw ? s.raw_algorithm : 1), double(s.recentre),
             s.rc_smooth_cells, s.rc_search_frac, double(s.rc_iter), double(s.rc_algorithm), double(s.underdense_only)};
 }
 
@@ -499,12 +499,6 @@ void key(std::string& o, const char* k) {
     o += ':';
 }
 
-std::string g_format(double v) {
-    char b[40];
-    std::snprintf(b, sizeof b, "%g", v);
-    return b;
-}
-
 }  // namespace
 
 std::string outlines_json(const VoidCatalogue& cat, const CatalogueSource& src, const std::vector<Extrema>& extrema,
@@ -542,7 +536,7 @@ std::string outlines_json(const VoidCatalogue& cat, const CatalogueSource& src, 
     key(o, "footprint");
     o += std::to_string(s.footprint);
     key(o, "namespace");
-    str(o, "r" + std::to_string(fr.n) + "_s" + g_format(s.sigma_cells) + "_f" + std::to_string(s.footprint) + "_" +
+    str(o, "r" + std::to_string(fr.n) + "_s" + fmt_g(s.sigma_cells) + "_f" + std::to_string(s.footprint) + "_" +
                s.criterion + "_g0.1_" + (python_rules(s) ? "v2" : "v3"));
     key(o, "rules");
     str(o, python_rules(s) ? "python" : "lamina");

@@ -31,7 +31,6 @@ if [ "${1:-}" != "--no-build" ] && ! precision_double; then
     make DTFE $(cat o/.build_mode 2>/dev/null || true) >/dev/null
 fi
 [ -x "${BIN}" ] || { echo "FAIL: ${BIN} not built"; exit 1; }
-GPU=0; grep -q -- "--gpu" <<< "$("${BIN}" --help 2>&1)" && grep -q "METAL=1" "o$(precision_double && echo _d)/.build_mode" 2>/dev/null && GPU=1
 
 echo ">> generating the clustered test snapshot ..."
 "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP}" --n "${N}" --box "${BOX}" --crossed-waves \
@@ -127,13 +126,7 @@ PYEOF
 }
 out="$(run_e e_cpu --sampled)"; printf '%s\n' "${out}" | grep '^   \.\.\.\.' || true
 check_ok "E the SUMMARY of an auto-tuned standard run carries the 'memory model' line" "$(grep -q NOLINE <<< "${out}" && echo 0 || echo 1)"
-check_ok "E CPU, sampled average: measured <= 1.35x predicted" "$(grep -q 'OKE 1' <<< "${out}" && echo 1 || echo 0)"
-if [ "${GPU}" = 1 ]; then
-    out="$(run_e e_gpu --gpu --exact)"; printf '%s\n' "${out}" | grep '^   \.\.\.\.' || true
-    check_ok "E GPU, exact average: measured <= 1.35x predicted" "$(grep -q 'OKE 1' <<< "${out}" && echo 1 || echo 0)"
-else
-    echo "   SKIP  E GPU (this build has no GPU backend)"
-fi
+check_ok "E the sampled average: measured <= 1.35x predicted" "$(grep -q 'OKE 1' <<< "${out}" && echo 1 || echo 0)"
 
 # ---------- (F) the tuner only chooses ----------
 echo ">> F: an auto-tuned run equals the same split given by hand"
@@ -163,53 +156,30 @@ if ! precision_double; then
     SNAPG="${TMP}/dat_crossed128_g.hdf5"
     "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAPG}" --n 128 --box "${BOX}" --crossed-waves \
         --amplitude-factor 3.0 >/dev/null
-    # gplan <tag> <env ...> -- <options ...>: the predicted_gb of one report (LAMINA_RAM_GB=64 unless the env sets it)
+    # gplan <tag> <options ...>: the predicted_gb of one report
     gplan() {
         local tag="$1"; shift
-        local envs=(LAMINA_RAM_GB=64)
-        while [ "$1" != "--" ]; do envs+=("$1"); shift; done
-        shift
-        env "${envs[@]}" "${BIN}" "$@" > "${TMP}/da_g2_${tag}.txt" 2>&1 || true
+        env LAMINA_RAM_GB=64 "${BIN}" "$@" > "${TMP}/da_g2_${tag}.txt" 2>&1 || true
         field predicted_gb "${TMP}/da_g2_${tag}.txt"
     }
     GR=("${SNAPG}" "${TMP}/da_g2" --grid 48 "${COMMON[@]}" --field density_a velocity_a gradient_a --auto-tune-report
-        --exact --face-gradient --no-overlap)
-    q22="$(gplan c22 LAMINA_GPU=0 -- "${GR[@]}" --partition 2 2 2 --max-concurrent 2)"
-    q210="$(gplan c210 LAMINA_GPU=0 -- "${GR[@]}" --partition 2 2 2 --max-concurrent 10)"
-    q310="$(gplan c310 LAMINA_GPU=0 -- "${GR[@]}" --partition 3 3 3 --max-concurrent 10)"
+        --exact --face-gradient)
+    q22="$(gplan c22 "${GR[@]}" --partition 2 2 2 --max-concurrent 2)"
+    q210="$(gplan c210 "${GR[@]}" --partition 2 2 2 --max-concurrent 10)"
+    q310="$(gplan c310 "${GR[@]}" --partition 3 3 3 --max-concurrent 10)"
     gr="$(awk -v a="${q22:-0}" -v b="${q210:-0}" -v c="${q310:-0}" 'BEGIN{m = (a > c ? a : c);
         if (a > 0 && c > 0 && b - m >= 0.1) printf "%.4f", (m + b) / 2 / 0.6}')"
     if [ -n "${gr}" ]; then
         gbud="$(awk -v r="${gr}" 'BEGIN{printf "%.2f", 0.6*r}')"
-        env LAMINA_GPU=0 LAMINA_RAM_GB="${gr}" "${BIN}" "${GR[@]}" > "${TMP}/da_g2_cm.txt" 2>&1 || true
-        check_ok "G1 the CPU deposit at a budget of ${gbud} GB (2^3 x 2: ${q22} GB, 3^3 x 10: ${q310} GB, 2^3 x 10: ${q210} GB): the plan is 3^3 x 10 threads within it, the most threads at the coarsest split that holds them" \
+        env LAMINA_RAM_GB="${gr}" "${BIN}" "${GR[@]}" > "${TMP}/da_g2_cm.txt" 2>&1 || true
+        check_ok "G1 a budget of ${gbud} GB (2^3 x 2: ${q22} GB, 3^3 x 10: ${q310} GB, 2^3 x 10: ${q210} GB): the plan is 3^3 x 10 threads within it, the most threads at the coarsest split that holds them" \
               "$(grep -Eq '^AUTO-TUNE-REPORT partition=3 mc=10 .*over_budget=0$' "${TMP}/da_g2_cm.txt" && echo 1 || echo 0)"
     else
-        check_ok "G1 a budget between two CPU plans: 2^3 x 2 and 3^3 x 10 threads (${q22:-?} / ${q310:-?} GB) at least 0.1 GB below 2^3 x 10 (${q210:-?} GB)" 0
-    fi
-    if [ "${GPU}" = 1 ]; then
-        q21="$(gplan g21 -- "${GR[@]}" --gpu --partition 2 2 2 --max-concurrent 1)"
-        q11="$(gplan g11 -- "${GR[@]}" --gpu --partition 1 1 1 --max-concurrent 1)"
-        q12="$(gplan g12 -- "${GR[@]}" --gpu --partition 1 1 1 --max-concurrent 2)"
-        q14="$(gplan g14 -- "${GR[@]}" --gpu --partition 1 1 1 --max-concurrent 4)"
-        q110="$(gplan g110 -- "${GR[@]}" --gpu --partition 1 1 1 --max-concurrent 10)"
-        gg="$(awk -v a="${q21:-0}" -v b="${q11:-0}" -v c="${q12:-0}" -v d="${q14:-0}" -v e="${q110:-0}" 'BEGIN{
-            m = b; if (c < m) m = c; if (d < m) m = d; if (e < m) m = e;
-            if (a > 0 && m > 0 && m - a >= 0.1) printf "%.4f", (a + m) / 2 / 0.6}')"
-        if [ -n "${gg}" ]; then
-            gbud="$(awk -v r="${gg}" 'BEGIN{printf "%.2f", 0.6*r}')"
-            env LAMINA_RAM_GB="${gg}" "${BIN}" "${GR[@]}" --gpu > "${TMP}/da_g2_gm.txt" 2>&1 || true
-            check_ok "G2 the GPU deposit at a budget of ${gbud} GB (2^3 x 1: ${q21} GB; one domain x 1/2/4/10: ${q11}/${q12}/${q14}/${q110} GB): the plan is 2^3 x 1, one tessellation per partition at the coarsest split that holds it" \
-                  "$(grep -Eq '^AUTO-TUNE-REPORT partition=2 mc=1 .*over_budget=0$' "${TMP}/da_g2_gm.txt" && echo 1 || echo 0)"
-        else
-            check_ok "G2 a budget between two GPU plans: 2^3 x 1 (${q21:-?} GB) at least 0.1 GB below one domain's least (${q11:-?}/${q12:-?}/${q14:-?}/${q110:-?} GB)" 0
-        fi
-    else
-        echo "   SKIP  G2 the GPU deposit's plan (a build without the GPU backend)"
+        check_ok "G1 a budget between two plans: 2^3 x 2 and 3^3 x 10 threads (${q22:-?} / ${q310:-?} GB) at least 0.1 GB below 2^3 x 10 (${q210:-?} GB)" 0
     fi
     rm -f "${TMP}"/da_g2_* "${SNAPG}"
 else
-    echo "   SKIP  G1/G2 at a budget between two plans (the double build)"
+    echo "   SKIP  G1 (the double build)"
 fi
 
 # ---------- (H) 2D ----------
@@ -238,8 +208,8 @@ else
     echo "   SKIP  H (${BIN2D} is not built)"
 fi
 
-# ---------- (I) the plane records, the GPU snapshot and the look-ahead in the report ----------
-echo ">> I: the plane records, the GPU snapshot and the look-ahead in the report line"
+# ---------- (I) the plane records in the report ----------
+echo ">> I: the plane records in the report line"
 "${PY}" - "${TMP}/da_i_plane.bin" "${BOX}" <<'PYEOF'
 import sys, numpy as np
 c = (np.arange(16) + 0.5) * float(sys.argv[2]) / 16
@@ -254,32 +224,7 @@ env LAMINA_RAM_GB=64 LAMINA_AUTO_PTS_N=4194304 LAMINA_AUTO_PTS_VEL_GRAD=1 "${BIN
 p1="$(field pts_gb "${TMP}/da_i1.txt")"; f0="$(field fixed_gb "${TMP}/da_i0.txt")"; f1="$(field fixed_gb "${TMP}/da_i1.txt")"
 ok="$(awk -v p="${p1:-0}" -v a="${f0:-0}" -v b="${f1:-0}" 'BEGIN{print (p > 1.268 && p < 1.278 && b - a > p - 0.02 && b - a < p + 0.02) ? 1 : 0}')"
 grep -q 'streams_budget=1.000 ' "${TMP}/da_i1.txt" || ok=0
-check_ok "I1 a 2048^2 plane with --pts-vel-grad: pts_gb ${p1:-?} (4194304 x 326 B = 1.273), in fixed_gb (${f0:-?} -> ${f1:-?}), one record per point" "${ok}"
-s0="$(field snapshot_gb "${TMP}/da_i0.txt")"; l0="$(field lookahead_gb "${TMP}/da_i0.txt")"
-check_ok "I2/I3 a CPU run counts no GPU snapshot and no look-ahead (${s0:-?}, ${l0:-?})" \
-      "$([ "${s0}" = "0.000" ] && [ "${l0}" = "0.000" ] && echo 1 || echo 0)"
-if [ "${GPU}" = 1 ]; then
-    env LAMINA_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu > "${TMP}/da_i2.txt" 2>&1 || true
-    env LAMINA_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu --no-overlap > "${TMP}/da_i4.txt" 2>&1 || true
-    env LAMINA_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu --sampled > "${TMP}/da_i3.txt" 2>&1 || true
-    s2="$(field snapshot_gb "${TMP}/da_i2.txt")"; s3="$(field snapshot_gb "${TMP}/da_i3.txt")"
-    # the exact average's run-wide 128-bit words: 16 B of snapshot per 4 B grid component, the sampled average's
-    # 64-bit words 8 B (the GB carry three decimals: a few per cent of play)
-    check_ok "I2 --gpu: the snapshot of the largest sub-grid ${s2:-?} GB = 2x the sampled average's (${s3:-?} GB)" \
-          "$(awk -v a="${s2:-0}" -v b="${s3:-0}" 'BEGIN{print (a > 0.01 && b > 0. && a / b > 1.9 && a / b < 2.1) ? 1 : 0}')"
-    l2="$(field lookahead_gb "${TMP}/da_i2.txt")"; l4="$(field lookahead_gb "${TMP}/da_i4.txt")"
-    q2="$(field predicted_gb "${TMP}/da_i2.txt")"; q4="$(field predicted_gb "${TMP}/da_i4.txt")"
-    check_ok "I3 --gpu over 8 partitions: the look-ahead (${l2:-?} GB) is in predicted_gb (${q4:-?} -> ${q2:-?}); none with --no-overlap (${l4:-?})" \
-          "$(awk -v l="${l2:-0}" -v m="${l4:-1}" -v a="${q4:-0}" -v b="${q2:-0}" 'BEGIN{d = b - a - l; print (l > 0.01 && m == 0 && d > -0.011 && d < 0.011) ? 1 : 0}')"
-    # a budget between the plan without the look-ahead and the plan with it (the budget is 60% of LAMINA_RAM_GB)
-    ram="$(awk -v a="${q4:-0}" -v l="${l2:-0}" 'BEGIN{printf "%.4f", (a + l / 2.) / 0.6}')"
-    env LAMINA_RAM_GB="${ram}" "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu > "${TMP}/da_i5.txt" 2>&1 || true
-    check_ok "I4 a budget that holds the plan (${q4:-?} GB) but not its look-ahead: switched off, said, over_budget=0" \
-          "$(grep -q 'look-ahead off for this run' "${TMP}/da_i5.txt" && grep -Eq 'lookahead_gb=0.000 over_budget=0$' "${TMP}/da_i5.txt" \
-             && echo 1 || echo 0)"
-else
-    echo "   SKIP  I2-I4 (this build has no GPU backend)"
-fi
+check_ok "I a 2048^2 plane with --pts-vel-grad: pts_gb ${p1:-?} (4194304 x 326 B = 1.273), in fixed_gb (${f0:-?} -> ${f1:-?}), one record per point" "${ok}"
 rm -f "${TMP}"/da_i.* "${TMP}"/da_i*badGridPoints*
 
 # ---------- (J) the in-team parallel insert ----------
@@ -287,17 +232,17 @@ echo ">> J: a team's parallel insert is in the plan"
 NCPU="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
 if grep -aq "parallel, TBB" "${BIN}" && [ "${NCPU}" -ge 4 ]; then
     JR=("${SNAP}" "${TMP}/da_j" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2
-        --auto-tune-report --no-overlap)
+        --auto-tune-report)
     for t in 1 2; do
-        env LAMINA_GPU=0 LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JR[@]}" --max-concurrent "${t}" > "${TMP}/da_j${t}.txt" 2>&1 || true
-        env LAMINA_GPU=0 LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JR[@]}" --max-concurrent "${t}" --parallel-triangulation \
+        env LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JR[@]}" --max-concurrent "${t}" > "${TMP}/da_j${t}.txt" 2>&1 || true
+        env LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JR[@]}" --max-concurrent "${t}" --parallel-triangulation \
             > "${TMP}/da_j${t}f.txt" 2>&1 || true
     done
     # one tessellation on a 32^3 grid, whose deposit phase is smaller than the insert's copies
     JC=("${SNAP}" "${TMP}/da_j" --grid 32 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2
-        --auto-tune-report --max-concurrent 1 --no-overlap)
-    env LAMINA_GPU=0 LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JC[@]}" > "${TMP}/da_jc.txt" 2>&1 || true
-    env LAMINA_GPU=0 LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JC[@]}" --parallel-triangulation > "${TMP}/da_jcf.txt" 2>&1 || true
+        --auto-tune-report --max-concurrent 1)
+    env LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JC[@]}" > "${TMP}/da_jc.txt" 2>&1 || true
+    env LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JC[@]}" --parallel-triangulation > "${TMP}/da_jcf.txt" 2>&1 || true
     busiest() { sed -n 's/^AUTO-TUNE-DEBUG standard: .* busiest partition [0-9]* of [0-9]*: \([0-9]*\) padded vertices.*/\1/p' "$1" | head -1; }
     # per padded vertex the parallel insert's transient less the sequential insert's particle copy.
     if precision_double; then jbase=24; jslope=104; else jbase=36; jslope=80; fi
@@ -312,122 +257,19 @@ if grep -aq "parallel, TBB" "${BIN}" && [ "${NCPU}" -ge 4 ]; then
           "$(rise "${a2}" "${b2}" "${u2}" "${f2}")"
     uc="$(busiest "${TMP}/da_jc.txt")"; fc="$(busiest "${TMP}/da_jcf.txt")"
     ac="$(field predicted_gb "${TMP}/da_jc.txt")"; bc="$(field predicted_gb "${TMP}/da_jcf.txt")"
-    check_ok "J one tessellation without a look-ahead, 32^3: its insert phase is the larger, the transient is booked (${ac:-?} -> ${bc:-?} GB: ${jbase} + ${jslope} g B x ${uc:-?} to ${fc:-?})" \
+    check_ok "J one tessellation, 32^3: its insert phase is the larger, the transient is booked (${ac:-?} -> ${bc:-?} GB: ${jbase} + ${jslope} g B x ${uc:-?} to ${fc:-?})" \
           "$(rise "${ac}" "${bc}" "${uc}" "${fc}")"
-    check_ok "J one tessellation without a look-ahead, 192^3: its deposit phase is the larger, the copies add nothing (${a1:-?} -> ${b1:-?} GB)" \
+    check_ok "J one tessellation, 192^3: its deposit phase is the larger, the copies add nothing (${a1:-?} -> ${b1:-?} GB)" \
           "$(awk -v a="${a1:-0}" -v b="${b1:-x}" 'BEGIN{d = b - a; print (a > 0 && d > -0.011 && d < 0.011) ? 1 : 0}')"
     rm -f "${TMP}"/da_j*
 else
     echo "   SKIP  J (a build without the parallel insert, or fewer than 4 threads)"
 fi
 
-# ---------- (K) the look-ahead's switch-off with the insert's copies ----------
-echo ">> K: a look-ahead the parallel insert's copies leave no room for"
-if [ "${GPU}" = 1 ] && grep -aq "parallel, TBB" "${BIN}" && [ "${NCPU}" -ge 4 ]; then
-    KR=("${SNAP}" "${TMP}/da_k" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2 --gpu
-        --auto-tune-report)
-    k_rep() {  # $1 = tag, $2 = LAMINA_RAM_GB, then options
-        local tag="$1" ram="$2"; shift 2
-        env LAMINA_RAM_GB="${ram}" "${BIN}" "${KR[@]}" "$@" > "${TMP}/da_k_${tag}.txt" 2>&1 || true
-    }
-    # K1, a team of 2 on 128^3 particles (on 64^3 the forced insert moves the look-ahead too little to show in the report)
-    SNAPK="${TMP}/dat_crossed128_k.hdf5"
-    "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAPK}" --n 128 --box "${BOX}" --crossed-waves \
-        --amplitude-factor 3.0 >/dev/null
-    KR1=("${SNAPK}" "${TMP}/da_k" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2
-         --gpu --auto-tune-report --max-concurrent 2)
-    k1_rep() {  # $1 = tag, $2 = LAMINA_RAM_GB, then options
-        local tag="$1" ram="$2"; shift 2
-        env LAMINA_RAM_GB="${ram}" "${BIN}" "${KR1[@]}" "$@" > "${TMP}/da_k_${tag}.txt" 2>&1 || true
-    }
-    k1_rep b2 64 --no-overlap --parallel-triangulation
-    k1_rep p0 64
-    k1_rep p1 64 --parallel-triangulation
-    b2="$(field predicted_gb "${TMP}/da_k_b2.txt")"; p0="$(field predicted_gb "${TMP}/da_k_p0.txt")"
-    p1="$(field predicted_gb "${TMP}/da_k_p1.txt")"
-    l0="$(field lookahead_gb "${TMP}/da_k_p0.txt")"; l1="$(field lookahead_gb "${TMP}/da_k_p1.txt")"
-    kr="$(awk -v b="${b2:-0}" -v p="${p0:-0}" -v q="${p1:-0}" 'BEGIN{if (b > 0 && p > b && q - p >= 0.04) printf "%.4f", (p + q)/2/0.6}')"
-    if [ -n "${kr}" ]; then
-        k1_rep on2 "${kr}"
-        k1_rep off2 "${kr}" --parallel-triangulation
-        o2="$(field lookahead_gb "${TMP}/da_k_on2.txt")"; pf="$(field predicted_gb "${TMP}/da_k_off2.txt")"
-        check_ok "K1 a budget of $(awk -v r="${kr}" 'BEGIN{printf "%.2f", 0.6*r}') GB holds a team of 2 with its look-ahead (${p0:-?} GB, lookahead ${l0:-?}), not with the forced insert's transient in it (${p1:-?} GB, lookahead ${l1:-?}): switched off (said, predicted ${pf:-?} = ${b2:-?} GB, lookahead_gb=0, over_budget=0); kept without it (lookahead_gb ${o2:-?})" \
-              "$(grep -q 'look-ahead off for this run' "${TMP}/da_k_off2.txt" \
-                 && grep -Eq 'lookahead_gb=0.000 over_budget=0$' "${TMP}/da_k_off2.txt" \
-                 && ! grep -q 'look-ahead off' "${TMP}/da_k_on2.txt" && grep -Eq 'over_budget=0$' "${TMP}/da_k_on2.txt" \
-                 && awk -v o="${o2:-0}" -v l="${l0:-x}" -v p="${pf:-0}" -v b="${b2:-0}" \
-                        'BEGIN{d = p - b; exit !(o == l && d > -0.011 && d < 0.011)}' && echo 1 || echo 0)"
-    else
-        check_ok "K1 the budget between the bookings (not formed from ${b2:-none}, ${p0:-none}, ${p1:-none} GB)" 0
-    fi
-    rm -f "${SNAPK}"
-    # K2, one tessellation: the look-ahead's factor holds its copies, so the forced insert books none while the
-    # look-ahead runs; a budget half a look-ahead above the plan switches it off.
-    k_rep q1 64 --max-concurrent 1 --no-overlap
-    k_rep b1 64 --max-concurrent 1 --no-overlap --parallel-triangulation
-    k_rep l1 64 --max-concurrent 1 --parallel-triangulation
-    q1="$(field predicted_gb "${TMP}/da_k_q1.txt")"; b1="$(field predicted_gb "${TMP}/da_k_b1.txt")"
-    l1="$(field lookahead_gb "${TMP}/da_k_l1.txt")"
-    kr="$(awk -v q="${q1:-0}" -v b="${b1:-0}" -v l="${l1:-0}" 'BEGIN{m = (b > q ? b : q); if (q > 0 && l > 0.04) printf "%.4f", (m + l/2)/0.6}')"
-    if [ -n "${kr}" ]; then
-        k_rep off1 "${kr}" --max-concurrent 1 --parallel-triangulation
-        k_rep seq1 "${kr}" --max-concurrent 1
-        p1="$(field predicted_gb "${TMP}/da_k_off1.txt")"; s1="$(field predicted_gb "${TMP}/da_k_seq1.txt")"
-        check_ok "K2 one tessellation, a budget of $(awk -v r="${kr}" 'BEGIN{printf "%.2f", 0.6*r}') GB (half its look-ahead of ${l1:-?} GB above the plan): switched off, booked by its phases as '--no-overlap' books it, with the forced insert (${p1:-?} = ${b1:-?} GB) and without it (${s1:-?} = ${q1:-?} GB)" \
-              "$(grep -q 'look-ahead off for this run' "${TMP}/da_k_off1.txt" && grep -q 'look-ahead off for this run' "${TMP}/da_k_seq1.txt" \
-                 && grep -Eq 'lookahead_gb=0.000 over_budget=[01]$' "${TMP}/da_k_off1.txt" \
-                 && awk -v p="${p1:-0}" -v b="${b1:-x}" -v s="${s1:-0}" -v q="${q1:-x}" \
-                        'BEGIN{d = p - b; e = s - q; exit !(d > -0.011 && d < 0.011 && e > -0.011 && e < 0.011)}' \
-                 && echo 1 || echo 0)"
-    else
-        check_ok "K2 the budget under the look-ahead (not formed from ${q1:-none}, ${b1:-none}, ${l1:-none} GB)" 0
-    fi
-    rm -f "${TMP}"/da_k*
-else
-    echo "   SKIP  K (a build without the GPU or the parallel insert, or fewer than 4 threads)"
-fi
-
-# ---------- (L) the GPU deposit: one tessellation per partition, with or without its look-ahead ----------
-echo ">> L: the GPU deposit runs a given split with one tessellation per partition"
-if [ "${GPU}" = 1 ]; then
-    LR=("${SNAP}" "${TMP}/da_l" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2 --gpu
-        --auto-tune-report)
-    env LAMINA_RAM_GB=64 "${BIN}" "${LR[@]}" --max-concurrent 1 > "${TMP}/da_l1.txt" 2>&1 || true
-    env LAMINA_RAM_GB=64 "${BIN}" "${LR[@]}" > "${TMP}/da_la.txt" 2>&1 || true
-    a1="$(field predicted_gb "${TMP}/da_l1.txt")"; l1="$(field lookahead_gb "${TMP}/da_l1.txt")"
-    r1="$(grep -E "${REPORT_RE}" "${TMP}/da_l1.txt" | head -1 | sed 's/ mc=[0-9]* / mc=X /' || true)"
-    ra="$(grep -E "${REPORT_RE}" "${TMP}/da_la.txt" | head -1 | sed 's/ mc=[0-9]* / mc=X /' || true)"
-    check_ok "L1 the tuner's threads: mc=1 with its look-ahead (${l1:-?} GB), the '--max-concurrent 1' plan" \
-          "$(grep -Eq '^AUTO-TUNE-REPORT partition=2 mc=1 .*over_budget=0$' "${TMP}/da_la.txt" && [ -n "${r1}" ] \
-             && [ "${ra}" = "${r1}" ] && awk -v l="${l1:-0}" 'BEGIN{exit !(l > 0)}' && echo 1 || echo 0)"
-    # half way between the plan without its look-ahead and with it (60% of LAMINA_RAM_GB)
-    lr="$(awk -v a="${a1:-0}" -v l="${l1:-0}" 'BEGIN{if (a > 0 && l > 0.04) printf "%.4f", (a - l/2)/0.6}')"
-    if [ -n "${lr}" ]; then
-        lbud="$(awk -v r="${lr}" 'BEGIN{printf "%.2f", 0.6*r}')"
-        env LAMINA_RAM_GB="${lr}" "${BIN}" "${LR[@]}" > "${TMP}/da_lp.txt" 2>&1 || true
-        env LAMINA_RAM_GB="${lr}" "${BIN}" "${LR[@]}" --run-mode gentle > "${TMP}/da_lg.txt" 2>&1 || true
-        env LAMINA_RAM_GB="${lr}" "${BIN}" "${LR[@]}" --run-mode balanced > "${TMP}/da_lb.txt" 2>&1 || true
-        rp="$(grep -E "${REPORT_RE}" "${TMP}/da_lp.txt" | head -1 || true)"
-        check_ok "L2 performance at a budget of ${lbud} GB (with its look-ahead ${a1:-?} GB): mc=1, the look-ahead off (said)" \
-              "$(grep -Eq '^AUTO-TUNE-REPORT partition=2 mc=1 .*lookahead_gb=0.000 over_budget=0$' "${TMP}/da_lp.txt" \
-                 && grep -q 'look-ahead off for this run' "${TMP}/da_lp.txt" && echo 1 || echo 0)"
-        check_ok "L3 balanced and gentle plan as performance does (the same report line, no smaller team)" \
-              "$([ -n "${rp}" ] && [ "$(grep -E "${REPORT_RE}" "${TMP}/da_lb.txt" | head -1 || true)" = "${rp}" ] \
-                 && [ "$(grep -E "${REPORT_RE}" "${TMP}/da_lg.txt" | head -1 || true)" = "${rp}" ] \
-                 && ! grep -q 'look-ahead kept' "${TMP}/da_lb.txt" "${TMP}/da_lg.txt" && echo 1 || echo 0)"
-    else
-        check_ok "L a budget below one tessellation's look-ahead (not formed from ${a1:-none}, ${l1:-none} GB)" 0
-    fi
-    rm -f "${TMP}"/da_l*
-else
-    echo "   SKIP  L (this build has no GPU backend)"
-fi
-
 # ---------- (M) the uniform count plans the run's team ----------
 echo ">> M: the uniform count plans the team DTFE_parallel forms"
 MR=("${SNAP}" "${TMP}/da_m" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2
     --auto-tune-report)
-if [ "${GPU}" = 1 ]; then MR+=(--gpu); fi   # (the GPU snapshot and the look-ahead follow the team too)
 for t in 4 5; do
     env LAMINA_RAM_GB=64 LAMINA_TEST_TUNE_UNIFORM=1 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${MR[@]}" --max-concurrent "${t}" \
         > "${TMP}/da_m${t}.txt" 2>&1 || true
@@ -488,10 +330,10 @@ check_ok "N4 --scratch-dir with no allocation at the threshold (LAMINA_SCRATCH_M
       "$([ -n "${r4}" ] && [ "${r4}" = "${r4s}" ] && echo 1 || echo 0)"
 rm -rf "${TMP}"/da_n*
 
-# ---------- (O) the CPU exact average's words: only for the grids with a run-wide unit ----------
-echo ">> O: the CPU exact average's run-wide words in the plan (none for the scalar grids under --approx-phase-space-density)"
+# ---------- (O) the exact average's words: only for the grids with a run-wide unit ----------
+echo ">> O: the exact average's run-wide words in the plan (none for the scalar grids under --approx-phase-space-density)"
 if precision_double; then
-    echo "   SKIP  O (the double build's CPU exact sums are doubles: no words, no term)"
+    echo "   SKIP  O (the double build's exact sums are doubles: no words, no term)"
 else
     SNAPN="${TMP}/dat_crossed${N}_phi.hdf5"
     cp "${SNAP}" "${SNAPN}"
@@ -518,7 +360,7 @@ PYEOF
     n1="$(on_top "${TMP}/da_n_plain.txt")"; n1s="$(on_top "${TMP}/da_n_plain_sampled.txt")"
     n2="$(on_top "${TMP}/da_n_approx.txt")"; n2s="$(on_top "${TMP}/da_n_approx_sampled.txt")"
     # 256^3 cells x 8 B per component of words: density 1 + scalar 1 + its gradient 3 = 40 B (0.625 GB); the density
-    # alone 8 B (0.125 GB). The sampled average sums no words on the CPU.
+    # alone 8 B (0.125 GB). The sampled average sums no words.
     nd() {  # nd <exact> <sampled twin> <lo> <hi>: 1 when both are numbers and their difference lies in (lo, hi)
         awk -v a="${1:-x}" -v b="${2:-x}" -v lo="$3" -v hi="$4" \
             'BEGIN{d = a - b; print (a != "x" && b != "x" && d > lo && d < hi) ? 1 : 0}'

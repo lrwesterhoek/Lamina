@@ -269,6 +269,7 @@ constexpr int64_t kFullVectorTile = 1024;      // a full-resolution save with pa
 GridResult make_grid(const GridRequest& q, const std::function<void(const GridResult&)>& before_lines = {},
                      const std::atomic<bool>* newer = nullptr);
 // what the last pictures' panels were made from is kept for the next one: let go of it (the bytes); 'on': keep little
+int64_t grid_memo_held();
 int64_t drop_grid_memo();
 void cap_grid_memo(bool on);
 // the line under the picture: the place along its two axes, the cell ('': none) and the value there
@@ -475,7 +476,7 @@ private:
     bool gz_start_exact(const GzJob& j);
     void gz_planned(ExactAsk a);
     void gz_done(const std::string& key, std::shared_ptr<GzKept> kept);
-    void gz_failed(const std::string& kind, const std::string& why);
+    void gz_failed(const std::string& kind, const std::string& why);     // ('': cancelled)
     void gz_progress(const explore::ExactStep& s);
     void gz_say();
     void gz_join();

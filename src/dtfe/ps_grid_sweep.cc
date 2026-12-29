@@ -305,7 +305,7 @@ static bool psGridSweepTakes(User_options &u, std::string &why)
 {
     if ( not u.DTFE or u.psElements != "delaunay" or u.psAnnihilation or not u.psStackFile.empty() or not u.psSamplePointsFile.empty() ) return false;
     if ( Env::real( "LAMINA_AUTO_PTS_N", -1. ) > 0. ) return false;  // (a plan for sample points that are not made yet)
-    if ( u.psCellStreams > 0 or u.redshiftConeOn or u.poisson != 0 or not u.periodic or not u.psExactDeposit or u.psUseMetal or u.psServe or not u.aField.selected() ) return false;
+    if ( u.psCellStreams > 0 or u.redshiftConeOn or u.poisson != 0 or not u.periodic or not u.psExactDeposit or u.psServe or not u.aField.selected() ) return false;
     if ( u.partitionGiven or u.partitionOn or u.partNo >= 0 or u.psResume or ( u.psParticlesDeferred and not u.psParticleStore ) ) return false;
     Field others = u.aField;
     others.density = others.velocity = others.velocity_gradient = false;

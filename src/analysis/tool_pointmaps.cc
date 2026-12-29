@@ -22,6 +22,7 @@
 #include "cli.h"
 #include "fieldset.h"
 #include "grid.h"
+#include "json_get.h"
 #include "ndfilter.h"
 #include "pointstack.h"
 #include "table_io.h"
@@ -200,14 +201,7 @@ struct Plane {
     }
 };
 
-double num(const json::object& o, const char* key, double dflt = 0) {
-    auto it = o.find(key);
-    return it == o.end() || !it->value().is_number() ? dflt : json_num(it->value());
-}
-std::string str(const json::object& o, const char* key, const std::string& dflt = "") {
-    auto it = o.find(key);
-    return it == o.end() || !it->value().is_string() ? dflt : json_str(it->value());
-}
+using jget::num, jget::str;
 
 // PointPlane's geometry check: the '.pts_den' file holds planes x (nv K) x (nu K) doubles
 bool plane_fits(Plane& p, const std::string& sidecar) {

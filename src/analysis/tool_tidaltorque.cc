@@ -33,6 +33,7 @@
 #include <omp.h>
 
 #include "cli.h"
+#include "figstats.h"
 #include "grid.h"
 #include "groupcat.h"
 #include "h5util.h"
@@ -40,6 +41,7 @@
 #include "halocat.h"
 #include "npstats.h"
 #include "run_layout.h"
+#include "sample_stats.h"
 #include "shells.h"
 #include "spectral.h"
 #include "table_io.h"
@@ -61,7 +63,8 @@ constexpr double kLevelRatio = 1.25;             // successive smoothing radii (
 constexpr int kMaxLevels = 48;
 constexpr int64_t kBlockRows = int64_t(1) << 23; // rows a read takes at a time (8M)
 
-// ------------------------------------------------------------------ linear growth (Lambda CDM without radiation)
+// ------------------------------------------------------------------ linear growth (Lambda CDM without radiation, with
+// curvature: expansion.h's growth has none, and theory.h's is of numpy's sums)
 struct Linear {
     theory::Cosmo c;
     double e(double a) const {
@@ -121,6 +124,7 @@ int64_t smooth_size_below(int64_t x) {
     return 1;
 }
 
+// (its last bits are not theory::tophat_w's, whose tables have a power for x^3 and no series)
 double tophat(double x) {
     if (x < 1e-3) return 1.0 - x * x / 10.0;
     return 3.0 * (std::sin(x) - x * std::cos(x)) / (x * x * x);
@@ -298,22 +302,6 @@ PatchMoments patch_moments(const P* x, const V* u, int64_t n, double to_mpc, dou
     return m;
 }
 
-// 16/84% of the finite values (NaN when fewer than two)
-std::array<double, 2> band(std::vector<double> v) {
-    v.erase(std::remove_if(v.begin(), v.end(), [](double x) { return !std::isfinite(x); }), v.end());
-    if (v.size() < 2) return {kNan, kNan};
-    const std::vector<double> q = np_percentiles(v, {16.0, 84.0});
-    return {q[0], q[1]};
-}
-
-double finite_median(const std::vector<double>& all, const std::vector<size_t>& idx) {
-    std::vector<double> v;
-    v.reserve(idx.size());
-    for (size_t i : idx)
-        if (std::isfinite(all[i])) v.push_back(all[i]);
-    return v.empty() ? kNan : np_median(v);
-}
-
 // the mean angle in degrees of the finite cosines
 double mean_angle(const std::vector<double>& cs, const std::vector<size_t>& idx) {
     double s = 0;
@@ -337,32 +325,6 @@ std::array<double, kStats> stats_of(const HaloValues& h, const std::vector<size_
     return {finite_median(*h.cos_ti, idx), finite_median(*h.ratio_ti, idx), finite_median(*h.cos_tf, idx),
             finite_median(*h.cos_if, idx), mean_angle(*h.cos_ti, idx),   mean_angle(*h.cos_tf, idx),
             mean_angle(*h.cos_if, idx),    finite_median(*h.t_ic, idx),  finite_median(*h.t_ttt, idx)};
-}
-
-// a normalised histogram (density) of the finite values of 'v' over idx in 'edges'
-std::vector<double> histogram(const std::vector<double>& v, const std::vector<size_t>& idx, const std::vector<double>& edges) {
-    const size_t nb = edges.size() - 1;
-    std::vector<double> h(nb, 0.0);
-    int64_t n = 0;
-    for (size_t i : idx) {
-        const double x = v[i];
-        if (!std::isfinite(x)) continue;
-        n++;
-        if (x < edges.front() || x > edges.back()) continue;
-        size_t b = size_t(std::upper_bound(edges.begin(), edges.end(), x) - edges.begin());
-        b = b == 0 ? 0 : std::min(b - 1, nb - 1);
-        h[b] += 1.0;
-    }
-    if (n)
-        for (size_t b = 0; b < nb; b++) h[b] /= double(n) * (edges[b + 1] - edges[b]);
-    return h;
-}
-
-std::vector<double> linspace(double lo, double hi, int n) {
-    std::vector<double> e(size_t(n) + 1);
-    for (int i = 0; i <= n; i++) e[size_t(i)] = lo + (hi - lo) * double(i) / double(n);
-    e.back() = hi;
-    return e;
 }
 
 // ParticleID -> slot (the particle's place among the halos' members): a dense table over the IDs' range when it is
@@ -424,22 +386,26 @@ int run_tidal_torque(int argc, char** argv) {
         "Options");
     opts.add_options()
         ("help,h", "this help")
-        ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("ics", po::value(&ics), "the initial conditions (default: the simulation's combined_ics.hdf5, else its ics.hdf5)")
-        ("halos", po::value(&members), "groups (default: all particles of each FoF group) or centrals (the bound ones)")
-        ("mass", po::value(&mass), "the mass bins': fof (default for groups), m200c, m200m or subhalo (default for centrals)")
-        ("min-particles", po::value(&min_particles), "the least particles a halo has (default 300)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the mass bins in Msun, the last open (default: 1, "
-                                                             "10, 100 x --min-particles)")
-        ("tidal-from", po::value(&tidal_from), "the initial density from velocity (default: -div v) or density (the particles)")
-        ("grid", po::value(&grid), "cells per side of the initial fields (default 0: by the particles, at most 512)")
-        ("smooth-factor", po::value(&smooth_factor), "the top-hat's radius in Lagrangian radii (default 1, as Porciani et al.)")
-        ("scale-scan", po::value(&scan)->multitoken(), "the same at these factors of R_L (default 0.5 0.71 1 1.41 2)")
-        ("cos-bins", po::value(&cos_bins), "bins of the cosine distributions over -1..1 (default 20)")
-        ("n-boot", po::value(&n_boot), "bootstrap resamples over the halos (default 200)")
-        ("seed", po::value(&seed), "the bootstrap's random seed (default 0)")
-        ("min-count", po::value(&min_count), "halos a mass bin needs for its statistics (default 10)")
-        ("threads", po::value(&threads), "threads (default: all cores)");
+        ("out,o", with_default(out), "the table to write (HDF5)")
+        ("ics", with_default(ics), "the initial conditions (default: the simulation's combined_ics.hdf5, else its ics.hdf5)")
+        ("halos", choice_of(members, {"groups", "centrals"}), "groups (default: all particles of each FoF group) or centrals "
+                                                              "(the bound ones)")
+        ("mass", choice_of(mass, {"fof", "m200c", "m200m", "subhalo"}),
+         "the mass bins': fof (default for groups), m200c, m200m or subhalo (default for centrals)")
+        ("min-particles", with_default(min_particles), "the least particles a halo has (default 300)")
+        ("mass-edges", with_default(mass_edges), "lower edges of the mass bins in Msun, the last open (default: 1, 10, 100 x "
+                                                 "--min-particles)")
+        ("tidal-from", choice_of(tidal_from, {"velocity", "density"}),
+         "the initial density from velocity (default: -div v) or density (the particles)")
+        ("grid", with_default(grid), "cells per side of the initial fields (default 0: by the particles, at most 512)")
+        ("smooth-factor", with_default(smooth_factor), "the top-hat's radius in Lagrangian radii (default 1, as Porciani et "
+                                                       "al.)")
+        ("scale-scan", with_default(scan), "the same at these factors of R_L (default 0.5 0.71 1 1.41 2)")
+        ("cos-bins", with_default(cos_bins), "bins of the cosine distributions over -1..1 (default 20)")
+        ("n-boot", with_default(n_boot), "bootstrap resamples over the halos (default 200)")
+        ("seed", with_default(seed), "the bootstrap's random seed (default 0)")
+        ("min-count", with_default(min_count), "halos a mass bin needs for its statistics (default 10)")
+        ("threads", with_default(threads), "threads (default: all cores)");
     po::options_description hidden;
     hidden.add_options()("path", po::value(&path))("estimator", po::value(&estimator));
     po::positional_options_description pos;
@@ -457,21 +423,16 @@ int run_tidal_torque(int argc, char** argv) {
         return 2;
     };
     if (path.empty() || out.empty()) return refuse("give the output and -o <table.h5> ('lamina tidal-torque --help')");
-    if (members != "groups" && members != "centrals") return refuse("--halos must be groups or centrals");
     if (mass.empty()) mass = members == "groups" ? "fof" : "subhalo";
-    if (mass != "fof" && mass != "m200c" && mass != "m200m" && mass != "subhalo")
-        return refuse("--mass must be fof, m200c, m200m or subhalo");
     if (members == "groups" && mass == "subhalo") return refuse("--mass subhalo goes with --halos centrals");
-    if (tidal_from != "velocity" && tidal_from != "density") return refuse("--tidal-from must be velocity or density");
     if (min_particles < 10) return refuse("--min-particles must be at least 10");
     if (grid != 0 && (grid < 8 || grid > 4096)) return refuse("--grid must be 0 (auto) or 8 to 4096");
     if (!(smooth_factor > 0)) return refuse("--smooth-factor must be positive");
     for (double f : scan)
         if (!(f > 0)) return refuse("--scale-scan takes positive factors");
     if (cos_bins < 2 || n_boot < 1 || min_count < 1) return refuse("--cos-bins must be at least 2, --n-boot and --min-count at least 1");
-    for (size_t i = 0; i < mass_edges.size(); i++)
-        if (!(mass_edges[i] > 0) || (i && !(mass_edges[i] > mass_edges[i - 1])))
-            return refuse("--mass-edges takes increasing positive masses in Msun");
+    if (!mass_edges.empty() && (!increasing(mass_edges, 1) || !(mass_edges[0] > 0)))
+        return refuse("--mass-edges takes increasing positive masses in Msun");
     if (threads > 0) omp_set_num_threads(threads);
     fftw_threads(omp_get_max_threads());
     h5::quiet();
@@ -542,7 +503,7 @@ int run_tidal_torque(int argc, char** argv) {
                 say("lamina tidal-torque: no particle mass to set the mass bins from; give --mass-edges");
                 return 1;
             }
-            for (double f : {1.0, 10.0, 100.0}) mass_edges.push_back(f * double(min_particles) * mp);
+            mass_edges = mass_decades(min_particles, mp);
         }
         std::vector<int64_t> base(nh + 1, 0);
         for (size_t q = 0; q < nh; q++) base[q + 1] = base[q] + range[q].second;
@@ -940,12 +901,10 @@ int run_tidal_torque(int argc, char** argv) {
         for (size_t q = 0; q < nh; q++) hmass[q] = hs.mass_msun[kept[q]];
         const size_t nmb = mass_edges.size(), NM = nmb + 1;
         std::vector<int64_t> mbin(nh, -1);
-        for (size_t q = 0; q < nh; q++)
-            if (hmass[q] >= mass_edges[0])
-                mbin[q] = int64_t(std::upper_bound(mass_edges.begin(), mass_edges.end(), hmass[q]) - mass_edges.begin()) - 1;
+        for (size_t q = 0; q < nh; q++) mbin[q] = open_bin(mass_edges, hmass[q]);
         const HaloValues hv{&cos_ti, &ratio_ti, &cos_tf, &cos_if, &t_lin_ic, &t_lin_ttt};
-        const std::vector<double> cos_edges = linspace(-1.0, 1.0, cos_bins);
-        const std::vector<double> ratio_edges = linspace(-1.5, 1.5, 30), t_edges = linspace(0.0, 1.5, 30);
+        const std::vector<double> cos_edges = even_edges(-1.0, 1.0, cos_bins);
+        const std::vector<double> ratio_edges = even_edges(-1.5, 1.5, 30), t_edges = even_edges(0.0, 1.5, 30);
         std::vector<double> lratio(nh, kNan);
         for (size_t q = 0; q < nh; q++)
             if (ratio_ti[q] > 0) lratio[q] = std::log10(ratio_ti[q]);
@@ -960,68 +919,33 @@ int run_tidal_torque(int argc, char** argv) {
                 if (usable[q] && (row == nmb || mbin[q] == int64_t(row))) mem.push_back(q);
             count[row] = int64_t(mem.size());
             if (int64_t(mem.size()) < min_count) continue;
-            const int64_t n = int64_t(mem.size());
-            std::vector<int64_t> draws;
-            rng.below(n, int64_t(n_boot) * n, draws);
-            const std::array<double, kStats> full = stats_of(hv, mem);
-            std::vector<std::array<double, kStats>> boots(static_cast<size_t>(n_boot));
-            std::vector<std::array<double, 9>> sboots(static_cast<size_t>(n_boot));
-#pragma omp parallel for schedule(dynamic, 4)
-            for (int b = 0; b < n_boot; b++) {
-                std::vector<size_t> pick(static_cast<size_t>(n));
-                for (int64_t k = 0; k < n; k++) pick[size_t(k)] = mem[size_t(draws[size_t(int64_t(b) * n + k)])];
-                boots[size_t(b)] = stats_of(hv, pick);
-            }
-            for (int s = 0; s < kStats; s++) {
-                std::vector<double> v(static_cast<size_t>(n_boot));
-                for (int b = 0; b < n_boot; b++) v[size_t(b)] = boots[size_t(b)][size_t(s)];
-                const auto bd = band(v);
-                stat[(row * kStats + size_t(s)) * 3] = full[size_t(s)];
-                stat[(row * kStats + size_t(s)) * 3 + 1] = bd[0];
-                stat[(row * kStats + size_t(s)) * 3 + 2] = bd[1];
-            }
-            // the scan: median cos(TTT, IC), cos(TTT, final), ratio per factor, bootstrap bands from the same draws
-            for (size_t k = 0; k < ns; k++) {
-                std::vector<double> c1(nh, kNan), c2(nh, kNan), c3(nh, kNan);
-                for (size_t q : mem) {
-                    c1[q] = scan_ti[q * ns + k];
-                    c2[q] = scan_tf[q * ns + k];
-                    c3[q] = scan_ratio[q * ns + k];
-                }
-                const std::vector<double>* cs[3] = {&c1, &c2, &c3};
-                for (int w = 0; w < 3; w++) {
-                    std::vector<double> v(static_cast<size_t>(n_boot));
-#pragma omp parallel for schedule(dynamic, 4)
-                    for (int b = 0; b < n_boot; b++) {
-                        std::vector<size_t> pick(static_cast<size_t>(n));
-                        for (int64_t kk = 0; kk < n; kk++) pick[size_t(kk)] = mem[size_t(draws[size_t(int64_t(b) * n + kk)])];
-                        v[size_t(b)] = finite_median(*cs[w], pick);
-                    }
-                    const auto bd = band(v);
-                    const size_t o = ((row * ns + k) * 3 + size_t(w)) * 3;
-                    scan_stat[o] = finite_median(*cs[w], mem);
-                    scan_stat[o + 1] = bd[0];
-                    scan_stat[o + 2] = bd[1];
-                }
-            }
+            // the statistics, then the scan's median cos(TTT, IC), cos(TTT, final) and ratio per factor
+            const auto stats = [&](const std::vector<size_t>& idx) {
+                const std::array<double, kStats> st = stats_of(hv, idx);
+                std::vector<double> v(st.begin(), st.end());
+                for (size_t k = 0; k < ns; k++)
+                    for (const std::vector<double>* c : {&scan_ti, &scan_tf, &scan_ratio}) v.push_back(finite_median(*c, idx, ns, k));
+                return v;
+            };
+            const std::vector<double> full = stats(mem);
+            const std::vector<std::vector<double>> boots = bootstrap(mem, n_boot, rng, stats);
+            for (size_t s = 0; s < full.size(); s++)
+                put_with_band(s < kStats ? &stat[(row * kStats + s) * 3] : &scan_stat[(row * ns * 3 + s - kStats) * 3], full, boots,
+                              [s](const std::vector<double>& v) { return v[s]; });
             const std::vector<double>* pairs[3] = {&cos_ti, &cos_tf, &cos_if};
             for (int pr = 0; pr < 3; pr++) {
-                const std::vector<double> h = histogram(*pairs[pr], mem, cos_edges);
+                const std::vector<double> h = figstats::histogram_share(finite_at(*pairs[pr], mem), cos_edges);
                 std::copy(h.begin(), h.end(), hist_cos.begin() + long((row * 3 + size_t(pr)) * ncb));
             }
             {
-                const std::vector<double> h = histogram(lratio, mem, ratio_edges);
+                const std::vector<double> h = figstats::histogram_share(finite_at(lratio, mem), ratio_edges);
                 std::copy(h.begin(), h.end(), hist_ratio.begin() + long(row * nrb));
-                const std::vector<double> h1 = histogram(t_lin_ic, mem, t_edges), h2 = histogram(t_lin_ttt, mem, t_edges);
+                const std::vector<double> h1 = figstats::histogram_share(finite_at(t_lin_ic, mem), t_edges),
+                                          h2 = figstats::histogram_share(finite_at(t_lin_ttt, mem), t_edges);
                 std::copy(h1.begin(), h1.end(), hist_t.begin() + long(row * 2 * ntb));
                 std::copy(h2.begin(), h2.end(), hist_t.begin() + long((row * 2 + 1) * ntb));
             }
-            for (int e = 0; e < 9; e++) {
-                std::vector<double> v;
-                for (size_t q : mem)
-                    if (std::isfinite(axes[q * 9 + size_t(e)])) v.push_back(axes[q * 9 + size_t(e)]);
-                if (!v.empty()) axes_med[row * 9 + size_t(e)] = np_median(v);
-            }
+            for (size_t e = 0; e < 9; e++) axes_med[row * 9 + e] = finite_median(axes, mem, 9, e);
         }
 
         clock.mark("comparisons");

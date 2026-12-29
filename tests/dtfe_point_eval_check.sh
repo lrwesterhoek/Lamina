@@ -72,7 +72,7 @@ run() {  # $1 = binary, $2 = output root, $3 = input snapshot, rest = extra flag
     die_on_failed_run "$rc" "$log" "$(basename "${bin}")"
 }
 
-runp() {  # like run, at --verbose 2 (the partition and GPU lines) and with the caller's own --field
+runp() {  # like run, at --verbose 2 (the partition lines) and with the caller's own --field
     local bin="$1" out="$2" snap="$3"; shift 3
     rm -f "${out}".*
     local log="${out}.log"
@@ -209,31 +209,10 @@ grep -q "covered by none, although the box is periodic" "${TMP}/dpe_x_low.log" \
     && grep -q "the partitions' '--padding' is too small" "${TMP}/dpe_x_low.log" \
     || { echo "FAIL: a too small partition padding was not reported (see ${TMP}/dpe_x_low.log)"; exit 1; }
 echo "   OK"
-OBJ="$DTFE_OBJ"
-GPU=0
-[ -n "$(gpu_backend_of "${OBJ}")" ] && GPU=1
-if [ "${GPU}" = "1" ]; then
-    echo ">> run 11: --gpu (the '_a' grid per partition on the GPU): the points are the CPU's, byte for byte"
-    # '--sampled': this is the one run of the Monte-Carlo GPU kernel beside a point plane (the exact average, the
-    # default since 2026-11-09, beside one is tests/dtfe_gpu_retry_check.sh R8's, under a fault)
-    GPU_FLAGS=(--sample-points "${PTS_X}" --pts-den-grad --pts-vel-grad --periodic --field density_a --partition 2 2 2
-               --sampled)
-    runp "${BIN}" "${TMP}/dpe_x_p2c" "${SNAP_X}" "${GPU_FLAGS[@]}"
-    runp "${BIN}" "${TMP}/dpe_x_p2g" "${SNAP_X}" "${GPU_FLAGS[@]}" --gpu
-    grep -q " GPU (" "${TMP}/dpe_x_p2g.log" \
-        || { echo "FAIL: the --gpu run did not attempt the GPU (see ${TMP}/dpe_x_p2g.log)"; exit 1; }
-    for ext in .pts_den .pts_vel .pts_velDisp .pts_streams .pts_denGrad .pts_velGrad; do
-        cmp -s "${TMP}/dpe_x_p2c${ext}" "${TMP}/dpe_x_p2g${ext}" \
-            || { echo "FAIL: ${ext} differs between the CPU and the --gpu partitioned run"; exit 1; }
-    done
-    echo "   OK"
-else
-    echo ">> run 11 skipped (${OBJ} carries no GPU stamp)"
-fi
 HAVE_2D=0
 if ! precision_double && [ -x ./DTFE-2d ]; then
     HAVE_2D=1
-    echo ">> run 12: 2D (DTFE-2d), single triangulation + --partition 3 3"
+    echo ">> run 11: 2D (DTFE-2d), single triangulation + --partition 3 3"
     SNAP_2D="${TMP}/dpe_input_2d.hdf5"; PTS_2D="${TMP}/dpe_pts_2d.bin"
     "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP_2D}" --n 40 --box "${BOX}" \
         --amplitude-factor 1.8 --crossed-waves --dim 2 >/dev/null
@@ -254,12 +233,12 @@ PY
     runp ./DTFE-2d "${TMP}/dpe_2d_p3" "${SNAP_2D}" --periodic --field density --sample-points "${PTS_2D}" --pts-den-grad --pts-vel-grad \
         --partition 3 3
 else
-    echo ">> run 12 skipped (no ./DTFE-2d, or the double pass)"
+    echo ">> run 11 skipped (no ./DTFE-2d, or the double pass)"
 fi
 HAVE_Z0=0
 if [ -f demo/z0_64.gadget ]; then
     HAVE_Z0=1
-    echo ">> run 13: demo/z0_64.gadget (z = 0), 128^2 planes at z = 50 and ON the seam x = 0, padding 15"
+    echo ">> run 12: demo/z0_64.gadget (z = 0), 128^2 planes at z = 50 and ON the seam x = 0, padding 15"
     PTS_Z0="${TMP}/dpe_z0_planes.bin"
     "${PY}" - "${PTS_Z0}" <<'PY'
 import sys
@@ -278,7 +257,7 @@ PY
             || { echo "FAIL: the demo/z0_64 run p${p} (see ${TMP}/dpe_z0_p${p}.log)"; exit 1; }
     done
 else
-    echo ">> run 13 skipped (demo/z0_64.gadget is missing)"
+    echo ">> run 12 skipped (demo/z0_64.gadget is missing)"
 fi
 
 echo ">> checking the numbers ..."

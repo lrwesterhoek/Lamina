@@ -6,57 +6,17 @@ environment. 'lamina halo-assembly' measures everything from the merger trees, t
 script draws its table and keeps it beside the figures."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-from pathlib import Path
-
 import numpy as np
 
-from dtfelib import config, lamina, settings
+from dtfelib import lamina
 from dtfelib import figures as style
-from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
 
-OUTPUT_DIR = Path(config.figures_path("halo_assembly"))
-
-# lamina halo-assembly's defaults (the GUI's figure set repeats them; only a changed value is passed on)
-DEFAULTS = dict(halo_source="auto", halos="centrals", mass="", min_particles=100, formation_fraction=0.5,
-                accretion_dlna=0.405465, major_ratio=0.25, minor_ratio=0.1, merger_z=2.0, web="tidal",
-                web_smooth_mpc=3.0, lambda_th=0.0, x_edges=(0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0), rank_dex=0.2,
-                n_boot=200, seed=0, min_count=10)
-FLAGS = ("halo_source", "halos", "mass", "min_particles", "formation_fraction", "accretion_dlna", "major_ratio",
-         "minor_ratio", "merger_z", "web", "web_smooth_mpc", "lambda_th", "x_edges", "rank_dex", "n_boot", "seed",
-         "min_count")
 # the figures against an environment: (name, {quantity: (its line's label, ...)}, y label, the level of no effect)
 AGAINST = (("formation", {"z_form": None}, "median formation redshift", None),
            ("accretion", {"gamma": None}, "median accretion rate Γ", None),
            ("mergers", {"major_merger_rate": None}, "major mergers per unit redshift", None),
            ("fixed_mass_ranks", {"rank_z_form": "formation redshift", "rank_gamma": "accretion rate"}, "rank at fixed mass", 0.5),
            ("fixed_mass_mergers", {"major_merger_ratio": None}, "major mergers / mean at fixed mass", 1.0))
-
-
-def lamina_args(args) -> list:
-    """The halo-assembly options of the parsed arguments: each one only when it is not lamina's default."""
-    a = []
-    for k in FLAGS:
-        v, d = getattr(args, k), DEFAULTS[k]
-        if isinstance(d, tuple):
-            v = tuple(map(float, v))
-            if v != d:
-                a += ["--" + k.replace("_", "-"), *map(repr, v)]
-        elif isinstance(d, float):
-            if abs(float(v) - d) > 1e-6 * max(1.0, abs(d)):
-                a += ["--" + k.replace("_", "-"), repr(float(v))]
-        elif v != d:
-            a += ["--" + k.replace("_", "-"), str(v)]
-    if args.mass_edges:
-        a += ["--mass-edges", *map(repr, map(float, args.mass_edges))]
-    if args.sample != "resolved":
-        a += ["--sample", args.sample]
-    if args.radius != "r_v":
-        a += ["--radius", args.radius]
-    if args.keep_overlaps:
-        a.append("--keep-overlaps")
-    if args.trees_dir:
-        a += ["--trees-dir", str(args.trees_dir)]
-    return [str(x) for x in a]
 
 
 # ---------------------------------------------------------------------------------------------------------- labels
@@ -185,83 +145,17 @@ def summary(t) -> str:
 
 
 def draw(t, base, sim) -> list:
-    """The figures of one table at '<base>_<suffix>_<name>.png'; the suffixes drawn."""
-    base = Path(base)
-    base.parent.mkdir(parents=True, exist_ok=True)
-    where = (sim, style.at_redshift(float(t["@redshift"])))
-    return [suffix for suffix, fn in (("rv", lambda a, b, c: plot_against(a, b, c, "x")),
-                                      ("web", lambda a, b, c: plot_against(a, b, c, "web")),
-                                      ("histories", plot_histories), ("halos", plot_halos))
-            if fn(t, where, Path(f"{base}_{suffix}.png"))]
+    return lamina.draw_figures(t, base, sim, (("rv", lambda a, b, c: plot_against(a, b, c, "x")),
+                                              ("web", lambda a, b, c: plot_against(a, b, c, "web")),
+                                              ("histories", plot_histories), ("halos", plot_halos)))
 
 
 # ---------------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
-    parser = make_parser("Formation, accretion and mergers of halos, by nearest void and web class.")
-    add_snaps_arg(parser, help="snapshots (default: --snap)")
-    g = parser.add_argument_group("halos")
-    g.add_argument("--halo-source", choices=("auto", "catalogue", "trees"), default=DEFAULTS["halo_source"])
-    g.add_argument("--halos", choices=("centrals", "groups", "subhalos"), default=DEFAULTS["halos"])
-    g.add_argument("--mass", choices=("", "m200c", "m200m", "fof", "subhalo"), default=DEFAULTS["mass"])
-    g.add_argument("--min-particles", type=int, default=DEFAULTS["min_particles"])
-    add_list_arg(g, "--mass-edges", kind=float, default=None, metavar="MSUN")
-    g.add_argument("--trees-dir", type=Path, default=None)
-    g = parser.add_argument_group("assembly")
-    g.add_argument("--formation-fraction", type=float, default=DEFAULTS["formation_fraction"])
-    g.add_argument("--accretion-dlna", type=float, default=DEFAULTS["accretion_dlna"])
-    g.add_argument("--major-ratio", type=float, default=DEFAULTS["major_ratio"])
-    g.add_argument("--minor-ratio", type=float, default=DEFAULTS["minor_ratio"])
-    g.add_argument("--merger-z", type=float, default=DEFAULTS["merger_z"])
-    g = parser.add_argument_group("environment")
-    g.add_argument("--web", choices=("tidal", "caustic", "none"), default=DEFAULTS["web"])
-    g.add_argument("--web-smooth-mpc", type=float, default=DEFAULTS["web_smooth_mpc"])
-    g.add_argument("--lambda-th", type=float, default=DEFAULTS["lambda_th"])
-    add_list_arg(g, "--x-edges", kind=float, default=list(DEFAULTS["x_edges"]), metavar="X")
-    g.add_argument("--sample", choices=("resolved", "deep"), default="resolved")
-    g.add_argument("--radius", choices=("r_v", "r_eff"), default="r_v")
-    g.add_argument("--keep-overlaps", action="store_true")
-    g = parser.add_argument_group("statistics")
-    g.add_argument("--rank-dex", type=float, default=DEFAULTS["rank_dex"])
-    g.add_argument("--n-boot", type=int, default=DEFAULTS["n_boot"])
-    g.add_argument("--seed", type=int, default=DEFAULTS["seed"])
-    g.add_argument("--min-count", type=int, default=DEFAULTS["min_count"])
-    add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
-    settings.add_smoothing_mpc_arg(parser)
-    args = parser.parse_args(argv)
-    style.apply()
-    settings.apply_smoothing_args(args)
-    use_data_root(args.data_root)
-    lamina.binary()
-    snaps = args.snaps if args.snaps else [args.snap]
-    out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim
-    out_dir.mkdir(parents=True, exist_ok=True)
-    opts = lamina_args(args)
-    failed, written = [], []
-    for snap in snaps:
-        work = out_dir / f".halo_assembly_{snap:03d}.h5"
-        print(f"  snapshot {snap:03d}:")
-        try:
-            lamina.run("halo-assembly", *lamina.output_args(args.sim, snap, args.method, args.prefix), "-o", work,
-                       *lamina.catalogue_args(), *opts)
-            t = lamina.read_table(work)
-        except (FileNotFoundError, RuntimeError, OSError) as e:
-            print(f"  snapshot {snap:03d}: {e}")
-            work.unlink(missing_ok=True)
-            failed.append(snap)
-            continue
-        z = float(t["@redshift"])
-        tag = args.prefix or t["@method"]
-        kind = f"{t['@halos']}_{t['@mass']}_{t['@web']}" + ("" if t["@sample"] == "resolved" else f"_{t['@sample']}") \
-            + (f"_{settings.smoothing_tag()}" if settings.smoothing_tag() else "")
-        base = out_dir / f"halo_assembly_{tag}_{kind}_z{z:.2f}"
-        work.replace(f"{base}.h5")
-        drawn = draw(t, base, args.sim)
-        print(f"    {summary(t)}")
-        print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
-        written.append(base)
-    print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))
-    raise SystemExit(1 if failed or not written else 0)
+    lamina.figure_job("halo-assembly", "Formation, accretion and mergers of halos, by nearest void and web class.", draw, summary,
+                      lambda t: f"{t['@halos']}_{t['@mass']}_{t['@web']}" + ("" if t["@sample"] == "resolved" else f"_{t['@sample']}"),
+                      voids=True, argv=argv)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,16 @@ bool heavy_kind(const std::string& kind);         // HEAVY_KINDS and the simulat
 struct VoidsJob {
     std::string data_root, sim, method = "ps", prefix, density, cache_dir;
     int64_t snap = 0;
+    template <class F>
+    static void each_option(F&& f) {
+        f("data_root", &VoidsJob::data_root);
+        f("sim", &VoidsJob::sim);
+        f("snap", &VoidsJob::snap);
+        f("method", &VoidsJob::method);
+        f("prefix", &VoidsJob::prefix);
+        f("density", &VoidsJob::density);
+        f("cache_dir", &VoidsJob::cache_dir);
+    }
     static VoidsJob from_dict(const json::object& d);
     json::object to_dict() const;
     std::vector<jobs::Step> steps() const;
@@ -36,6 +46,11 @@ struct VoidsJob {
 struct ColumnsJob {
     std::string path;                  // the stack's folder
     std::vector<std::string> fields;   // empty: all it holds
+    template <class F>
+    static void each_option(F&& f) {
+        f("path", &ColumnsJob::path);
+        f("fields", &ColumnsJob::fields);
+    }
     static ColumnsJob from_dict(const json::object& d);
     json::object to_dict() const;
     std::vector<jobs::Step> steps() const;
@@ -50,6 +65,14 @@ struct MeanFieldJob {
     std::string extra;                 // the optional fields too (lamina meanfield --extra; '' none)
     bool defaults = true;              // the default four (false: --no-defaults, only the extras)
     std::string tng;                   // TNG's own fields beside them (lamina tng-fields --fields; '' none)
+    template <class F>
+    static void each_option(F&& f) {
+        f("root", &MeanFieldJob::root);
+        f("title", &MeanFieldJob::title);
+        f("extra", &MeanFieldJob::extra, jobs::kWhenSet);
+        f("defaults", &MeanFieldJob::defaults, jobs::kWhenSet);
+        f("tng", &MeanFieldJob::tng, jobs::kWhenSet);
+    }
     static MeanFieldJob from_dict(const json::object& d);
     json::object to_dict() const;
     std::vector<jobs::Step> steps() const;
@@ -63,6 +86,13 @@ struct MeanFieldJob {
 struct CopiesJob {
     std::string root, title;           // the output '<dir>/<prefix>'; the run's name for the queue
     bool coarse = true, bricks = true;
+    template <class F>
+    static void each_option(F&& f) {
+        f("root", &CopiesJob::root);
+        f("title", &CopiesJob::title);
+        f("coarse", &CopiesJob::coarse);
+        f("bricks", &CopiesJob::bricks);
+    }
     static CopiesJob from_dict(const json::object& d);
     json::object to_dict() const;
     std::vector<jobs::Step> steps() const;
@@ -79,6 +109,16 @@ struct TablesJob {
     std::string ics;                   // the initial conditions chosen in Explore ('' the output's own)
     bool tessellation = false;         // lamina explore keep-tessellation, in 'tess_folder' ('' beside the data)
     std::string tess_folder;
+    template <class F>
+    static void each_option(F&& f) {
+        f("root", &TablesJob::root);
+        f("title", &TablesJob::title);
+        f("data_root", &TablesJob::data_root);
+        f("tables", &TablesJob::tables);
+        f("ics", &TablesJob::ics, jobs::kWhenSet);
+        f("tessellation", &TablesJob::tessellation, jobs::kWhenSet);
+        f("tess_folder", &TablesJob::tess_folder, jobs::kWhenSet);
+    }
     static TablesJob from_dict(const json::object& d);
     json::object to_dict() const;
     std::vector<jobs::Step> steps() const;

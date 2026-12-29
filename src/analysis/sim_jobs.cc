@@ -7,7 +7,7 @@
 #include <filesystem>
 #include <stdexcept>
 
-#include "jobs_detail.h"
+#include "job_options.h"
 #include "proc.h"
 #include "run_layout.h"
 #include "runlog.h"
@@ -67,29 +67,6 @@ std::string running_words(const RunState& st, const std::string& where = "this f
 bool whole_path(const std::string& p) { return p.empty() || fs::path(p).is_absolute(); }
 const std::string kWholePath = "Give the folder's full path: ";
 std::string plural(int n, const std::string& one) { return std::to_string(n) + " " + one + (n == 1 ? "" : "s"); }
-
-// a job's settings from a dict: an absent key keeps the default, a value of another type is refused
-struct Reader {
-    const json::object& d;
-    void operator()(const char* k, std::string& out) const {
-        if (const json::value* v = d.if_contains(k)) {
-            if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
-            out = std::string(v->as_string());
-        }
-    }
-    void operator()(const char* k, int& out) const {
-        if (const json::value* v = d.if_contains(k)) {
-            if (!v->is_int64() && !v->is_uint64()) throw std::invalid_argument(std::string("'") + k + "' is not a whole number");
-            out = v->to_number<int>();
-        }
-    }
-    void operator()(const char* k, bool& out) const {
-        if (const json::value* v = d.if_contains(k)) {
-            if (!v->is_bool()) throw std::invalid_argument(std::string("'") + k + "' is not true or false");
-            out = v->as_bool();
-        }
-    }
-};
 
 const char* code_name(const std::string& code) {
     return code == "tree" ? "the tree code" : code == "gadget4" ? "Gadget-4" : "the particle mesh";
@@ -413,19 +390,13 @@ std::string own_words(const std::string& folder, const std::string& code) {
 }
 
 json::object TwinSettings::to_dict() const {
-    return {{"sim", sim}, {"particles", particles}, {"folder", folder}, {"redshifts", redshifts}, {"code", set() ? "pm" : code}, {"boxes", boxes},
-            {"keep", keep}, {"grid", grid}, {"no_dark_energy", paired()}, {"check", check}, {"ics_only", ics_only}, {"monofonic", monofonic}, {"gadget", gadget}};
+    TwinSettings t = *this;
+    if (set()) t.code = "pm";
+    t.no_dark_energy = paired();
+    return jobs::saved_options(t);
 }
 
-TwinSettings TwinSettings::from_dict(const json::object& d) {
-    TwinSettings t;
-    const Reader get{d};
-    get("sim", t.sim), get("folder", t.folder), get("redshifts", t.redshifts), get("code", t.code), get("keep", t.keep);
-    get("check", t.check), get("monofonic", t.monofonic), get("gadget", t.gadget);
-    get("particles", t.particles), get("boxes", t.boxes), get("grid", t.grid);
-    get("ics_only", t.ics_only), get("no_dark_energy", t.no_dark_energy);
-    return t;
-}
+TwinSettings TwinSettings::from_dict(const json::object& d) { return jobs::read_options<TwinSettings, jobs::Strict>(d); }
 
 namespace {
 // "TNG300", "1 Gpc", and "103 Mpc" for a size of its own
@@ -483,7 +454,7 @@ std::optional<TwinSettings> settings_in(const std::string& folder) {
     t.sim = text_in(*o, "sim");
     t.particles = int(number_in(*o, "particles", 0));
     const json::value* c = o->if_contains("cosmology");
-    t.box_mpc = number_in(*o, "box_mpc_h", 0) / (c && c->is_object() ? number_in(c->as_object(), "h", 0.6774) : 0.6774);
+    t.box_mpc = number_in(*o, "box_mpc_h", 0) / (c && c->is_object() ? number_in(c->as_object(), "h", kTngH) : kTngH);
     t.redshifts = join(numbers_in(*o, "redshifts"), ", ");
     if (set) {
         t.universe = SetModel::from(c ? c->if_object() : nullptr).words();
@@ -656,15 +627,9 @@ std::vector<std::string> ZoomSettings::argv(const std::string& lamina) const {
 
 std::string ZoomSettings::run_folder() const { return folder_path(folder); }
 
-json::object ZoomSettings::to_dict() const { return {{"twin", twin}, {"halo", halo}, {"snapshot", snapshot}, {"refine", refine}, {"folder", folder}, {"redshifts", redshifts}, {"figures", figures}}; }
+json::object ZoomSettings::to_dict() const { return jobs::saved_options(*this); }
 
-ZoomSettings ZoomSettings::from_dict(const json::object& d) {
-    ZoomSettings z;
-    const Reader get{d};
-    get("twin", z.twin), get("folder", z.folder), get("redshifts", z.redshifts);
-    get("halo", z.halo), get("snapshot", z.snapshot), get("refine", z.refine), get("figures", z.figures);
-    return z;
-}
+ZoomSettings ZoomSettings::from_dict(const json::object& d) { return jobs::read_options<ZoomSettings, jobs::Strict>(d); }
 
 std::optional<ZoomSettings> zoom_in(const std::string& folder) {
     const auto o = folder.empty() ? std::nullopt : settings_file(fs::path(folder_path(folder)) / "zoom.json");
@@ -680,7 +645,6 @@ std::optional<ZoomSettings> zoom_in(const std::string& folder) {
 }
 
 namespace {
-std::string name_of(const std::string& folder) { return fs::path(folder_path(folder)).filename().generic_string(); }
 // the zoom that stopped in 'folder' and can go on
 bool zoom_goes_on(const std::string& folder) {
     const RunState st = run_state(folder);
@@ -689,9 +653,9 @@ bool zoom_goes_on(const std::string& folder) {
 }  // namespace
 
 std::string ZoomSettings::summary() const {
-    if (figures) return "Figures of " + name_of(folder);
-    if (zoom_goes_on(folder)) return name_of(folder) + ", continued";       // (whatever cluster the window has now)
-    return "Zoom on cluster " + std::to_string(halo) + " of " + name_of(twin) + ", " + std::to_string(refine) + "\xC3\x97 per axis";
+    if (figures) return "Figures of " + name_of(folder_path(folder));
+    if (zoom_goes_on(folder)) return name_of(folder_path(folder)) + ", continued";       // (whatever cluster the window has now)
+    return "Zoom on cluster " + std::to_string(halo) + " of " + name_of(folder_path(twin)) + ", " + std::to_string(refine) + "\xC3\x97 per axis";
 }
 
 std::vector<jobs::Step> ZoomSettings::steps() const {
@@ -742,17 +706,12 @@ jobs::Problems ZoomSettings::problems() const {
 std::string QuijoteSettings::run_folder() const { return folder_path(data_root) + "/Quijote/" + sim(); }
 
 json::object QuijoteSettings::to_dict() const {
-    return {{"sim", sim()}, {"folder", run_folder()}, {"cosmology", cosmology}, {"realization", realization}, {"into", into}, {"data_root", data_root},
-            {"delete_source", delete_source}};
+    json::object d{{"sim", sim()}, {"folder", run_folder()}};       // (what the settings stand for: not read again)
+    for (const auto& kv : jobs::saved_options(*this)) d.insert(kv);
+    return d;
 }
 
-QuijoteSettings QuijoteSettings::from_dict(const json::object& d) {
-    QuijoteSettings q;
-    const Reader get{d};
-    get("cosmology", q.cosmology), get("realization", q.realization), get("into", q.into), get("data_root", q.data_root);
-    get("delete_source", q.delete_source);
-    return q;
-}
+QuijoteSettings QuijoteSettings::from_dict(const json::object& d) { return jobs::read_options<QuijoteSettings, jobs::Strict>(d); }
 
 std::string QuijoteSettings::summary() const { return "Set up " + sim(); }
 

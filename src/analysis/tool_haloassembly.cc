@@ -31,6 +31,7 @@
 #include "halo_env.h"
 #include "halocat.h"
 #include "npstats.h"
+#include "sample_stats.h"
 #include "spectral.h"
 #include "sublink.h"
 #include "table_io.h"
@@ -48,31 +49,6 @@ namespace fs = std::filesystem;
 void say(const std::string& s) { std::cerr << s << std::endl; }
 
 const double kNan = std::numeric_limits<double>::quiet_NaN();
-
-bool increasing(const std::vector<double>& v, size_t at_least) {
-    if (v.size() < at_least) return false;
-    for (size_t i = 0; i + 1 < v.size(); i++)
-        if (!(v[i + 1] > v[i])) return false;
-    return true;
-}
-
-// the median of the finite values (NaN without any)
-double finite_median(const std::vector<double>& all, const std::vector<size_t>& idx) {
-    std::vector<double> v;
-    v.reserve(idx.size());
-    for (size_t i : idx)
-        if (std::isfinite(all[i])) v.push_back(all[i]);
-    if (v.empty()) return kNan;
-    return np_median(v);
-}
-
-// 16/84% of the finite values (NaN when fewer than two)
-std::array<double, 2> band(std::vector<double> v) {
-    v.erase(std::remove_if(v.begin(), v.end(), [](double x) { return !std::isfinite(x); }), v.end());
-    if (v.size() < 2) return {kNan, kNan};
-    const std::vector<double> q = np_percentiles(v, {16.0, 84.0});
-    return {q[0], q[1]};
-}
 
 // the within-bin rank (0..1, ties averaged, (rank + 0.5) / n) of each finite value among the halos of its mass bin
 std::vector<double> ranks_at_fixed_mass(const std::vector<double>& value, const std::vector<int64_t>& narrow) {
@@ -148,34 +124,39 @@ int run_halo_assembly(int argc, char** argv) {
         "Options");
     opts.add_options()
         ("help,h", "this help")
-        ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("halo-source", po::value(&hr.source), "auto (default), catalogue (the group catalogue) or trees (the merger trees)")
-        ("halos", po::value(&hr.kind), "centrals (default), groups or subhalos (satellites too)")
-        ("mass", po::value(&hr.mass), "m200c (default for centrals and groups), m200m, fof or subhalo (default for subhalos)")
-        ("min-particles", po::value(&min_particles), "halos with fewer particles are left out (default 100)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the mass bins in Msun, the last open (default: 1, "
-                                                             "10, 100 x --min-particles)")
-        ("trees-dir", po::value(&hr.trees_dir), "the merger-tree folder (default: the simulation's)")
-        ("formation-fraction", po::value(&formation_fraction), "z_f: the main branch first falls below this fraction of today's "
-                                                               "mass (default 0.5)")
-        ("accretion-dlna", po::value(&accretion_dlna), "Gamma = dlnM/dlna over this step back in ln a (default 0.405: from z = "
-                                                       "0.5)")
-        ("major-ratio", po::value(&major_ratio), "a merger is major from this secondary/main mass ratio on (default 0.25)")
-        ("minor-ratio", po::value(&minor_ratio), "and minor from this ratio up to the major one (default 0.1)")
-        ("merger-z", po::value(&merger_z), "mergers are counted back to this redshift (default 2)")
-        ("web", po::value(&web), "the web class: tidal (default), caustic (needs a --ps-caustics run) or none")
-        ("web-smooth-mpc", po::value(&web_smooth_mpc), "the tidal web's smoothing in Mpc (default 3)")
-        ("lambda-th", po::value(&lambda_th), "the tidal web's eigenvalue threshold (default 0)")
-        ("x-edges", po::value(&x_edges)->multitoken(), "edges of the r / R_v bins, the last open (default 0 0.5 1 1.5 2 3 5)")
-        ("rank-dex", po::value(&rank_dex), "width in dex of the mass bins of the fixed-mass ranks (default 0.2)")
-        ("sample", po::value(&sample), "resolved (default) or deep (also below the deep-void threshold)")
-        ("radius", po::value(&radius), "the void radius r / R is in: r_v (default) or r_eff")
-        ("definition", po::value(&definition), "which R_v: crossing (default), delta08 or ridge")
+        ("out,o", with_default(out), "the table to write (HDF5)")
+        ("halo-source", choice_of(hr.source, {"auto", "catalogue", "trees"}),
+         "auto (default), catalogue (the group catalogue) or trees (the merger trees)")
+        ("halos", choice_of(hr.kind, {"groups", "centrals", "subhalos"}),
+         "centrals (default), groups or subhalos (satellites too)")
+        ("mass", choice_of(hr.mass, {"m200c", "m200m", "fof", "subhalo"}),
+         "m200c (default for centrals and groups), m200m, fof or subhalo (default for subhalos)")
+        ("min-particles", with_default(min_particles), "halos with fewer particles are left out (default 100)")
+        ("mass-edges", with_default(mass_edges), "lower edges of the mass bins in Msun, the last open (default: 1, 10, 100 x "
+                                                 "--min-particles)")
+        ("trees-dir", with_default(hr.trees_dir), "the merger-tree folder (default: the simulation's)")
+        ("formation-fraction", with_default(formation_fraction), "z_f: the main branch first falls below this fraction of "
+                                                                 "today's mass (default 0.5)")
+        ("accretion-dlna", with_default(accretion_dlna), "Gamma = dlnM/dlna over this step back in ln a (default 0.405: from "
+                                                         "z = 0.5)")
+        ("major-ratio", with_default(major_ratio), "a merger is major from this secondary/main mass ratio on (default 0.25)")
+        ("minor-ratio", with_default(minor_ratio), "and minor from this ratio up to the major one (default 0.1)")
+        ("merger-z", with_default(merger_z), "mergers are counted back to this redshift (default 2)")
+        ("web", choice_of(web, {"tidal", "caustic", "none"}), "the web class: tidal (default), caustic (needs a "
+                                                              "--ps-caustics run) or none")
+        ("web-smooth-mpc", with_default(web_smooth_mpc), "the tidal web's smoothing in Mpc (default 3)")
+        ("lambda-th", with_default(lambda_th), "the tidal web's eigenvalue threshold (default 0)")
+        ("x-edges", with_default(x_edges), "edges of the r / R_v bins, the last open (default 0 0.5 1 1.5 2 3 5)")
+        ("rank-dex", with_default(rank_dex), "width in dex of the mass bins of the fixed-mass ranks (default 0.2)")
+        ("sample", choice_of(sample, {"resolved", "deep"}), "resolved (default) or deep (also below the deep-void threshold)")
+        ("radius", choice_of(radius, {"r_v", "r_eff"}), "the void radius r / R is in: r_v (default) or r_eff")
+        ("definition", choice_of(definition, {"crossing", "delta08", "ridge"}),
+         "which R_v: crossing (default), delta08 or ridge")
         ("keep-overlaps", po::bool_switch(&keep_overlaps), "every void of the sample, not only the distinct ones")
-        ("n-boot", po::value(&n_boot), "bootstrap resamples over the halos (default 200)")
-        ("seed", po::value(&seed), "the bootstrap's random seed (default 0)")
-        ("min-count", po::value(&min_count), "halos a bin needs for its statistics (default 10)")
-        ("threads", po::value(&threads), "threads (default: all cores)");
+        ("n-boot", with_default(n_boot), "bootstrap resamples over the halos (default 200)")
+        ("seed", with_default(seed), "the bootstrap's random seed (default 0)")
+        ("min-count", with_default(min_count), "halos a bin needs for its statistics (default 10)")
+        ("threads", with_default(threads), "threads (default: all cores)");
     add_catalogue_options(opts, o, ov, estimator, box_mpc);
     po::options_description hidden;
     hidden.add_options()("path", po::value(&path));
@@ -196,11 +177,6 @@ int run_halo_assembly(int argc, char** argv) {
     if (path.empty() || out.empty()) return refuse("give the output and -o <table.h5> ('lamina halo-assembly --help')");
     if (hr.mass.empty() && hr.kind == "centrals") hr.mass = "m200c";
     if (const std::string p = halo_request_problem(hr); !p.empty()) return refuse(p);
-    if (sample != "resolved" && sample != "deep") return refuse("--sample must be resolved or deep");
-    if (radius != "r_v" && radius != "r_eff") return refuse("--radius must be r_v or r_eff");
-    if (definition != "crossing" && definition != "delta08" && definition != "ridge")
-        return refuse("--definition must be crossing, delta08 or ridge");
-    if (web != "tidal" && web != "caustic" && web != "none") return refuse("--web must be tidal, caustic or none");
     if (o.smooth_mpc > 0 && o.smooth_cells > 0) return refuse("give --smooth-mpc or --smooth-cells, not both");
     if (!(formation_fraction > 0 && formation_fraction < 1)) return refuse("--formation-fraction must lie between 0 and 1");
     if (!(accretion_dlna > 0)) return refuse("--accretion-dlna must be positive");
@@ -222,7 +198,7 @@ int run_halo_assembly(int argc, char** argv) {
             say("lamina halo-assembly: " + in.root + ": the halos need a periodic 3D box of grids");
             return 1;
         }
-        const SnapshotOf so = snapshot_of(in, "lamina halo-assembly");
+        const SnapshotOf so = snapshot_of(in);
         HaloSet hs;
         try {
             hs = read_halos(so.sim_root, so.snap, hr);
@@ -252,7 +228,7 @@ int run_halo_assembly(int argc, char** argv) {
                 say("lamina halo-assembly: no particle mass to set the mass bins from; give --mass-edges");
                 return 1;
             }
-            for (double f : {1.0, 10.0, 100.0}) mass_edges.push_back(f * double(min_particles) * mp);
+            mass_edges = mass_decades(min_particles, mp);
         }
         say("lamina halo-assembly: snapshot " + so.snap_s + ": " + std::to_string(nh) + " of " + std::to_string(hs.size()) +
             " " + hs.kind + " (" + hs.source + ") with at least " + std::to_string(min_particles) + " particles" +
@@ -458,8 +434,7 @@ int run_halo_assembly(int argc, char** argv) {
         std::vector<int64_t> mbin(nh, -1), narrow(nh, std::numeric_limits<int64_t>::min());
         for (size_t q = 0; q < nh; q++) {
             const double m = hmass[q];
-            if (m >= mass_edges[0])
-                mbin[q] = int64_t(std::upper_bound(mass_edges.begin(), mass_edges.end(), m) - mass_edges.begin()) - 1;
+            mbin[q] = open_bin(mass_edges, m);
             if (m > 0) narrow[q] = int64_t(std::floor(std::log10(m) / rank_dex));
         }
         const std::vector<double> rank_zf = ranks_at_fixed_mass(zf, narrow), rank_gamma = ranks_at_fixed_mass(gamma, narrow);
@@ -481,11 +456,7 @@ int run_halo_assembly(int argc, char** argv) {
         // the stacks: (mass bins + all) x (r / R_v bins | web classes), with bootstrap bands over the halos
         const size_t nx = x_edges.size();       // [e_0, e_1) .. [e_last, inf)
         std::vector<int64_t> xbin(nh, -1);
-        for (size_t q = 0; q < nh; q++) {
-            const double x = near_x[q];
-            if (!(x >= x_edges[0])) continue;
-            xbin[q] = int64_t(std::upper_bound(x_edges.begin(), x_edges.end(), x) - x_edges.begin()) - 1;
-        }
+        for (size_t q = 0; q < nh; q++) xbin[q] = open_bin(x_edges, near_x[q]);
         const HaloValues hv{&zf, &gamma, &nmajor, &exposure, &rank_zf, &rank_gamma, &expected};
         auto members = [&](size_t row, const std::vector<int64_t>& group, size_t g) {
             std::vector<size_t> m;
@@ -501,25 +472,11 @@ int run_halo_assembly(int argc, char** argv) {
         std::vector<float> mah_x(NM * nx * ns, NAN), mah_w(NM * 4 * ns, NAN), mah_all(NM * ns, NAN);
         NumpyRng rng(seed);
         auto stack = [&](const std::vector<size_t>& mem, double* dst) {
-            const std::array<double, kStats> full = stats_of(hv, mem);
-            const int64_t n = int64_t(mem.size());
-            std::vector<int64_t> draws;
-            rng.below(n, int64_t(n_boot) * n, draws);
-            std::vector<std::array<double, kStats>> boots(static_cast<size_t>(n_boot));
-#pragma omp parallel for schedule(dynamic, 4)
-            for (int b = 0; b < n_boot; b++) {
-                std::vector<size_t> pick(static_cast<size_t>(n));
-                for (int64_t k = 0; k < n; k++) pick[size_t(k)] = mem[size_t(draws[size_t(int64_t(b) * n + k)])];
-                boots[size_t(b)] = stats_of(hv, pick);
-            }
-            for (int s = 0; s < kStats; s++) {
-                std::vector<double> v(static_cast<size_t>(n_boot));
-                for (int b = 0; b < n_boot; b++) v[size_t(b)] = boots[size_t(b)][size_t(s)];
-                const auto bd = band(v);
-                dst[s * 3] = full[size_t(s)];
-                dst[s * 3 + 1] = bd[0];
-                dst[s * 3 + 2] = bd[1];
-            }
+            const auto stats = [&](const std::vector<size_t>& idx) { return stats_of(hv, idx); };
+            const std::array<double, kStats> full = stats(mem);
+            const std::vector<std::array<double, kStats>> boots = bootstrap(mem, n_boot, rng, stats);
+            for (size_t s = 0; s < kStats; s++)
+                put_with_band(dst + s * 3, full, boots, [&](const std::array<double, kStats>& v) { return v[s]; });
         };
         auto history = [&](const std::vector<size_t>& mem, float* dst) {
             for (size_t c = 0; c < ns; c++) {

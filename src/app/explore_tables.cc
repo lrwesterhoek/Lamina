@@ -9,11 +9,11 @@
 
 #include <algorithm>
 #include <filesystem>
-#include <thread>
 #include <utility>
 
 #include "../analysis/table_io.h"
 #include "explore_voids_ui.h"
+#include "off_window.h"
 #include "overlay_search.h"
 #include "widgets.h"
 
@@ -97,16 +97,13 @@ void VoidTables::next() {
     queue_.erase(queue_.begin());
     asking_ = true;                              // (events go on while the question is open: one at a time)
     // (the runs going and the memory free now are looked up on a thread: a tenth of a second on a busy computer)
-    std::thread([self = QPointer<VoidTables>(this)] {
-        const MemoryNow now = memory_now_with_runs();
-        QMetaObject::invokeMethod(qApp, [self, now] {
-            if (!self) return;
-            const std::string why = self->now_.file.empty() ? "" : memory_question(self->owner_, "Voids", self->now_.need_gb, now, self->confirm_heavy);
-            if (!self) return;
-            self->asking_ = false;
-            self->start(why);
-        }, Qt::QueuedConnection);
-    }).detach();
+    off_window(this, [] { return memory_now_with_runs(); }, [](VoidTables& x, const MemoryNow& now) {
+        const QPointer<VoidTables> self(&x);         // (gone while the question is open?)
+        const std::string why = x.now_.file.empty() ? "" : memory_question(x.owner_, "Voids", x.now_.need_gb, now, x.confirm_heavy);
+        if (!self) return;
+        x.asking_ = false;
+        x.start(why);
+    });
 }
 
 // ... now_ made, or 'why' not

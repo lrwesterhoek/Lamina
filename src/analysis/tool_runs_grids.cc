@@ -123,12 +123,6 @@ std::vector<std::string> options_of(const runs::Run& r, const std::vector<std::s
     return out;
 }
 
-std::string joined(const std::vector<std::string>& v) {
-    std::string s;
-    for (const auto& w : v) s += (s.empty() ? "" : " ") + w;
-    return s;
-}
-
 // what a snapshot's grids are made from: the settings beside them, with the size and time of the snapshot's file
 json::object settings_of(const runs::Run& r, int own, const std::vector<std::string>& options) {
     // (the options as given to PS-DTFE: a window already in Mpc)
@@ -371,7 +365,7 @@ int run_runs_grids(int argc, char** argv) {
             }
             std::vector<std::string> cmd = {ps, file, root};
             cmd.insert(cmd.end(), options.begin(), options.end());
-            std::cout << what << " -> " << root << "\n" << joined(cmd) << std::endl;
+            std::cout << what << " -> " << root << "\n" << joined(cmd, " ") << std::endl;
             if (a.dry) continue;
             fs::create_directories(fs::path(root).parent_path());
             const std::string log = root + ".runlog.partial";

@@ -3,9 +3,10 @@
        engine            : flat Delaunay, shared faces, CPU
        machine           : Apple M1 Max, 10 cores, 64 GB
 
-   : the tessellation, the deposit and the device as the paths taken note them here, not as the options asked for them. The app
-   takes its expected times from the logs of runs with the same engine and machine (three parts, commas between them only; where
-   a run used several, ' + ' joins them), so a word changes here only when the engine itself does.
+   : the tessellation and the deposit as the paths taken note them here, not as the options asked for them, and the device,
+   which older logs give as the CPU or the GPU. The app takes its expected times from the logs of runs with the same engine
+   and machine (three parts, commas between them only; where a run used several, ' + ' joins them), so a word changes here
+   only when the engine itself does.
      tessellation: 'flat Delaunay', 'CGAL Delaunay', 'cached Delaunay', 'lattice by layers', 'smooth sheet', 'none'
      deposit:      'shared faces', 'cell by cell', 'samples', 'cell centres', 'map', 'points', 'nearest particle',
                    'pairs of streams', 'none' */
@@ -28,7 +29,7 @@ namespace engineNote
 struct Notes
 {
     std::mutex m;
-    std::set<std::string> tessellation, deposit, device;   // (sets: the same line whichever thread came first)
+    std::set<std::string> tessellation, deposit;   // (sets: the same line whichever thread came first)
 };
 inline Notes &notes()
 {
@@ -42,11 +43,10 @@ inline void tessellation(char const *const what)
     notes().tessellation.insert( what );
 }
 
-inline void deposit(char const *const what, bool const gpu = false)
+inline void deposit(char const *const what)
 {
     std::lock_guard<std::mutex> lock( notes().m );
     notes().deposit.insert( what );
-    notes().device.insert( gpu ? "GPU" : "CPU" );
 }
 
 inline std::string engine()
@@ -58,7 +58,7 @@ inline std::string engine()
         for (std::string const &w : s) all += ( all.empty() ? "" : " + " ) + w;
         return all.empty() ? std::string( "none" ) : all;
     };
-    return joined( notes().tessellation ) + ", " + joined( notes().deposit ) + ", " + joined( notes().device );
+    return joined( notes().tessellation ) + ", " + joined( notes().deposit ) + ( notes().deposit.empty() ? ", none" : ", CPU" );
 }
 
 // the processor's own name, its cores (hardware threads) and the memory (bytes)

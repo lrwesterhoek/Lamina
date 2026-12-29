@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <stdexcept>
 
-#include "jobs_detail.h"
+#include "job_options.h"
 #include "launcher_text.h"
 #include "preset_needs.h"
 #include "tng_columns.h"
@@ -141,31 +141,8 @@ json::object Built::to_dict() const {
 }
 
 // ---------------------------------------------------------------- VoidsJob
-VoidsJob VoidsJob::from_dict(const json::object& d) {
-    VoidsJob j;
-    auto str = [&](const char* k, std::string& out) {
-        if (const json::value* v = d.if_contains(k)) {
-            if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
-            out = std::string(v->as_string());
-        }
-    };
-    str("data_root", j.data_root);
-    str("sim", j.sim);
-    str("method", j.method);
-    str("prefix", j.prefix);
-    str("density", j.density);
-    str("cache_dir", j.cache_dir);
-    if (const json::value* v = d.if_contains("snap")) {
-        if (!v->is_int64() && !v->is_uint64()) throw std::invalid_argument("'snap' is not a whole number");
-        j.snap = v->to_number<int64_t>();
-    }
-    return j;
-}
-
-json::object VoidsJob::to_dict() const {
-    return {{"data_root", data_root}, {"sim", sim}, {"snap", snap}, {"method", method}, {"prefix", prefix},
-            {"density", density}, {"cache_dir", cache_dir}};
-}
+VoidsJob VoidsJob::from_dict(const json::object& d) { return jb::read_options<VoidsJob, jb::Strict>(d); }
+json::object VoidsJob::to_dict() const { return jb::saved_options(*this); }
 
 namespace {
 std::string snap3(int64_t n) {
@@ -183,7 +160,7 @@ std::vector<jb::Step> VoidsJob::steps() const {
 
 jb::Problems VoidsJob::problems() const {
     jb::Problems out;
-    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
+    if (!is_program(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
     if (density.empty() || !jb::detail::is_file(density))
         out.emplace_back("error", "the run's density grid is gone" + (density.empty() ? std::string() : ": " + density));
     return out;
@@ -195,27 +172,8 @@ std::string VoidsJob::summary() const {
 }
 
 // ---------------------------------------------------------------- ColumnsJob
-ColumnsJob ColumnsJob::from_dict(const json::object& d) {
-    ColumnsJob j;
-    if (const json::value* v = d.if_contains("path")) {
-        if (!v->is_string()) throw std::invalid_argument("'path' is not text");
-        j.path = std::string(v->as_string());
-    }
-    if (const json::value* v = d.if_contains("fields")) {
-        if (!v->is_array()) throw std::invalid_argument("'fields' is not a list");
-        for (const auto& f : v->as_array()) {
-            if (!f.is_string()) throw std::invalid_argument("'fields' holds something other than text");
-            j.fields.emplace_back(f.as_string());
-        }
-    }
-    return j;
-}
-
-json::object ColumnsJob::to_dict() const {
-    json::array f;
-    for (const auto& x : fields) f.emplace_back(x);
-    return {{"path", path}, {"fields", f}};
-}
+ColumnsJob ColumnsJob::from_dict(const json::object& d) { return jb::read_options<ColumnsJob, jb::Strict>(d); }
+json::object ColumnsJob::to_dict() const { return jb::saved_options(*this); }
 
 std::vector<jb::Step> ColumnsJob::steps() const {
     std::vector<std::string> argv{jb::places().repo + "/lamina", "columns", path};
@@ -230,7 +188,7 @@ std::vector<jb::Step> ColumnsJob::steps() const {
 
 jb::Problems ColumnsJob::problems() const {
     jb::Problems out;
-    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
+    if (!is_program(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
     if (path.empty() || !jb::detail::is_file(path + "/stack.json"))
         out.emplace_back("error", "the stack is gone" + (path.empty() ? std::string() : ": " + path));
     return out;
@@ -246,36 +204,12 @@ std::string ColumnsJob::summary() const {
 
 // ---------------------------------------------------------------- MeanFieldJob
 MeanFieldJob MeanFieldJob::from_dict(const json::object& d) {
-    MeanFieldJob j;
-    for (auto [k, out] : {std::pair<const char*, std::string*>{"root", &j.root}, {"title", &j.title}})
-        if (const json::value* v = d.if_contains(k)) {
-            if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
-            *out = std::string(v->as_string());
-        }
-    if (const json::value* v = d.if_contains("extra")) {
-        if (!v->is_string()) throw std::invalid_argument("'extra' is not text");
-        j.extra = std::string(v->as_string());
-        (void)extra_fields_of(j.extra);              // throws on an unknown option
-    }
-    if (const json::value* v = d.if_contains("defaults")) {
-        if (!v->is_bool()) throw std::invalid_argument("'defaults' is not true or false");
-        j.defaults = v->as_bool();
-    }
-    if (const json::value* v = d.if_contains("tng")) {
-        if (!v->is_string()) throw std::invalid_argument("'tng' is not text");
-        j.tng = std::string(v->as_string());
-        (void)tng_fields_of(j.tng);                  // throws on an unknown field
-    }
+    MeanFieldJob j = jb::read_options<MeanFieldJob, jb::Strict>(d);
+    (void)extra_fields_of(j.extra);                  // throws on an unknown option
+    (void)tng_fields_of(j.tng);                      // ... or field
     return j;
 }
-
-json::object MeanFieldJob::to_dict() const {
-    json::object d{{"root", root}, {"title", title}};
-    if (!extra.empty()) d["extra"] = extra;          // (written only when set: the old dict as before)
-    if (!defaults) d["defaults"] = false;
-    if (!tng.empty()) d["tng"] = tng;
-    return d;
-}
+json::object MeanFieldJob::to_dict() const { return jb::saved_options(*this); }
 
 std::vector<jb::Step> MeanFieldJob::steps() const {
     const std::string lam = jb::places().repo + "/lamina", name = title.empty() ? root : title;
@@ -296,7 +230,7 @@ std::vector<jb::Step> MeanFieldJob::steps() const {
 
 jb::Problems MeanFieldJob::problems() const {
     jb::Problems out;
-    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
+    if (!is_program(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
     const auto need = [&](const char* grid, const std::string& suffix) {
         if (root.empty() || !(jb::detail::is_file(root + ".a_" + suffix) || jb::detail::is_file(root + "." + suffix)))
             out.emplace_back("error", std::string("the run's ") + grid + " grid is gone" + (root.empty() ? std::string() : ": " + root));
@@ -315,24 +249,8 @@ std::string MeanFieldJob::summary() const {
     return (alone ? "TNG's own fields: " : "Mean-field grids: ") + (title.empty() ? root : title) + more + (more.empty() ? "" : ")");
 }
 
-CopiesJob CopiesJob::from_dict(const json::object& d) {
-    CopiesJob j;
-    for (auto [k, out] : {std::pair<const char*, std::string*>{"root", &j.root}, {"title", &j.title}})
-        if (const json::value* v = d.if_contains(k)) {
-            if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
-            *out = std::string(v->as_string());
-        }
-    for (auto [k, out] : {std::pair<const char*, bool*>{"coarse", &j.coarse}, {"bricks", &j.bricks}})
-        if (const json::value* v = d.if_contains(k)) {
-            if (!v->is_bool()) throw std::invalid_argument(std::string("'") + k + "' is not true or false");
-            *out = v->as_bool();
-        }
-    return j;
-}
-
-json::object CopiesJob::to_dict() const {
-    return json::object{{"root", root}, {"title", title}, {"coarse", coarse}, {"bricks", bricks}};
-}
+CopiesJob CopiesJob::from_dict(const json::object& d) { return jb::read_options<CopiesJob, jb::Strict>(d); }
+json::object CopiesJob::to_dict() const { return jb::saved_options(*this); }
 
 std::vector<jb::Step> CopiesJob::steps() const {
     const std::string lam = jb::places().repo + "/lamina", name = title.empty() ? root : title;
@@ -344,7 +262,7 @@ std::vector<jb::Step> CopiesJob::steps() const {
 
 jb::Problems CopiesJob::problems() const {
     jb::Problems out;
-    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
+    if (!is_program(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
     if (root.empty() || !(jb::detail::is_file(root + ".a_den") || jb::detail::is_file(root + ".den")))
         out.emplace_back("error", "the run's density grid is gone" + (root.empty() ? std::string() : ": " + root));
     if (!coarse && !bricks) out.emplace_back("error", "Choose coarse or fast-read copies");
@@ -357,28 +275,11 @@ std::string CopiesJob::summary() const {
 }
 
 TablesJob TablesJob::from_dict(const json::object& d) {
-    TablesJob j;
-    for (auto [k, out] : {std::pair<const char*, std::string*>{"root", &j.root}, {"title", &j.title}, {"data_root", &j.data_root},
-                          {"tables", &j.tables}, {"ics", &j.ics}, {"tess_folder", &j.tess_folder}})
-        if (const json::value* v = d.if_contains(k)) {
-            if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
-            *out = std::string(v->as_string());
-        }
+    TablesJob j = jb::read_options<TablesJob, jb::Strict>(d);
     (void)explore::needs::tables_of(j.tables);       // throws on an unknown table
-    if (const json::value* v = d.if_contains("tessellation")) {
-        if (!v->is_bool()) throw std::invalid_argument("'tessellation' is not true or false");
-        j.tessellation = v->as_bool();
-    }
     return j;
 }
-
-json::object TablesJob::to_dict() const {
-    json::object d{{"root", root}, {"title", title}, {"data_root", data_root}, {"tables", tables}};
-    if (!ics.empty()) d["ics"] = ics;                // (written only when set)
-    if (tessellation) d["tessellation"] = true;
-    if (!tess_folder.empty()) d["tess_folder"] = tess_folder;
-    return d;
-}
+json::object TablesJob::to_dict() const { return jb::saved_options(*this); }
 
 std::vector<jb::Step> TablesJob::steps() const {
     const std::string lam = jb::places().repo + "/lamina", name = title.empty() ? root : title;
@@ -398,7 +299,7 @@ std::vector<jb::Step> TablesJob::steps() const {
 
 jb::Problems TablesJob::problems() const {
     jb::Problems out;
-    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
+    if (!is_program(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
     if (root.empty() || !(jb::detail::is_file(root + ".a_den") || jb::detail::is_file(root + ".den")))
         out.emplace_back("error", "the run's density grid is gone" + (root.empty() ? std::string() : ": " + root));
     if (tables.empty() && !tessellation) out.emplace_back("error", "Choose a table");
@@ -423,20 +324,17 @@ QueuedJob QueuedJob::of(const Built& b) {
 }
 
 namespace {
-// a job class's fields: its default settings' keys (plus 'advanced', which a job without an override does not save)
+// a job class's fields: its default settings' keys, those saved only when set, and 'advanced', which a job without an override
+// does not save
 std::vector<std::string> fields_of(const std::string& kind) {
-    std::vector<std::string> out;
+    std::vector<std::string> out = kind == "grids"       ? jb::option_keys<jb::RunSpec>(jb::kWhenSet)
+                                   : kind == "pipeline"  ? jb::option_keys<jb::PipelineSpec>(jb::kWhenSet)
+                                   : kind == "custom"    ? jb::option_keys<jb::CustomSpec>(jb::kWhenSet)
+                                   : kind == "meanfield" ? jb::option_keys<MeanFieldJob>(jb::kWhenSet)
+                                   : kind == "tables"    ? jb::option_keys<TablesJob>(jb::kWhenSet)
+                                                         : std::vector<std::string>();
     for (const auto& kv : Built::of(kind, json::object{}).to_dict()) out.emplace_back(kv.key());
     if (run_kind(kind)) out.emplace_back("advanced");
-    // the keys a dict holds only when set (left out at their defaults, so the default's dict is as before)
-    if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra",
-                                                                     "tng_fields", "tables", "stream_twins", "density_weighted"});
-    if (kind == "grids") out.emplace_back("plan_only");
-    if (kind == "pipeline") out.insert(out.end(), {"snapshots", "own_snapshots", "slice", "maps", "plan_nu"});
-    if (kind == "custom") out.insert(out.end(), {"elements", "lattice_sites", "subdivide", "cell_streams", "flat_tets", "tess_folder",
-                                                 "keep_tess", "brick_grids", "mean_field_extra", "tables", "stream_twins", "density_weighted", "start_over"});
-    if (kind == "meanfield") out.insert(out.end(), {"extra", "defaults", "tng"});
-    if (kind == "tables") out.insert(out.end(), {"ics", "tessellation", "tess_folder"});
     return out;
 }
 const std::vector<std::string>& advanced_keys_of(const std::string& kind) {
@@ -472,6 +370,9 @@ QueuedJob QueuedJob::from_dict(const json::object& d) {
             for (const auto& f : fields)
                 if (kv.key() == f) kept[kv.key()] = kv.value();
         if (const json::value* adv = kept.if_contains("advanced")) {
+            const json::value* gpu = adv->is_object() ? adv->as_object().if_contains("gpu") : nullptr;
+            if (gpu && *gpu != json::value(false) && j.state == "waiting" && j.note.empty())
+                j.note = "the GPU deposit was removed: this runs on the CPU";
             const jb::Advanced a = jb::clean_advanced(*adv, advanced_keys_of(j.kind));
             const json::object ao = jb::advanced_object(a);
             kept.erase("advanced");

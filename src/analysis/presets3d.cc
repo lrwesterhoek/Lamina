@@ -920,9 +920,9 @@ void measure(Cluster& c, const Request& q0, Progress* progress) {
             if (const size_t j = size_t(std::sqrt(d2) / kBin); j < mass.size()) mass[j] += rho * part;
         }
     });
-    const flow::Cosmology cosmo = flow::cosmology(*q.out);
-    const double a = 1 / (1 + q.out->redshift.value_or(0)), e = flow::hubble_rate(a, cosmo) / cosmo.H0;
-    const double over = 200 * e * e * a * a * a / cosmo.Om;      // times the mean density of matter
+    const theory::Cosmo cosmo = cosmology(*q.out).c;
+    const double a = 1 / (1 + q.out->redshift.value_or(0)), e = flow::hubble_rate(a, cosmo) / (100 * cosmo.h);
+    const double over = 200 * e * e * a * a * a / cosmo.omega_m;      // times the mean density of matter
     double in = 0;
     for (size_t j = 0; j < mass.size(); j++) {
         in += mass[j];
@@ -935,7 +935,7 @@ void measure(Cluster& c, const Request& q0, Progress* progress) {
         }
     }
     if (!(c.radius > 0)) throw std::runtime_error("no cluster here as dense as 200 times the critical density on this grid");
-    c.mass = 4.0 / 3 * M_PI * std::pow(c.radius, 3) * over * cosmo.Om * 2.77536627e11 * std::pow(cosmo.H0 / 100, 2);
+    c.mass = 4.0 / 3 * M_PI * std::pow(c.radius, 3) * over * cosmo.omega_m * kRhoCrit * std::pow(cosmo.h, 2);
 }
 
 // lines along the velocity from a sphere around the cluster to its R200c, in its own rest frame (the mean motion of the mass
@@ -1118,6 +1118,11 @@ constexpr double kBuiltBytes = 1.5e9;                // kept at most, the last o
 constexpr size_t kBuiltMost = 8;
 
 int64_t bytes_of(const Built& b) { return b.volume->bytes() + (b.scene ? b.scene->bytes() : 0); }
+int64_t held_locked() {
+    int64_t n = 0;
+    for (const auto& [k, b] : g_built) n += bytes_of(*b);
+    return n;
+}
 
 // the request as it is built: the window in whole cells, as the volume's, and the smoothing it takes
 Request settled(Request q) {
@@ -1192,7 +1197,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress, const 
     const OutputSet& o = *q.out;
     auto r = std::make_shared<Built>();
     r->smoothing = q.smoothing;
-    auto say = [&](const std::string& what) { r->note += (r->note.empty() ? "" : " · ") + what; };
+    auto say = [&](const std::string& what) { r->note += (r->note.empty() || what.empty() ? "" : " · ") + what; };
     // a part the picture can do without: left out with the reason, and tried again next time
     bool whole_picture = true;
     auto unless = [&](const char* what, const std::function<void()>& part) {
@@ -1220,6 +1225,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress, const 
         std::string why;
         const auto in = skel::inputs(o, q.ics, q.ic_roots, &why);
         if (!in) throw std::runtime_error(why);
+        if (in->cosmo.no_omega) say(cosmology_note(in->cosmo));
         const auto s = skel::skeleton(*in, q.smoothing, progress);
         add_skeleton(b, *s, o, opacity, progress);
         for (const auto& [there, c, text] : {std::tuple{!s->tri.empty(), kWall, "Walls"}, {!s->swallowtail.empty(), kFilament, "Filaments (swallowtail)"},
@@ -1233,6 +1239,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress, const 
         volume_there();
         const auto in = skel::inputs(o, q.ics, q.ic_roots);
         if (!in) throw std::runtime_error("needs the initial conditions");
+        if (in->cosmo.no_omega) say(cosmology_note(in->cosmo));
         const auto s = skel::skeleton(*in, q.smoothing, progress);
         r->bar = add_ages(b, *s, *in, o, progress);
         if (!r->bar) say("nothing has folded yet at " + fmt_g(q.smoothing, 3) + " Mpc");
@@ -1251,7 +1258,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress, const 
         }
         r->cluster = std::clamp(q.cluster, 0, int(list.size()) - 1);
         Cluster c = list[size_t(r->cluster)];
-        if (known->peaks) measure(c, q, progress);
+        if (known->peaks) measure(c, q, progress), say(cosmology_note(cosmology(o)));
         r->subject = "M₂₀₀c = " + mass_text(c.mass);
         // the close-up
         const auto side = o.length();
@@ -1388,12 +1395,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress, const 
     std::lock_guard<std::mutex> l(g_lock);
     if (vol::volumes_capped() || !whole_picture) return r;       // (a job runs; a part to try again)
     g_built.emplace_back(key, r);
-    auto total = [&] {
-        double t = 0;
-        for (const auto& [k, x] : g_built) t += double(bytes_of(*x));
-        return t;
-    };
-    while (g_built.size() > 1 && (g_built.size() > kBuiltMost || total() > kBuiltBytes)) g_built.pop_front();
+    while (g_built.size() > 1 && (g_built.size() > kBuiltMost || double(held_locked()) > kBuiltBytes)) g_built.pop_front();
     return r;
 }
 
@@ -1404,10 +1406,14 @@ Inside inside(const std::string& table, const OutputSet& o, const VoidCatalogue&
     return {k, g.lo, g.hi};
 }
 
-int64_t drop() {
-    int64_t n = skel::drop();
+int64_t held() {
     std::lock_guard<std::mutex> l(g_lock);
-    for (const auto& [k, b] : g_built) n += bytes_of(*b);
+    return skel::held() + held_locked();
+}
+
+int64_t drop() {
+    std::lock_guard<std::mutex> l(g_lock);
+    const int64_t n = skel::drop() + held_locked();
     free_later(g_built);
     g_clusters = {};
     return n;

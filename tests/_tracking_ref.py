@@ -9,7 +9,7 @@ from dtfelib import pipeline
 from dtfelib import catalog as C
 from dtfelib import voids as V
 from dtfelib import lagrangian as L
-from dtfelib.fields import unit_cos
+from dtfelib.gridtools import unit_cos
 
 
 TRACK_KEYS = ("r_v", "r_eff", "e", "p", "ell", "prol", "delta_min", "axis_cos", "a", "b", "c", "match_dist_mpc")

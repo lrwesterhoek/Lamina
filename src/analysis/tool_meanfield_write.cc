@@ -698,14 +698,9 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
                          : (run_grad.empty() ? 3.0 * cube : 0.0) + 6.0 * cube / double(n) * omp_get_max_threads();
     const double peak = std::max(lines, (!helm_names.empty() ? 4.0 : den_names.empty() ? 0.0 : 2.0) * padded) +
                         2.0 * double(kSlabBytes);
-    double avail = available_memory_bytes();
-    if (avail <= 0) avail = physical_memory_bytes();
-    char b[256];
-    if (peak > avail) {
-        std::snprintf(b, sizeof b, ": needs about %.1f GB of memory and %.1f GB is available (close Lamina's "
-                      "Explore, or other programs)", peak / gb::kMemory, avail / gb::kMemory);
-        throw std::runtime_error(root + b);
-    }
+    const double free = available_memory_bytes();
+    blocks_or_refuse({root + ": the mean field needs", int64_t(n), 0, peak}, free > 0 ? free : physical_memory_bytes(), 1,
+                     "close Lamina's Explore, or other programs");
     // the stage: one output's components (mean_field_work)
     const int staged_cubes = work.staged_cubes;
     const std::string stage = stage_dir.empty() ? fs::temp_directory_path().generic_string() : stage_dir;
@@ -778,6 +773,7 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
         total += double(fs::file_size(paths.at(nm)));
         list += (list.empty() ? "" : ", ") + fs::path(paths.at(nm)).filename().generic_string();
     }
+    char b[256];
     std::snprintf(b, sizeof b, " (%s) in %.0f s", gb::disk(total).c_str(), now_s() - t0);
     std::string from;
     if (!run_grad.empty() && !grad_names.empty()) {

@@ -19,16 +19,12 @@
 #include <new>
 #include <stdexcept>
 
-#if !defined(_WIN32)
-#include <fcntl.h>
-#include <unistd.h>
-#endif
-
 #include <omp.h>
 
 #include "../h5_rows.h"
 #include "h5util.h"
 #include "pm_force.h"
+#include "twin_files.h"
 #include "util.h"
 #include "../gb_units.h"
 
@@ -57,23 +53,6 @@ std::string fmt(const char* f, double v) {
 double redshift(double a) {
     const double z = 1. / a - 1.;
     return std::abs(z) < 1e-9 ? 0. : z;      // (a sum of steps ends at 1 to rounding)
-}
-
-// the file's data on the disk before it takes the place of an older one (a power cut must leave one whole file)
-void sync_file(const fs::path& file) {
-#if !defined(_WIN32)
-    const int fd = ::open(file.c_str(), O_RDONLY);
-    if (fd < 0) return;
-    ::fsync(fd);
-    ::close(fd);
-#else
-    (void)file;
-#endif
-}
-
-// everything of an open file handed to the system, or an error: closing it hides a full disk while its groups are open
-void on_disk(const h5::Id& file, const fs::path& name) {
-    if (H5Fflush(file, H5F_SCOPE_GLOBAL) < 0) throw h5::Error("cannot write " + name.string() + " (disk full?)");
 }
 
 constexpr double kMemoryShare = 0.65;   // of the memory, for a run that is planned to fit
@@ -398,18 +377,7 @@ bool run_pm(const PmRun& r, const RunLines& say) {
         {
             h5::Id of = h5::create_file(tmp.string());
             h5::Id hdr = h5::create_group(of, "Header");
-            h5::copy_attrs(ihdr, hdr);
-            h5::set_attr_f64(hdr, "Time", a);
-            h5::set_attr_f64(hdr, "Redshift", 1. / a - 1.);
-            h5::set_attr_f64(hdr, "Omega0", om);
-            h5::set_attr_f64(hdr, "OmegaLambda", ol);   // (the dark energy's, whatever its equation of state)
-            if (!r.de.lambda()) {
-                h5::set_attr_f64(hdr, "DarkEnergyW0", r.de.w0);
-                h5::set_attr_f64(hdr, "DarkEnergyWa", r.de.wa);
-            }
-            if (r.sigma8 > 0.) h5::set_attr_f64(hdr, "Sigma8", r.sigma8);
-            if (ol == 0.) h5::set_attr_f64(hdr, "OmegaCurvature", 0.);   // E^2 = Omega0 / a^3 alone
-            if (h5::has_attr(hdr, "Flag_DoublePrecision")) h5::set_attr_i64(hdr, "Flag_DoublePrecision", 0);   // float32 below
+            write_twin_header(hdr, ihdr, a, om, ol, r.de, r.sigma8, false);
             h5::Id grp = h5::create_group(of, "PartType1");
             const hid_t id_type = long_ids ? H5T_NATIVE_UINT64 : H5T_NATIVE_UINT32;
             const double qx = step_below(cell / 1000.), qv = 1. / 16.;
@@ -466,28 +434,8 @@ bool run_pm(const PmRun& r, const RunLines& say) {
     double write_s = kRestartBytes * double(np) / 1e8;   // the seconds one takes (100 MB/s until one has been timed)
     auto write_restart = [&](int done, bool stop) {
         Clock c;
-        fs::create_directories(r.restart_file.parent_path());
-        const fs::path tmp = r.restart_file.string() + ".part";
-        const double need = kRestartBytes * double(np) * 1.01 + 1e6;
-        std::error_code ec;
-        fs::remove(tmp, ec);
-        auto room = fs::space(r.restart_file.parent_path(), ec);
-        // no room for two: when the run stops here the old one goes first (nothing else would be left of the steps since
-        // it); on the way the old one stays and this one is left out
-        bool gone = false;
-        if (stop && !ec && double(room.available) < need) {
-            std::error_code e2;
-            const auto old = fs::file_size(r.restart_file, e2);
-            if (!e2 && double(room.available) + double(old) >= need) {
-                gone = fs::remove(r.restart_file, e2);
-                room = fs::space(r.restart_file.parent_path(), ec);
-            }
-        }
-        try {
-            if (!ec && double(room.available) < need)
-                throw std::runtime_error("no room for the restart file (" + gb::disk(need) + ", " +
-                                         gb::disk(double(room.available)) + " free)");
-            h5::Id of = h5::create_file(tmp.string());
+        const std::string neither = out_no > 0 ? "can only go on from its last snapshot" : "starts again from its initial conditions";
+        replace_restart_file(r.restart_file, kRestartBytes * double(np), stop, neither, [&](hid_t of) {
             h5::Id g = h5::create_group(of, "Run");
             const std::pair<const char*, int64_t> ints[] = {{"Version", kRestartVersion}, {"ParticlesPerAxis", n},
                 {"Mesh", r.mesh}, {"Steps", r.steps}, {"StepsDone", done}, {"StepsTotal", nsteps}, {"Forces", n_force},
@@ -506,16 +454,7 @@ bool run_pm(const PmRun& r, const RunLines& say) {
                 h5::write_rows(ds, lo, m, H5T_NATIVE_FLOAT, s.data() + 3 * lo);
                 h5::write_rows(dp, lo, m, H5T_NATIVE_FLOAT, p.data() + 3 * lo);
             }
-            on_disk(of, tmp);
-        } catch (const std::exception& e) {
-            fs::remove(tmp, ec);
-            if (gone) throw std::runtime_error(std::string(e.what()) + "; the restart file before it had to make room and is gone, so "
-                                               "the run " + (out_no > 0 ? "can only go on from its last snapshot"
-                                                                        : "starts again from its initial conditions"));
-            throw;
-        }
-        sync_file(tmp);
-        put_in_place(tmp.string(), fs::path(r.restart_file).string());
+        });
         write_s = c.lap();
         say.detail("  pm: restart file after step " + std::to_string(done) + " (" + gb::disk(kRestartBytes * double(np)) +
             ", " + fmt("%.1f", write_s) + " s)");

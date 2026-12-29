@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "cancel.h"
 #include "explore_data.h"
 #include "explore_view.h"
 #include "fieldset.h"
@@ -81,7 +82,6 @@ struct ForegroundRead {
 // while one lives on a thread, a map is being computed there or its contour lines traced: the passes ahead of the user
 // on the CPU (BackgroundWork) pause between their slabs, at most 250 ms a time and 2 s in all per pass, so the map
 // has the cores. A ForegroundRead::Pause on the thread lets them go on meanwhile (it may wait on one of them).
-// LAMINA_NO_CPU_YIELD: they never pause for it
 struct ForegroundCompute {
     ForegroundCompute();
     ~ForegroundCompute();
@@ -104,8 +104,9 @@ int64_t cube_eager_bytes();               // any plane of a file up to this size
 // back as it needs (not counted in what a drop frees)
 int64_t last_closed_mapped();
 bool cubes_capped();                      // ... now
-int64_t cap_cubes(bool on);               // a job runs: at most 1 GB kept (on: the cubes dropped, their bytes)
-int64_t drop_cubes();                     // empties the cache; the app's own bytes freed (not mapped files' pages)
+void cap_cubes(bool on);                  // a job runs: at most 1 GB kept from now on
+int64_t cubes_held();                     // the app's own bytes in the cache and beside it (not mapped files' pages)
+int64_t drop_cubes();                     // empties it; the own bytes freed
 int64_t trim_cubes();                     // memory pressure: down to the run-time cap (1 GB), oldest first; own bytes freed
 // the cube cache's copy of a grid file (raw bytes as stored), without reading it; null when not kept
 std::shared_ptr<const CubeBytes> kept_cube(const std::string& path);
@@ -140,33 +141,6 @@ private:
     int fd_ = -1;
 };
 
-// ---- a faster maker of the mean-field passes' sums (the app's GPU, src/app/gpu_sums.cc), set once at start. A pass
-// over a float32 velocity grid (n^3 x 3) for the planes 'axis'/'index' with the line kernels 'w' (n values each) asks
-// it first: normal[k][(r * n + s) * 3 + c] = sum over the line through (r, s) normal to axis[k] of w[k][j] v[.., c],
-// and plane[k] the velocity of plane k itself, each laid out as gradient_pass lays them out. 'cube' is the whole grid
-// when the cube cache holds it, else null and read(s, e, out) reads x-layers s..e-1 off the file. 'key' names the
-// file's contents (path and identity). false: the CPU makes the sums (no GPU, too large, it failed).
-// sums() may decline (false: the CPU makes the pass), e.g. a map's pass while the GPU is busy or slower. It leaves off
-// (false) soon after given_up() says that nobody waits for the pass any more
-struct GradientSums {
-    virtual ~GradientSums() = default;
-    virtual bool sums(const std::string& key, const char* cube, int64_t n,
-                      const std::function<void(int64_t, int64_t, char*)>& read, const std::vector<int>& axis,
-                      const std::vector<int64_t>& index, const std::vector<std::vector<double>>& w,
-                      std::vector<std::vector<double>>& normal, std::vector<std::vector<double>>& plane,
-                      const std::function<bool()>& given_up) = 0;
-    virtual void drop() = 0;              // forget every grid kept (drop_cubes)
-    // the grid of this key (n^3) is kept whole where the sums are made: a pass reads nothing, so the caller need not
-    // load the file into the cube cache for it
-    virtual bool holds(const std::string& key, int64_t n) const { return false; }
-    // a pass the CPU made instead, of this many planes, with the grid in memory: its time (the GPU's choice: sums())
-    virtual void cpu_pass(int64_t n, size_t planes, double ms) {}
-    // the grid in memory (data, n^3 x 3 floats, kept alive by owner): copied to the GPU in the background when it
-    // fits there, so that later passes may run on it (a pass never waits for that copy)
-    virtual void warm(const std::string& key, int64_t n, std::shared_ptr<const void> owner, const char* data) {}
-};
-void set_gradient_sums(std::shared_ptr<GradientSums> g);   // (LAMINA_NO_GPU_SUMS=1: never asked)
-std::shared_ptr<GradientSums> gradient_sums_set();       // the one set (tests)
 bool background_thread();                 // a BackgroundWork lives on this thread
 // while one lives on a BackgroundWork thread, its work is what the map shown waits for (the colour range of the view
 // itself): the thread runs at its usual QoS class meanwhile and does not pause for maps being computed
@@ -209,8 +183,8 @@ struct LoadProgress {
     std::atomic<bool> was_ahead{false};      // ... and it was ahead of the user until they came
     const std::atomic<bool>* cancel_too = nullptr;   // another job's stop flag (flow lines'), read beside 'cancel'
 };
-struct LoadCancelled : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct LoadCancelled : Cancelled {
+    LoadCancelled() : Cancelled("the load was stopped") {}
 };
 // what load_full loads so that every plane of a map is quick; nullopt for a 2D output, a coarse copy, a mean field
 // computed from the velocity, grids small enough to be read whole when a plane asks, grids kept already, or no room

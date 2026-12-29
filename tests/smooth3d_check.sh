@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-FLAGS=( -std=c++20 -O3 -Wall -Wno-sign-compare -ffp-contract=off -D_USE_MATH_DEFINES -Isrc/analysis )
+FLAGS=( -std=c++20 -O3 -Wall -Wno-sign-compare -ffp-contract=off -D_USE_MATH_DEFINES -Isrc/analysis ${EXTRA_FLAGS:-} )
 native=-march=native
 if [ "$(uname -s)" = Darwin ]; then   # the compiler and OpenMP of the Makefile: Homebrew's
     brew="$( [ -d /opt/homebrew ] && echo /opt/homebrew || echo /usr/local )"

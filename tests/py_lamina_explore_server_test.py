@@ -65,7 +65,7 @@ def server(*reqs):
     need()
     p = subprocess.run([str(LAMINA), "explore", "server", "--root", str(ROOT)], input=json.dumps(list(reqs)),
                        capture_output=True, text=True, timeout=900,
-                       env={**os.environ, "HOME": str(TMP / "home"), "LAMINA_GPU": "0"})
+                       env={**os.environ, "HOME": str(TMP / "home")})
     assert p.returncode == 0, p.stderr[-2000:]
     return json.loads(p.stdout)
 
@@ -126,8 +126,7 @@ def py_kwargs(o, ps):
     import grids as G
     kw = G.server_settings(o)
     kw.update(per_stream=ps, lagrangian_positions=ps, caustics=ps, velocity_gradient=True,
-              tessellation_cache=str(CACHE), verbose=1, progress=True, run_mode="balanced", flat_mesh=ps,
-              env={"LAMINA_GPU": "auto"})
+              tessellation_cache=str(CACHE), verbose=1, progress=True, run_mode="balanced", flat_mesh=ps)
     return kw
 
 
@@ -182,7 +181,6 @@ def t_points():
     for (prefix, ps, p), m in zip((("ps_output", True, pts), ("output", False, pts[:6])), me):
         assert "error" not in m, m.get("error")
         kw = py_kwargs(outs[prefix], ps)
-        kw.pop("env")
         est = Estimator(**kw)
         try:
             f = est(p)
@@ -325,7 +323,6 @@ def t_point_zoom():
     coords[0] = a[0] + (np.arange(res) + 0.5) / res * (a[1] - a[0])
     coords[1] = b[0] + (np.arange(res) + 0.5) / res * (b[1] - b[0])
     kw = py_kwargs(o, True)
-    kw.pop("env")
     est = Estimator(**kw)
     try:
         f = est.grid(*coords)
@@ -421,7 +418,7 @@ def app(*st, env=None, every=False):
     f = TMP / "steps.json"
     f.write_text(json.dumps({"steps": [{"tab": 5}, {"select": str(build() / "ps_output")}, *st]}))
     p = subprocess.run([str(APP), "--root", str(ROOT), "--explore-steps", str(f)], capture_output=True, text=True,
-                       timeout=900, env=plain_env(TMP, HOME=TMP / "home", LAMINA_GPU="0", **(env or {})))
+                       timeout=900, env=plain_env(TMP, HOME=TMP / "home", **(env or {})))
     assert p.returncode == 0, p.stderr[-2000:]
     return [e for e in json.loads(p.stdout) if every or "outputs" in e]
 
@@ -932,7 +929,7 @@ def t_qt_zoom_let_go():
         f = TMP / "steps.json"
         f.write_text(json.dumps({"steps": [{"tab": 5}, {"select": str(build() / "ps_output")}, *first, *st]}))
         p = subprocess.run([str(APP), "--root", str(ROOT), "--explore-steps", str(f)], capture_output=True, text=True, timeout=900,
-                           env=plain_env(TMP, HOME=TMP / "home", LAMINA_GPU="0", **(env or {})))
+                           env=plain_env(TMP, HOME=TMP / "home", **(env or {})))
         assert p.returncode == 0, p.stderr[-2000:]
         out = json.loads(p.stdout)
         return [e["freed"] for e in out if "freed" in e], [e for e in out if "outputs" in e]
@@ -1024,7 +1021,7 @@ def t_keep_tessellation():
     line there then reads 'Ready'; a second call keeps it; the disk guard refuses when too little would stay free."""
     need()
     d = build()
-    env = {**os.environ, "HOME": str(TMP / "home"), "LAMINA_GPU": "0", "LAMINA_KEEP_TESS_FREE": "0"}   # (any disk)
+    env = {**os.environ, "HOME": str(TMP / "home"), "LAMINA_KEEP_TESS_FREE": "0"}   # (any disk)
     keep = [str(LAMINA), "explore", "keep-tessellation", str(d / "ps_output"), "--root", str(ROOT)]
     cache = d / ".lamina-tessellation-cache"
     shutil.rmtree(cache, ignore_errors=True)
@@ -1095,7 +1092,7 @@ def t_run_keeps_it():
     subprocess.run([sys.executable, str(REPO / "tests" / "generate_ps_test_data.py"), "--out", str(d / f"combined_{SNAP}.hdf5"),
                     "--n", "20", "--box", "40000", "--crossed-waves", "--seed", "3"], check=True, capture_output=True)
     cache = d / ".lamina-tessellation-cache"
-    env = {**os.environ, "HOME": str(TMP / "home"), "LAMINA_GPU": "0", "LAMINA_KEEP_TESS_FREE": "0", "LAMINA_DATA_ROOT": str(root),
+    env = {**os.environ, "HOME": str(TMP / "home"), "LAMINA_KEEP_TESS_FREE": "0", "LAMINA_DATA_ROOT": str(root),
            "LAMINA_BIN": str(LAMINA), "THREADS": "2", "PYTHON": sys.executable, "VOIDS": "0", "BRICK_GRIDS": "0",
            "MEAN_FIELD_GRIDS": "0", "PARTITION": "2 2 2", "KEEP_TESSELLATION": "1"}
 

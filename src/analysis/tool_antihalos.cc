@@ -38,8 +38,10 @@
 #include "nearest_grid.h"
 #include "npstats.h"
 #include "region_map.h"
+#include "sample_stats.h"
 #include "spectral.h"
 #include "table_io.h"
+#include "theory.h"
 #include "tools.h"
 #include "util.h"
 
@@ -50,7 +52,6 @@ namespace {
 namespace fs = std::filesystem;
 void say(const std::string& s) { std::cerr << s << std::endl; }
 const double kNan = std::numeric_limits<double>::quiet_NaN();
-constexpr double kRhoCrit = 2.77536627e11;   // h^2 Msun / Mpc^3
 constexpr double kStrainMinZ = 3.;           // the patches' strain comes from a snapshot at least this early
 using V3 = std::array<double, 3>;
 
@@ -64,31 +65,10 @@ struct Lattice {
     double z() const { return 1. / a - 1.; }
 };
 
-// A header value by Gadget's name, wherever the code of the twin keeps it: SWIFT's own places, the Header, or Gadget-4's
-// Parameters group
-std::optional<double> stored_value(const std::string& file, const char* k) {
-    h5::Id f = h5::open_file(file);
-    if (const auto v = h5::swift_header_value(f, k)) return v;
-    for (const char* g : {"Header", "Parameters"})
-        if (h5::is_group(f, g))
-            if (h5::Id at = h5::open_group(f, g); h5::has_attr(at, k)) return h5::attr_doubles(at, k).at(0);
-    return std::nullopt;
-}
-
-// ... and the cosmology that a snapshot does not hold from its twin's initial conditions or twin.json
 double header_value(const std::string& file, const char* k) {
-    if (const auto v = stored_value(file, k)) return *v;
-    const fs::path twin = fs::absolute(file).parent_path().parent_path(), ics = twin / "ics" / "ics.hdf5";
-    const std::string name = k, own = name == "HubbleParam" ? "h" : name == "Omega0" ? "Omega_m" : "";
-    if (!own.empty()) {
-        if (std::error_code ec; fs::exists(ics, ec))
-            if (const auto v = stored_value(ics.string(), k)) return *v;
-        const auto t = read_json_file((twin / "twin.json").string());
-        const json::object* o = t ? t->if_object() : nullptr;
-        const json::value* c = o ? o->if_contains("cosmology") : nullptr;
-        if (const json::value* v = c && c->is_object() ? c->get_object().if_contains(own) : nullptr) return v->to_number<double>();
-    }
-    throw std::runtime_error(file + ": no " + name + " in its header");
+    const auto v = h5::header_value(h5::open_file(file), k);
+    if (!v) throw std::runtime_error(file + ": no " + k + " in its header");
+    return *v;
 }
 
 Lattice read_lattice(const std::string& file) {
@@ -96,8 +76,8 @@ Lattice read_lattice(const std::string& file) {
     s.file = file;
     s.box = header_value(file, "BoxSize");
     s.a = header_value(file, "Time");
-    s.h = header_value(file, "HubbleParam");
-    s.om = header_value(file, "Omega0");
+    const theory::Cosmo c = theory::twin_cosmology(file, (fs::absolute(file).parent_path().parent_path() / "ics" / "ics.hdf5").string());
+    s.h = c.h, s.om = c.omega_m;
     h5::Id f = h5::open_file(file);
     h5::Id dx = h5::open_dataset(f, "PartType1/Coordinates"), di = h5::open_dataset(f, "PartType1/ParticleIDs");
     const hsize_t np = h5::shape_of(dx).rows();
@@ -621,8 +601,8 @@ int run_anti_halos(int argc, char** argv) {
     if (grid < 0 || mesh < 0 || (mesh && (mesh < 8 || mesh % 2))) return refuse("--grid takes a positive size, --mesh an even one of 8 or more");
     if (map_axis < 0 || map_axis > 2) return refuse("--map-axis takes 0, 1 or 2");
     if (n_random < 0 || min_count < 1 || !(min_jaccard > 0 && min_jaccard < 1)) return refuse("--n-random, --min-count or --min-jaccard out of range");
-    for (size_t i = 0; i < mass_edges.size(); i++)
-        if (!(mass_edges[i] > (i ? mass_edges[i - 1] : 0.))) return refuse("--mass-edges takes increasing positive masses in Msun");
+    if (!mass_edges.empty() && (!increasing(mass_edges, 1) || !(mass_edges[0] > 0)))
+        return refuse("--mass-edges takes increasing positive masses in Msun");
     if (threads > 0) omp_set_num_threads(threads);
     fftw_threads(omp_get_max_threads());
     h5::quiet();
@@ -835,18 +815,19 @@ int run_anti_halos(int argc, char** argv) {
             } while (e < top);
         }
         const size_t nb = mass_edges.size();
-        auto bin_of = [&](double v) { return int64_t(std::upper_bound(mass_edges.begin(), mass_edges.end(), v) - mass_edges.begin()) - 1; };
         t.f64("mass_edges_msun", mass_edges);
-        std::vector<int64_t> bcount(nb, 0);
-        for (size_t h = 0; h < nh; h++)
-            if (bin_of(mass[h]) >= 0) bcount[size_t(bin_of(mass[h]))]++;
+        std::vector<int64_t> bin, bcount(nb, 0);
+        for (size_t h = 0; h < nh; h++) {
+            bin.push_back(open_bin(mass_edges, mass[h]));
+            if (bin[h] >= 0) bcount[size_t(bin[h])]++;
+        }
         t.i64("bin_count", bcount);
         auto binned = [&](const std::string& name, const std::vector<double>& v) {     // 16, 50, 84 per cent of the halos
             std::vector<double> q;
             for (size_t k = 0; k < nb; k++) {
                 std::vector<double> w;
                 for (size_t h = 0; h < nh; h++)
-                    if (bin_of(mass[h]) == int64_t(k) && std::isfinite(v[h])) w.push_back(v[h]);
+                    if (bin[h] == int64_t(k) && std::isfinite(v[h])) w.push_back(v[h]);
                 if (int64_t(w.size()) < min_count) q.insert(q.end(), 3, kNan);
                 else {
                     const std::vector<double> p = np_percentiles(w, {16., 50., 84.});

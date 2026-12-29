@@ -96,7 +96,7 @@ def t_grids():
         "grids", grids(), grids(advanced={"smooth_sites": 1.5}), grids(quality="exact", output_prefix="ps_smooth"),
         grids(output_prefix="mine", stream_twins="velocity"), grids(slice_plane=str(crossed())), grids(caustics=True, caustic_cusps=True),
         grids(density_weighted="velocity"), grids(estimator="dtfe"), grids(output="stack"),
-        grids(advanced={"partition": 2, "max_concurrent": 1, "gpu": True, "nsub": 3}))
+        grids(advanced={"partition": 2, "max_concurrent": 1, "nsub": 3}))
     env = plain["command"]["env"]
     assert env["PS_ELEMENTS"] == "smooth" and "PS_SMOOTH_SITES" not in env and env["OUTPUT_PREFIX"] == "ps_smooth", env
     assert env.get("PS_CAUSTIC_CUSPS", "0") == "0" and not env.get("FACE_GRADIENT") and "PARTITION" not in env, env
@@ -110,7 +110,7 @@ def t_grids():
     assert env["OUTPUT_PREFIX"] == "mine" and not env.get("PS_STREAM_TWINS"), env
     for name, x in (("a slice", slab), ("cusps", cusps), ("density-weighted", weighted), ("standard DTFE", dtfe), ("a stack", stack)):
         assert errors(x), (name, x["problems"])
-    assert {k for k, _ in less["advanced_refused"]} == {"partition", "max_concurrent", "gpu", "nsub"} and not errors(less), less["advanced_refused"]
+    assert {k for k, _ in less["advanced_refused"]} == {"partition", "max_concurrent", "nsub"} and not errors(less), less["advanced_refused"]
     assert not {"PARTITION", "MAX_CONCURRENT", "LAMINA_PARTITION"} & set(less["command"]["env"]), less["command"]["env"]
     pipe = {k: v for k, v in grids().items() if k not in ("sim",)}
     many, sliced = jobs("pipeline", {**pipe, "sims": [SIM], "slice": False}, {**pipe, "sims": [SIM], "slice": True, "nu": 64})
@@ -135,14 +135,14 @@ def t_custom():
              custom(lagrangian="separate", lagrangian_file=str(ics), vertex_mass=True),
              custom(lagrangian="separate", lagrangian_file=str(ics), extra_args="--ps-starts-as-given"),
              custom(estimator="dtfe"), custom(periodic=False), custom(sample_points=str(ics)), custom(caustics=True, caustic_cusps=True), custom(halo_release=200),
-             custom(advanced={"partition": 2, "gpu": True}), custom(elements="quadratic", lattice_sites="ids", subdivide=3), custom(cell_streams=8),
+             custom(advanced={"partition": 2}), custom(elements="quadratic", lattice_sites="ids", subdivide=3), custom(cell_streams=8),
              custom(quality="exact", advanced={"smooth_sites": 3}), custom(output_name="ps_output"), custom(quality="exact", output_name="ps_smooth"),
              custom(input_type=101), custom(lagrangian="separate", lagrangian_file=__file__), custom(box=[0, 100, 0, 100, 0, 50]), custom(input_file=str(zoom)))
     c = [x["command"] for x in r]
     a = c[0]
     assert value(a, "--ps-elements") == "smooth" and "--exact" in a and not errors(r[0]), (a, r[0]["problems"])
     never = ("--ps-smooth-sites", "--ps-starts-as-given", "--tessellation-cache", "--ps-subdivide", "--ps-lattice-ids", "--partition", "--face-gradient",
-             "--per-tet-gradient", "--ps-vertex-mass", "--gpu", "--gpu-share", "--ps-halo-release")
+             "--per-tet-gradient", "--ps-vertex-mass", "--ps-halo-release")
     assert not [f for f in never if f in a], a
     assert value(c[1], "--ps-smooth-sites") == "3" and value(c[1], "--tessellation-cache") == str(kept) and "--grid-window" in c[1], c[1]
     assert not errors(r[1]), r[1]["problems"]
@@ -151,7 +151,7 @@ def t_custom():
     assert [Path(c[k][2]).name for k in (13, 14)] == ["ps_smooth", "ps_output"], (c[13], c[14])
     for k in (4, 5, 6, 7, 8, 15, 16, 17, 18):
         assert errors(r[k]), (k, r[k]["problems"])
-    assert "--ps-elements" not in c[4] and "--partition" not in c[9] and "--gpu" not in c[9], (c[4], c[9])
+    assert "--ps-elements" not in c[4] and "--partition" not in c[9], (c[4], c[9])
     assert c[10] == a, "Smooth takes the lattice cells' settings"
     assert value(c[11], "--ps-cell-streams") == "8" and not errors(r[11]), (c[11], r[11]["problems"])
     assert "--ps-smooth-sites" not in c[12], c[12]

@@ -177,7 +177,8 @@ After a run that wrote the density, the drivers run `./lamina voids <output root
 memory): the minima of the density contrast smoothed at 10 cells of a 512^3 grid of the box, under `voids/` (cell
 `coords`, `positions_mpc`, Hessian `eigenvalues` (from double-precision transforms; `--python`: float32, as Python),
 `semi_axes` and `r_eff_mpc` at half the depth, `r_v_cells` where the shell-mean contrast first rises through 0,
-`r_v_delta08_cells` where the enclosed contrast rises through -0.8 (`raw08_r_cells` on the raw density),
+`r_v_delta08_cells` where the enclosed contrast rises through -0.8 (`raw08_r_cells` on the raw density, from every cell of
+the sphere, each by the part of it inside),
 `well_resolved`, `distinct`), and under `extrema/` the other fields' own: the velocity divergence's and the potential's
 maxima and the single-stream regions. The settings it was built with are attributes of the file; a run that changes the
 grids makes `./lamina voids` build it again, and `--python` writes the Python pipeline's catalogue.
@@ -249,6 +250,18 @@ spread as attributes), the Hessian's eigenvalues on the three middle slices (`ei
 the contrast and the potential there (`delta_slice<d>`, `phi_slice<d>`), the potential's maxima and, with `--tidal`,
 the tidal tensor's eigenvalues and eigenvectors at the catalogue's voids. It is built again when the grid, the
 smoothing or the catalogue changes.
+
+A grid that does not fit in memory is measured in the void catalogue's own way by `./lamina fields`, `phi-voids` and
+`convergence`: averaged over blocks of 2³, 4³ or 8³ cells first, as long as the smoothing is at least 4 of them, with the voids
+in the same blocks (`_avg2` in the file names; `n_grid`, `cell_mpc` and every `_coords` are the averaged grid's). The plan is
+the catalogue's, 29 bytes a cell in 60% of the RAM (`--memory-gb`) less 3.7 GB: grids up to about 340³ on 8 GB, 600³ on 16,
+830³ on 32 and 1080³ on 64 keep their own cells, and `--coarsen 1` keeps them at any size. Where the blocks would be too coarse
+for the smoothing, the grid itself is measured if the free memory has room for it.
+
+The numbers of `./lamina fieldstats` (how many critical points there are depends on the cells), `spectrum`, `veldiv`, `compare`
+and `phase-halos` are the grid's own. A grid that does not fit in the free memory is refused, with the memory needed and there
+is; `./lamina fieldstats --coarsen 2` takes the averages all the same.
+
 `plot_phi_delta` draws a table `./lamina phi-voids` writes to a temporary folder for each snapshot (random bands
 seeded per snapshot, so nothing is kept): the match of the potential's maxima to the voids (a maximum within one
 R_v of a void centre is in that void; `--match-cells` the old fixed cell distance), the contrast at the maxima, the
@@ -256,11 +269,13 @@ stacked shell profile around them, and the planes through the maxima it draws.
 `plot_velDiv_den` draws a table `./lamina veldiv` writes to a temporary folder for each snapshot: the slopes of the
 divergence against the contrast, the linear regime's Pearson coefficient and residual spread, linear theory's slope,
 the scatter sample (seeded per snapshot) and the middle planes of the contrast, the divergence and the residual.
-The linear theory in the `lamina` tables (veldiv, spectrum, profiles, environment, population) takes Omega_m,
-Omega_Lambda and h from the header of the merged snapshot beside the grids, else of the snapshot they were made from
-(`Omega0`, `OmegaLambda`, `HubbleParam`). What the header lacks comes from the run's `twin.json` or `zoom.json`, else it
-is Planck 2015's, with a line in the terminal. The table records them (`omega_m`, `omega_lambda`, `hubble_h`) and where
-they came from (`cosmology` = header, twin.json, zoom.json, planck2015, or header+ one of the last three).
+The linear theory in the `lamina` tables (veldiv, spectrum, profiles, environment, population) and in Explore (flow
+lines, caustic skeleton, the cluster and void presets) takes Omega_m, Omega_Lambda, Omega_b, h and the dark energy's w0 and wa
+from the merged snapshot beside the grids, else the snapshot they were made from: `Omega0`, `OmegaLambda`, `OmegaBaryon`,
+`HubbleParam`, `DarkEnergyW0`, `DarkEnergyWa` in its header, Gadget-4's in `/Parameters`, SWIFT's in `/Cosmology`. What the snapshot lacks
+comes from the run's `twin.json` or `zoom.json`, else it is Planck 2015's, with a line in the terminal and a note in Explore.
+The table records them (`omega_m`, `omega_lambda`, `hubble_h`) and where they came from (`cosmology` = header, twin.json,
+zoom.json, planck2015, or header+ one of the last three; header: the snapshot itself).
 `plot_pk_compare` draws `./lamina spectrum`: P(k) with the cell window divided out (`P`; `P_raw` as measured),
 linear theory and Halofit (Takahashi et al. 2012), each also averaged over the modes of every bin.
 `plot_shear_triaxial` draws `./lamina shear`: the three middle slices' maps and the statistics over every cell of

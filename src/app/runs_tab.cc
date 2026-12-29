@@ -37,6 +37,7 @@
 
 #include "../analysis/ascii.h"
 #include "../analysis/jobs.h"
+#include "../analysis/json_get.h"
 #include "../analysis/proc.h"
 #include "../analysis/run_layout.h"
 #include "../analysis/run_plan.h"
@@ -99,10 +100,7 @@ std::string method_of(const rl::RunRecord* r, const ex::OutputSet& o) {
     const std::string name = est == "dtfe" ? "Standard DTFE" : "PS-DTFE";
     if (logged && r->older()) return name + ", older version";
     const rl::json::object side = logged ? rl::json::object{} : o.sidecar().value_or(rl::json::object{});
-    auto text = [&side](const char* k) {
-        const rl::json::value* v = side.if_contains(k);
-        return v && v->is_string() ? std::string(v->as_string()) : std::string();
-    };
+    auto text = [&side](const char* k) { return jget::str(side, k); };
     auto number = [&side](const char* k) {
         const rl::json::value* v = side.if_contains(k);
         return v && v->is_bool() ? double(v->as_bool()) : v && v->is_number() ? v->to_number<double>() : 0.0;

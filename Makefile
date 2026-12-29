@@ -115,8 +115,7 @@ $(error DIM must be 2 or 3 (got '$(DIM)'))
 endif
 OPTIONS_COMMON += -DNO_DIM=$(DIM)
 #------------------------ floating-point precision: 'make PS-DTFE DOUBLE=1' builds everything in double (Real = double)
-# as a separate pair of binaries (DTFE-double / PS-DTFE-double, objects in o_d / o_ps_d). With METAL=1 the GPU kernels
-# stay single precision: a double build hands them float copies and adds the float sums into its double grids.
+# as a separate pair of binaries (DTFE-double / PS-DTFE-double, objects in o_d / o_ps_d).
 DOUBLE ?= 0
 ifeq ($(DOUBLE),1)
 OPTIONS_COMMON += -DDOUBLE
@@ -172,58 +171,28 @@ OPTIONS = $(OPTIONS_COMMON)
 # PS-DTFE build: includes PHASE_SPACE flag (triangulates in Lagrangian space, multi-stream regions)
 OPTIONS_PS = $(OPTIONS_COMMON) -DPHASE_SPACE
 
-# ---- GPU backend (optional): METAL=1 on macOS/Apple Silicon only. It defines DTFE_GPU / PS_GPU and GPU_BACKEND_NAME,
-# links the Metal host object and frameworks; the binary is run with '--gpu'. Without it the build is CPU-only.
-GPU_MODE = off
-ifeq ($(METAL),1)
-GPU_MODE = metal
-endif
-
-DTFE_GPU_OBJS =
-DTFE_GPU_L_OBJS =
-PS_GPU_OBJS =
-GPU_LIBS =
-GPU_BUILD_ARG =
-
-# The GPU kernels deposit into 3D cells: a DIM=2 build is CPU-only whatever backend is asked for.
-ifeq ($(DIM),2)
-ifneq ($(GPU_MODE),off)
-$(info >> DIM=2: the GPU kernels are 3D only; this 2D build is CPU-only)
-GPU_MODE = off
-endif
-endif
-ifeq ($(GPU_MODE),metal)
-OPTIONS    += -DDTFE_GPU -DGPU_BACKEND_NAME=\"Metal\"
-OPTIONS_PS += -DPS_GPU -DGPU_BACKEND_NAME=\"Metal\"
-DTFE_GPU_OBJS = $(OBJ_DIR)/dtfe_metal_host$(OBJ_EXT)
-DTFE_GPU_L_OBJS = $(OBJ_DIR)/dtfe_metal_host_l$(OBJ_EXT)
-PS_GPU_OBJS = $(OBJ_DIR_PS)/ps_metal_host$(OBJ_EXT)
-GPU_LIBS = -framework Metal -framework Foundation
-GPU_BUILD_ARG = METAL=1
-endif
-
-# A build must never mix GPU-mode and plain objects (they disagree about PS_GPU). The mode is stamped in the
-# object dir; when it changes, all its objects are wiped first. '.build_mode' records the make argument
-# ("METAL=1", empty for CPU-only) so tests can rebuild in the same mode: make PS-DTFE $$(cat o_ps/.build_mode)
-.PHONY: ps_gpu_mode_check
-ps_gpu_mode_check:
+# A build must never mix objects of two builds (other flags, another precision or dimension). They are stamped in the
+# object dir; when one changes, all its objects are wiped first. '.build_mode' records the make arguments so tests can
+# rebuild in the same mode: make PS-DTFE $$(cat o_ps/.build_mode)
+.PHONY: ps_mode_check
+ps_mode_check:
 	@$(MKDIR_P) $(OBJ_DIR_PS)
-	@if [ ! -f $(OBJ_DIR_PS)/.gpu_mode_$(GPU_MODE) ] || [ ! -f $(OBJ_DIR_PS)/.dim_$(DIM) ] || [ ! -f $(OBJ_DIR_PS)/.prec_$(PRECISION) ] || [ ! -f $(OBJ_DIR_PS)/.tbb_$(TBB_PS) ] || [ ! -f $(OBJ_DIR_PS)/.deflate_$(HAVE_LIBDEFLATE) ] || [ ! -f $(OBJ_DIR_PS)/$(FLAGS_STAMP) ] || { [ -n "$(FPC_STAMP)" ] && [ ! -f $(OBJ_DIR_PS)/$(FPC_STAMP) ]; }; then \
-		echo ">> PS build mode is now '$(GPU_MODE)', $(DIM)D, $(PRECISION), $(BUILD_MODE) (flags $(FLAGS_SUM)), TBB=$(TBB_PS), libdeflate=$(HAVE_LIBDEFLATE)$(if $(FPC_STAMP),$(comma) no FMA contraction); wiping $(OBJ_DIR_PS) to avoid mixed objects"; \
-		rm -f $(OBJ_DIR_PS)/*$(OBJ_EXT) $(OBJ_DIR_PS)/*.d $(OBJ_DIR_PS)/ps_deposit_msl.h $(OBJ_DIR_PS)/.gpu_mode_* $(OBJ_DIR_PS)/.dim_* $(OBJ_DIR_PS)/.prec_* $(OBJ_DIR_PS)/.tbb_* $(OBJ_DIR_PS)/.deflate_* $(OBJ_DIR_PS)/.fpc_* $(OBJ_DIR_PS)/.flags_* $(OBJ_DIR_PS)/.metal_mode_* $(OBJ_DIR_PS)/.build_mode; \
-		touch $(OBJ_DIR_PS)/.gpu_mode_$(GPU_MODE) $(OBJ_DIR_PS)/.dim_$(DIM) $(OBJ_DIR_PS)/.prec_$(PRECISION) $(OBJ_DIR_PS)/.tbb_$(TBB_PS) $(OBJ_DIR_PS)/.deflate_$(HAVE_LIBDEFLATE) $(OBJ_DIR_PS)/$(FLAGS_STAMP) $(if $(FPC_STAMP),$(OBJ_DIR_PS)/$(FPC_STAMP)); \
-		printf '%s' "$(strip $(GPU_BUILD_ARG) $(PREC_BUILD_ARG) $(TBB_BUILD_ARG) $(DIM_BUILD_ARG))" > $(OBJ_DIR_PS)/.build_mode; \
+	@if [ ! -f $(OBJ_DIR_PS)/.dim_$(DIM) ] || [ ! -f $(OBJ_DIR_PS)/.prec_$(PRECISION) ] || [ ! -f $(OBJ_DIR_PS)/.tbb_$(TBB_PS) ] || [ ! -f $(OBJ_DIR_PS)/.deflate_$(HAVE_LIBDEFLATE) ] || [ ! -f $(OBJ_DIR_PS)/$(FLAGS_STAMP) ] || { [ -n "$(FPC_STAMP)" ] && [ ! -f $(OBJ_DIR_PS)/$(FPC_STAMP) ]; }; then \
+		echo ">> PS build mode is now $(DIM)D, $(PRECISION), $(BUILD_MODE) (flags $(FLAGS_SUM)), TBB=$(TBB_PS), libdeflate=$(HAVE_LIBDEFLATE)$(if $(FPC_STAMP),$(comma) no FMA contraction); wiping $(OBJ_DIR_PS) to avoid mixed objects"; \
+		rm -f $(OBJ_DIR_PS)/*$(OBJ_EXT) $(OBJ_DIR_PS)/*.d $(OBJ_DIR_PS)/.dim_* $(OBJ_DIR_PS)/.prec_* $(OBJ_DIR_PS)/.tbb_* $(OBJ_DIR_PS)/.deflate_* $(OBJ_DIR_PS)/.fpc_* $(OBJ_DIR_PS)/.flags_* $(OBJ_DIR_PS)/.build_mode; \
+		touch $(OBJ_DIR_PS)/.dim_$(DIM) $(OBJ_DIR_PS)/.prec_$(PRECISION) $(OBJ_DIR_PS)/.tbb_$(TBB_PS) $(OBJ_DIR_PS)/.deflate_$(HAVE_LIBDEFLATE) $(OBJ_DIR_PS)/$(FLAGS_STAMP) $(if $(FPC_STAMP),$(OBJ_DIR_PS)/$(FPC_STAMP)); \
+		printf '%s' "$(strip $(PREC_BUILD_ARG) $(TBB_BUILD_ARG) $(DIM_BUILD_ARG))" > $(OBJ_DIR_PS)/.build_mode; \
 	fi
 
-# Same guard for the standard build: the mode is stamped in o/ (which also holds the *_l library objects).
-.PHONY: dtfe_gpu_mode_check
-dtfe_gpu_mode_check:
+# Same guard for the standard build: stamped in o/ (which also holds the *_l library objects).
+.PHONY: dtfe_mode_check
+dtfe_mode_check:
 	@$(MKDIR_P) $(OBJ_DIR)
-	@if [ ! -f $(OBJ_DIR)/.gpu_mode_$(GPU_MODE) ] || [ ! -f $(OBJ_DIR)/.dim_$(DIM) ] || [ ! -f $(OBJ_DIR)/.prec_$(PRECISION) ] || [ ! -f $(OBJ_DIR)/.tbb_$(TBB_STD) ] || [ ! -f $(OBJ_DIR)/.deflate_$(HAVE_LIBDEFLATE) ] || [ ! -f $(OBJ_DIR)/$(FLAGS_STAMP) ] || { [ -n "$(FPC_STAMP)" ] && [ ! -f $(OBJ_DIR)/$(FPC_STAMP) ]; }; then \
-		echo ">> DTFE build mode is now '$(GPU_MODE)', $(DIM)D, $(PRECISION), $(BUILD_MODE) (flags $(FLAGS_SUM)), libdeflate=$(HAVE_LIBDEFLATE)$(if $(FPC_STAMP),$(comma) no FMA contraction); wiping $(OBJ_DIR) to avoid mixed objects"; \
-		rm -f $(OBJ_DIR)/*$(OBJ_EXT) $(OBJ_DIR)/*.d $(OBJ_DIR)/dtfe_deposit_msl.h $(OBJ_DIR)/.gpu_mode_* $(OBJ_DIR)/.dim_* $(OBJ_DIR)/.prec_* $(OBJ_DIR)/.tbb_* $(OBJ_DIR)/.deflate_* $(OBJ_DIR)/.fpc_* $(OBJ_DIR)/.flags_* $(OBJ_DIR)/.metal_mode_* $(OBJ_DIR)/.build_mode; \
-		touch $(OBJ_DIR)/.gpu_mode_$(GPU_MODE) $(OBJ_DIR)/.dim_$(DIM) $(OBJ_DIR)/.prec_$(PRECISION) $(OBJ_DIR)/.tbb_$(TBB_STD) $(OBJ_DIR)/.deflate_$(HAVE_LIBDEFLATE) $(OBJ_DIR)/$(FLAGS_STAMP) $(if $(FPC_STAMP),$(OBJ_DIR)/$(FPC_STAMP)); \
-		printf '%s' "$(strip $(GPU_BUILD_ARG) $(PREC_BUILD_ARG) $(DIM_BUILD_ARG))" > $(OBJ_DIR)/.build_mode; \
+	@if [ ! -f $(OBJ_DIR)/.dim_$(DIM) ] || [ ! -f $(OBJ_DIR)/.prec_$(PRECISION) ] || [ ! -f $(OBJ_DIR)/.tbb_$(TBB_STD) ] || [ ! -f $(OBJ_DIR)/.deflate_$(HAVE_LIBDEFLATE) ] || [ ! -f $(OBJ_DIR)/$(FLAGS_STAMP) ] || { [ -n "$(FPC_STAMP)" ] && [ ! -f $(OBJ_DIR)/$(FPC_STAMP) ]; }; then \
+		echo ">> DTFE build mode is now $(DIM)D, $(PRECISION), $(BUILD_MODE) (flags $(FLAGS_SUM)), libdeflate=$(HAVE_LIBDEFLATE)$(if $(FPC_STAMP),$(comma) no FMA contraction); wiping $(OBJ_DIR) to avoid mixed objects"; \
+		rm -f $(OBJ_DIR)/*$(OBJ_EXT) $(OBJ_DIR)/*.d $(OBJ_DIR)/.dim_* $(OBJ_DIR)/.prec_* $(OBJ_DIR)/.tbb_* $(OBJ_DIR)/.deflate_* $(OBJ_DIR)/.fpc_* $(OBJ_DIR)/.flags_* $(OBJ_DIR)/.build_mode; \
+		touch $(OBJ_DIR)/.dim_$(DIM) $(OBJ_DIR)/.prec_$(PRECISION) $(OBJ_DIR)/.tbb_$(TBB_STD) $(OBJ_DIR)/.deflate_$(HAVE_LIBDEFLATE) $(OBJ_DIR)/$(FLAGS_STAMP) $(if $(FPC_STAMP),$(OBJ_DIR)/$(FPC_STAMP)); \
+		printf '%s' "$(strip $(PREC_BUILD_ARG) $(DIM_BUILD_ARG))" > $(OBJ_DIR)/.build_mode; \
 	fi
 
 #------------------------ options usefull when using DTFE as a library
@@ -471,15 +440,16 @@ COMPILE_FLAGS_PS += $(ARCH_FLAGS)
 # toolchain as $(CC).
 WIN_DEFS =
 WIN_LIBS =
+WIN_OBJS =
+WIN_OBJS_PS =
 ifeq ($(PLATFORM),windows)
     WIN_DEFS = -D_FILE_OFFSET_BITS=64 -D_WIN32_WINNT=0x0A00 -D_USE_MATH_DEFINES -D_POSIX_THREAD_SAFE_FUNCTIONS=200112L
     WIN_RES ?= $(patsubst %g++,%windres,$(patsubst %g++-posix,%windres,$(lastword $(CC))))
     COMPILE_FLAGS    += $(WIN_DEFS)
     COMPILE_FLAGS_PS += $(WIN_DEFS)
-    DTFE_GPU_OBJS += $(OBJ_DIR)/win_compat$(OBJ_EXT) $(OBJ_DIR)/lamina_res$(OBJ_EXT)
-    PS_GPU_OBJS   += $(OBJ_DIR_PS)/win_compat$(OBJ_EXT) $(OBJ_DIR_PS)/lamina_res$(OBJ_EXT)
+    WIN_OBJS    = $(OBJ_DIR)/win_compat$(OBJ_EXT) $(OBJ_DIR)/lamina_res$(OBJ_EXT)
+    WIN_OBJS_PS = $(OBJ_DIR_PS)/win_compat$(OBJ_EXT) $(OBJ_DIR_PS)/lamina_res$(OBJ_EXT)
     WIN_LIBS = -lshell32
-    GPU_LIBS += $(WIN_LIBS)
 endif
 
 # GCC fuses a*b + c (FMA) across statements by default where the target has FMA, so a value's last bit would depend
@@ -494,7 +464,7 @@ endif
 FPC_STAMP := $(if $(filter 1,$(CC_IS_GCC)),.fpc_off,)
 comma := ,
 # BUILD_MODE, ARCH_FLAGS and EXTRA_FLAGS change every object: stamped in the object dirs (the mode and a checksum
-# of the three), so a switch wipes the objects like a GPU-mode switch.
+# of the three), so a switch wipes the objects (DTFE, PS-DTFE) or recompiles them (lamina, lamina-app).
 FLAGS_SUM := $(shell printf '%s' '$(subst ',,$(BUILD_MODE)|$(ARCH_FLAGS)|$(EXTRA_FLAGS))' | cksum | cut -d' ' -f1)
 FLAGS_STAMP := .flags_$(BUILD_MODE)_$(FLAGS_SUM)
 
@@ -569,9 +539,9 @@ auto_tune.deps                = auto_tune.cc $(AUTO_TUNE_PARTS) auto_tune.h user
 scratch_alloc.deps            = scratch_alloc.cc scratch_alloc.h
 scratch_alloc_stub.deps       = scratch_alloc_stub.cc scratch_alloc.h
 unaveraged_interpolation.deps = CGAL_triangulation/unaveraged_interpolation.cc $(TRIANG_HEADERS)
-averaged_interpolation_1.deps = CGAL_triangulation/averaged_interpolation_1.cc CGAL_triangulation/gpu_host.h $(TRIANG_HEADERS)
+averaged_interpolation_1.deps = CGAL_triangulation/averaged_interpolation_1.cc $(TRIANG_HEADERS)
 averaged_interpolation_2.deps = CGAL_triangulation/averaged_interpolation_2.cc $(TRIANG_HEADERS)
-ps_interpolation.deps         = CGAL_triangulation/ps_interpolation.cc $(PS_INTERP_PARTS) CGAL_triangulation/gpu_host.h CGAL_triangulation/mesh_deposit.h CGAL_triangulation/flat_delaunay.h CGAL_triangulation/flat_vectors.h CGAL_triangulation/ps_flat_partition.h $(TRIANG_HEADERS)
+ps_interpolation.deps         = CGAL_triangulation/ps_interpolation.cc $(PS_INTERP_PARTS) CGAL_triangulation/mesh_deposit.h CGAL_triangulation/flat_delaunay.h CGAL_triangulation/flat_vectors.h CGAL_triangulation/ps_flat_partition.h $(TRIANG_HEADERS)
 # the shared-face deposit (its driver and kernel: no CGAL)
 mesh_deposit.deps             = CGAL_triangulation/mesh_deposit.cc CGAL_triangulation/mesh_deposit.h CGAL_triangulation/mesh_batch.h CGAL_triangulation/mesh_faces.h thread_count.h
 # ... and a lattice's
@@ -650,58 +620,39 @@ R3D_FLAGS = -x c -std=c99 -O3 $(if $(filter windows,$(PLATFORM)),,-fPIC) -fomit-
 $(OBJ_DIR)/r3d$(OBJ_EXT) $(OBJ_DIR_PS)/r3d$(OBJ_EXT): $(R3D_SRC) third_party/r3d/r3d.h third_party/r3d/r3d-config.h Makefile
 	$(CC) $(R3D_FLAGS) -o $@ -c $(R3D_SRC)
 
-# The Metal GPU deposit hosts (METAL=1 only) embed their kernel source through a generated header, so the binary
-# needs no runtime file lookup. $(call embed_kernel,DIR,NAME,ARRAY,PIECES) writes DIR/NAME_msl.h: the PIECES,
-# concatenated in this order, as the string ARRAY (shared helpers and parameter headers first, then the kernels).
-define embed_kernel
-$(1)/$(2)_msl.h: $(4) Makefile
-	@$$(MKDIR_P) $(1)
-	{ printf 'static const char $(3)[] = R"MSL(\n'; cat $(4); printf '\n)MSL";\n'; } > $$@.tmp
-	mv $$@.tmp $$@
-endef
-$(eval $(call embed_kernel,$(OBJ_DIR_PS),ps_deposit,PS_DEPOSIT_MSL,metal/exact_clip.metal.inc metal/fixed_words.metal.inc $(SRC)/CGAL_triangulation/ps_kernel_params.h metal/ps_common.metal.inc metal/ps_deposit.metal))
-$(eval $(call embed_kernel,$(OBJ_DIR),dtfe_deposit,DTFE_DEPOSIT_MSL,metal/exact_clip.metal.inc metal/fixed_words.metal.inc $(SRC)/CGAL_triangulation/dtfe_deposit_params.h metal/dtfe_deposit.metal))
-
-$(OBJ_DIR_PS)/ps_metal_host$(OBJ_EXT): $(SRC)/CGAL_triangulation/ps_metal_host.cc $(SRC)/CGAL_triangulation/gpu_host.h $(SRC)/CGAL_triangulation/gpu_metal_retry.h $(SRC)/CGAL_triangulation/ps_deposit_params.h $(SRC)/CGAL_triangulation/ps_kernel_params.h $(SRC)/fixed_units.h $(OBJ_DIR_PS)/ps_deposit_msl.h Makefile
-	$(CC) $(COMPILE_FLAGS_PS) -isystem third_party/metal-cpp -I $(OBJ_DIR_PS) -o $@ -c $(SRC)/CGAL_triangulation/ps_metal_host.cc
-
-# the standard host: one object for the programs, one (*_l) for the library
-$(OBJ_DIR)/dtfe_metal_host$(OBJ_EXT) $(OBJ_DIR)/dtfe_metal_host_l$(OBJ_EXT): $(SRC)/CGAL_triangulation/dtfe_metal_host.cc $(SRC)/CGAL_triangulation/gpu_host.h $(SRC)/CGAL_triangulation/gpu_metal_retry.h $(SRC)/CGAL_triangulation/dtfe_gpu_fixed.h $(SRC)/CGAL_triangulation/ps_deposit_params.h $(SRC)/CGAL_triangulation/dtfe_deposit_params.h $(OBJ_DIR)/dtfe_deposit_msl.h Makefile
-	$(CC) $(COMPILE_FLAGS) $(PIC) -isystem third_party/metal-cpp -I $(OBJ_DIR) -o $@ -c $(SRC)/CGAL_triangulation/dtfe_metal_host.cc
-
 ############################# The programs and the library ##################################
 # DOUBLE=1 and DIM=2 name their pairs by BIN_SUFFIX.
 # The mode check must FINISH before any object/header rule starts: under -j its wipe would run concurrently with
 # sibling prerequisites and delete files mid-recipe. The recursive $(MAKE) starts only after the check's recipe.
-DTFE: dtfe_gpu_mode_check
+DTFE: dtfe_mode_check
 	@$(MAKE) DTFE-build
 
-PS-DTFE: ps_gpu_mode_check
+PS-DTFE: ps_mode_check
 	@$(MAKE) PS-DTFE-build
 
-# $(call program_rule,NAME,DIR,FLAGS,MKDIR,GPU-OBJECTS,TBB-LIBRARIES): NAME-build compiles build_info and links
+# $(call program_rule,NAME,DIR,FLAGS,MKDIR,WINDOWS-OBJECTS,TBB-LIBRARIES): NAME-build compiles build_info and links
 # $(BIN_DIR)/NAME$(BIN_SUFFIX) from DIR's objects
 define program_rule
 $(1)-build: $(4) $(call objs,$(2),$(PROGRAM_HEAD) $(PROGRAM_TAIL)) $(5) Makefile
 	$$(CC) $$($(3)) $$(BUILD_INFO_FLAGS) -o $(2)/build_info$(OBJ_EXT) -c $(SRC)/build_info.cc
-	$$(CC) $$($(3)) $(call objs,$(2),$(PROGRAM_HEAD) build_info $(PROGRAM_TAIL)) $(5) $$(DTFE_LIB) $$(GPU_LIBS) $(6) -o $(BIN_DIR)/$(1)$$(BIN_SUFFIX)$(EXE_EXT)
+	$$(CC) $$($(3)) $(call objs,$(2),$(PROGRAM_HEAD) build_info $(PROGRAM_TAIL)) $(5) $$(DTFE_LIB) $$(WIN_LIBS) $(6) -o $(BIN_DIR)/$(1)$$(BIN_SUFFIX)$(EXE_EXT)
 endef
-$(eval $(call program_rule,DTFE,$(OBJ_DIR),COMPILE_FLAGS,set_directories,$(DTFE_GPU_OBJS),$(STD_TBB_LIBS)))
-$(eval $(call program_rule,PS-DTFE,$(OBJ_DIR_PS),COMPILE_FLAGS_PS,set_directories_ps,$(PS_GPU_OBJS),$(PS_TBB_LIBS)))
+$(eval $(call program_rule,DTFE,$(OBJ_DIR),COMPILE_FLAGS,set_directories,$(WIN_OBJS),$(STD_TBB_LIBS)))
+$(eval $(call program_rule,PS-DTFE,$(OBJ_DIR_PS),COMPILE_FLAGS_PS,set_directories_ps,$(WIN_OBJS_PS),$(PS_TBB_LIBS)))
 
 # the shared library libDTFE: the same wipe-vs-build serialization (it shares $(OBJ_DIR))
-library: dtfe_gpu_mode_check
+library: dtfe_mode_check
 	@$(MAKE) library-build
 
-library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(DTFE_GPU_L_OBJS) Makefile
-	$(CC) $(COMPILE_FLAGS) -shared $(LIBRARY_OBJS) $(DTFE_GPU_L_OBJS) $(DTFE_LIB) $(GPU_LIBS) $(STD_TBB_LIBS) -o $(LIB_DIR)/libDTFE$(SHARED_EXT)
+library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) Makefile
+	$(CC) $(COMPILE_FLAGS) -shared $(LIBRARY_OBJS) $(DTFE_LIB) $(WIN_LIBS) $(STD_TBB_LIBS) -o $(LIB_DIR)/libDTFE$(SHARED_EXT)
 
 
 ############################# lamina: voids and each field's extrema of any output (src/analysis) ######################
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main run_times voids extrema spectral smooth3d spectrum3d catalogue_io grid_input json_impl util fieldset pointstack tool_coarse copy_kernels bricks tool_bricks disk_plan run_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate watershed tool_basins tool_voidtree void_tables void_bodies slice_marks void_targets phase_line tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton tool_skeleton_mesh scene3d presets3d tool_view3d tess_cache tool_explore preset_needs tool_tables tool_twin tool_box_set box_set_pairs set_model expansion twin_match twin_pm pm_force batch_fft derived_cube line_sums half_smooth block_reader particle_rows fof tool_antihalos tool_streams tool_stream_velocities nearest_grid tool_foldclass void_shares sheet_count tool_multistream quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so point_env tool_zoom nexus_scales nexus tool_nexus tng_columns tool_tngfields $(LAMINA_SWEEP)
+LAMINA_NAMES = lamina_main cli run_times voids extrema spectral smooth3d spectrum3d catalogue_io grid_input json_impl util fieldset pointstack tool_coarse copy_kernels bricks tool_bricks disk_plan run_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate watershed tool_basins tool_voidtree void_tables void_bodies slice_marks void_targets phase_line tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton tool_skeleton_mesh scene3d presets3d tool_view3d tess_cache tool_explore preset_needs tool_tables tool_twin tool_box_set box_set_pairs set_model expansion twin_match twin_files twin_pm pm_force batch_fft derived_cube line_sums half_smooth block_reader particle_rows fof tool_antihalos tool_streams tool_stream_velocities nearest_grid tool_foldclass void_shares sheet_count tool_multistream quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so point_env tool_zoom nexus_scales nexus tool_nexus tng_columns tool_tngfields $(LAMINA_SWEEP)
 # (DTFE's sweep over the whole box, for the values at the particles: lamina tng-fields)
 LAMINA_SWEEP = std_sweep mesh_deposit flat_delaunay flat_predicates
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
@@ -720,6 +671,12 @@ lamina$(EXE_EXT): $(LAMINA_OBJS) $(LAMINA_WIN_OBJS)
 	$(CC) $(LAMINA_FLAGS) $(BUILD_INFO_FLAGS) -c $(SRC)/build_info.cc -o $(LAMINA_OBJ_DIR)/build_info$(OBJ_EXT)
 	$(CC) $(LAMINA_FLAGS) $(LAMINA_OBJS) $(LAMINA_OBJ_DIR)/build_info$(OBJ_EXT) $(LAMINA_WIN_OBJS) $(LAMINA_LIBS) -o $@
 
+# the flags' stamp: other flags make it anew, and it is then younger than every object. It holds the flags, for a suite
+# that builds with these objects (tests/treepm_force_check.sh)
+$(LAMINA_OBJS): $(LAMINA_OBJ_DIR)/$(FLAGS_STAMP)
+%/$(FLAGS_STAMP):
+	@$(MKDIR_P) $(@D) && rm -f $(@D)/.flags_* && printf '%s\n' $(foreach v,BUILD_MODE ARCH_FLAGS EXTRA_FLAGS,'$(v)=$(subst ',,$($(v)))') > $@
+
 $(LAMINA_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/analysis/%.cc Makefile | $(LAMINA_OBJ_DIR)
 	$(CC) $(LAMINA_FLAGS) $(INCLUDES) -c $< -o $@
 
@@ -735,10 +692,14 @@ $(LAMINA_OBJ_DIR)/h5util$(OBJ_EXT): $(LAMINA_OBJ_DIR)/.blosc_$(HAVE_BLOSC)
 # the tree solver's force sums: fused multiply-adds and vectorised square roots (its results are checked against an
 # exact sum, not bit by bit)
 $(LAMINA_OBJ_DIR)/treepm$(OBJ_EXT): LAMINA_FLAGS += -ffp-contract=fast -fno-math-errno -fno-trapping-math
-# its GPU (Metal on Apple silicon; a machine without gets an object that says so), the kernels embedded as the deposits'
+# its GPU (Metal on Apple silicon; a machine without gets an object that says so), its kernels embedded as a string:
+# the program needs no file at run time
 ifeq ($(PLATFORM)-$(ARCH),macos-arm64)
 ifneq ($(wildcard third_party/metal-cpp/Metal/Metal.hpp),)
-$(eval $(call embed_kernel,$(LAMINA_OBJ_DIR),treepm,TREEPM_MSL,$(SRC)/analysis/treepm_gpu_params.h metal/treepm.metal))
+TREEPM_KERNEL = $(SRC)/analysis/treepm_gpu_params.h metal/treepm.metal
+$(LAMINA_OBJ_DIR)/treepm_msl.h: $(TREEPM_KERNEL) Makefile | $(LAMINA_OBJ_DIR)
+	{ printf 'static const char TREEPM_MSL[] = R"MSL(\n'; cat $(TREEPM_KERNEL); printf '\n)MSL";\n'; } > $@.tmp
+	mv $@.tmp $@
 $(LAMINA_OBJ_DIR)/treepm_gpu$(OBJ_EXT): $(LAMINA_OBJ_DIR)/treepm_msl.h
 $(LAMINA_OBJ_DIR)/treepm_gpu$(OBJ_EXT): LAMINA_FLAGS += -DLAMINA_METAL -isystem third_party/metal-cpp -I $(LAMINA_OBJ_DIR)
 LAMINA_LIBS += -framework Metal -framework Foundation
@@ -766,8 +727,8 @@ $(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT): $(SRC)/win/lamina.rc $(SRC)/win/lamina.m
 # Built on lamina's library objects. Qt comes from pkg-config (Homebrew: brew install qt; Debian/Ubuntu:
 # qt6-base-dev). No moc: the app's classes use lambdas and plain callbacks, not Qt's signal macros.
 APP_OBJ_DIR = ./o_app
-APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check job_tabs_plan job_lists shown_job run_logs looks figures_tab figure_export setup_dialog stroke_fill stroke_check explore_canvas vector_arrows explore_tab overlay_search explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_runs explore_save figure_draw explore_zoom_ui explore_server_ui explore_answer_ui volume_rhi scene_rhi volume_check gpu_sums view3d_draw view3d_painter view3d_ui explore_3d_ui view_line explore_steps explore_tables explore_missing explore_presets_ui explore_preset_overlays explore_preset_maps explore_preset_zooms explore_preset_phase phase_chart explore_preset_grids explore_preset_pages wrap_row sim_window twin_dialog quijote_dialog zoom_dialog plots_tab quiet_work
-APP_LAMINA = runlog run_times machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_plan tng_columns h5util util proc json_impl run_layout explore_data explore_view explore_slice batch_fft derived_cube line_sums half_smooth block_reader particle_rows explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton scene3d presets3d void_tables preset_needs void_bodies slice_marks void_targets phase_line table_io smooth3d halocat groupcat sublink tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack copy_kernels bricks expansion twin_match set_model quijote
+APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check job_tabs_plan job_lists shown_job run_logs looks figures_tab figure_export setup_dialog stroke_fill stroke_check explore_canvas vector_arrows explore_tab overlay_search explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_runs explore_save figure_draw explore_zoom_ui explore_server_ui explore_answer_ui volume_rhi scene_rhi volume_check view3d_draw view3d_painter view3d_ui explore_3d_ui view_line explore_steps explore_tables explore_missing explore_presets_ui explore_preset_overlays explore_preset_maps explore_preset_zooms explore_preset_phase phase_chart explore_preset_grids explore_preset_pages wrap_row sim_window twin_dialog quijote_dialog zoom_dialog plots_tab quiet_work
+APP_LAMINA = cli runlog run_times machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_plan tng_columns h5util util proc json_impl run_layout explore_data explore_view explore_slice batch_fft derived_cube line_sums half_smooth block_reader particle_rows explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton scene3d presets3d void_tables preset_needs void_bodies slice_marks void_targets phase_line table_io smooth3d halocat groupcat sublink tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack copy_kernels bricks expansion theory grid_input twin_match set_model quijote
 APP_OBJS = $(addprefix $(APP_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_NAMES)))
 QT_PKG = Qt6Widgets
 QT_PKG_CONFIG = pkg-config
@@ -814,6 +775,7 @@ lamina-app$(EXE_EXT): $(APP_OBJS) $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(O
 	$(CC) $(LAMINA_FLAGS) $(BUILD_INFO_FLAGS) -c $(SRC)/build_info.cc -o $(APP_OBJ_DIR)/build_info$(OBJ_EXT)
 	$(CC) $(LAMINA_FLAGS) $^ $(APP_OBJ_DIR)/build_info$(OBJ_EXT) $(QT_LIBS) $(LAMINA_LIBS) $(if $(filter windows,$(PLATFORM)),-mwindows) -o $@
 
+$(APP_OBJS): $(APP_OBJ_DIR)/$(FLAGS_STAMP)
 $(APP_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/app/%.cc Makefile | $(APP_OBJ_DIR)
 	@[ -n "$(QT_CFLAGS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
 	$(CC) $(LAMINA_FLAGS) $(if $(filter windows,$(PLATFORM)),,-fPIC) $(QT_CFLAGS) $(INCLUDES) -c $< -o $@
@@ -834,7 +796,7 @@ clean:
 	$(RM_RF) $(BIN_DIR)/DTFE$(EXE_EXT) $(BIN_DIR)/PS-DTFE$(EXE_EXT) $(BIN_DIR)/DTFE-double$(EXE_EXT) $(BIN_DIR)/PS-DTFE-double$(EXE_EXT) $(BIN_DIR)/DTFE-2d*$(EXE_EXT) $(BIN_DIR)/PS-DTFE-2d*$(EXE_EXT) ./o_2d*/*$(OBJ_EXT) ./o_ps_2d*/*$(OBJ_EXT) ./o_2d*/*.d ./o_ps_2d*/*.d ./o/*$(OBJ_EXT) ./o_ps/*$(OBJ_EXT) ./o/*.d ./o_ps/*.d ./o_d/*$(OBJ_EXT) ./o_ps_d/*$(OBJ_EXT) ./o_d/*.d ./o_ps_d/*.d $(LIB_DIR)/*DTFE$(SHARED_EXT) $(BIN_DIR)/lamina$(EXE_EXT) $(LAMINA_OBJ_DIR)/*$(OBJ_EXT) $(LAMINA_OBJ_DIR)/*.d $(BIN_DIR)/lamina-app$(EXE_EXT) $(APP_OBJ_DIR)/*$(OBJ_EXT) $(APP_OBJ_DIR)/*.d
 
 # ---- make check: a quick test of the built 3D pair, ./DTFE and ./PS-DTFE, with no simulation data. It builds nothing
-# (a plain 'make DTFE' could change the build mode and wipe a METAL=1 build). Runs tests/run_tests.py,
+# (a plain 'make DTFE' could change the build mode and wipe the objects). Runs tests/run_tests.py,
 # tests/dtfe_mc_average_check.sh and tests/ps_smoke_test.sh with the python that scripts/h5py_python.sh finds.
 .PHONY: check
 check:

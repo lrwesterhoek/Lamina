@@ -1573,10 +1573,9 @@ def _precision_problems(estimator: str, precision: str, dim: int = 3) -> list[tu
     if precision not in PRECISIONS:
         return [("error", f"unknown precision '{precision}' (single or double)")]
     if precision == "double" and not binary_built(estimator, "double", dim):
-        gpu = "" if dim == 2 else ", with METAL=1 on Apple Silicon"
         return [("error", f"the double-precision program {binary_name(estimator, 'double', dim)} is not built: "
                           + ("Setup builds the pair (or " if dim == 3 else "build it with ")
-                          + f"'{build_hint('double', dim)}'{gpu}" + (")" if dim == 3 else ""))]
+                          + f"'{build_hint('double', dim)}'" + (")" if dim == 3 else ""))]
     return []
 
 
@@ -2473,12 +2472,6 @@ def gpu_backend(estimator: str, precision: str = "single", dim: int = 3) -> str:
         if (objdir / f".gpu_mode_{stamp}").exists():
             return name
     return ""
-
-
-def gpu_compiler() -> str:
-    """The GPU build this machine offers: 'METAL=1' on a Mac (the Metal host needs only the system SDK);
-    '' elsewhere -- the GPU code is Metal-only, so the build is then CPU-only."""
-    return "METAL=1" if sys.platform == "darwin" else ""
 
 
 def tbb_built(precision: str = "single", dim: int = 3) -> bool:

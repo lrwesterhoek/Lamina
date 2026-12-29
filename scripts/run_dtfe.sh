@@ -4,8 +4,8 @@
 # simulation (-s or LAMINA_SIM). It runs 'lamina run dtfe' (./lamina).
 #
 # Options: -d DIR (--sim-dir), -s SIM (--sim), -g N (--grid), -n K (--subsamples: k^3 Monte-Carlo points per cell),
-#   -m (--gpu: starts the program with LAMINA_GPU=1), -e (--exact, the default) or --sampled, --run-mode MODE (gentle,
-#   balanced or performance; auto passes nothing), -h (--help), --version; then snapshot numbers (default 99).
+#   -e (--exact, the default) or --sampled, --run-mode MODE (gentle, balanced or performance; auto passes nothing),
+#   -h (--help), --version; then snapshot numbers (default 99).
 # Defaults: 512^3 cells, padding 15, the exact cell average, the density, the velocity and its divergence and shear.
 #   Every knob (environment) is in docs/tng.md's knob table; DRY_RUN=1 prints the commands and runs
 #   nothing, AUTO_TUNE_REPORT=1 prints the auto-tuner's report per snapshot and computes nothing.

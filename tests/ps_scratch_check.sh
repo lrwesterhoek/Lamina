@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # --scratch-dir (out-of-core mmap accumulators, src/scratch_alloc.cc): outputs must be bit-identical to an in-RAM run.
-# LAMINA_SCRATCH_MIN_GB is set tiny so small grids use the route. Portable to Linux; B (GPU) SKIPs on a CPU build.
+# LAMINA_SCRATCH_MIN_GB is set tiny so small grids use the route. Portable to Linux.
 #   C no leftover files in the scratch folder   D an iCloud path and a missing folder are rejected   S staged-merge spill
 #   M the macOS zero-fill route holds one full grid in memory at a time (tests/scratch_fill_check.cpp, on any system)
 #   P a sweep of the box: its grids go to the scratch folder where they cannot go straight into the output files
@@ -32,10 +32,6 @@ if [ "${1:-}" != "--no-build" ]; then
     make PS-DTFE ${BUILD_MODE:+"$BUILD_MODE"} >/dev/null
 fi
 [ -x "${BIN}" ] || { echo "FAIL: ${BIN} not built"; exit 1; }
-# GPU deposit compiled in: the build mode names METAL=1 (the mere absence of o_ps/.gpu_mode_off would also call a
-# never-stamped tree "GPU")
-GPU_BUILT=0
-grep -q "METAL=1" o_ps/.build_mode 2>/dev/null && GPU_BUILT=1
 
 echo ">> generating test snapshot ..."
 "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP}" --n "${N}" --box "${BOX}" \
@@ -82,25 +78,6 @@ if [ "$(uname -s)" = Darwin ]; then
 else
     check_ok "A the zero-fill route is off here (macOS only): ${NZF:-no} grid(s) moved, the count printed" \
         $([ "${NZF:-x}" = 0 ] && echo 1 || echo 0)
-fi
-
-# ---------- (B) GPU parity path: exact fixed-point sums, merged in index order, so the scratch run ----------
-# equals the plain --gpu run byte for byte
-if [ "${GPU_BUILT}" -eq 1 ]; then
-    echo ">> B: GPU deposit path (exact fixed-point sums: bit-identity)"
-    "${BIN}" "${SNAP}" "${TMP}/scr_g_ref" "${BASEARGS[@]}" --gpu --partition 2 2 2 \
-        --max-concurrent 1 > "${TMP}/scr_g_ref.log" 2>&1
-    LAMINA_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_g_mm" "${BASEARGS[@]}" --gpu \
-        --partition 2 2 2 --max-concurrent 1 --scratch-dir "${SC}" > "${TMP}/scr_g_mm.log" 2>&1
-    # a CPU fallback in one run of the pair (GPU contention) breaks the identity for another reason: say so
-    if grep -q "using the CPU deposit\|deposit unavailable\|ran on the CPU instead" "${TMP}/scr_g_ref.log" "${TMP}/scr_g_mm.log"; then
-        echo "        (a GPU run fell back to the CPU: see ${TMP}/scr_g_ref.log / scr_g_mm.log)"
-        check_ok "B GPU runs stayed on the GPU" 0
-    else
-        compare_outputs "${TMP}/scr_g_ref" "${TMP}/scr_g_mm" "B GPU scratch run:"
-    fi
-else
-    echo "   SKIP  B (this build has no GPU backend)"
 fi
 
 # ---------- (S) the staged ordered merge's spill into the scratch folder ----------

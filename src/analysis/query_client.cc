@@ -81,12 +81,6 @@ std::string make_workdir() {
     return buf.data();
 }
 
-std::string join(const std::vector<std::string>& v) {
-    std::string s;
-    for (size_t i = 0; i < v.size(); i++) s += (i ? " " : "") + v[i];
-    return s;
-}
-
 }  // namespace
 
 std::vector<std::string> server_command(const QueryServerOptions& o, const std::string& workdir) {
@@ -138,7 +132,6 @@ QueryServer::QueryServer(const QueryServerOptions& o) {
         }
         ChildSpec spec;
         spec.argv = command;
-        spec.env = o.env;
         spec.pipe_stdin = spec.pipe_stdout = true;
         spec.stderr_fd = log_fd_;
         spec.stderr_devnull = log_fd_ < 0 && o.verbose <= 0;
@@ -190,10 +183,7 @@ QueryServer::QueryServer(const QueryServerOptions& o) {
         if (o.peculiar) {                         // Estimator._read_scale_factor: the header's Time
             try {
                 h5::quiet();
-                h5::Id f = h5::open_file(o.snapshot);
-                h5::Id hd = h5::open_group(f, "Header");
-                const auto swift_a = h5::swift_header_value(f, "Time");      // (SWIFT's Time is cosmic time)
-                scale_factor = swift_a ? *swift_a : h5::attr_doubles(hd, "Time").at(0);
+                scale_factor = h5::header_value(h5::open_file(o.snapshot), "Time").value_or(1.0);
             } catch (...) {
                 scale_factor = 1.0;
             }
@@ -231,7 +221,7 @@ std::runtime_error QueryServer::failure(const std::string& what) {
         for (size_t i = from; i < lines.size(); i++) tail += (i > from ? "\n" : "") + lines[i];
     }
     std::string msg = "DTFE server " + what + " (exit code " + (code ? std::to_string(*code) : "None") +
-                      ").\n  command: " + join(command);
+                      ").\n  command: " + joined(command, " ");
     if (!tail.empty()) {
         msg += "\n  last log lines:";
         for (const auto& l : split_lines(tail)) msg += "\n    " + l;

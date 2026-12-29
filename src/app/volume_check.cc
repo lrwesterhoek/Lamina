@@ -9,6 +9,7 @@
 #include <iterator>
 #include <thread>
 
+#include "../analysis/json_get.h"
 #include "../analysis/presets3d.h"
 #include "../analysis/util.h"
 #include "volume_rhi.h"
@@ -40,10 +41,6 @@ view3d::Camera camera(const json::object& c) {
     if (const auto* t = c.if_contains("height")) cam.height = int(num(*t));
     if (const auto* t = c.if_contains("perspective")) cam.perspective = t->as_bool();
     return cam;
-}
-bool flag(const json::object& o, const char* k) {
-    const json::value* v = o.if_contains(k);
-    return v && v->is_bool() && v->as_bool();
 }
 double seconds_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
@@ -80,13 +77,13 @@ json::object one_cube(VolumeGpu& gpu, const json::object& c, int index) {
     p->qrange = {p->levels.size() > 1 ? p->levels[1] : 0.0, p->levels.empty() ? 1.0 : p->levels.back()};
     p->counts.assign(vol::kLevels, 0);
     for (uint8_t l : *q) p->counts[l]++;
-    p->log = flag(c, "log");
+    p->log = jget::flag(c, "log");
     p->key = "check " + std::to_string(index);
     std::vector<std::array<uint8_t, 3>> cols;
     for (const auto& e : c.at("colours").as_array())
         cols.push_back({uint8_t(num(e.as_array()[0])), uint8_t(num(e.as_array()[1])), uint8_t(num(e.as_array()[2]))});
     const auto table = vol::march_table(p->levels, num(c.at("range").as_array()[0]), num(c.at("range").as_array()[1]),
-                                        num(c.at("opacity")), cols, flag(c, "symmetric"));
+                                        num(c.at("opacity")), cols, jget::flag(c, "symmetric"));
     gpu.set_table(table);
     // choice 49-50: {"surfaces": [{level, rgb, alpha}], "region": {blocks: [0/1 ...], nb, f}}
     vol::Surfaces sf;
@@ -117,13 +114,13 @@ json::object one_cube(VolumeGpu& gpu, const json::object& c, int index) {
         const auto& v = vv.as_object();
         const auto cam = camera(v.at("cam").as_object());
         const int w = int(num(v.at("width"))), h = int(num(v.at("height")));
-        const bool half = flag(v, "half");
-        const QImage img = gpu.render(cam, lo, hi, w, h, half, flag(v, "shade"), flag(v, "jitter"));
+        const bool half = jget::flag(v, "half");
+        const QImage img = gpu.render(cam, lo, hi, w, h, half, jget::flag(v, "shade"), jget::flag(v, "jitter"));
         const double gpu_ms = gpu.last_ms();
         const auto mp = gpu.last_params();
-        const bool strips = flag(v, "strips");
+        const bool strips = jget::flag(v, "strips");
         const bool same = strips && same_in_strips(img, [&](const std::atomic<bool>* stop) {
-            return gpu.render(cam, lo, hi, w, h, half, flag(v, "shade"), flag(v, "jitter"), stop);
+            return gpu.render(cam, lo, hi, w, h, half, jget::flag(v, "shade"), jget::flag(v, "jitter"), stop);
         });
         const auto t1 = std::chrono::steady_clock::now();
         const auto ref = vol::raymarch_cpu(gpu.levels_of(half && gpu.ready(p->key, true))->data(),
@@ -150,26 +147,6 @@ json::object one_cube(VolumeGpu& gpu, const json::object& c, int index) {
                        {"shape", json::array{mp.shape[0], mp.shape[1], mp.shape[2]}}, {"masked", mp.masked},
                        {"clear", json::array{mp.c0, mp.c1}}};
         if (strips) o["strips_same"] = same;
-        if (mp.debug) {                          // LAMINA_MARCH_DEBUG: where the two marches' counts differ
-            int64_t det_less = 0, det_more = 0, drop_less = 0, drop_more = 0, smp_diff = 0;
-            json::array ex;
-            for (int y = 0; y < h; y++) {
-                const uchar* row = img.constScanLine(y);
-                for (int x = 0; x < w; x++) {
-                    int G[3], C[3];
-                    for (int k = 0; k < 3; k++)
-                        G[k] = row[4 * x + k],
-                        C[k] = int(std::lround(255.0 * ref[(size_t(y) * size_t(w) + size_t(x)) * 4 + size_t(k)]));
-                    det_less += G[0] < C[0], det_more += G[0] > C[0], drop_less += G[1] < C[1], drop_more += G[1] > C[1];
-                    smp_diff += G[2] != C[2];
-                    if ((G[0] != C[0] || G[1] != C[1]) && ex.size() < 16)
-                        ex.push_back(json::array{x, y, G[0], G[1], G[2], C[0], C[1], C[2]});
-                }
-            }
-            o["debug"] = json::object{{"det_less", det_less}, {"det_more", det_more}, {"drop_less", drop_less},
-                                      {"drop_more", drop_more}, {"samples_differ", smp_diff},
-                                      {"examples_x_y_gpu3_cpu3", ex}};
-        }
         if (const auto* path = v.if_contains("out"); path && path->is_string()) {
             const std::string s(path->as_string());
             std::ofstream f(s, std::ios::binary);
@@ -207,18 +184,18 @@ json::object one_scene(VolumeGpu& gpu, const json::object& r) {
         gpu.begin_upload(b->volume);
         while (!gpu.upload_step(0.05)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    const bool half = flag(r, "half") && gpu.ready(p.key, true), quick = flag(r, "quick");
+    const bool half = jget::flag(r, "half") && gpu.ready(p.key, true), quick = jget::flag(r, "quick");
     if (r.contains("cam_before"))                // (another camera first: every pass has to take the new one)
         gpu.render_scene(camera(r.at("cam_before").as_object()), p.lo, p.hi, w, h, half, b->look.shade, false, back, quick, layers);
-    QImage img = gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, flag(r, "jitter"), back, quick, layers);
+    QImage img = gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, jget::flag(r, "jitter"), back, quick, layers);
     const double first_ms = gpu.last_ms();
     // (a smaller one between, as while the view turns: the pictures change size and back)
     gpu.render_scene(cam, p.lo, p.hi, std::max(1, w / 2), std::max(1, h / 2), gpu.ready(p.key, true), b->look.shade, false, back, true);
     const double turn_ms = gpu.last_ms();
-    img = gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, flag(r, "jitter"), back, quick, layers);
+    img = gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, jget::flag(r, "jitter"), back, quick, layers);
     const double gpu_ms = gpu.last_ms();
     const bool same = same_in_strips(img, [&](const std::atomic<bool>* stop) {
-        return gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, flag(r, "jitter"), back, quick, layers, stop);
+        return gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, jget::flag(r, "jitter"), back, quick, layers, stop);
     });
     const auto t1 = std::chrono::steady_clock::now();
     const auto ref = scene::draw_cpu(*b->scene, {gpu.levels_of(half)->data(), gpu.blocks_of(half), &table}, gpu.last_params(),

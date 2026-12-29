@@ -15,6 +15,8 @@
 
 #include <boost/json.hpp>
 
+#include "text.h"
+
 class QButtonGroup;
 class QComboBox;
 class QFormLayout;
@@ -43,9 +45,6 @@ inline constexpr const char* kOpenKey = "open_sections";
 bool section_open(QSettings* settings, const std::string& key, bool dflt);
 void keep_section(QSettings* settings, const std::string& key, bool open);
 inline const int kGridPresets[] = {512, 1024, 2048, 4096};
-
-QString qs(const std::string& s);
-std::string ss(const QString& s);
 
 QLayout* flush(QLayout* layout);
 QGroupBox* group(const QString& title);                 // a titled group with a form (form_of)

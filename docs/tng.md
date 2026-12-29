@@ -120,11 +120,11 @@ pipeline's to `run pipeline`), so `./lamina` must be built (`make lamina`, or `s
 LAMINA_SIM=TNG100-3-Dark scripts/run_ps_dtfe.sh 50 99
 ```
 
-Both run Exact at 512^3 cells with the density, the velocity and its gradient, divergence, shear and vorticity, and `--periodic`;
-standard DTFE with `--padding 15`, PS-DTFE with `--ps-vertex-mass` and `--ps-caustics`. Their
-options are `-d DIR`, `-s SIM`, `-g N` (`--grid`), `-n K` (`--subsamples`), `-m` (`--gpu`), `-e` (`--exact`) or
-`--sampled`, `--run-mode MODE` and `-h` (`--help`). `SCALAR_DATASET=Potential` grids a per-particle dataset as the
-scalar field (`<prefix>.a_scalar`); give such a run its own `OUTPUT_PREFIX` (for PS-DTFE starting with `ps_`).
+Both run Exact at 512^3 cells with the density, the velocity and its gradient, divergence, shear and vorticity, and
+`--periodic`; standard DTFE with `--padding 15`, PS-DTFE with `--ps-vertex-mass` and `--ps-caustics`. Their options are
+`-d DIR`, `-s SIM`, `-g N` (`--grid`), `-n K` (`--subsamples`), `-e` (`--exact`) or `--sampled`, `--run-mode MODE` and
+`-h` (`--help`). `SCALAR_DATASET=Potential` grids a per-particle dataset as the scalar field (`<prefix>.a_scalar`); give
+such a run its own `OUTPUT_PREFIX` (for PS-DTFE starting with `ps_`).
 
 ## The pipeline
 
@@ -142,20 +142,20 @@ SIMS=all scripts/run_ps_pipeline.sh
 The run log holds everything the program says; the screen shows a short version of it. `LAMINA_VERBOSE` sets both. A
 driver writes `<prefix>.runlog.partial` while the program runs and renames it to `<prefix>.runlog` on success or
 `<prefix>.runlog.failed` on a failure, so `.runlog` always belongs to the grids on disk. After a successful rerun, the
-earlier run's files that this one did not write move to `<prefix>.superseded/<date_time>/`; nothing is deleted. The
-same goes for a rerun of a file of your own in the app, and for the point values of the snapshots that do not run when
-their slice is made again at another place. A driver holds `<prefix>.runlog.lock` while it runs a snapshot and refuses
-a second driver on it. A run that finished and wrote every file it planned is recorded in `<prefix>.manifest.json` (its
+earlier run's files that this one did not write move to `<prefix>.superseded/<date_time>/`; nothing is deleted. The same
+goes for a rerun of a file of your own in the app, and for the point values of the snapshots that do not run when their
+slice is made again at another place. A driver holds `<prefix>.runlog.lock` while it runs a snapshot and refuses a
+second driver on it. A run that finished and wrote every file it planned is recorded in `<prefix>.manifest.json` (its
 program, arguments, the stamps of its input files and each file's size and time;
 [output-files.md](output-files.md#the-manifest)), beside the records of the mean-field grids and coarse copies. A
 snapshot whose manifest records the very run a driver would start (the same build of the program, the same arguments,
-its input files unchanged, every file as the run left them, the velocity gradient of the same kind, and no field left out
-that this run would make, such as those a GPU run leaves to the CPU) is not run again: the driver says *Up to date* and
-runs only the steps after it, each of which makes only what is missing (the mean-field grids, the coarse copies, the void
-catalogue, the kept tessellation; a smooth sheet that is not there is left to Explore's first exact zoom). The program
-makes the coarse and the fast-read copies itself, with its grids; the void search runs beside what is left. `FORCE=1`
-runs it again (the app's *Make everything again* tick sets it, with `LAMINA_RESUME=0`); a killed run's checkpoint is
-always taken up; a dry run counts such snapshots as up to date.
+its input files unchanged, every file as the run left them, the velocity gradient of the same kind, and no field left
+out that this run would make) is not run again: the driver says *Up to date* and runs only the steps after it, each of
+which makes only what is missing (the mean-field grids, the coarse copies, the void catalogue, the kept tessellation; a
+smooth sheet that is not there is left to Explore's first exact zoom). The program makes the coarse and the fast-read
+copies itself, with its grids; the void search runs beside what is left. `FORCE=1` runs it again (the app's *Make
+everything again* tick sets it, with `LAMINA_RESUME=0`); a killed run's checkpoint is always taken up; a dry run counts
+such snapshots as up to date.
 
 Before a snapshot starts, a driver checks that its files fit. The program lists every file the run will write, at
 its size (`--list-outputs`); `./lamina diskplan` adds what the steps after the run write: the mean-field grids, the
@@ -190,12 +190,10 @@ The drivers read these environment variables; the command-line options win where
 | `FIELDS` | the fields | density, velocity, gradient, divergence, shear and vorticity (`_a`) |
 | `SCALAR_DATASET` | a per-particle dataset gridded as the scalar; adds `scalar_a` and `density_a` | unset |
 | `OUTPUT_PREFIX` | the files' prefix; `run_dtfe.sh` refuses a `ps_*` prefix | `ps_output` (PS-DTFE; `ps_smooth` with `PS_ELEMENTS=smooth`), `output` |
-| `LAMINA_GPU` (`-m`) | the device: `1` the GPU, `0` the CPU, `auto` as unset; passed on | unset: the program's pick (PS-DTFE's Exact deposit: the CPU) |
 | `LAMINA_RUN_MODE` (`--run-mode`) | `gentle`, `balanced` or `performance`, handed to the program | unset: its default |
 | `LAMINA_EXACT_AVERAGE` (`-e`, `--sampled`) | `1` Exact, `0` Sampled | 1 |
 | `SUBSAMPLES` (`-n`) | the Sampled count k (k^3 points per cell); alone it selects Sampled | unset: the program's own |
 | `FACE_GRADIENT` | `1` passes `--face-gradient`, `0` `--per-tet-gradient`; empty: the program's route | empty |
-| `GPU_SHARE` | PS-DTFE: `--gpu-share`, passed when not `auto`; a share other than `0` asks for the GPU (an Exact run stays on the CPU otherwise) | `auto` |
 | `PARTITION`, `MAX_CONCURRENT` | `--partition` and `--max-concurrent` | auto-tuned |
 | `THREADS` | the thread count, exported as `OMP_NUM_THREADS` | unset: the run mode's |
 | `SCRATCH_DIR` | `--scratch-dir`: the full grids as files on a local disk | off |
@@ -206,9 +204,9 @@ The drivers read these environment variables; the command-line options win where
 | `PS_ELEMENTS` | PS-DTFE: `smooth` joins the particles by [the smooth sheet](running.md#the-smooth-sheet-for-runs-with-few-particles) (`--ps-elements smooth`) instead of tetrahedra, for runs with few particles. Its grids go beside the others, as `ps_smooth.*`, and `KEEP_TESSELLATION` keeps the sheet instead of a tessellation. Not with `SAMPLE_POINTS` (so in the pipeline only with `NU=0`, without its slice), `PARTITION`, the sampled deposit, `FACE_GRADIENT=1`, `PS_CAUSTIC_CUSPS`, `SCALAR_DATASET` or `PS_DENSITY_WEIGHTED` | `delaunay` |
 | `PS_SMOOTH_SITES` | PS-DTFE, with `PS_ELEMENTS=smooth`: `--ps-smooth-sites`; less than 2 takes less memory | unset: the program's 2 |
 | `PS_STARTS_AS_GIVEN` | PS-DTFE, with `PS_ELEMENTS=smooth`: `1` = `--ps-starts-as-given`, the initial conditions' own first displacement left in | 0 |
-| `PS_CAUSTIC_CUSPS` | PS-DTFE: `--ps-caustic-cusps`, with `PS_CAUSTICS` (the deposit then runs on the CPU) | 0 |
+| `PS_CAUSTIC_CUSPS` | PS-DTFE: `--ps-caustic-cusps`, with `PS_CAUSTICS` | 0 |
 | `PS_STREAM_TWINS` | PS-DTFE with the face gradient: the stream averages written beside the mean flow's grids, any of `divergence gradient shear vorticity`, or `all` (`--ps-stream-twins`); `none` passes `--ps-no-stream-average` | none |
-| `PS_DENSITY_WEIGHTED` | PS-DTFE: the [density-weighted velocity](output-files.md#mean-field-grids) and its derivatives, any of `velocity divergence shear vorticity`, or `all`. `FIELDS` gains `velocityRho_a` ... with `--exact-extras-cpu-only`: a GPU deposit leaves them out with a note, and the derivatives need the face gradient. A `FIELDS` that names one is kept as given; a snapshot recorded without them is run again | none |
+| `PS_DENSITY_WEIGHTED` | PS-DTFE: the [density-weighted velocity](output-files.md#mean-field-grids) and its derivatives, any of `velocity divergence shear vorticity`, or `all`. `FIELDS` gains `velocityRho_a` ... with `--exact-extras-cpu-only`: a sampled run leaves them out with a note, and the derivatives need the face gradient. A `FIELDS` that names one is kept as given; a snapshot recorded without them is run again | none |
 | `PS_STREAM_AVERAGE`, `PS_MASS_FLUX` | PS-DTFE: `0` is `PS_STREAM_TWINS=none` (the older switch); `0` passes `--ps-no-mass-flux` | 1, 1 |
 | `MEAN_FIELD_GRIDS` | PS-DTFE: after a run, write the [mean-field derivatives](output-files.md#mean-field-grids) of the velocity that `FIELDS` names and the run did not write itself; `0` = not | 1 |
 | `MEAN_FIELD_EXTRA` | both drivers: the [optional fields](output-files.md#mean-field-grids) written after a run, space- or comma-separated, or `all`. `FIELDS` gains `momentum_a` and `densityGradient_a` where the run can write them itself; a snapshot that is up to date without them is not run again | (none) |
@@ -654,8 +652,8 @@ km/s/Mpc.
 - Dark energy acts through the expansion rate and the growth factors only (it does not cluster itself), and radiation
   is left out as in the Lambda runs. `w0 + wa` stops at -0.4: above it dark energy would slow the growth before the start.
 - The snapshot headers carry `DarkEnergyW0`, `DarkEnergyWa`, `Sigma8` and, without dark energy, `OmegaCurvature` = 0; the
-  void profiles, `population`, `spectrum`, `veldiv`, the mean-field tools and Explore's flow lines take H(z), the growth
-  and sigma_8 from them. `tidal-torque` refuses such a snapshot; Halofit stays the w = -1 fit.
+  void profiles, `population`, `spectrum`, `veldiv`, the mean-field tools and Explore's flow lines, caustic skeleton and
+  cluster preset take H(z), the growth and sigma_8 from them. `tidal-torque` refuses such a snapshot; Halofit stays the w = -1 fit.
 
 ### Another matter density or sigma_8: `--omega-m`, `--sigma-8`
 
@@ -814,19 +812,17 @@ writes a plane as soon as nothing that still comes can reach it, tens of times f
 equal a full exact grid's to float rounding (densities a few parts in 1e7 at most), the counts and classes are its own. A
 sweep neither reads nor writes the tessellation folder, so Explore's first exact zoom afterwards builds it.
 
-The other fields, a share on the GPU, a `--partition` or a `--slices-per-run` of your own, and `--window-runs` (or
-`LAMINA_STACK_SWEEP=0`) take PS-DTFE runs of a few slices each instead, with `--grid-window` over the tessellation
-cache, skipping the partitions that never reach them; so does a stack for whose planes the memory is too small. Every
-window equals the full exact grid's cells. By default a run takes as many slices as fit in 45% of the memory (and 75%
-of what is free at the start, and `LAMINA_MEM_BUDGET_GB`; at most 128): each partition then loads once for all of
-them, and the stack stores one run's slices while the next run computes. The slices per run change no streams or
-caustic pixel and almost no density pixel (a 256^3-particle test: 5 of 1.07 billion one float32 step apart between 8
-and 44 slices per run). `--grid N` (512, 1024, 2048, 4096 or any size) sets the pixels and the slices of an `N^3` grid
-of the box at once. The stack is made on the CPU, the field exact to the output's rounding, unless `--gpu-share 0.4`
-sends that share of the partitions to the GPU of a GPU build, which moves the field by about 3e-5 rms. Explore shows a
-stack like a grid, along any axis. A plane across the stack's own axis reads one value of every row of every slice;
-`./lamina columns <stack folder>` writes each field's column copy once (`<file>.cols`, as big as the field) so those
-planes are one contiguous read.
+The other fields, a `--partition` or a `--slices-per-run` of your own, and `--window-runs` (or `LAMINA_STACK_SWEEP=0`)
+take PS-DTFE runs of a few slices each instead, with `--grid-window` over the tessellation cache, skipping the
+partitions that never reach them; so does a stack for whose planes the memory is too small. Every window equals the full
+exact grid's cells. By default a run takes as many slices as fit in 45% of the memory (and 75% of what is free at the
+start, and `LAMINA_MEM_BUDGET_GB`; at most 128): each partition then loads once for all of them, and the stack stores
+one run's slices while the next run computes. The slices per run change no streams or caustic pixel and almost no
+density pixel (a 256^3-particle test: 5 of 1.07 billion one float32 step apart between 8 and 44 slices per run). `--grid
+N` (512, 1024, 2048, 4096 or any size) sets the pixels and the slices of an `N^3` grid of the box at once. The field is
+exact to the output's rounding. Explore shows a stack like a grid, along any axis. A plane across the stack's own axis
+reads one value of every row of every slice; `./lamina columns <stack folder>` writes each field's column copy once
+(`<file>.cols`, as big as the field) so those planes are one contiguous read.
 
 ```bash
 LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --nu 4096 --slices 512

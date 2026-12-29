@@ -7,20 +7,11 @@ measures everything from the group catalogue, the snapshot's particles and the i
 its table and keeps it beside the figures."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-from pathlib import Path
-
 import numpy as np
 
-from dtfelib import config, lamina
+from dtfelib import lamina
 from dtfelib import figures as style
-from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
 
-OUTPUT_DIR = Path(config.figures_path("tidal_torque"))
-
-# lamina tidal-torque's defaults (the GUI's figure set repeats them; only a changed value is passed on)
-DEFAULTS = dict(halos="groups", mass="", min_particles=300, tidal_from="velocity", grid=0, smooth_factor=1.0,
-                scale_scan=(0.5, 0.71, 1.0, 1.41, 2.0), cos_bins=20, n_boot=200, seed=0, min_count=10)
-FLAGS = tuple(DEFAULTS)
 # Porciani, Dekel & Hoffman (2002, MNRAS 332, 325), method 1 (top-hat at R_L): |j_TTT| / |j_IC| at the initial time,
 # mean 0.95, median 0.83; the final spin's direction about 50 degrees off on average; linear growth to about t0 / 3
 PDH_RATIO_MEAN, PDH_RATIO_MEDIAN, PDH_ANGLE, PDH_T_LIN = 0.95, 0.83, 50.0, 1.0 / 3.0
@@ -28,27 +19,6 @@ PAIRS = (("cos_ttt_ic", "angle_ttt_ic", "predicted and initial spin", "predicted
          ("cos_ttt_final", "angle_ttt_final", "predicted and final spin", "predicted_final", style.COLORS[1]),
          ("cos_ic_final", "angle_ic_final", "initial and final spin", "initial_final", style.COLORS[2]))
 PDH = "Porciani et al. (2002)"
-
-
-def lamina_args(args) -> list:
-    """The tidal-torque options of the parsed arguments: each one only when it is not lamina's default."""
-    a = []
-    for k in FLAGS:
-        v, d = getattr(args, k), DEFAULTS[k]
-        if isinstance(d, tuple):
-            v = tuple(map(float, v))
-            if v != d:
-                a += ["--" + k.replace("_", "-"), *map(repr, v)]
-        elif isinstance(d, float):
-            if abs(float(v) - d) > 1e-6 * max(1.0, abs(d)):
-                a += ["--" + k.replace("_", "-"), repr(float(v))]
-        elif v != d:
-            a += ["--" + k.replace("_", "-"), str(v)]
-    if args.mass_edges:
-        a += ["--mass-edges", *map(repr, map(float, args.mass_edges))]
-    if args.ics:
-        a += ["--ics", str(args.ics)]
-    return [str(x) for x in a]
 
 
 # ---------------------------------------------------------------------------------------------------------- labels
@@ -187,67 +157,15 @@ def summary(t) -> str:
 
 
 def draw(t, base, sim) -> list:
-    """The figures of one table at '<base>_<suffix>_<name>.png'; the suffixes drawn."""
-    base = Path(base)
-    base.parent.mkdir(parents=True, exist_ok=True)
-    where = (sim, style.at_redshift(float(t["@redshift"])))
-    return [suffix for suffix, fn in (("alignment", plot_alignment), ("amplitude", plot_amplitude),
-                                      ("scales", plot_scales), ("axes", plot_axes))
-            if fn(t, where, Path(f"{base}_{suffix}.png"))]
+    return lamina.draw_figures(t, base, sim, (("alignment", plot_alignment), ("amplitude", plot_amplitude),
+                                              ("scales", plot_scales), ("axes", plot_axes)))
 
 
 # ---------------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
-    parser = make_parser("Halo spins predicted from the initial tidal field against the measured ones.")
-    add_snaps_arg(parser, help="snapshots (default: --snap)")
-    g = parser.add_argument_group("halos")
-    g.add_argument("--halos", choices=("groups", "centrals"), default=DEFAULTS["halos"])
-    g.add_argument("--mass", choices=("", "fof", "m200c", "m200m", "subhalo"), default=DEFAULTS["mass"])
-    g.add_argument("--min-particles", type=int, default=DEFAULTS["min_particles"])
-    add_list_arg(g, "--mass-edges", kind=float, default=None, metavar="MSUN")
-    g = parser.add_argument_group("initial conditions")
-    g.add_argument("--ics", type=Path, default=None)
-    g.add_argument("--tidal-from", choices=("velocity", "density"), default=DEFAULTS["tidal_from"])
-    g.add_argument("--grid", type=int, default=DEFAULTS["grid"])
-    g.add_argument("--smooth-factor", type=float, default=DEFAULTS["smooth_factor"])
-    add_list_arg(g, "--scale-scan", kind=float, default=list(DEFAULTS["scale_scan"]), metavar="F")
-    g = parser.add_argument_group("statistics")
-    g.add_argument("--cos-bins", type=int, default=DEFAULTS["cos_bins"])
-    g.add_argument("--n-boot", type=int, default=DEFAULTS["n_boot"])
-    g.add_argument("--seed", type=int, default=DEFAULTS["seed"])
-    g.add_argument("--min-count", type=int, default=DEFAULTS["min_count"])
-    add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
-    args = parser.parse_args(argv)
-    style.apply()
-    use_data_root(args.data_root)
-    lamina.binary()
-    snaps = args.snaps if args.snaps else [args.snap]
-    out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim
-    out_dir.mkdir(parents=True, exist_ok=True)
-    opts = lamina_args(args)
-    failed, written = [], []
-    for snap in snaps:
-        work = out_dir / f".tidal_torque_{snap:03d}.h5"
-        print(f"  snapshot {snap:03d}:")
-        try:
-            lamina.run("tidal-torque", *lamina.output_args(args.sim, snap, "auto", None), "-o", work, *opts)
-            t = lamina.read_table(work)
-        except (FileNotFoundError, RuntimeError, OSError) as e:
-            print(f"  snapshot {snap:03d}: {e}")
-            work.unlink(missing_ok=True)
-            failed.append(snap)
-            continue
-        z = float(t["@redshift"])
-        kind = f"{t['@halos']}_{t['@tidal_from']}"
-        base = out_dir / f"tidal_torque_{kind}_z{z:.2f}"
-        work.replace(f"{base}.h5")
-        drawn = draw(t, base, args.sim)
-        print(f"    {summary(t)}")
-        print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
-        written.append(base)
-    print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))
-    raise SystemExit(1 if failed or not written else 0)
+    lamina.figure_job("tidal-torque", "Halo spins predicted from the initial tidal field against the measured ones.", draw, summary,
+                      lambda t: f"{t['@halos']}_{t['@tidal_from']}", grids=False, argv=argv)
 
 
 if __name__ == "__main__":

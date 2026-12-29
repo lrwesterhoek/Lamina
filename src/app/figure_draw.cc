@@ -18,7 +18,6 @@
 #endif
 
 #include <algorithm>
-#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -41,10 +40,13 @@
 #include <zlib.h>
 
 #include "explore_save.h"
+#include "overlay_style.h"
 #include "quiver.h"
 #include "stroke_fill.h"
+#include "text.h"
 #include "../analysis/explore_view.h"
 #include "../analysis/jobs.h"
+#include "../analysis/json_get.h"
 #include "../analysis/proc.h"
 
 namespace lamina::app::save {
@@ -62,23 +64,19 @@ struct TooLargeError : std::runtime_error {
 };
 
 // figsave.py's constants
-constexpr double kFullDpi = 100.0, kMaxSidePx = 16384.0, kFlowRefIn = 4.34, kMarkPt = 3.2, kDpiMinF = 72.0,
-                 kDpiMaxF = 1200.0;
+constexpr double kFullDpi = 100.0, kMaxSidePx = 16384.0, kFlowRefIn = 4.34, kDpiMinF = 72.0, kDpiMaxF = 1200.0;
 // matplotlib's defaults (rcParams): tick length and pad, the axis names' and the title's pad, spine width, points
 constexpr double kTickLen = 3.5, kTickPad = 3.5, kLabelPad = 4.0, kTitlePad = 6.0, kSpineW = 0.8, kOffsetPad = 3.0,
                  kSeam = 2.0;            // (between the tick labels of two merged panels)
 
 // ------------------------------------------------------------------------------------------------ small helpers
-double num(const json::value& v, double d = 0.0) {
+using jget::arr, jget::num, jget::obj, jget::str;
+double num(const json::value& v, double d = 0.0) {             // (in a list a true counts as 1)
     if (v.is_double()) return v.as_double();
     if (v.is_int64()) return double(v.as_int64());
     if (v.is_uint64()) return double(v.as_uint64());
     if (v.is_bool()) return v.as_bool() ? 1.0 : 0.0;
     return d;
-}
-double num(const json::object& o, const char* k, double d = 0.0) {
-    const json::value* v = o.if_contains(k);
-    return v ? num(*v, d) : d;
 }
 bool truthy(const json::value* v) {
     if (!v || v->is_null()) return false;
@@ -92,22 +90,9 @@ bool flag(const json::object& o, const char* k, bool d) {
     const json::value* v = o.if_contains(k);
     return v ? truthy(v) : d;
 }
-std::string str(const json::object& o, const char* k, const std::string& d = "") {
-    const json::value* v = o.if_contains(k);
-    return v && v->is_string() ? std::string(v->as_string()) : d;
-}
-const json::object* obj(const json::object& o, const char* k) {
-    const json::value* v = o.if_contains(k);
-    return v && v->is_object() ? &v->as_object() : nullptr;
-}
-const json::array* arr(const json::object& o, const char* k) {
-    const json::value* v = o.if_contains(k);
-    return v && v->is_array() ? &v->as_array() : nullptr;
-}
 bool any(const json::object* o, const char* k) {
     return o && truthy(o->if_contains(k));
 }
-QString qs(const std::string& s) { return QString::fromStdString(s); }
 std::vector<double> nums(const json::value& v) {
     std::vector<double> out;
     if (v.is_array())
@@ -734,11 +719,6 @@ struct TM {
 // the picture's pixels a point while a figure is laid out (0: none): matplotlib measures a text at the dpi it is
 // drawn at (72 for a PDF or SVG), each glyph's advance a whole number of pixels (its hinting)
 thread_local double g_text_k = 0;
-// LAMINA_NATIVE_TIMES: the steps' seconds noted here (draw_native says them)
-thread_local std::function<void(const char*)> g_lap;
-void lap(const char* what) {
-    if (g_lap) g_lap(what);
-}
 struct TextDpi {
     explicit TextDpi(double dpi) { g_text_k = dpi / 72; }
     void set(double dpi) { g_text_k = dpi / 72; }
@@ -1163,7 +1143,7 @@ QPainterPath marker_path(char m, double ms) {
 }
 
 struct OverlayOpts {
-    bool arrows = true, voids = true, critical = true, serif = false, joined = true;
+    bool arrows = true, voids = true, critical = true, serif = false;
     double size = 6.0;                        // contour labels and keys, points
     double flow_w = 0.5;                      // the Flow line width option
     double flow_k = 1.0;                      // the map's side over the standard figure's (plot_explore_figure.flow_scale)
@@ -1257,7 +1237,7 @@ private:
             const auto& c = cv.as_object();
             C k;
             k.pen = QPen(colour(c.at("colour")), num(c, "width", 1.0), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-            if (flag(c, "dashed", false)) k.pen.setDashPattern({4, 3});
+            if (flag(c, "dashed", false)) k.pen.setDashPattern(look::dashes(look::kDash));
             if (const auto* ls = arr(c, "lines"))
                 for (const auto& lv : *ls) {
                     if (!lv.is_array() || lv.as_array().size() < 2) continue;
@@ -1344,8 +1324,7 @@ private:
         });
     }
 
-    // the flow lines: each group's pieces (joined into runs as the screen joins them, or each piece alone as the
-    // Python figure draws them)
+    // the flow lines: each group's pieces, joined into runs as the screen joins them
     struct FlowGroup {
         std::vector<Poly> runs;
         QPen edge, line;
@@ -1375,7 +1354,7 @@ private:
             QPolygonF run;
             for (size_t i = 0; i + 3 < flat.size(); i += 4) {
                 const QPointF a = P(flat[i], flat[i + 1]), b = P(flat[i + 2], flat[i + 3]);
-                if (o_.joined && !run.isEmpty() && run.back() == a) {
+                if (!run.isEmpty() && run.back() == a) {
                     run << b;
                     continue;
                 }
@@ -1585,7 +1564,7 @@ private:
             double width = 1;             // of the usual line
         };
         auto rings = std::make_shared<std::vector<R>>();
-        const QColor amber = QColor::fromRgbF(1.0f, 0.75f, 0.2f);
+        const QColor amber = look::amber();
         const QTransform dt = m_.t();
         for (int which = 0; which < 2; which++) {
             const json::array* rs = arr(*v, which == 0 ? "rings" : "regions");
@@ -1626,13 +1605,13 @@ private:
                 if (!near(r.bb, clip, 2)) continue;
                 for (int pass = 0; pass < 2; pass++) {
                     QPen pen(pass ? r.colour : grey(r.colour == QColor(Qt::black) ? 1 : 0, 0.65), 0.7 * r.width + (pass ? 0 : 0.9), Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
-                    if (r.style == 1) pen.setDashPattern({4, 3});
-                    if (r.style == 2) pen.setDashPattern({1, 2});
+                    if (r.style == 1) pen.setDashPattern(look::dashes(look::kDash));
+                    if (r.style == 2) pen.setDashPattern(look::dashes(look::kDots));
                     g.setPen(pen);
                     s_path(g, own(r.path));
                 }
             }
-            const QPainterPath o = marker_path('o', kMarkPt);
+            const QPainterPath o = marker_path('o', look::kCentrePt);
             for (const auto& m : *marks) {
                 if (!near(QRectF(m.at, m.at), clip, 4)) continue;
                 g.save();
@@ -1645,7 +1624,7 @@ private:
             }
             for (const auto& m : *points) {
                 if (!near(QRectF(m.at, m.at), clip, 6)) continue;
-                const QPainterPath plus = marker_path('+', m.own ? 6.0 : 4.0);
+                const QPainterPath plus = marker_path('+', look::kExtremumPt.of(m.own));
                 g.save();
                 g.setBrush(Qt::NoBrush);
                 g.setPen(QPen(grey(0, 0.65), 2.0, Qt::SolidLine, Qt::FlatCap));
@@ -1671,15 +1650,14 @@ private:
             if (c.size() >= 4) pts->push_back({P(c[0], c[1]), int(c[2]), c[3] != 0});
         }
         s.layers.push_back([pts](QPainter& g, const QRectF& clip) {
-            static const char mk[] = {'o', 'x', '^', '+'};
-            static const int rgbs[4][3] = {{80, 150, 255}, {60, 200, 110}, {200, 110, 255}, {255, 90, 80}};
             g.setBrush(Qt::NoBrush);
             for (const auto& k : *pts) {
                 if (!near(QRectF(k.at, k.at), clip, 6)) continue;
                 const bool known = k.kind >= 0 && k.kind < 4;
-                const QColor c = known ? QColor(rgbs[k.kind][0], rgbs[k.kind][1], rgbs[k.kind][2]) : QColor(Qt::white);
-                const QPainterPath p = marker_path(known ? mk[k.kind] : 'o', k.own ? 5.0 : 3.2);
-                const bool hv = known && mk[k.kind] == '+';
+                const QColor c = known ? look::critical(k.kind) : QColor(Qt::white);
+                const char marker = known ? look::kCritical[size_t(k.kind)].marker : 'o';
+                const QPainterPath p = marker_path(marker, look::kCriticalPt.of(k.own));
+                const bool hv = marker == '+';
                 g.save();
                 g.setPen(QPen(grey(0, 0.7), k.own ? 2.2 : 1.6, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
                 draw_marker(g, k.at, p, hv);
@@ -1720,8 +1698,8 @@ private:
                     L one{QPen(grey(0, 0.59), w + k, Qt::SolidLine, cap, Qt::RoundJoin), QPen(colour(l.at("colour")), w, Qt::SolidLine, cap, Qt::RoundJoin),
                           flag(l, "edge", true), {}};
                     if (dashed) {
-                        one.line.setDashPattern({4, 3});
-                        one.edge.setDashPattern({4 * w / (w + k), 3 * w / (w + k)});
+                        one.line.setDashPattern(look::dashes(look::kDash));
+                        one.edge.setDashPattern(look::dashes(look::kDash, w, w + k));
                     }
                     QPolygonF run;
                     const auto done = [&] {
@@ -2397,9 +2375,7 @@ public:
             layout();
         }
         check_pixels(W_ / 72, H_ / 72, dpi);
-        lap("layout");
         map_img_ = colour_map(folder_, *p_, lo_, hi_);
-        lap("colours");
         // the crop: the figure's tight box with its padding (bare: the whole figure)
         QRectF crop(0, 0, W_, H_);
         if (!bare_) {
@@ -2741,8 +2717,6 @@ private:
         oo.size = 6.0 * s_;
         oo.flow_w = num(o_, "flow_width", 0.5);
         oo.flow_k = std::sqrt(std::max(ax_.width() / 72, 1e-6) * std::max(ax_.height() / 72, 1e-6)) / kFlowRefIn;
-        const char* jm = std::getenv("LAMINA_NATIVE_FLOW");
-        oo.joined = !(jm && std::string(jm) == "pieces");
         return oo;
     }
     Scene scene() const {
@@ -2829,10 +2803,8 @@ private:
         // point (x, y) -> pixel ((x - crop.left) ppt, Hp + (y - crop.bottom) ppt): the crop's bottom-left corner kept
         const QPointF origin(-crop.left() * ppt, Hp - crop.bottom() * ppt);
         const Scene sc = scene();
-        lap("overlays");
         QRect where;
         const QImage layer = overlay_picture(sc, ax_, ppt, origin, where);
-        lap("overlay picture");
         {
             QPainter g(&img);
             g.setRenderHint(QPainter::Antialiasing);
@@ -2847,9 +2819,7 @@ private:
             g.scale(ppt, ppt);
             draw_rest(g);
         }
-        lap("draw");
         write_raster(img, out, fmt_, dpi);
-        lap("write");
     }
 
     void vector_pdf(const std::string& out, const QRectF& crop, double dpi, bool match) {
@@ -2997,8 +2967,6 @@ void full_pixels(const std::string& folder, const json::object& b, const json::o
         oo.flow_w = num(opts, "flow_width", 0.5);
         oo.flow_k = std::sqrt(std::max(iw / kFullDpi, 1e-6) * std::max(ih / kFullDpi, 1e-6)) / kFlowRefIn;
         oo.key_k = std::max(1.0, oo.flow_k);
-        const char* jm = std::getenv("LAMINA_NATIVE_FLOW");
-        oo.joined = !(jm && std::string(jm) == "pieces");
         const Scene sc = Overlays(ov, UnitMap{}, DMap{ext[0], ext[1], ext[2], ext[3], axes}, axes, oo).build();
         if (vec) {
             pixels_vector(img, fmt, out, [&](QPainter& g, const QRectF&, bool pdf) {
@@ -3224,7 +3192,6 @@ public:
         check_pixels(W_ / 72, H_ / 72, dpi);
         TextDpi td(pixels ? dpi : 0);            // the texts as wide as at the dpi drawn at (vectors: unhinted)
         place();
-        lap("layout");
         QRectF crop(0, 0, W_, H_);
         if (!bare_) {
             const double pad = (str(o_, "margins") == "pad" ? num(o_, "pad", 0.1) : 0.1) * 72;
@@ -3236,7 +3203,6 @@ public:
         }
         for (auto& P : panels_)
             if (P.p) P.img = colour_map(folder_, *P.p, P.lo, P.hi);
-        lap("colours");
         if (pixels) raster(out, crop, dpi);
         else vector(out, crop, dpi);
     }
@@ -3848,9 +3814,7 @@ private:
             if (sup_) draw_laid(g, *sup_);
             for (const auto& l : ls) draw_lines(g, l);
         }
-        lap("draw");
         write_raster(img, out, fmt_, dpi);
-        lap("write");
     }
 
     void vector_body(QPainter& g, const QRectF& crop, double dpi) const {
@@ -3956,7 +3920,7 @@ void grid_pixels(const std::string& folder, const json::object& b, const json::o
                     g.rotate(-a);
                     for (int pass = 0; pass < 2; pass++) {
                         QPen pen(pass ? QColor(dark ? Qt::black : Qt::white) : grey(dark ? 1 : 0, 0.65), (0.7 * width + (pass ? 0 : 0.9)) * ppt, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
-                        if (dashed) pen.setDashPattern({4, 3});
+                        if (dashed) pen.setDashPattern(look::dashes(look::kDash));
                         g.setPen(pen);
                         g.setBrush(Qt::NoBrush);
                         s_ellipse(g, QPointF(0, 0), rx, ry);
@@ -3967,7 +3931,7 @@ void grid_pixels(const std::string& folder, const json::object& b, const json::o
                 for (const auto& mv : *ms) {
                     if (!mv.is_array() || mv.as_array().size() < 4) continue;
                     const auto& m = mv.as_array();
-                    const QPainterPath o = marker_path('o', kMarkPt * ppt);
+                    const QPainterPath o = marker_path('o', look::kCentrePt * ppt);
                     const QPointF at(num(m[0]), num(m[1]));
                     g.save();
                     g.setClipRect(clip_of(m[3]), Qt::IntersectClip);
@@ -4063,21 +4027,8 @@ bool save_png(const QImage& img, const std::string& path) {
 
 NativeResult draw_native(const std::string& folder, const std::string& out, const json::object* figure) {
     NativeResult r;
-    // LAMINA_NATIVE_TIMES=1: each step's seconds on stderr
-    const bool times = std::getenv("LAMINA_NATIVE_TIMES") != nullptr;
-    auto t0 = std::chrono::steady_clock::now();
-    std::string said;
-    if (times)
-        g_lap = [&](const char* what) {
-            const auto t = std::chrono::steady_clock::now();
-            char b[64];
-            std::snprintf(b, sizeof b, " %s %.3f", what, std::chrono::duration<double>(t - t0).count());
-            said += b;
-            t0 = t;
-        };
     try {
         find_fonts();
-        lap("fonts");
         json::value bv;
         if (!figure) {
             std::ifstream f(fs::path(folder) / "figure.json", std::ios::binary);
@@ -4090,29 +4041,22 @@ NativeResult draw_native(const std::string& folder, const std::string& out, cons
         const json::object& b = figure ? *figure : bv.as_object();
         const json::object opts = options(b.contains("options") ? b.at("options") : json::object());
         const std::string fmt = format_of(out, str(opts, "format", "png"));
-        lap("json");
         if (std::getenv("LAMINA_TEST_NATIVE_UNSUPPORTED")) throw Unsupported("(test)");   // tests: the script's turn
         if ((fmt == "tiff") && !tiff_ok()) throw Unsupported("TIFF (no Qt TIFF writer)");
         if (str(b, "kind") == "grid") {
             if (writes_pixels(opts)) {
                 grid_pixels(folder, b, opts, fmt, out);
-                lap("pixels");
             } else {
                 GridFigure gfig(folder, b, opts, fmt);
-                lap("build");
                 gfig.save(out);
-                lap("save");
                 r.note = gfig.note();
             }
         } else if (writes_pixels(opts)) {
             full_pixels(folder, b, opts, fmt, out);
             if (b.contains("phase")) r.note = kMapAlone;
-            lap("pixels");
         } else {
             MapFigure m(folder, b, opts, fmt);
-            lap("build");
             m.save(out);
-            lap("save");
             r.note = m.note();
         }
         r.status = NativeResult::Status::written;
@@ -4127,8 +4071,6 @@ NativeResult draw_native(const std::string& folder, const std::string& out, cons
         r.status = NativeResult::Status::failed;
         r.text = e.what();
     }
-    if (times) std::fprintf(stderr, "native figure:%s\n", said.c_str());
-    g_lap = nullptr;
     return r;
 }
 

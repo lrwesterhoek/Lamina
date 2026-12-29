@@ -9,7 +9,7 @@
 #include <sstream>
 
 #include "jobs.h"
-#include "jobs_detail.h"
+#include "job_options.h"
 #include "run_layout.h"
 #include "util.h"
 #include "../env_knobs.h"
@@ -22,28 +22,12 @@ using runlog::py_strip;
 
 namespace {
 
-std::vector<std::string> list_dir(const std::string& d) {
-    std::vector<std::string> out;
-    if (DIR* dir = ::opendir(d.c_str())) {
-        while (const dirent* e = ::readdir(dir)) {
-            const std::string n = e->d_name;
-            if (n != "." && n != "..") out.push_back(n);
-        }
-        ::closedir(dir);
-    }
-    return out;
-}
 bool glob_any(const std::string& d, const std::string& prefix, const std::string& suffix) {
     for (const auto& e : list_dir(d))
         if (e.size() >= prefix.size() + suffix.size() && e.compare(0, prefix.size(), prefix) == 0 &&
             e.compare(e.size() - suffix.size(), suffix.size(), suffix) == 0)
             return true;
     return false;
-}
-std::string joined(const std::vector<std::string>& v, const std::string& sep) {      // ("; " between titles, which have commas)
-    std::string out;
-    for (size_t k = 0; k < v.size(); k++) out += (k ? sep : "") + v[k];
-    return out;
 }
 std::string stem_of(const std::string& p) {
     const std::string n = name_of(p);
@@ -241,51 +225,25 @@ PlotSpec::PlotSpec() {
     figures_root_ = figures_root();
 }
 
+// a number that cannot be read counts as 0
+struct NumbersOrZero : Lenient {
+    using Lenient::read;
+    static void read(const char*, const json::value& v, double& out) { out = as_float(v); }
+    static void read(const char*, const json::value& v, int64_t& out) { out = as_int(v); }
+};
+
 PlotSpec PlotSpec::from_dict(const json::object& d) {
-    PlotSpec s;
-    auto string = [&](const char* k, std::string& out) {
-        if (const json::value* v = d.if_contains(k); v && v->is_string()) out = std::string(v->as_string());
-    };
-    string("data_root", s.data_root);
-    string("sim", s.sim);
-    if (const json::value* v = d.if_contains("snapshots"); v && v->is_array()) {
-        s.snapshots.clear();
-        for (const auto& x : v->as_array())
-            if (const auto i = runlog::py_int(x)) s.snapshots.push_back(*i);
-    }
-    s.sets.clear();
-    if (const json::value* v = d.if_contains("sets"); v && v->is_array())
-        for (const auto& x : v->as_array())
-            if (x.is_string() && figure_table().find(std::string(x.as_string())))
-                s.sets.emplace_back(x.as_string());
-    string("method", s.method);
-    string("prefix", s.prefix);
-    if (const json::value* v = d.if_contains("smooth"))
-        if (const auto f = runlog::py_float(*v)) s.smooth = *f;
-    if (const json::value* v = d.if_contains("smooth_mpc")) s.smooth_mpc = std::max(as_float(*v), 0.0);
-    s.smooth_maps_mpc = s.smooth_mpc;                    // (one length for both, before)
-    if (const json::value* v = d.if_contains("smooth_maps_mpc")) s.smooth_maps_mpc = std::max(as_float(*v), 0.0);
-    if (const json::value* v = d.if_contains("n_boot")) s.n_boot = as_int(*v);
-    if (const json::value* v = d.if_contains("min_count")) s.min_count = as_int(*v);
-    if (const json::value* v = d.if_contains("seed")) s.seed = as_int(*v);
-    if (const json::value* v = d.if_contains("redraw")) s.redraw = truthy(*v);
-    if (const json::value* v = d.if_contains("options")) s.options = *v;
-    string("figures_root", s.figures_root_);
+    PlotSpec s = read_options<PlotSpec, NumbersOrZero>(d);
+    if (const json::value* v = d.if_contains("sets"); !v || !v->is_array()) s.sets.clear();
+    std::erase_if(s.sets, [](const std::string& key) { return !figure_table().find(key); });
+    s.smooth_mpc = std::max(s.smooth_mpc, 0.0);
+    s.smooth_maps_mpc = d.contains("smooth_maps_mpc") ? std::max(s.smooth_maps_mpc, 0.0) : s.smooth_mpc;       // (one length for both, before)
     if (!s.figures_root_.empty() && py_path(s.figures_root_) == py_path(places().repo + "/python/figures"))
         s.figures_root_ = figures_root();
     return s;
 }
 
-json::object PlotSpec::to_dict() const {
-    json::array sn, st;
-    for (const auto n : snapshots) sn.emplace_back(n);
-    for (const auto& k : sets) st.emplace_back(k);
-    return {{"data_root", data_root}, {"sim", sim},         {"snapshots", sn},         {"sets", st},
-            {"method", method},       {"prefix", prefix},   {"smooth", smooth},       {"smooth_mpc", smooth_mpc},
-            {"smooth_maps_mpc", smooth_maps_mpc},
-            {"n_boot", n_boot},       {"min_count", min_count}, {"seed", seed},           {"redraw", redraw},
-            {"options", options},     {"figures_root", figures_root_}};
-}
+json::object PlotSpec::to_dict() const { return saved_options(*this); }
 
 bool PlotSpec::own(const std::string& set_key, const std::string& key) const {
     if (!options.is_object()) return false;

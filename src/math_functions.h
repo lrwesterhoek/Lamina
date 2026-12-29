@@ -98,7 +98,7 @@ inline double determinant(double matrix[][NO_DIM])
 #if NO_DIM==2 || NO_DIM==3
 // The closed-form 2x2 / 3x3 inverse by the adjugate: the ONE copy of its arithmetic (det from the first row's cofactors,
 // then inv = adj(m) * (1/det), each entry written once, in this order). matrixInverse, psExactInside::inverseNd and the
-// point evaluation's inverse keep exactly these operations and dtfe_gpu_fixed.h mirrors them: do not reorder them.
+// point evaluation's inverse keep exactly these operations: do not reorder them.
 // Only the singularity GUARD differs: 'singular(det)' is tested between det and inverse; when it holds, inv is left
 // as it was and the result is false; otherwise inv is written (T(...) narrows each entry) and the result is true.
 template <typename T, typename Singular>

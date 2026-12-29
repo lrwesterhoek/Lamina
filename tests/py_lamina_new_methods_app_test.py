@@ -1,8 +1,8 @@
 """The app's support for PS-DTFE's newer methods: curved cells on the particle lattice (--ps-elements), per-stream
 values (--ps-cell-streams) and their maps, flat tetrahedra (--ps-flat-tets), and the New simulation and Zoom windows.
-  * jobs: 'lamina job custom' with the new settings: the program call (no --gpu and no --partition on the CPU-only
-    paths, --ps-subdivide only off its default, the lattice sites, the tiles), the checks (the refusals the binary
-    would make, said before the run), the settings kept and read back, the summary;
+  * jobs: 'lamina job custom' with the new settings: the program call (no --partition on the lattice paths,
+    --ps-subdivide only off its default, the lattice sites, the tiles), the checks (the refusals the binary would make,
+    said before the run), the settings kept and read back, the summary;
   * tabs: 'lamina-app --dump-tabs' with those settings: the Grids tab's Cells, Lattice sites, Per-stream values and
     flat-tetrahedra rows show them, enable what applies, and read them back unchanged;
   * runs: the job's own program call run for real on a small lattice (curved cells from the IDs with per-stream
@@ -136,11 +136,11 @@ def t_jobs():
          spec(elements="quadratic", caustics=True, caustic_cusps=True)]
     r = lamina_job(s)
     cmd = [x["command"] for x in r]
-    # curved cells from the IDs, per-stream values: no GPU, no partition, no subdivision at its default, no IC check
+    # curved cells from the IDs, per-stream values: no partition, no subdivision at its default, no IC check
     c = cmd[0]
     assert flag_value(c, "--ps-elements") == "quadratic" and "--ps-lattice-ids" in c, c
     assert flag_value(c, "--ps-cell-streams") == "8", c
-    assert not any(a.startswith("--gpu") or a == "--partition" for a in c), c
+    assert "--partition" not in c, c
     assert "--ps-subdivide" not in c and "--ps-lattice-tiles" not in c, c
     assert not levels(r[0], "error"), r[0]["problems"]
     # the program alone, then what follows a run
@@ -157,7 +157,7 @@ def t_jobs():
     # the Delaunay path with per-stream values, a window and flat tetrahedra
     c = cmd[2]
     assert "--ps-elements" not in c and flag_value(c, "--ps-cell-streams") == "12" and "--ps-flat-tets" in c, c
-    assert "--grid-window" in c and not any(a.startswith("--gpu") for a in c), c
+    assert "--grid-window" in c, c
     assert not levels(r[2], "error"), r[2]["problems"]
     # the lattice path's refusals, said by the checks
     assert "--ps-elements" not in cmd[4], cmd[4]

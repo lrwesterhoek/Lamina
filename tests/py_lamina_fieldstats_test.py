@@ -12,6 +12,7 @@ reference), on a synthetic snapshot folder:
     (density), mean, spread and the permutation band (default_rng(seed).permutation, the same pairings): to 1e-12;
   * --sections: the deep voids within 5 cells of each middle slice at their cell centres, and each ellipse the
     plane's section of Explore's drawn ellipsoid (from its quadric), periodic copies included;
+  * with too little memory for the grid itself: refused, and its block averages only when asked for;
   * the four scripts draw the tables: their figures, summaries and rows carry the table's numbers.
 Usage:  python3 tests/py_lamina_fieldstats_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
@@ -56,6 +57,37 @@ def make_snapshot():
 
 
 make_snapshot()
+
+
+def t_little_memory():
+    """The statistics are of the grid's own cells: with too little memory for them they are refused, with the memory needed
+    and there is, and no table is written; from a field table and catalogue that are there they need none; --coarsen 2 takes
+    the block averages."""
+    if not LAMINA.is_file():
+        raise Skip(f"{LAMINA} is not built (make lamina)")
+    from dtfelib import lamina
+
+    def run(free, *args):
+        os.environ["LAMINA_FREE_GB"] = free
+        try:
+            lamina.run("fieldstats", SNAP / "ps_output", "-o", TMP / "little.h5", "--smooth-cells", "8", "--tidal", "--cache-dir",
+                       TMP / "little", *args, say=quiet)
+        finally:
+            del os.environ["LAMINA_FREE_GB"]
+        return lamina.read_table(TMP / "little.h5")
+    try:
+        run("0.001")
+        raise AssertionError("ran without the memory it needs")
+    except RuntimeError as e:
+        assert f"of memory for a {N}^3 grid" in str(e) and "is available" in str(e) and "--coarsen 2" in str(e), e
+    assert not (TMP / "little.h5").exists() and not list((TMP / "little").glob("*.h5")), "a file was written"
+    a, b = run(repr(4.003e9 / 2 ** 30)), run("0.001")      # (29 bytes a cell beside 4e9 kept free: the catalogue's own plan would average)
+    assert a["@n_grid"] == b["@n_grid"] == N and "_avg" not in a["@fields"], a["@fields"]
+    for k in a:
+        if not k.startswith("@"):
+            assert np.array_equal(a[k], b[k], equal_nan=True), k
+    c = run("0.001", "--coarsen", "2")
+    assert c["@n_grid"] == N // 2 and c["@cell_mpc"] == 2 * BOX / N and "_avg2" in c["@fields"], c["@fields"]
 
 
 def frame():
@@ -386,6 +418,7 @@ for name, fn in (("counts, densities, Morse sum, nu mean / std / median as the o
                  ("the eigenvalue slices' percentiles as np.percentile", t_eigen_percentiles),
                  ("the voids' alignment with the tidal axes and its permutation band as the old script's",
                   t_tidal_alignment),
+                 ("with too little memory for the grid: refused, or its averages when asked", t_little_memory),
                  ("the deep voids on the middle slices: marks and the ellipsoids' plane sections", t_sections),
                  ("plot_PDF_CDF, plot_eigenvalues, plot_tidal_correlation and plot_ellipses_contour_3D draw the tables",
                   t_scripts)):

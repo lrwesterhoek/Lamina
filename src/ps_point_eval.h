@@ -132,28 +132,13 @@ void psFlatMeshesWritten(int &written, int &refused, std::string &why, bool rese
 // ... leaving 'bytes' of the disk that 'dir' lies on free for the run's own files
 void psFlatMeshReserve(std::string const &dir, double bytes);
 
-// The deposit passes since the last reset that were meant for the GPU and ran on the CPU instead (ps_interpolation.cc);
-// reset = true also zeroes the count. DTFE() reports it after the loop (the partition loop's threads run at verbose 0).
-int psGpuFallbacksTaken(bool reset = false);
-
-// The CPU deposit's tetrahedra flatter than the degeneracy tolerance since the last reset (ps_interpolation.cc, each tet
+// The deposit's tetrahedra flatter than the degeneracy tolerance since the last reset (ps_interpolation.cc, each tet
 // once): kept thickened (--ps-flat-tets; 'mass' their summed mass) and dropped. reset = true zeroes them.
 void psFlatTetsTaken(long long &kept, long long &dropped, double &mass, bool reset = false);
 
-// --grid-window: the tetrahedra that reach the window in the deposit passes this thread ran since its last reset (the largest
-// count of a pass: every pass filters the same set), counted alike by the GPU extraction walk and the CPU bound walk, so a
-// partition's count is the same on either device -- a cost measure that does not depend on the timing (the partition
-// loop's 'partition deposit seconds' line, which a stack tool plans a GPU split from). reset = true zeroes it.
-size_t psWindowTetsTaken(bool reset = false);
 // --grid-window: the deposit passes since the last reset that no tetrahedron of their partition reached, which returned
 // before making any grid (ps_interpolation.cc); reset = true zeroes it.
 int psEmptyWindowPassesTaken(bool reset = false);
-
-// The deposit passes since the last reset whose face walk (--face-gradient) ran beside the GPU deposit
-// (ps_interpolation.cc PSEarlyFaceWalk): walks kept, walks thrown away after a failed device call, the kept walks'
-// summed wall time and the part their passes still waited; reset = true zeroes them. DTFE() reports the sums after
-// the loop, since the partition loop suppresses the passes' own lines.
-void psFaceWalksEarlyTaken(long long &kept, long long &discarded, double &walkSec, double &waitSec, bool reset = false);
 
 // Auto-tune: the mean number of streams at a random point of the box (sum|V_Euler| over sum V_Lagrange), estimated from
 // up to 256 random Lagrangian patches before any triangulation exists. Needs Lagrangian positions (phase-space runs).

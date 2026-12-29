@@ -16,6 +16,7 @@
 #include "explore_slice.h"
 #include "free_later.h"
 #include "side_by_side.h"
+#include "json_get.h"
 #include "util.h"
 #include "../posix_compat.h"
 #include "../gb_units.h"
@@ -37,17 +38,9 @@ std::string fmt(const char* f, double v) {
     return b;
 }
 
-double num_at(const json::object& o, const char* key, double dflt = 0) {
-    const auto* v = o.if_contains(key);
-    return v && (v->is_number()) ? json_num(*v) : dflt;
-}
 int64_t int_at(const json::object& o, const char* key, int64_t dflt) {
     const auto* v = o.if_contains(key);
     return v && v->is_number() ? json_int(*v) : dflt;
-}
-std::string str_at(const json::object& o, const char* key, const std::string& dflt = "") {
-    const auto* v = o.if_contains(key);
-    return v && v->is_string() ? json_str(*v) : dflt;
 }
 
 // ---- block averaging for the screen: a mean of each f x f block (NaN-aware), a mask's maximum
@@ -151,7 +144,7 @@ double pts_redshift(const OutputSet& o, const json::object& side) {
     std::sort(snaps.begin(), snaps.end());
     if (!snaps.empty())
         if (auto z = header_value(snaps[0], "Redshift")) return *z;
-    return num_at(side, "redshift", 0.0);
+    return jget::num(side, "redshift", 0.0);
 }
 
 // one field of the plane as the launcher reads it (PointPlane._load): the central plane or the planes' mean, the
@@ -356,10 +349,22 @@ std::optional<std::string> pts_points_file(const OutputSet& o) {
     return path;
 }
 
+namespace {
+int64_t held_locked() {
+    int64_t n = 0;
+    for (const auto& kept : g_pts) n += int64_t(kept.second->size() * sizeof(double));
+    return n;
+}
+}  // namespace
+
+int64_t pts_planes_held() {
+    std::lock_guard<std::mutex> l(g_pts_m);
+    return held_locked();
+}
+
 int64_t drop_pts_planes() {
     std::lock_guard<std::mutex> l(g_pts_m);
-    int64_t freed = 0;
-    for (const auto& kept : g_pts) freed += int64_t(kept.second->size() * sizeof(double));
+    const int64_t freed = held_locked();
     free_later(g_pts);
     return freed;
 }
@@ -397,7 +402,7 @@ std::vector<PtsEntry> find_pts_planes(const OutputSet& o, bool python) {
             PtsEntry e;
             e.sidecar = c;
             e.label = std::to_string(json_int(d.at("nu"))) + "×" + std::to_string(json_int(d.at("nv"))) + " " +
-                      str_at(d, "axis", "?") + "-plane at " + fmt("%.1f", num_at(d, "center", 0.0)) + " Mpc (" +
+                      jget::str(d, "axis", "?") + "-plane at " + fmt("%.1f", jget::num(d, "center", 0.0)) + " Mpc (" +
                       fs::path(c).stem().generic_string() + ")";
             out.push_back(e);
         } catch (const std::exception&) {
@@ -453,21 +458,21 @@ HiresPlane pts_plane(const OutputSet& o, const std::string& sidecar, const std::
     a = blocked(std::move(a), max_side, field == "caustic", false, false, python, factor);
     HiresPlane h;
     HiresGeom& g = h.geom;
-    g.axis = axis_index(str_at(side, "axis", "z"));
-    const int ua = axis_index(str_at(side, "u_axis", "x")), va = axis_index(str_at(side, "v_axis", "y"));
+    g.axis = axis_index(jget::str(side, "axis", "z"));
+    const int ua = axis_index(jget::str(side, "u_axis", "x")), va = axis_index(jget::str(side, "v_axis", "y"));
     h.plane = oriented(std::move(a), ua, va);
-    const std::array<double, 2> eu{num_at(side, "u0"), num_at(side, "u1")}, ev{num_at(side, "v0"), num_at(side, "v1")};
+    const std::array<double, 2> eu{jget::num(side, "u0"), jget::num(side, "u1")}, ev{jget::num(side, "v0"), jget::num(side, "v1")};
     g.rest = {std::min(ua, va), std::max(ua, va)};
     g.e0 = ua < va ? eu : ev;
     g.e1 = ua < va ? ev : eu;
     g.n0 = ua < va ? nu : nv;
     g.n1 = ua < va ? nv : nu;
-    g.center = num_at(side, "center");
+    g.center = jget::num(side, "center");
     g.factor = factor;
     g.sidecar = sidecar;
     g.planes = planes;
     g.supersample = int_at(side, "supersample", 1);
-    g.thickness = num_at(side, "thickness");
+    g.thickness = jget::num(side, "thickness");
     g.slab = !use_central && planes > 1;
     g.nu = nu, g.nv = nv;
     return h;
@@ -488,9 +493,9 @@ std::string stack_path(const std::string& data) {
 // (lo, hi, cells) of the stack along axis a
 std::tuple<double, double, int64_t> span(const PointStack& st, int a) {
     const auto& s = st.side;
-    if (a == axis_index(st.axis)) return {num_at(s, "w0"), num_at(s, "w1"), st.slices};
-    if (a == axis_index(str_at(s, "u_axis"))) return {num_at(s, "u0"), num_at(s, "u1"), st.nu};
-    return {num_at(s, "v0"), num_at(s, "v1"), st.nv};
+    if (a == axis_index(st.axis)) return {jget::num(s, "w0"), jget::num(s, "w1"), st.slices};
+    if (a == axis_index(jget::str(s, "u_axis"))) return {jget::num(s, "u0"), jget::num(s, "u1"), st.nu};
+    return {jget::num(s, "v0"), jget::num(s, "v1"), st.nv};
 }
 
 double position_of(const PointStack& st, int64_t k, int a) {
@@ -708,20 +713,20 @@ double stack_fraction(const std::string& data, int64_t k, int axis) {
     const auto st = open_stack(data);
     const auto [lo, hi, n] = span(*st, axis);
     (void)n;
-    const double box = num_at(st->side, "box", 0.0) ? num_at(st->side, "box", 0.0) : hi - lo;
+    const double box = jget::num(st->side, "box", 0.0) ? jget::num(st->side, "box", 0.0) : hi - lo;
     return box > 0 ? position_of(*st, k, axis) / box : 0.5;
 }
 
 HiresGeom stack_geom(const PointStack& st, int64_t k, int a) {
     const auto& s = st.side;
-    const int own = axis_index(st.axis), ua = axis_index(str_at(s, "u_axis")), va = axis_index(str_at(s, "v_axis"));
+    const int own = axis_index(st.axis), ua = axis_index(jget::str(s, "u_axis")), va = axis_index(jget::str(s, "v_axis"));
     HiresGeom g;
     g.axis = a;
     g.stack = st.method;
     g.stack_axis = st.axis;
     g.slice = k;
     g.slices = std::get<2>(span(st, a));
-    g.spacing = (num_at(s, "w1") - num_at(s, "w0")) / double(st.slices);
+    g.spacing = (jget::num(s, "w1") - jget::num(s, "w0")) / double(st.slices);
     g.center = position_of(st, k, a);
     int r0 = -1, r1 = -1;
     for (int b = 0; b < 3; b++)
@@ -772,7 +777,7 @@ HiresPlane stack_plane(const std::string& data, int64_t k, const std::string& fi
     h.geom = stack_geom(st, k, a);
     Arr arr;
     int factor = 1;
-    const int ua = axis_index(str_at(st.side, "u_axis")), va = axis_index(str_at(st.side, "v_axis"));
+    const int ua = axis_index(jget::str(st.side, "u_axis")), va = axis_index(jget::str(st.side, "v_axis"));
     if (a == own) {
         if (!done[size_t(k)])
             throw std::runtime_error("slice " + std::to_string(k + 1) + " is not written yet (" + std::to_string(written) +
@@ -801,7 +806,7 @@ HiresPlane stack_plane(const std::string& data, int64_t k, const std::string& fi
                 throw NoColumnCopy(std::string(kAxes[a] == 'x' ? "an " : "a ") + kAxes[a] +
                                    "-plane reads the whole " + gb::disk(double(st.column_cost(name))) +
                                    " file without its column copy: make the copy, or look along " +
-                                   str_at(st.side, "v_axis") + " or " + st.axis);
+                                   jget::str(st.side, "v_axis") + " or " + st.axis);
             raw = st.column(name, k);
             other = va;
             arr.cols = st.nv;

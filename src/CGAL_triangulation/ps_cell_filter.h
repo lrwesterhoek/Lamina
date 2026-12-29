@@ -1,5 +1,5 @@
 /* Shared PS-DTFE per-cell filter chain (dummy skip, partition ownership, hull handling, wrap, degeneracy test). Every
-   consumer (grid deposit, GPU extraction, point evaluation) must classify borderline cells IDENTICALLY, so the chain
+   consumer (grid deposit, point evaluation) must classify borderline cells IDENTICALLY, so the chain
    lives here once and runs the same arithmetic in the same precision. */
 
 #ifndef PS_CELL_FILTER_HEADER
@@ -55,7 +55,7 @@ inline double psThickenReach(double const (&e)[NO_DIM][NO_DIM])
 // of the grid). Kept instead, it is stretched along its own normal about its centroid until |det| = target: the edge
 // matrix's component along the normal scales by s, so the determinant scales by exactly s, the shape in the plane
 // (and so where its mass lies, up to the new thickness) stays, and a kept flat tet passes every later test as a tet at
-// the tolerance does (the inverse's relative test, the GPU kernels' float re-check). Its mass is the tet's own, whatever
+// the tolerance does (the inverse's relative test). Its mass is the tet's own, whatever
 // its volume, so the deposit shares it out by the volume pieces of the thickened tet: in the limit, by the area its thin
 // slab covers in each cell. False (nothing changed) for an exactly coplanar tetrahedron, which has no normal profile.
 inline bool psThickenFlat(PSCellGeometry &g, double const target)
@@ -136,7 +136,7 @@ inline bool psCellOwned(CellT &cell, User_options &userOptions)
 }
 
 // Runs the filter chain on one cell; false = skip it, else 'g' holds the wrapped geometry. checkSingularInverse also
-// drops a zero matrixInverse() (it reads as "inside" for the whole bbox; the Metal kernel mirrors it, keep the two in step).
+// drops a zero matrixInverse() (it reads as "inside" for the whole bbox).
 // skipOwnership keeps every chart-independent filter but not the ownership tiling (vertex degrees count globally).
 // No early rejection (the default of psFilterCell's last argument).
 struct PSNoEarlyReject { bool operator()(PosReal const (&)[NO_DIM+1][NO_DIM]) const { return false; } };
@@ -252,7 +252,7 @@ inline bool psFilterCell(CellT &cell,
     // Drop degenerate cells: |det| < tol * edge^3. The edge scale is the LARGEST over the vertices of the mean squared
     // edge length there, a function of the tetrahedron and not of CGAL's labelling (vertex 0 follows the insertion
     // history), so a tet is kept or dropped identically in every run. It bounds every labelling's vertex-0 scale, so a
-    // kept tet also passes matrixInverse()'s relative test (AM-GM) and the GPU kernels' float re-check.
+    // kept tet also passes matrixInverse()'s relative test (AM-GM).
     double const DEGENERATE_DET_TOL = 1.e-6;
     {
         // squared edge lengths, each unordered pair once (wrapped positions, the frame of Ax)

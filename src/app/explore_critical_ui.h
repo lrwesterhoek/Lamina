@@ -9,10 +9,8 @@
 
 #include <array>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -65,16 +63,17 @@ public:
     // the standard one): the points are smoothed as the map unless "the voids" is chosen or the map is not smoothed
     std::optional<CritLayer> layer(std::shared_ptr<const explore::OutputSet> o, const SliceGeom& g, double voids_sigma);
     std::string hover_text(double x, double y) const;          // the point under image (x, y), or ''
-    bool searching() const { return search_ && !ahead_; }      // (not a search ahead)
+    bool searching() const { return finds_.waited_for(); }     // (not a search ahead)
     // the critical points likely asked for next, found ahead: not ticked, the shown map's; ticked, those one step of the
     // map's smoothing away ('step', Mpc) and those of 'next' (the output the next step of the Redshift menu shows, null:
     // none). True: some are searched for; ahead_done follows it
     bool ahead(std::shared_ptr<const explore::OutputSet> next, double step);
     std::function<void()> ahead_done;
-    bool running() const { return search_ != nullptr; }        // a search, asked for or ahead
+    bool running() const { return finds_.going() != nullptr; } // a search, asked for or ahead
     void stop_ahead(bool memory = false);                      // a search ahead stops; 'memory': it is short, not again for a minute
     std::function<void()> asked;                               // a search the person waits for starts
-    int64_t let_go();                                          // memory is short: the points not shown (bytes)
+    int64_t held() const { return int64_t(finds_.held()); }    // the bytes of the points kept
+    int64_t let_go() { return finds_.let_go(); }               // memory is short: those not shown go (bytes)
     void set_away(const std::string& why);                     // another view in the map's place, which draws none ('': the map)
     std::function<void()> changed;
     std::function<bool(const std::string&, const std::string&)> confirm_heavy;   // beside a DTFE run (title, text)
@@ -84,12 +83,7 @@ public:
     QWidget* widget(const std::string& name) const;   // crit, crit_minima.., crit_persist, crit_box, crit_dist, crit_smooth
 
 private:
-    struct Entry {
-        std::shared_ptr<CritResult> res;
-        std::string error;
-        double bytes = 0;
-        int64_t used = 0;                      // when it was shown last (uses_)
-    };
+    using Entry = OverlayFinds<CritResult>::Find;
     struct Target {                            // a search: the grid of an output's field and its smoothing
         std::shared_ptr<const explore::OutputSet> out;
         std::string fld, grid;                 // grid: '' for the output's own of the field
@@ -106,7 +100,6 @@ private:
     void start_search(const Target& t, bool agreed = false);
     void ended(const std::shared_ptr<OverlaySearch>& s);
     void stop();
-    void keep(const std::string& key, Entry e);
     void note();
     std::string progress_text() const;         // '42%, about 12 s left'
     double pick_sigma() const;
@@ -137,14 +130,8 @@ private:
     double sigma_ = 0, voids_sigma_ = 0, map_sigma_ = 0;
     int sigma_way_ = 1;                        // the way the map's smoothing was last stepped
     Target now_;                               // the shown map's, at sigma_
-    std::map<std::string, Entry> cache_;
-    int64_t uses_ = 0;
-    std::map<std::string, double> ahead_not_;  // keys not tried ahead (again) before this time: one that failed never
-    std::shared_ptr<OverlaySearch> search_;    // the search going, what it finds
-    std::shared_ptr<Entry> found_;
-    Target search_for_;
-    bool ahead_ = false;                       // it is one ahead that nobody waits for
-    double last_asked_ = -1e9;                 // when one was last asked for (a box held down asks for many)
+    OverlayFinds<CritResult> finds_{[this] { return now_.key; }};
+    Target search_for_;                        // the search going
     OverlaySearcher* searcher_ = nullptr;
     std::chrono::steady_clock::time_point t0_;
     std::optional<times::Expected> est_;

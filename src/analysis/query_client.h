@@ -29,7 +29,6 @@ struct QueryServerOptions {
     std::string scalar_dataset;
     int resident = -1, max_concurrent = -1;    // -1: left out
     std::vector<int> partitions;               // per axis (overrides 'partition')
-    const std::vector<std::string>* env = nullptr;   // the program's whole environment ('NAME=value'); null: ours
     bool peculiar = true;                      // evaluate(): velocities scaled by the snapshot's sqrt(a)
     std::function<void(int)> on_spawn;         // the program's pid, once started (a long build can be killed)
 };

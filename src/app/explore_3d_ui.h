@@ -105,7 +105,8 @@ public:
     std::vector<std::string> preset_drawn() const;        // its name, smoothing and void, for a file name; none: a field
     void show(bool on);
     void look_ahead();                                    // the map or the volume has settled: what may be asked for next
-    int64_t let_go();                                     // memory is short, or a run starts: what is kept while hidden; bytes freed
+    int64_t held() const;                                 // the bytes on the graphics card that no picture shown needs
+    int64_t let_go();                                     // memory is short, or a run starts: they go, and what is kept while hidden; bytes freed
     void follow();                                        // the map changed: the planes / volume follow
     void sync();                                          // another output: a 2D one leaves the view
     void outputs_listed();                                // the outputs that outputs() gives are more than before

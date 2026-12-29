@@ -53,8 +53,8 @@ constexpr const char* kMenu[] = {
     "momentum", "potential", "acceleration", "tidal", "density_gradient"};
 constexpr bool menu_in_table() {
     for (const char* nm : kMenu)
-        if (!fieldtable::find(nm, fieldtable::kGrid) && !fieldtable::find(nm, fieldtable::kAux) &&
-            !fieldtable::find(nm, fieldtable::kExtra))
+        if (fieldtable::comps(nm, fieldtable::kGrid, 3) < 0 && fieldtable::comps(nm, fieldtable::kAux, 3) < 0 &&
+            fieldtable::comps(nm, fieldtable::kExtra, 3) < 0)
             return false;
     return true;
 }
@@ -139,21 +139,19 @@ const char* const kDerived[] = {"divergence", "shear", "vorticity", "gradient"};
 const std::map<std::string, std::string> kQualifier = {{"mean", "mean field ∇⟨v⟩"},
                                                        {"stream", "stream average ⟨∇v⟩"}};
 
-bool is_file(const std::string& p) {
+// is_file, asked of the disk once in a OneLook's life
+bool is_file_once(const std::string& p) {
     return OneLook::once<bool>("file|", p, [&] {
         std::error_code ec;
         return fs::is_regular_file(p, ec);
     });
 }
-bool is_dir(const std::string& p) {
-    std::error_code ec;
-    return fs::is_directory(p, ec);
-}
 int64_t file_size(const std::string& p) {
     struct stat st {};
     return ::stat(p.c_str(), &st) == 0 ? int64_t(st.st_size) : -1;
 }
-std::string name_of(const std::string& p) { return fs::path(p).filename().generic_string(); }
+// a root '<folder>/<prefix>' or a file's path in its two parts (the prefix may be empty, unlike name_of's part)
+std::string prefix_of(const std::string& p) { return fs::path(p).filename().generic_string(); }
 std::string parent_of(const std::string& p) { return fs::path(p).parent_path().generic_string(); }
 
 bool truthy(const json::value* v) {
@@ -257,23 +255,12 @@ h5::Id opened(const std::string& file) {
     }
 }
 
-std::optional<double> header_attr_read(const std::string& file, const std::string& attr) {
-    const h5::Id f = opened(file);
-    try {
-        if (const auto s = h5::swift_header_value(f, attr)) return s;
-        h5::Id g = h5::open_group(f, "Header");
-        if (!h5::has_attr(g, attr)) return std::nullopt;
-        const auto v = h5::attr_doubles(g, attr);
-        if (v.empty()) return std::nullopt;
-        return v[0];
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-// Header attributes of an HDF5 file (nullopt: unreadable or absent), remembered between scans and launches
+// A snapshot's value (h5::snapshot_value; nullopt: unreadable or absent), remembered between scans and launches: the header's
+// under a tag of its own, asked first, which most files have it all in
 std::optional<double> header_attr(const std::string& file, const std::string& attr) {
-    return remembered_value(file, "header-first2:" + attr, [=] { return header_attr_read(file, attr); });
+    const auto v = remembered_value(file, "header-first2:" + attr, [=] { return h5::header_value(opened(file), attr); });
+    if (v || !h5::cosmology_name(attr)) return v;
+    return remembered_value(file, "beside-header:" + attr, [=] { return h5::beside_header(opened(file), attr); });
 }
 
 std::vector<std::string> combined_files(const std::string& dir) {
@@ -396,11 +383,11 @@ double nanmedian_abs_diff(const std::vector<double>& x, size_t step, bool& any_f
 }
 
 int ambiguous_dim(const std::string& root, std::pair<int64_t, int> plane, std::pair<int64_t, int> cube) {
-    const std::string dir = parent_of(root), prefix = name_of(root);
+    const std::string dir = parent_of(root), prefix = prefix_of(root);
     if (plane.second != cube.second) {
         for (const char* sfx : {"a_streams", "streams"}) {
             const std::string p = dir + "/" + prefix + "." + sfx;
-            if (is_file(p)) {
+            if (is_file_once(p)) {
                 const bool as_plane = look_like_stream_counts(p, plane.second);
                 const bool as_cube = look_like_stream_counts(p, cube.second);
                 if (as_plane != as_cube) return as_plane ? 2 : 3;
@@ -411,7 +398,7 @@ int ambiguous_dim(const std::string& root, std::pair<int64_t, int> plane, std::p
     }
     std::string path;
     for (const char* sfx : {"a_den", "den"})
-        if (is_file(dir + "/" + prefix + "." + sfx)) {
+        if (is_file_once(dir + "/" + prefix + "." + sfx)) {
             path = dir + "/" + prefix + "." + sfx;
             break;
         }
@@ -432,6 +419,24 @@ int ambiguous_dim(const std::string& root, std::pair<int64_t, int> plane, std::p
 }  // namespace
 
 std::optional<double> header_value(const std::string& file, const std::string& attr) { return header_attr(file, attr); }
+
+theory::FoundCosmo cosmology(const std::string& snapshot, const std::string& beside) {
+    const OneLook once;                        // (one file, asked for each value)
+    const std::string& at = file_stamp(snapshot).ok() ? snapshot : beside;
+    return theory::find_cosmology([&](const char* name) { return header_attr(snapshot, name); },
+                                  last_answer<std::optional<theory::RunCosmology>>("run cosmology|" + at, [&] { return theory::run_cosmology(at); }, {}));
+}
+theory::FoundCosmo cosmology(const OutputSet& o) { return cosmology(o.snapshot_file().value_or(""), o.root); }
+std::string cosmology_note(const theory::FoundCosmo& f) {
+    const std::string missing = f.missing();
+    return missing.empty() ? "" : "no " + missing + " in the snapshot's header: Planck 2015's";
+}
+bool cosmology_known(const OutputSet& o) {
+    const RememberedOnly header;
+    const LastAnswers run;
+    (void)cosmology(o);
+    return !header.missed() && !run.missed();
+}
 
 // ------------------------------------------------------------------------------------------------ tables
 const std::vector<Field>& fields() {
@@ -591,14 +596,14 @@ private:
 OutputSet::OutputSet(const std::string& root_, std::optional<Box> box_, std::optional<double> redshift_,
                      const std::string& title_, std::optional<int> dim_, const std::string& sim_,
                      std::optional<int64_t> snap_)
-    : root(root_), dir(parent_of(root_)), prefix(name_of(root_)), sim(sim_), snap(snap_), box(std::move(box_)),
+    : root(root_), dir(parent_of(root_)), prefix(prefix_of(root_)), sim(sim_), snap(snap_), box(std::move(box_)),
       redshift(redshift_), beside_(std::make_shared<Beside>()) {
     title = title_.empty() ? name_of(dir) + "/" + prefix : title_;
     std::vector<FieldFile> found;
     for (const auto& f : fields()) {
         for (bool averaged : {true, false}) {
             const std::string p = dir + "/" + prefix + "." + (averaged ? "a_" : "") + f.suffix;
-            if (is_file(p)) {
+            if (is_file_once(p)) {
                 found.push_back({f.name, p, f.ncomp, averaged});
                 break;
             }
@@ -730,7 +735,6 @@ std::mutex& memo_lock() {
 
 void OutputSet::learn_headers() const {
     (void)hubble();
-    (void)header_hubble();
     if (has("scalar")) (void)scalar_units();
 }
 
@@ -881,7 +885,7 @@ std::optional<std::string> OutputSet::snapshot_file() const {
         if (snap) {
             char nm[64];
             std::snprintf(nm, sizeof nm, "/combined_%03lld.hdf5", (long long)*snap);
-            if (is_file(dir + nm)) return dir + nm;
+            if (is_file_once(dir + nm)) return dir + nm;
         }
         const auto files = combined_files(dir);
         if (!files.empty()) return files[0];
@@ -954,12 +958,7 @@ std::pair<double, std::string> OutputSet::scalar_units() const {
                     ds = h5::open_dataset(f, g + "/" + name);
                     break;
                 }
-            double a = 0.0;
-            if (h5::is_group(f, "Header")) {
-                h5::Id h = h5::open_group(f, "Header");
-                if (const auto sa = h5::swift_header_value(f, "Time")) a = *sa;
-                else if (h5::has_attr(h, "Time")) a = h5::attr_doubles(h, "Time").at(0);
-            }
+            const double a = h5::header_value(f, "Time").value_or(0.0);
             if (ds && h5::has_attr(*ds, "a_scaling") && h5::has_attr(*ds, "h_power_applied") && a > 0) {
                 const auto it = kScalarUnits.find(name);
                 out = {std::pow(a, h5::attr_doubles(*ds, "a_scaling").at(0)), it == kScalarUnits.end() ? "" : it->second};
@@ -997,15 +996,6 @@ std::optional<double> OutputSet::hubble() const {
         }
     }
     return h || !src ? hubble_.keep(h) : h;       // (a header without it, or not readable now: remembered_value knows which)
-}
-
-std::optional<double> OutputSet::header_hubble() const {
-    if (const auto known = header_h_.get()) return *known;
-    std::optional<double> h;
-    if (const auto src = snapshot_file())
-        if (const auto v = header_attr(*src, "HubbleParam"); v && *v > 0) h = v;
-    if (!h && run && run->marked && run->h > 0) h = run->h;
-    return h ? header_h_.keep(h) : h;
 }
 
 std::string OutputSet::field_key(const std::string& name) const {
@@ -1143,7 +1133,7 @@ std::string output_group(const OutputSet& o) {
 }
 
 std::string output_root_of(const std::string& file) {
-    const std::string dir = parent_of(file), name = name_of(file);
+    const std::string dir = parent_of(file), name = prefix_of(file);
     auto ends = [&](const std::string& tail) {
         return name.size() > tail.size() && name.compare(name.size() - tail.size(), tail.size(), tail) == 0;
     };
@@ -1180,7 +1170,7 @@ std::vector<std::string> output_roots_in(const std::string& folder) {
 std::shared_ptr<OutputSet> opened_output(const std::string& root) {
     const json::object s = sidecar(root).value_or(json::object{});
     auto o = std::make_shared<OutputSet>(root, custom_box(s), custom_redshift(s),
-                                         "opened · " + name_of(parent_of(root)) + "/" + name_of(root),
+                                         "opened · " + name_of(parent_of(root)) + "/" + prefix_of(root),
                                          dim_of(s.if_contains("dim")));
     o->group = kGroupOpened;
     return o;

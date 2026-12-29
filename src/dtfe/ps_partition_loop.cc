@@ -20,8 +20,6 @@ struct PSPrepared
     vector<Particle_data> part;
     bool flat = false;           // without CGAL's structures (dtfe/ps_flat_select.cc): its particles are selected in the deposit
     vector<Particle_data> mine;  // ... from these, with the particles on disk
-    std::shared_ptr<void> pre;   // the look-ahead's tessellation (psPrebuildTessellation); none: built in the deposit
-    double seconds = 0.;         // the look-ahead's build time
 };
 // What became of the tetrahedra flatter than the degeneracy tolerance
 static void psFlatTetsLine(User_options const &userOptions, long long const kept, long long const dropped, double const mass)
@@ -130,9 +128,7 @@ struct PSMergeStaging
             {
                 int const beyond = parkFloor > 0
                     ? std::max( 0, dtfePartitionsInFlight.load( std::memory_order_relaxed ) - 1 - parkFloor ) : 0;
-                double const lane = options.psPartitionBytes
-                                    - std::min( options.psOnceBytes, options.psPartitionBytes );
-                ram = stagedBytes + bytes <= std::max( 0., options.psParkRoom - double(beyond) * lane );
+                ram = stagedBytes + bytes <= std::max( 0., options.psParkRoom - double(beyond) * options.psPartitionBytes );
             }
         }
         if ( ram ) return PARK_RAM;
@@ -191,10 +187,8 @@ static void psReportMergeMode(PSLoopCtx &c)
         parkRoomText = rb;
         if ( parkFloor > 0 )   // the dynamic concurrency: the room shrinks beyond the plan's partitions (parkWhere)
         {
-            double const lane = state.options.psPartitionBytes
-                                - std::min( state.options.psOnceBytes, state.options.psPartitionBytes );
             std::snprintf( rb, sizeof(rb), ", less a lane (%.2f GB) for each partition in flight beyond the plan's %d",
-                           lane / gb::kMemory, parkFloor );
+                           state.options.psPartitionBytes / gb::kMemory, parkFloor );
             parkRoomText += rb;
         }
     }
@@ -443,81 +437,15 @@ static void psMergeInTurn(PSLoopCtx &c, int const pi, PSPrepared &P, Quantities 
     }
 }
 
-// Runs the partitions: in turn with the look-ahead (k+1 prepared while k deposits), else in OpenMP behind the gate.
+// Runs the partitions, in OpenMP behind the memory gate.
 template <class Prepare, class Deposit>
 static void psRunPartitionLoop(PSLoopCtx &c, PartitionMemoryGate &memoryGate, Prepare &prepare, Deposit &deposit)
 {
     auto &state = c.state;
     auto &userOptions = c.userOptions;
-    auto &message = c.message;
     auto &totalPartitions = c.totalPartitions;
-    auto &plan = c.plan;
     auto &psConcurrency = c.psConcurrency;
     auto &skipPartition = c.skipPartition;
-    int const toProcess = c.progress.toProcess;
-    // The LOOK-AHEAD. At --max-concurrent 1 with the GPU deposit the cores would idle while the GPU works, so partition k+1 is
-    // prepared on a CPU thread while k deposits (runLookAhead, DTFE.cpp): same particles, same sequential insert, merge in index
-    // order, so the outputs are byte-identical (tests/ps_runtime_check.sh). It holds one more partition's particles + tessellation:
-    // the free memory is checked first (the auto-tuner counts it too), else the partition is prepared in turn. '--no-overlap' switches
-    // it off; LAMINA_OVERLAP=1 forces it on a CPU deposit too (the byte-identity check without a GPU), LAMINA_OVERLAP=0 switches it off.
-    bool gpuDeposit = false;
-#if defined(PS_GPU) && NO_DIM==3
-    gpuDeposit = state.options.psUseMetal;
-#endif
-    int const overlapEnv = Env::tristate( "LAMINA_OVERLAP" );   // 1 forces the look-ahead, 0 bans it
-    bool const overlapForced = overlapEnv == 1;
-    bool const overlapBanned = overlapEnv == 0;
-    bool overlap = psConcurrency == 1 and toProcess > 1 and not state.options.psNoOverlap
-                   and not state.options.psLookAheadOffBudget   // the auto-tuner's: it does not fit the budget
-                   and not overlapBanned and ( gpuDeposit or overlapForced );
-    // what the look-ahead holds: one partition's padded particle copy + its tessellation (auto_tune.h's model)
-    double aheadBytes = 0.;
-    if ( overlap )
-    {
-        double padVol = 1., ownVol = 1.;
-        {
-            Box r, rp;
-            plan.regions( 0, r, rp );
-            for (int d=0; d<NO_DIM; ++d) { ownVol *= double(r[2*d+1]-r[2*d]); padVol *= double(rp[2*d+1]-rp[2*d]); }
-        }
-        double const nAll = state.options.psParticlesDeferred ? double(userOptions.psPresetN) : double(state.particles.size());
-        aheadBytes = nAll / double(totalPartitions) * ( padVol / std::max( ownVol, 1e-300 ) )
-                     * ( double(sizeof(Particle_data)) + 666. );
-        // the memory budget too, not only the free memory: what it leaves beside the grids,
-        // particles and one partition must hold the look-ahead, or the run has none (the same for every
-        // partition, so decided once)
-        if ( aheadBytes > state.options.psLookAheadRoom )
-        {
-            overlap = false;
-            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " look-ahead off: the ~"
-                    << std::round( 100. * aheadBytes / gb::kMemory ) / 100. << " GB it holds is more than the ~"
-                    << std::round( 100. * std::max( 0., state.options.psLookAheadRoom ) / gb::kMemory ) / 100. << " GB the memory "
-                    << "budget leaves beside one partition; partitions are prepared in turn.\n" << MESSAGE::Flush;
-        }
-    }
-    if ( overlap )
-    {
-        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " look-ahead on: partition k+1 is "
-                << "tessellated on a CPU thread while partition k deposits"
-                << ( gpuDeposit ? " on the GPU" : " (LAMINA_OVERLAP=1)" )
-                << ( state.options.psGpuShareMille < 1000
-                     ? " (and on the CPU for the GPU share's other partitions)" : "" )
-                << " (~" << std::round( 100. * aheadBytes / gb::kMemory ) / 100.
-                << " GB more in memory; '--no-overlap' switches it off).\n" << MESSAGE::Flush;
-
-        // every partition in index order (a skipped one too: it takes its turn in the ordered merge), the next one
-        // prepared ahead unless it is skipped; each iteration counts its triangulation off (the guard). The line
-        // names the next partition by its 0-based index ('during this deposit')
-        std::vector<int> order( static_cast<size_t>( totalPartitions ) );
-        for (int pi=0; pi<totalPartitions; ++pi) order[size_t(pi)] = pi;
-        runLookAhead<ConcurrentTriangulationGuard, PSPrepared>( order,
-            [&](int) { return aheadBytes; }, prepare,
-            [&](int const pi, PSPrepared &P) { deposit( pi, P, userOptions.verboseLevel ); },
-            [&](int const next) { return not skipPartition[size_t(next)]; },
-            LookAheadLabel{ 0, "this deposit" }, userOptions.verboseLevel );
-    }
-    else
-    {
     // MONOTONIC: the partitions start in index order, which the ordered merge and the memory gate rely on. A plain
     // schedule(dynamic, 1) is nonmonotonic since OpenMP 5.0, and LLVM's libomp runs it as a static steal: thread t
     // works through the t-th contiguous block, so the later blocks finish while thread 0 is still on the first and
@@ -538,17 +466,16 @@ static void psRunPartitionLoop(PSLoopCtx &c, PartitionMemoryGate &memoryGate, Pr
             memoryGate.enter( pi, userOptions.verboseLevel );
         GateRelease const gateRelease{ gated ? &memoryGate : nullptr, pi };
         PSPrepared P;
-        prepare( pi, false, P );
+        prepare( pi, P );
         int tnum = 0;
 #ifdef OPEN_MP
         tnum = omp_get_thread_num();
 #endif
         deposit( pi, P, (tnum == 0) ? userOptions.verboseLevel : 0 );
     }
-    }
 }
 
-// After the loop: the GPU fallbacks, the checkpoint writes, the ordered merge's line.
+// After the loop: the checkpoint writes, the ordered merge's line.
 static void psReportLoopEnd(PSLoopCtx &c)
 {
     auto &userOptions = c.userOptions;
@@ -568,39 +495,12 @@ static void psReportLoopEnd(PSLoopCtx &c)
     auto &nSpillTurn = c.merge.nSpillTurn;
     auto &spilledPeakCount = c.merge.spilledPeakCount;
     auto &spillWritten = c.merge.spillWritten;
-    // A GPU deposit that fell back to the CPU warns from the master thread only (the others run at
-    // verbose 0), so with partitions in flight on several threads most fallbacks would be silent: say how
-    // many there were
-    if ( int const nFallback = psGpuFallbacksTaken( true ) )
-    {
-        MESSAGE::Warning warning( userOptions.verboseLevel );
-        warning << nFallback << " partition deposit pass(es) were meant for the GPU and ran on the CPU instead. Only "
-                << "the master thread's partitions print the reason (above, when one of them fell back); the "
-                << "grids are complete, the run only took longer.\n" << MESSAGE::EndWarning;
-    }
     // the tetrahedra flatter than the degeneracy tolerance (--ps-flat-tets keeps them, else they are dropped), once for the loop
     {
         long long kept = 0, dropped = 0;
         double mass = 0.;
         psFlatTetsTaken( kept, dropped, mass, true );
         psFlatTetsLine( userOptions, kept, dropped, mass );
-    }
-    // What the face walks beside the GPU deposit (the default, ps_interpolation.cc PSEarlyFaceWalk) came to, once for
-    // the loop (a pass says so itself only where it prints its grid lines, which the partition loop suppresses). The
-    // seconds are the kept walks'
-    {
-        long long kept = 0, discarded = 0;
-        double walkSec = 0., waitSec = 0.;
-        psFaceWalksEarlyTaken( kept, discarded, walkSec, waitSec, true );
-        if ( kept + discarded > 0 )
-        {
-            MESSAGE::Message early( userOptions.verboseLevel );
-            early << "PS-DTFE: the face sums (--face-gradient) of " << kept << " pass(es) were walked beside the GPU "
-                  << "deposit and kept; those walks took " << walkSec << " s in all, " << waitSec
-                  << " s of it after the device call had returned; " << discarded
-                  << " walk(s) thrown away after a failed GPU deposit (the CPU deposit made those face sums).\n"
-                  << MESSAGE::Flush;
-        }
     }
 
     PartitionCheckpoint::reportWrites( std::chrono::duration<double>( std::chrono::steady_clock::now() - psLoopStart ).count(),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # PS-DTFE velocity moments are volume-weighted in every run (the dispersion mass-weighted); checked on the multi-stream pancake.
-#   H the 'velocity moments' header line at verbosity 0-3 and in a standard-DTFE run   E CPU vs GPU parity (GPU builds)
+#   H the 'velocity moments' header line at verbosity 0-3 and in a standard-DTFE run
 # Usage: tests/ps_volume_weighted_check.sh [--no-build]
 
 set -euo pipefail
@@ -27,8 +27,6 @@ build_target "${1:-}" PS-DTFE o_ps
 build_target "${1:-}" DTFE o
 [ -x "${BIN}" ] || { echo "FAIL: ${BIN} not built"; exit 1; }
 [ -x "${DTFE_BIN}" ] || { echo "FAIL: ${DTFE_BIN} not built (H compares a standard run's log)"; exit 1; }
-GPU_BUILT=0
-[ -f o_ps/.gpu_mode_off ] || GPU_BUILT=1
 
 echo ">> generating test snapshot ..."
 "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP_PAN}" --n "${N}" --box "${BOX}" \
@@ -47,14 +45,8 @@ run() {  # $1 = output root, rest = extra flags
     die_on_failed_run "$rc" "$log"
 }
 
-echo ">> run 1: the grids on the CPU"
+echo ">> the grids"
 run "${TMP}/pvw_def"
-if [ "${GPU_BUILT}" -eq 1 ]; then
-    echo ">> run 2: --gpu (GPU parity)"
-    run "${TMP}/pvw_defg" --gpu
-else
-    echo ">> run 2 skipped (CPU-only build: no GPU parity to check)"
-fi
 
 echo ">> H: the header line at the verbosities 0 to 3, and a standard-DTFE run"
 for v in 0 1 2 3; do
@@ -86,15 +78,15 @@ if [ -n "${H_LOW}" ]; then
 fi
 
 echo ">> checking ..."
-"${PY}" - "${TMP}" "${GRID}" "${GPU_BUILT}" "${H_LOW:-none}" "${H_RULE}" "${H_STD}" "${H_SEEN}" <<'PY'
+"${PY}" - "${TMP}" "${GRID}" "${H_LOW:-none}" "${H_RULE}" "${H_STD}" "${H_SEEN}" <<'PY'
 import os
 import sys
 
 import numpy as np
 REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
-tmp, grid, gpu = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-h_low, h_rule, h_std, h_seen = sys.argv[4], sys.argv[5] == "1", sys.argv[6] == "1", sys.argv[7].strip()
+tmp, grid = sys.argv[1], int(sys.argv[2])
+h_low, h_rule, h_std, h_seen = sys.argv[3], sys.argv[4] == "1", sys.argv[5] == "1", sys.argv[6].strip()
 ncell = grid ** 3
 fails = []
 
@@ -120,28 +112,13 @@ check("H a '--verbose 0' log holds neither", h_seen.startswith("v0:0/0"), h_seen
 check("H a standard-DTFE run prints its 'RUNNING:' line and no 'velocity moments' line", h_std,
       f"{tmp}/pvw_std.log, at --verbose {h_low}")
 
-# ---------- (E) GPU parity of the moments ----------
-if gpu:
-    for ext, ncomp, tol in ((".den", 1, 1e-4), (".vel", 3, 1e-4),
-                            (".velDisp", 1, 1e-4), (".velShear", 5, 1e-3)):
-        c = load(f"{tmp}/pvw_def", ext, ncomp).astype(np.float64)
-        g = load(f"{tmp}/pvw_defg", ext, ncomp).astype(np.float64)
-        mrel = float(np.abs(c - g).mean() / (np.abs(c).max() + 1e-30))
-        check(f"E GPU{ext} matches CPU", mrel < tol, f"mean rel = {mrel:.3e}")
-    sc = load(f"{tmp}/pvw_def", ".streams")
-    sg = load(f"{tmp}/pvw_defg", ".streams")
-    eq = float((sc == sg).mean())
-    check("E GPU streams match CPU", eq == 1.0, f"{eq*100:.4f}% equal (exact inside test on both: must be 100%)")
-else:
-    print("   SKIP E GPU parity (CPU-only build)")
-
 print("-" * 60)
 if fails:
     print("RESULT: FAIL")
     for f in fails:
         print("  - " + f)
     sys.exit(1)
-print("RESULT: PASS  (every PS-DTFE run log names its volume-weighted moments; the GPU's moments are the CPU's)")
+print("RESULT: PASS  (every PS-DTFE run log names its volume-weighted moments)")
 PY
 
 echo "============================================================"

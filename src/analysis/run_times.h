@@ -65,7 +65,7 @@ Timing smoothed_search(const std::string& kind, int64_t n, double sigma_cells, c
 Timing simulation(const std::string& how, double particles, double mesh, double z);
 
 // The way 'lamina stack' makes a stack, as Timing::like
-std::string stack_route(bool exact, bool one_sweep, bool gpu, const std::string& run_mode);
+std::string stack_route(bool exact, bool one_sweep, const std::string& run_mode);
 
 std::string duration(double seconds);                      // "40 s", "12 min", "1.5 h", "3 days"
 std::string about(const Expected& e, const char* sign = "about ");   // "about 12 min"; rough: "~12 min, rough"

@@ -155,8 +155,8 @@ order_fail=0
 if precision_double; then
     echo "   SKIP: the double build sums in walk order (its private copies, its serial adds)"
 else
-    # (LAMINA_EXACT_AVERAGE and LAMINA_OVERLAP from a login shell would change the deposit or silence a look-ahead build)
-    unset LAMINA_TRIANGULATION_THREADS LAMINA_EXACT_AVERAGE LAMINA_OVERLAP
+    # (LAMINA_EXACT_AVERAGE from a login shell would change the deposit)
+    unset LAMINA_TRIANGULATION_THREADS LAMINA_EXACT_AVERAGE
     LAT="${TMP}/ps_order_lattice.hdf5"
     "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${LAT}" --n "${N}" --box "${BOX}" \
         --amplitude-factor "${AMP}" --jitter-frac 0 >/dev/null
@@ -217,13 +217,6 @@ print(f"   {label}: {len(out)} outputs, at most {worst:.1e} of the rms apart" + 
 sys.exit(1 if bad or not out else 0)
 PYEOF
     }
-    # a GPU run that deposited on the GPU: a GPU line (the run header's 'PS deposit ... GPU (--gpu)'; a partition's own
-    # deposit line is suppressed) and no fallback or decline line
-    gpu_ran() {
-        grep -qE ' GPU \(| GPU deposit \(' "$1" \
-            && ! grep -qE 'using the CPU deposit|deposit unavailable|ran on the CPU instead|gave up|falling back' "$1" \
-            && ! grep -qF 'is not used for the deposit' "$1"
-    }
     RENUM="(the canonical vertex order renumbered "
     EX=(--grid "${GRID}" --partition 1 --exact --field density_a velocity_a gradient_a divergence_a shear_a
         vorticity_a dispersion_a --ps-caustics --face-gradient)
@@ -263,17 +256,6 @@ PYEOF
         run_order "${TMP}/ps_ord_cpar" "${LAT}" parallel -- "${CU[@]}"
         order_same "${TMP}/ps_ord_cseq" "${TMP}/ps_ord_cpar" "the cusp stencil on the lattice (--ps-caustic-cusps)" \
             || order_fail=1
-        if [ "$(gpu_backend_of o_ps)" = metal ]; then
-            run_order "${TMP}/ps_ord_gseq" "${SNAP}" sequential -- "${EX[@]}" --gpu
-            run_order "${TMP}/ps_ord_gpar" "${SNAP}" parallel -- "${EX[@]}" --gpu
-            if gpu_ran "${TMP}/ps_ord_gseq.log" && gpu_ran "${TMP}/ps_ord_gpar.log"; then
-                order_same "${TMP}/ps_ord_gseq" "${TMP}/ps_ord_gpar" "the GPU exact deposit" || order_fail=1
-            else
-                echo "   SKIP the GPU pair: a run did not deposit on the GPU (see ${TMP}/ps_ord_g*.log)"
-            fi
-        else
-            echo "   SKIP the GPU pair: o_ps is not a Metal build"
-        fi
     fi
     [ "${order_fail}" = 0 ] \
         || { echo "RESULT: FAIL (the parallel insert moved bytes the canonical vertex order holds)"; exit 1; }

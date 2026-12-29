@@ -8,12 +8,12 @@ import math
 
 import numpy as np
 
-from . import config
 from . import spectra
+from .spectra import COSMOLOGY, HUBBLE_H
 
-from .names import DELTA_V_LINEAR  # noqa: F401,E402  (written once, in names.py)
+DELTA_V_LINEAR = -2.71        # SvdW's linear shell-crossing threshold (Sheth & van de Weygaert 2004)
 DELTA_V_NONLINEAR = -0.8      # the nonlinear density contrast of a void at shell crossing
-from .names import DELTA_C  # noqa: F401,E402  (written once, in names.py)
+DELTA_C = 1.686               # the linear collapse threshold (the void-in-cloud barrier)
 SMALL_X = 0.1                 # below this x the two-barrier sum takes its one-barrier limit (error < 1e-6)
 
 _trapz = getattr(np, "trapezoid", None) or np.trapz          # NumPy 1.26 (CI's) has only trapz
@@ -21,8 +21,8 @@ _K = np.geomspace(1e-5, 1e3, 6000)                            # 1/Mpc: the sigma
 
 
 def cosmology() -> dict:
-    """The cosmology every function here uses by default: config.COSMOLOGY with h."""
-    return dict(config.COSMOLOGY, h=config.HUBBLE_H)
+    """The cosmology every function here uses by default: spectra.COSMOLOGY with h."""
+    return dict(COSMOLOGY, h=HUBBLE_H)
 
 
 def growth(z, cosmo: dict | None = None):
@@ -40,7 +40,7 @@ _PK0 = {}
 
 def _pk0(cosmo: dict | None = None) -> np.ndarray:
     """P_lin(k, z = 0) on _K, cached per cosmology (the sigma_8 normalisation is a 20000-point integral)."""
-    c = cosmo or dict(config.COSMOLOGY)
+    c = cosmo or dict(COSMOLOGY)
     key = tuple(sorted(c.items()))
     if key not in _PK0:
         _PK0[key] = spectra.linear_pk(_K, 0.0, c)

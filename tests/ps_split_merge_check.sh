@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # PS-DTFE: a split run (--partition 3 3 3) against one domain, every output grid within a bound of the grid's peak.
-#   M1 CPU, both field sets   M2 GPU builds only: the same with '--gpu', no pass falls back to the CPU
 # Usage: tests/ps_split_merge_check.sh [--no-build]   (LAMINA_TEST_PRECISION=double for the double build)
 set -uo pipefail
 
@@ -74,17 +73,4 @@ for s in 1 2; do
     table "${TMP}/c${s}split" "${TMP}/c${s}one"
     check "M1 set $s: split 3 x 3 x 3 against the one domain, every output grid within its bound (${LIM}; .tetTouch ${LIM_T})" $?
 done
-echo ">> M2: the GPU deposit"
-OBJ="$PS_OBJ"
-if [ "$(gpu_backend_of "${OBJ}")" != metal ] || [ -f "${OBJ}/.gpu_mode_off" ]; then
-    echo "  SKIP M2: ${OBJ} is not a GPU build"
-else
-    for s in 1 2; do
-        pair g "$s" --gpu
-        ! grep -q "using the CPU deposit\|deposit unavailable\|ran on the CPU instead\|gave up" "${TMP}/g${s}one.log" "${TMP}/g${s}split.log"
-        check "M2 set $s: no GPU pass fell back to the CPU" $?
-        table "${TMP}/g${s}split" "${TMP}/g${s}one"
-        check "M2 set $s: split 3 x 3 x 3 against the one domain on the GPU, every output grid within its bound (${LIM}; .tetTouch ${LIM_T})" $?
-    done
-fi
 check_result

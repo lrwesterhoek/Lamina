@@ -15,11 +15,10 @@ PRECISION = os.environ.get("LAMINA_TEST_PRECISION", "single")
 DOUBLE = PRECISION == "double"
 REAL = np.dtype(np.float64 if DOUBLE else np.float32)    # the dtype of every grid output
 
-# The run mode and the device, as tests/lib.sh pins them for the shell suites: these suites' runs were written for the
-# programs' earlier defaults (performance, and the CPU unless '--gpu'). A suite started by hand gets them here, at
-# import; a value the caller set (tests/ci_suite.sh exports lib.sh's) is kept.
+# The run mode, as tests/lib.sh pins it for the shell suites: these suites' runs were written for the programs' earlier
+# default (performance). A suite started by hand gets it here, at import; a value the caller set (tests/ci_suite.sh
+# exports lib.sh's) is kept.
 os.environ.setdefault("LAMINA_RUN_MODE", "performance")
-os.environ.setdefault("LAMINA_GPU", "0")
 os.environ.setdefault("LAMINA_VERBOSE", "3")    # the whole log: the suites read its details
 
 
@@ -48,14 +47,13 @@ def require(path):
 
 
 def make_cmd():
-    """Rebuild respecting the current build mode (never downgrade a GPU binary). In double mode: None
-    (the suites do not rebuild the double pair)."""
+    """Rebuild in the current build mode. In double mode: None (the suites do not rebuild the double pair)."""
     if DOUBLE:
         return None
     try:
         mode = open(os.path.join(ROOT, "o_ps", ".build_mode")).read().strip()
     except OSError:
-        mode = "METAL=1" if os.path.isfile(os.path.join(ROOT, "o_ps", ".metal_mode_on")) else ""
+        mode = ""
     return ["make", "PS-DTFE"] + ([mode] if mode else [])
 
 

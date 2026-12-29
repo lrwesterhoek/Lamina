@@ -31,14 +31,16 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
-from dtfelib import io as IO  # noqa: E402
+from _harness import _oracle  # noqa: E402
+_oracle()
+from dtfelib import records as IO  # noqa: E402
 
 TMP = Path(os.environ.get("LAMINA_TEST_TMP", "/tmp/dtfe-tests")) / "grid_copies"
 SIX = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"]
 STD, PS = ROOT / "DTFE", ROOT / "PS-DTFE"
 # (the free memory: whatever else runs, the runs are planned alike)
 ENV = {**{k: v for k, v in os.environ.items() if k not in ("LAMINA_PS_SWEEP", "LAMINA_STD_SWEEP", "LAMINA_FREE_DISK_GB")},
-       "LAMINA_GPU": "0", "LAMINA_VERBOSE": "3", "LAMINA_RUN_MODE": "performance", "LAMINA_RAM_GB": "16", "LAMINA_FREE_GB": "12"}
+       "LAMINA_VERBOSE": "3", "LAMINA_RUN_MODE": "performance", "LAMINA_RAM_GB": "16", "LAMINA_FREE_GB": "12"}
 failed = 0
 
 

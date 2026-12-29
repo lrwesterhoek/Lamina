@@ -104,7 +104,7 @@ public:
     // requests to the loaded tessellation (answers on this thread; 'what' in the line of one that failed). Points go before
     // everything that waits, and between two parts of a point zoom going on; of one 'what' the last ones asked for are answered
     void query(std::vector<double> x, std::function<void(std::shared_ptr<PointFields>)> answered, const std::string& what = "Click");
-    // point values over a region: 'done' with the fields, or 'fail' with its one-line reason ('cancelled' after the
+    // point values over a region: 'done' with the fields, or 'fail' with its one-line reason ('' after the
     // returned flag was set); the requests are answered one after the other, each with its own flag. 'coarse': a first
     // picture of a large region, some time before
     std::shared_ptr<std::atomic<bool>> point_zoom(explore::PointZoomPlan plan,

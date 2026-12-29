@@ -9,18 +9,19 @@ pipeline's products.voids(): on a synthetic snapshot folder (lognormal density, 
     (sigma_cells) gives pipeline.build_void_catalog's minima at that smoothing;
   * LAMINA_VOID_GATE=ellipsoid reaches lamina as --gate ellipsoid (its own file);
   * plot_contour_filter's per-snapshot numbers come out of the lamina catalogue; a snapshot without grids is skipped.
-The field table ('lamina fields', dtfelib.lamina.fields_of) against the Python products it replaces:
+The field table ('lamina fields', dtfelib.pipeline.fields_of) against the Python products it replaces:
   * the critical points (pipeline.find_critical_points): the same cells and values, the contrast's mean and spread
     exactly, the Hessian's eigenvalues there to the float32 transform's rounding; the eigenvalue slices likewise; the
     contrast's middle slices exactly, the potential's to float32 rounding; the potential's maxima at the same cells;
   * --tidal: the tidal tensor's eigenvalues and eigen-frame at the catalogue's voids (pipeline.hessian_from_field of
-    the potential, eigh_at_coords) to rounding, the frame's axes parallel; at the voids of the grid itself also where
-    memory would ask for a block average;
+    the potential, eigh_at_coords) to rounding, the frame's axes parallel;
+  * a grid that does not fit in memory: the table of its 2^3 block averages, the voids in the same cells;
   * reused while grid and settings match; another gradient threshold, or a rebuilt catalogue, builds it again;
   * plot_PDF_CDF's counts and plot_tidal_correlation's alignments come out of the table.
 Usage:  python3 tests/py_lamina_fields_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import os
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -137,7 +138,7 @@ def t_reuse_and_paths():
 
 def t_other_smoothing():
     need_lamina()
-    from dtfelib import lamina, pipeline, fields as dtfe
+    from dtfelib import lamina, pipeline, gridtools as dtfe
     p = products()
     cat = lamina.voids_of(p, sigma_cells=2.0, say=quiet)
     frame()
@@ -188,8 +189,8 @@ _FL = {}
 
 def fields(tidal=True):
     if tidal not in _FL:
-        from dtfelib import lamina
-        _FL[tidal] = lamina.fields_of(products(), tidal=tidal, say=quiet)
+        from dtfelib import pipeline
+        _FL[tidal] = pipeline.fields_of(products(), tidal=tidal, say=quiet)
     return _FL[tidal]
 
 
@@ -237,10 +238,10 @@ def t_fields_tidal():
 def t_fields_reuse():
     need_lamina()
     import os as _os
-    from dtfelib import lamina, config
+    from dtfelib import config, lamina, pipeline
     fields()
     seen = []
-    lamina.fields_of(products(), tidal=True, say=seen.append)
+    pipeline.fields_of(products(), tidal=True, say=seen.append)
     assert seen and seen[-1].rstrip().endswith("(cached)"), seen
     path = lamina.catalogue_path("".join(s.strip() + "\n" for s in seen))
     assert path is not None and path.suffix == ".h5" and path.is_file(), path
@@ -248,24 +249,23 @@ def t_fields_reuse():
     config.GRADIENT_THRESHOLD = 0.2
     try:
         seen = []
-        b = lamina.fields_of(products(), say=seen.append)
+        b = pipeline.fields_of(products(), say=seen.append)
     finally:
         config.GRADIENT_THRESHOLD = old
     assert not seen[-1].rstrip().endswith("(cached)") and b["@gradient_threshold"] == 0.2, seen
-    a = lamina.fields_of(products(), tidal=True, say=quiet)          # built again: the threshold is config's again
+    a = pipeline.fields_of(products(), tidal=True, say=quiet)          # built again: the threshold is config's again
     assert np.array_equal(a["minima_coords"], fields()["minima_coords"]) and a["@gradient_threshold"] == old
     cat = Path(a["@catalogue"])                                       # a rebuilt catalogue (another time): built again
     st = cat.stat()
     _os.utime(cat, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
     seen = []
-    lamina.fields_of(products(), tidal=True, say=seen.append)
+    pipeline.fields_of(products(), tidal=True, say=seen.append)
     assert not seen[-1].rstrip().endswith("(cached)"), seen
 
 
 def t_fields_other_box():
     """A grid whose box only '--box-mpc' gives: another box makes the table again (the smoothing in cells is the same)."""
     need_lamina()
-    import shutil
     from dtfelib import lamina
     bare = TMP / "bare"
     bare.mkdir()
@@ -281,22 +281,48 @@ def t_fields_other_box():
 
 
 def t_fields_little_memory():
-    """Where memory would ask for the voids of a block average, the tidal frame is at the voids in the grid's own cells."""
+    """A grid that does not fit in memory: the table of its 2^3 block averages and of the voids in them, that of an output
+    which holds these averages to the last bit; the grid itself where the blocks would be too coarse for the smoothing, or
+    with --coarsen 1; refused with the memory it needs where that does not fit either."""
     need_lamina()
     from dtfelib import lamina
-    tables = []
-    for free in ("", "4.003"):                 # GB. 29 bytes a cell and 4 GB of headroom: 32^3 cells fit, not 64^3
-        out = TMP / f"tidal{free}.h5"
+    averaged = TMP / "AVG" / "SIM" / "snapdir_050"
+    averaged.mkdir(parents=True)
+    shutil.copy(SNAP / "combined_050.hdf5", averaged)
+    rho = np.fromfile(SNAP / "ps_output.a_den", np.float32).reshape(N // 2, 2, N // 2, 2, N // 2, 2)
+    rho.mean(axis=(1, 3, 5), dtype=np.float64).astype(np.float32).tofile(averaged / "ps_output.a_den")
+
+    def fields(name, snap, free, *args):
         os.environ["LAMINA_FREE_GB"] = free
         try:
-            lamina.run("fields", SNAP / "ps_output", "-o", out, "--tidal", "--smooth-cells", "8", "--cache-dir", TMP / f"voids{free}", say=quiet)
+            err = lamina.run("fields", snap / "ps_output", "--tidal", "--cache-dir", TMP / f"little_{name}", *args, say=quiet)
         finally:
             del os.environ["LAMINA_FREE_GB"]
-        tables.append(lamina.read_table(out))
-    a, b = tables
-    assert len(a["tidal_coords"]) > 0 and "_avg" not in b["@catalogue"], b["@catalogue"]
-    for k in ("tidal_coords", "tidal_eigenvalues", "tidal_eigenvectors"):
-        assert np.array_equal(a[k], b[k]), k
+        return lamina.read_table(lamina.catalogue_path(err)), Path(lamina.catalogue_path(err)).name
+
+    def same(a, b, but=()):
+        assert set(a) - set(b) <= set(but) and set(b) <= set(a), set(a) ^ set(b)
+        for k in b:
+            if k not in ("@grid", "@grid_size", "@grid_mtime_ns", "@catalogue", "@catalogue_mtime_ns"):
+                assert np.array_equal(a[k], b[k]), k
+    little = repr(4.003e9 / 2 ** 30)           # 29 bytes a cell beside 4e9 kept free: 32^3 cells fit, not 64^3
+    a, name = fields("averages", SNAP, little, "--smooth-cells", "8")
+    assert name.endswith("_s8Mpc_avg2.h5") and "_avg2" in a["@catalogue"] and a["@n_grid"] == N // 2 and a["@coarsen"] == 2, (name, a["@n_grid"])
+    b, name = fields("of_averages", averaged, "", "--smooth-cells", "4")
+    assert name.endswith("_s8Mpc.h5") and len(b["tidal_coords"]) > 0 and "@coarsen" not in b, name
+    same(a, b, ("@coarsen",))
+    asked, name = fields("asked", SNAP, "", "--smooth-cells", "8", "--coarsen", "2")
+    same(asked, a)
+    for args, free in ((("--smooth-cells", "6"), little), (("--smooth-cells", "8", "--coarsen", "1"), "0.001")):
+        whole, name = fields("whole", SNAP, free, *args)
+        assert whole["@n_grid"] == N and "_avg" not in name + whole["@catalogue"] and "@coarsen" not in whole, name
+        same(whole, fields("roomy", SNAP, "", *args[:2])[0])
+    try:
+        fields("no_room", SNAP, "0.001", "--smooth-cells", "6")
+        raise AssertionError("ran without the memory it needs")
+    except RuntimeError as e:
+        assert f"of memory for a {N}^3 grid" in str(e) and "is available" in str(e), e
+    assert not list((TMP / "little_no_room").glob("*.h5")), "a file was written"
 
 
 def t_fields_scripts():
@@ -350,7 +376,8 @@ for name, fn in (("voids_of reads lamina's catalogue as the Python catalogue's d
                  ("lamina fields reused while grid and settings match; another threshold or catalogue: built again",
                   t_fields_reuse),
                  ("lamina fields: another --box-mpc makes the table again", t_fields_other_box),
-                 ("lamina fields --tidal with little memory: never the voids of a block average", t_fields_little_memory),
+                 ("lamina fields --tidal with little memory: the block averages' own table, voids in the same cells; or refused",
+                  t_fields_little_memory),
                  ("plot_PDF_CDF's counts and plot_tidal_correlation's alignments from the field table",
                   t_fields_scripts)):
     check(name, fn)

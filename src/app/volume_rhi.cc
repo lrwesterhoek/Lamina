@@ -104,7 +104,7 @@ layout(std140, binding = 0) uniform March {
     vec4 nb;      // blocks along axes 0, 1, 2; w: the step (Mpc)
     vec4 view;    // the view's pixels per picture pixel; z: a ray ends once this opaque; w: masked
     vec4 opts;    // transparent levels c0..c1; z: shade; w: jitter
-    vec4 sinfo;   // choice 49: x the surfaces' count; y: a region (choice 50); z: cells per region block; w: debug
+    vec4 sinfo;   // choice 49: x the surfaces' count; y: a region (choice 50); z: cells per region block
     vec4 sreg;    // the region's blocks along axes 0, 1, 2
     vec4 slev[2]; // the surfaces' level positions
     vec4 scol[8]; // their straight colours and opacities
@@ -185,7 +185,6 @@ void main() {
     int ns = int(u.sinfo.x);
     float rf = u.sinfo.y > 0.5 ? u.sinfo.z : 0.0;
     bool have = false;                         // the last valid sample (a surface crossing's start)
-    float nDet = 0.0, nDrop = 0.0, nSmp = 0.0; // LAMINA_MARCH_DEBUG: crossings found, left out by the region, samples
     float lp = 0.0;
     vec3 Pp = vec3(0.0);
     for (int n = n0; n <= n1; ++n) {
@@ -214,7 +213,6 @@ void main() {
         }
         float g;
         float lv = levelAt(P, inv, g);
-        nSmp += 1.0;
         if (g <= 0.002) { have = false; continue; }
         if (ns > 0 && have) {                  // choice 49: the surfaces crossed since the last sample, in order
             float lastf = -1.0;
@@ -230,7 +228,6 @@ void main() {
                 }
                 if (bj < 0) break;
                 lastf = best;
-                nDet += 1.0;
                 float s0 = u.slev[bj >> 2][bj & 3];
                 float fa = 0.0, fb = 1.0, va = lp - s0, vb = lv - s0;
                 for (int r = 0; r < 6; ++r) {
@@ -244,7 +241,7 @@ void main() {
                 vec3 Pc = Pp + fc * (P - Pp);
                 if (rf > 0.0) {                // choice 50: only inside the void's basin
                     ivec3 rb = clamp(ivec3(floor(Pc / rf)), ivec3(0), ivec3(u.sreg.xyz) - 1);
-                    if (texelFetch(reg, rb.zyx, 0).r < 0.5) { nDrop += 1.0; continue; }
+                    if (texelFetch(reg, rb.zyx, 0).r < 0.5) continue;
                 }
                 float gg;
                 vec3 gr = vec3(levelAt(Pc + vec3(1.0, 0.0, 0.0), inv, gg) - levelAt(Pc - vec3(1.0, 0.0, 0.0), inv, gg),
@@ -281,7 +278,7 @@ void main() {
         acc.a += keep * (a * g);
         if (acc.a >= u.view.z) break;
     }
-    frag = u.sinfo.w > 0.5 ? vec4(min(nDet, 255.0), min(nDrop, 255.0), mod(nSmp, 256.0), 255.0) / 255.0 : acc;
+    frag = acc;
 }
 )";
 
@@ -894,11 +891,9 @@ QImage VolumeGpu::render(const view3d::Camera& cam, const view3d::V3& lo, const 
     d->make_srb(lv);
     d->make_target(width, height, lv.srb);
     auto p = vol::march_params(cam, lo, hi, lv.shape, width, height, d->table, lv.masked, shade, jitter, &d->surfaces);
-    p.debug = std::getenv("LAMINA_MARCH_DEBUG") != nullptr;
     // shells on: each sample's level from its 8 cells, exactly as the CPU (the hardware filter's 8-bit weights left
-    // single-pixel holes on Apple GPUs); LAMINA_MARCH_FILTER: the hardware filter always, LAMINA_MARCH_EXACT: never
-    const bool exact = std::getenv("LAMINA_MARCH_EXACT") != nullptr ||
-                       (!p.surfaces.empty() && std::getenv("LAMINA_MARCH_FILTER") == nullptr);
+    // single-pixel holes on Apple GPUs)
+    const bool exact = !p.surfaces.empty();
     d->last = p;
     const auto& g = p.g;
     const float U[44] = {
@@ -911,7 +906,7 @@ QImage VolumeGpu::render(const view3d::Camera& cam, const view3d::V3& lo, const 
         float(p.nb[0]), float(p.nb[1]), float(p.nb[2]), float(p.step),
         float(p.pxs[0]), float(p.pxs[1]), float(p.done), p.masked ? 1.0f : 0.0f,
         float(p.c0), float(p.c1), p.shade ? 1.0f : 0.0f, p.jitter ? 1.0f : 0.0f,
-        float(p.surfaces.size()), p.region_f > 0 ? 1.0f : 0.0f, float(p.region_f), p.debug ? 1.0f : 0.0f,
+        float(p.surfaces.size()), p.region_f > 0 ? 1.0f : 0.0f, float(p.region_f), 0.0f,
         float(p.region_nb[0]), float(p.region_nb[1]), float(p.region_nb[2]), 0.0f,
     };
     float SL[8] = {}, SC[32] = {};

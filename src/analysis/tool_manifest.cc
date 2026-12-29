@@ -124,7 +124,7 @@ static json::array without_sheet_folder(const json::array& a) {
 
 // What the arguments do not say, from the program's own plan under the variables it reads: the same command now takes the
 // velocity gradient another way (LAMINA_FACE_GRADIENT; an older record leaves that to the run's log), or makes a field
-// that the recorded run left out with a note (LAMINA_GPU). 'lamina meanfield' makes the two exact extras from the grids.
+// that the recorded run left out with a note. 'lamina meanfield' makes the two exact extras from the grids.
 static bool made_otherwise(const std::vector<std::string>& cmd, const json::object& run, std::string& why,
                            const std::function<bool(const std::string&)>& asked = {}) {
     const DiskPlan plan = disk_plan(cmd, AfterSteps{});

@@ -28,7 +28,7 @@ if [ ! -x ./lamina-app ] || [ ! -x ./lamina ]; then
 fi
 
 # the grid programs (Explore's zoom and Point values run PS-DTFE / DTFE as their server) rebuilt, in their own build
-# mode (o_ps/.build_mode, o/.build_mode: METAL=1 ...), when older than ./lamina from the same checkout: a newer lamina
+# mode (o_ps/.build_mode, o/.build_mode: TBB=1 ...), when older than ./lamina from the same checkout: a newer lamina
 # passes them options an older build does not know (the Mac, 18 Dec: a 14 Dec PS-DTFE beside an 18 Dec lamina, whose
 # Point values passed --flat-mesh, and whose exact zoom would rebuild tessellation caches of the old format). make only
 # rebuilds what changed; LAMINA_NO_PROGRAM_BUILD=1 leaves them as they are
@@ -37,7 +37,7 @@ if [ -x ./lamina ] && [ -z "${LAMINA_NO_PROGRAM_BUILD:-}" ]; then
         objdir=o; [ "${prog}" = PS-DTFE ] && objdir=o_ps
         if [ ! -x "./${prog}" ] || [ "./${prog}" -ot ./lamina ]; then
             echo "make ${prog} (older than ./lamina; only what changed is rebuilt) ..." >&2
-            # shellcheck disable=SC2046  # (the build mode's words, e.g. 'METAL=1 TBB=1', split on purpose)
+            # shellcheck disable=SC2046  # (the build mode's words, e.g. 'DOUBLE=1 TBB=1', split on purpose)
             if make "${prog}" $(cat "${objdir}/.build_mode" 2>/dev/null || true) \
                 -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)" >&2; then
                 touch "./${prog}"     # (up to date with its sources: not looked at again until lamina is rebuilt)

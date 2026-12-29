@@ -3,20 +3,12 @@
 // back those that were there), and GridPanel::dress gives its panels their titles, one key and the differences.
 #include "explore_presets_ui.h"
 
-#include <QMetaObject>
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <condition_variable>
 #include <functional>
-#include <list>
 #include <map>
-#include <mutex>
-#include <set>
 #include <stdexcept>
-#include <thread>
-#include <tuple>
 
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_slice.h"
@@ -26,6 +18,8 @@
 #include "explore_grid_ui.h"
 #include "explore_rows.h"
 #include "explore_tab.h"
+#include "off_window.h"
+#include "worker.h"
 
 namespace lamina::app {
 
@@ -60,65 +54,24 @@ std::optional<double> read_share(const ex::OutputSet& o, const std::string& fiel
 // Jobs that read files, one after the other away from the screen's thread, which gets each one's result ('done')
 struct ExploreControls::PageFinds {
     using Done = std::function<void()>;
-    using Job = std::function<Done(const std::atomic<bool>& stop)>;
-    explicit PageFinds(QObject* owner) : owner_(owner), thread_([this] { loop(); }) {}
-    ~PageFinds() {
-        {
-            std::lock_guard<std::mutex> l(m_);
-            end_ = stop_ = true;
-        }
-        cv_.notify_all();
-        thread_.join();
+    struct Job {
+        std::string key;
+        std::function<Done(const std::atomic<bool>& stop)> read;       // (one that throws, a file that has gone: as if it were not known)
+    };
+    explicit PageFinds(QObject* owner)
+        : worker(back_to(owner), [](const Job& j, const std::atomic<bool>& stop) { return j.read(stop); }, [](const Job&, Done& done) {
+              if (done) done();
+          }) {}
+    void ask(Job job) {                               // once, while it is not known
+        if (!worker.any([&](const Job& j) { return j.key == job.key; })) worker.next(std::move(job));
     }
-    void ask(const std::string& key, Job job) {       // once, while it is not known
-        if (!asked_.insert(key).second) return;
-        going++;
-        {
-            std::lock_guard<std::mutex> l(m_);
-            jobs_.emplace_back(key, std::move(job));
-        }
-        cv_.notify_all();
-    }
-    int going = 0;                                    // (the screen's thread) asked for, not taken yet
     std::map<std::string, std::optional<double>> shares;      // by file as it is now
     std::map<std::string, ex::GrowthTwin> twins;      // by root, among the outputs listed then
     std::string listed;
-
-private:
-    void loop() {
-        for (;;) {
-            Job job;
-            std::string key;
-            {
-                std::unique_lock<std::mutex> l(m_);
-                cv_.wait(l, [this] { return end_ || !jobs_.empty(); });
-                if (end_) return;
-                std::tie(key, job) = std::move(jobs_.front());
-                jobs_.pop_front();
-            }
-            Done done;
-            try {
-                done = job(stop_);
-            } catch (const std::exception&) {         // (a file that has gone: as if it were not known)
-            }
-            QMetaObject::invokeMethod(owner_, [this, done, key] {
-                asked_.erase(key);
-                if (done) done();
-                going--;
-            }, Qt::QueuedConnection);
-        }
-    }
-    QObject* const owner_;
-    std::set<std::string> asked_;
-    std::mutex m_;
-    std::condition_variable cv_;
-    std::list<std::pair<std::string, Job>> jobs_;
-    bool end_ = false;
-    std::atomic<bool> stop_{false};
-    std::thread thread_;
+    Worker<Job, Done> worker;
 };
 
-bool ExploreControls::preset_finding() const { return finds_ && finds_->going > 0; }
+bool ExploreControls::preset_finding() const { return finds_ && finds_->worker.any(); }
 
 std::string ExploreControls::void_share(const ex::OutputSet& o, const std::string& field) {
     const auto* f = o.file(field);
@@ -126,13 +79,13 @@ std::string ExploreControls::void_share(const ex::OutputSet& o, const std::strin
     if (!id) return "";
     if (const auto at = finds_->shares.find(*id); at != finds_->shares.end())
         return at->second ? std::to_string(std::lround(100 * *at->second)) + "% void" : "";
-    finds_->ask("share|" + *id, [this, id = *id, out = std::make_shared<const ex::OutputSet>(o), field](const std::atomic<bool>& stop) -> PageFinds::Done {
+    finds_->ask({"share|" + *id, [this, id = *id, out = std::make_shared<const ex::OutputSet>(o), field](const std::atomic<bool>& stop) -> PageFinds::Done {
         const auto share = read_share(*out, field, stop);
         return [this, id, share] {
             finds_->shares[id] = share;
             if (grid_->shown()) grid_->refresh();
         };
-    });
+    }});
     return "";
 }
 
@@ -142,7 +95,7 @@ const ex::GrowthTwin* ExploreControls::growth_twin() {
     for (const auto& [_, o] : outputs_) all.push_back(o), listed += o->root + "|" + (o->redshift ? std::to_string(*o->redshift) : "") + "\n";
     if (std::exchange(finds_->listed, listed) != listed) finds_->twins.clear();
     if (const auto at = finds_->twins.find(current_->root); at != finds_->twins.end()) return &at->second;
-    finds_->ask("twins|" + current_->root + "\n" + listed, [this, out = current_, all, listed](const std::atomic<bool>& stop) -> PageFinds::Done {
+    finds_->ask({"twins|" + current_->root + "\n" + listed, [this, out = current_, all, listed](const std::atomic<bool>& stop) -> PageFinds::Done {
         std::map<std::string, ex::GrowthTwin> found;
         try {
             found = ex::growth_twins(out, all, {"density", "streams"}, stop);
@@ -155,7 +108,7 @@ const ex::GrowthTwin* ExploreControls::growth_twin() {
             if (preset_on_ && preset_on_->id == kTwins && preset_on_->waiting) preset_output(true);
             else list_presets();
         };
-    });
+    }});
     return nullptr;
 }
 

@@ -6,7 +6,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter
 
 from dtfelib import FieldSet
-from dtfelib.fields import extract_2d_slice as extract_slice
+from dtfelib.gridtools import extract_2d_slice as extract_slice
 
 
 def shear_magnitude(shear_field):

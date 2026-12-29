@@ -1,6 +1,6 @@
 /* The process-wide RUN MODE (--run-mode gentle | balanced | performance, or LAMINA_RUN_MODE), set at the end of
-   readOptions before any thread exists: thread budget, GPU deposit buffer target, PS-DTFE exact item cap. The thread
-   helpers return the unlimited value unless the mode LOWERED the budget; defaults are performance's. Plain C++17. */
+   readOptions before any thread exists: the thread budget. The thread helpers return the unlimited value unless the mode
+   LOWERED the budget; defaults are performance's. Plain C++17. */
 #ifndef DTFE_RUN_MODE_H
 #define DTFE_RUN_MODE_H
 
@@ -28,8 +28,6 @@ struct RunModeState
     int runtimeDefault = 0;          // the OpenMP runtime's own default (> ompDefault where those limits are lower)
     int coreBudget = 0;              // the threads the mode allows
     bool budgetLowered = false;      // coreBudget < runtimeDefault: only then do the helpers below differ from the unlimited values
-    double gpuTargetSec = 0.25;      // the GPU deposit's buffer target (gpu_metal_retry.h gpuPace)
-    size_t psItemCap = 4000000;      // PS-DTFE's exact items per GPU buffer (ps_metal_host.cc)
 };
 
 inline RunModeState &runModeState()
@@ -59,7 +57,7 @@ inline int dtfeOmpMax()
 }
 
 // for a std::thread that runs OpenMP regions (it starts from the runtime's default, not the main thread's): the
-// lowered budget (DTFE.cpp's look-ahead thread calls it first)
+// lowered budget
 inline void dtfeAdoptCoreBudget()
 {
 #ifdef OPEN_MP

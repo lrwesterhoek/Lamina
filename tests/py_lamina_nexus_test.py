@@ -320,6 +320,13 @@ def same_groups(path, lo=0.0):
 for h_free in (False, True):
     rc, said = run(root, *scales, *sizes, "--halos", "fof", "--snapshot", snapshot(TMP / "snap.hdf5", h_free), "-o", TMP / "fof.h5")
     check(f"--halos fof: the groups of a k-d tree, each in its densest cell ({'no h' if h_free else 'h'} in the snapshot's units)", rc == 0 and same_groups(TMP / "fof.h5"), said[-600:])
+with h5py.File(snapshot(TMP / "gadget4.hdf5", False), "r+") as s:
+    parameters = s.create_group("Parameters").attrs
+    for k in ("HubbleParam", "Omega0", "OmegaLambda"):
+        parameters[k] = s["Header"].attrs[k]
+        del s["Header"].attrs[k]
+rc, said = run(root, *scales, *sizes, "--halos", "fof", "--snapshot", TMP / "gadget4.hdf5", "-o", TMP / "gadget4.h5")
+check("  the same with the cosmology where Gadget-4 keeps it, in /Parameters", rc == 0 and same_groups(TMP / "gadget4.h5"), said[-600:])
 moved, _ = output("moved", rho, lo=-BOX / 2, side={"input_file": str(TMP / "snap.hdf5")})
 np.roll(rho, (N // 2,) * 3, (0, 1, 2)).tofile(f"{moved}.a_den")
 rc, said = run(moved, *scales, *sizes, "-o", TMP / "moved.h5")

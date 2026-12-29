@@ -1,5 +1,5 @@
-// Part of src/auto_tune.cc, included once by that file (never compiled alone). Standard DTFE only: the density replay,
-// the look-ahead's bytes (stdLookAheadBytes, declared in auto_tune.h) and the planner (AutoTuneStdPlanner).
+// Part of src/auto_tune.cc, included once by that file (never compiled alone). Standard DTFE only: the density replay
+// and the planner (AutoTuneStdPlanner).
 
 #ifndef PHASE_SPACE
 namespace {
@@ -224,9 +224,9 @@ inline std::vector< std::vector<double> > stdTuneSplit(StdTuneDensity const &den
     return out;
 }
 
-/* The itemized bytes of a standard tessellation, its build and its deposit. Fitted on the partitions of TNG100-3-Dark and
-   TNG50-3-Dark z=0 at 512^3 (Exact on the GPU, the production fields) with freed memory handed back (main.cpp
-   dtfeAllocatorReexec, triangulation.cpp dtfeReleaseTessellationMemory, dtfe_metal_host.cc releaseBuffer), so that a footprint is live bytes. */
+/* The itemized bytes of a standard tessellation and its build. Fitted on the partitions of TNG100-3-Dark and TNG50-3-Dark
+   z=0 at 512^3 (the production fields) with freed memory handed back (main.cpp dtfeAllocatorReexec, triangulation.cpp
+   dtfeReleaseTessellationMemory), so that a footprint is live bytes. */
 // a vertex's vertexData (vertexData.h): Data_structure (weight, density, the velocity, the scalar: 6 Reals), the
 // padding test's two flags (8 with padding) and the star sum's two 8-B limbs
 inline double stdVertexDataBytes() { return 6. * double(sizeof(Real)) + 8. + 16.; }
@@ -247,70 +247,14 @@ inline double stdInsertBytes(double const V, bool const parallel)
     double const g = V > 1. ? std::exp2( std::ceil( std::log2( V ) ) ) / V : 1.;
     return V * ( ( 24. + stdVertexDataBytes() ) + ( 8. + 24. + stdVertexDataBytes() ) * g );
 }
-// The GPU deposit's extracted tetrahedra of a box with 'own' particles: every finite cell whose bounding box meets the box
-// (averaged_interpolation_1.cc cellOutsideRegion), kTetsPerVertex per particle and the ones crossing its faces, a shell about
-// one mean spacing deep on its 6 faces, booked kStdFaceShell times (fitted on the 27 and 64 partitions of TNG100-3 and TNG50-3)
-inline double stdTetsOfBox(double const own)
-{
-    return own > 0. ? kTetsPerVertex * own * ( 1. + kStdFaceShell * 6. / std::cbrt( own ) ) : 0.;
-}
-
-}  // namespace
-
-// (auto_tune.h)
-double stdLookAheadBytes(User_options const &u, double const nOwn, double const len[NO_DIM],
-                         double const pad[NO_DIM], size_t const tGrid[NO_DIM])
-{
-    double fPart = 1., fThreads = 1., team = 1.;
-    for (int d=0; d<NO_DIM; ++d)
-    {
-        double const l = std::max( len[d], 1e-300 );
-        double const t = double( std::max<size_t>( tGrid[d], 1 ) );
-        fPart    *= 1. + 2.*pad[d] / l;
-        fThreads *= 1. + 2.*pad[d]*t / l;
-        team     *= t;
-    }
-    // every box's build (its tessellation and the insert's transient) and, for a team, the partition's particle copy
-    double const padded = nOwn * fThreads / team;
-    return team * ( stdTessBytes( padded ) + stdInsertBytes( padded, autoTuneParallelInsert( u, padded, int( team ) ) ) )
-           + ( team > 1. ? nOwn * fPart * double(sizeof(Particle_data)) : 0. );
-}
-
-namespace {
-
 // The busiest partition of a split (P per axis, or the user's own) with up to T threads in each: its bytes on top of 'fixed',
-// the padded vertices its sub-triangulations hold, and those per thread (LAMINA_AUTO_TUNE_DEBUG) (+ the GPU snapshot of its
-// largest thread sub-grid, and the look-ahead's booked bytes: the tessellation stage of the partition that needs the most)
-// (+ bytesNoAhead: the busiest partition's bytes where no look-ahead runs after all: stdLonePhases)
-struct StdPlan { double bytes = 0., vertices = 0., snapshot = 0., ahead = 0., bytesNoAhead = 0.; int part = -1;
-                 size_t parts = 1; std::vector<double> perThread; };
-
-/* One tessellation per partition (a partition loop without DTFE_parallel's thread split) where no look-ahead runs:
-   the partition's padded particle copy is the tessellation's input -- the sequential insert frees it once the
-   tessellation is built, the parallel one as soon as its own copies of the points exist (triangulation.cpp) -- so
-   beside its tessellation (tess) the partition holds the insert's transient (insert, stdInsertBytes) or, once the
-   insert is over, the deposit's arrays and grids (deposit), not both: its peak is the larger phase. */
-inline double stdLonePhases(double const tess, double const deposit, double const insert)
-{
-    return tess + std::max( deposit, insert );
-}
-
-// DTFE_parallel's team at up to t threads: the largest 2^a 3^b <= t (subpartition.h parallelGrid; its grid-shape step
-// leaves fewer only on a grid too small to split)
-inline int stdTeamSize(int const t)
-{
-    int best = 1;
-    for (long p2 = 1; p2 <= long(t); p2 *= 2)
-        for (long p = p2; p <= long(t); p *= 3)
-            best = std::max( best, int( p ) );
-    return best;
-}
+// the padded vertices its sub-triangulations hold, and those per thread (LAMINA_AUTO_TUNE_DEBUG)
+struct StdPlan { double bytes = 0., vertices = 0.; int part = -1; size_t parts = 1; std::vector<double> perThread; };
 
 /* What the standard-DTFE plan reads: its inputs, resolved once by autoTunePartitioning from the options, the data and
    the machine. Values, set by name there; the planner below only reads them. */
 struct AutoTuneStdInputs
 {
-    bool metalActive = false;        // the GPU deposit will run (flag given AND compiled in)
     bool autoPart = false;           // --partition left to the tuner
     bool autoConc = false;           // --max-concurrent left to the tuner
     double N = 0.;                   // the particles (a '--region' run: the region's, unpadded)
@@ -327,16 +271,10 @@ struct AutoTuneStdInputs
     double ptsWalkBytes = 0.;        // ... the point-walk threads' record blocks, per partition
     double fixed = 0.;               // the irreducible term: particles + grids + points
     double fixedLoop = 0.;           // ... while the partition loop runs: its grids only (bCellDeposit)
-    bool gpuDeposit = false;         // the '_a' grids deposit on the GPU
-    double bGpuCell = 0.;            // ... its bytes per sub-grid cell of the grids it deposits, as 4-B floats
     double faceCell = 0.;            // --face-gradient: avg1FacePass's 9 sums of 8 B per sub-domain cell
-    double bCpuWordCell = 0.;        // the CPU exact average's run-wide words per cell of each sub-domain (Avg1Words)
-    double faceWayOutCell = 0.;      // what '--per-tet-gradient' books less per sub-domain cell on the CPU deposit
-                                     // (text only: the 'no split fits' warning's way out; none on the GPU deposit)
-    double perTet = 0.;              // ... the GPU deposit's bytes per extracted tetrahedron
-    double snapWordFactor = 0.;      // the GPU snapshot's bytes per 4 B grid component (2: 64-bit words; 4: 128-bit)
-    double deviceWordFactor = 0.;    // ... and the device grids' (the same words)
-    bool lookAheadPossible = false;  // the partition look-ahead runs (GPU deposit, more than one partition)
+    double bCpuWordCell = 0.;        // the exact average's run-wide words per cell of each sub-domain (Avg1Words)
+    double faceWayOutCell = 0.;      // what '--per-tet-gradient' books less per sub-domain cell (text only: the
+                                     // 'no split fits' warning's way out)
     double scratchZeroFill = 0.;     // the --scratch-dir start-up peak, macOS (auto_tune.cc: 0 where there is none)
     std::chrono::steady_clock::time_point tuneStart;   // when the tuner started (LAMINA_AUTO_TUNE_DEBUG)
     double countSec = 0.;            // ... and the seconds its count grid took
@@ -351,7 +289,7 @@ struct AutoTuneStdInputs
    the particles' count grid through 'dens', and writes only through the references and its own memo. */
 struct AutoTuneStdPlanner : AutoTuneStdInputs
 {
-    User_options &u;                 // the options the plan sets: --partition, --max-concurrent, the look-ahead
+    User_options &u;                 // the options the plan sets: --partition, --max-concurrent
     AutoTuneReport &report;          // the report it fills
     MESSAGE::Message &message;       // the AUTO-TUNE lines
     StdTuneDensity const &dens;      // the particles' count grid (not ok: the uniform count)
@@ -371,60 +309,43 @@ struct AutoTuneStdPlanner : AutoTuneStdInputs
         double nParts = 1.;
         for (int d=0; d<NO_DIM; ++d) nParts *= double( partsP[d] );
         plan.parts = size_t( nParts );
-        // a partition's grids: its own (DTFE_parallel's, when split), the threads' sub-grid copies, each sub-domain
-        // call's host grid of the GPU deposit (bGpuCell: allocated when the call starts, so every sub-domain of a team
-        // holds its own), the face pass's sums and the CPU exact average's words
+        // a partition's grids: its own (DTFE_parallel's, when split), the threads' sub-grid copies, the face pass's sums
+        // and the exact average's words
         auto gridBytes = [&](double cells, size_t nThreads) {
             return ( nParts > 1. ? cells * bCellDeposit : 0. ) + ( nThreads > 1 ? cells * bCellDeposit : 0. )
-                   + cells * ( bGpuCell + faceCell + bCpuWordCell ); };
-        /* One partition from its thread boxes (own particles, padded particles, sub-grid cells each; one box: one tessellation,
-           several: DTFE_parallel's team), its padded particle copy and its cells. Every box holds its tessellation (stdTessBytes)
-           and, while it is built, the insert's transient (stdInsertBytes) or, while it deposits, its extracted tets (stdTetsOfBox x
-           perTet); the device grids are those of the batch holding the device and of the one converting its words, of the largest box. */
-        struct PartBytes { double bytes = 0., noAhead = 0., ahead = 0., vertices = 0., maxCells = 0.; };
-        auto partitionBytes = [&](std::vector< std::array<double,3> > const &boxes, double const partPadded,
-                                  double const cells) -> PartBytes
+                   + cells * ( faceCell + bCpuWordCell ); };
+        /* One partition from its thread boxes (the padded particles of each; one box: one tessellation, several: DTFE_parallel's
+           team), its padded particle copy and its cells. Every box holds its tessellation (stdTessBytes) and, while it is built, the
+           insert's transient (stdInsertBytes). */
+        struct PartBytes { double bytes = 0., vertices = 0.; };
+        auto partitionBytes = [&](std::vector<double> const &boxes, double const partPadded, double const cells) -> PartBytes
         {
             size_t const nThreads = boxes.size();
-            bool const lone = nThreads == 1 and nParts > 1.;   // one tessellation per partition
             PartBytes r;
-            double tess = 0., build = 0., worst = 0., arrays = 0.;
-            for (std::array<double,3> const &b : boxes)
+            double tess = 0., build = 0.;
+            for (double const padded : boxes)
             {
-                double const tessB = stdTessBytes( b[1] );
-                double const insertB = stdInsertBytes( b[1], autoTuneParallelInsert( u, b[1], int( nThreads ) ) );
-                double const arraysB = stdTetsOfBox( b[0] ) * perTet;
+                double const tessB = stdTessBytes( padded );
                 tess += tessB;
-                build += tessB + insertB;
-                worst += tessB + std::max( insertB, arraysB );   // a team's box: building or depositing
-                arrays += arraysB;
-                r.vertices += b[1];
-                r.maxCells = std::max( r.maxCells, b[2] );
+                build += tessB + stdInsertBytes( padded, autoTuneParallelInsert( u, padded, int( nThreads ) ) );
+                r.vertices += padded;
             }
-            double const device = deviceWordFactor * bGpuCell * r.maxCells * double( std::min<size_t>( 2, nThreads ) );
-            double const grids = gridBytes( cells, nThreads ) + ( nPts > 0 ? ptsWalkBytes : 0. ) + device;
-            if ( lone )
-            {   // the partition's copy is the tessellation's input, freed by the insert: the insert's transient or the
-                // deposit beside the tessellation, not both (stdLonePhases). With the look-ahead the next partition's
-                // build is booked apart (StdPlan::ahead) while this one deposits.
-                r.noAhead = stdLonePhases( tess, arrays + grids, build - tess );
-                r.bytes = lookAheadPossible ? tess + arrays + grids : r.noAhead;
-                r.ahead = build;
-            }
+            double const grids = gridBytes( cells, nThreads ) + ( nPts > 0 ? ptsWalkBytes : 0. );
+            // one tessellation per partition: the partition's copy is the tessellation's input -- the sequential insert frees it
+            // once the tessellation is built, the parallel one as soon as its own copies of the points exist (triangulation.cpp) --
+            // so beside its tessellation it holds the insert's transient or the deposit's grids, not both
+            if ( nThreads == 1 and nParts > 1. )
+                r.bytes = tess + std::max( grids, build - tess );
+            // a team (or one domain): its boxes, the partition's particle copy (DTFE_parallel keeps its capacity to the
+            // partition's end) or one domain's periodic copies / a '--region' crop's padding beyond the N in 'fixed', and the grids
             else
-            {   // a team (or one domain): its boxes, the partition's particle copy (DTFE_parallel keeps its capacity to
-                // the partition's end) or one domain's periodic copies / a '--region' crop's padding beyond the N in
-                // 'fixed', and the grids; a look-ahead builds every box of the next partition beside its copy
-                r.bytes = r.noAhead = worst + ( nParts > 1. ? partPadded : std::max( 0., partPadded - N ) ) * partBytes
-                                      + grids;
-                r.ahead = build + partPadded * partBytes;
-            }
+                r.bytes = build + ( nParts > 1. ? partPadded : std::max( 0., partPadded - N ) ) * partBytes + grids;
             return r;
         };
         if ( not dens.ok )
         {   // every sub-box holds the box average (the uniform count), on the team the run forms: DTFE_parallel's
             // thread grid of a partition's grid (parallelGrid: 2^a 3^b threads, 4 of 5), each sub-box padded on its own
-            // faces -- as the counted branch below, and as the loop's own uniform look-ahead count (stdLookAheadBytes)
+            // faces -- as the counted branch below
             size_t g[NO_DIM];
             for (int d=0; d<NO_DIM; ++d)
             {
@@ -443,27 +364,23 @@ struct AutoTuneStdPlanner : AutoTuneStdInputs
                 fPart *= 1. + 2.*padFrac[d]*double(partsP[d]);
             }
             double const own = N / nParts;
-            std::vector< std::array<double,3> > const boxes( team, std::array<double,3>{ {
-                own / double( team ), own * f / double( team ), gridTotal / nParts / double( team ) } } );
+            std::vector<double> const boxes( team, own * f / double( team ) );
             PartBytes const r = partitionBytes( boxes, own * fPart, gridTotal / nParts );
             plan.part = 0;
             plan.vertices = r.vertices;
             plan.bytes = r.bytes;
-            plan.bytesNoAhead = r.noAhead;
-            plan.ahead = nParts > 1. ? r.ahead : 0.;
-            plan.snapshot = snapWordFactor * bGpuCell * r.maxCells;
         }
         else
         {
             std::vector<double> whole( 2*NO_DIM, 0. );
             for (int d=0; d<NO_DIM; ++d) whole[2*d+1] = double( u.gridSize[d] );
             auto const partitions = stdTuneSplit( dens, origin, dxGrid, whole, partsP );
-            auto boxCount = [&](std::vector<double> const &b, bool const padded) {
+            auto boxCount = [&](std::vector<double> const &b) {   // (padded)
                 double lo[NO_DIM], hi[NO_DIM];
                 for (int d=0; d<NO_DIM; ++d)
                 {
-                    lo[d] = origin[d] + b[2*d]*dxGrid[d]   - ( padded ? double( u.paddingLength[2*d] ) : 0. );
-                    hi[d] = origin[d] + b[2*d+1]*dxGrid[d] + ( padded ? double( u.paddingLength[2*d+1] ) : 0. );
+                    lo[d] = origin[d] + b[2*d]*dxGrid[d]   - double( u.paddingLength[2*d] );
+                    hi[d] = origin[d] + b[2*d+1]*dxGrid[d] + double( u.paddingLength[2*d+1] );
                 }
                 return dens.count( lo, hi ); };
             auto boxCells = [&](std::vector<double> const &b) {
@@ -485,19 +402,9 @@ struct AutoTuneStdPlanner : AutoTuneStdInputs
                 for (int d=0; d<NO_DIM; ++d) nThreads *= pGrid[d];
                 std::vector< std::vector<double> > const boxes = nThreads > 1
                     ? stdTuneSplit( dens, origin, dxGrid, pr, pGrid ) : std::vector< std::vector<double> >( 1, pr );
-                std::vector< std::array<double,3> > counted;
                 std::vector<double> perThread;
-                for (std::vector<double> const &b : boxes)
-                {
-                    counted.push_back( std::array<double,3>{ { boxCount( b, false ), boxCount( b, true ), boxCells( b ) } } );
-                    perThread.push_back( counted.back()[1] );
-                }
-                PartBytes const r = partitionBytes( counted, boxCount( pr, true ), boxCells( pr ) );
-                // the run's largest thread sub-grid, whichever partition holds it (one snapshot is held at a time)
-                plan.snapshot = std::max( plan.snapshot, snapWordFactor * bGpuCell * r.maxCells );
-                if ( nParts > 1. )
-                    plan.ahead = std::max( plan.ahead, r.ahead );
-                plan.bytesNoAhead = std::max( plan.bytesNoAhead, r.noAhead );
+                for (std::vector<double> const &b : boxes) perThread.push_back( boxCount( b ) );
+                PartBytes const r = partitionBytes( perThread, boxCount( pr ), boxCells( pr ) );
                 if ( r.bytes > plan.bytes )
                 {
                     plan.bytes = r.bytes;
@@ -510,50 +417,22 @@ struct AutoTuneStdPlanner : AutoTuneStdInputs
         return plans.emplace( key, plan ).first->second;
     }
 
-    /* The run's peak with 'loop' bytes (the busiest partition, its GPU snapshot and look-ahead) in the partition loop of a plan of
+    /* The run's peak with 'loop' bytes (the busiest partition) in the partition loop of a plan of
        'parts' partitions. The loop holds the particles and its own grids (bCellDeposit; DTFE.cpp swaps the derived fields for the
        gradient while it runs): 'fixedLoop'; the derived grids are allocated after it ('fixed'), when the partitions are gone and, in
        a partitioned run, the particles too (std_partitioned_run.cc). The larger phase is the peak; the allocators hand the freed
-       partitions back (main.cpp dtfeAllocatorReexec, dtfeReleaseTessellationMemory, dtfe_metal_host.cc releaseBuffer). */
+       partitions back (main.cpp dtfeAllocatorReexec, dtfeReleaseTessellationMemory). */
     double stdPeak(double loop, size_t const parts) const
     {
         return std::max( fixedLoop + loop, fixed - ( parts > 1 ? partBytes * N : 0. ) );
     }
 
-    /* '--run-mode balanced': a chosen team of T threads whose busiest partition leaves no room for the look-ahead (reportSplit would
-       switch it off) gives way to the largest smaller team that has room (DTFE_parallel's teams, 2^a 3^b threads, down to 2): it
-       pads fewer sub-boxes, so it holds fewer padded vertices in the busiest partition and in the next one's look-ahead build; its
-       larger GPU snapshot and the parallel insert's copies count against it (planOf). Not one tessellation (chooseSplit took it
-       already). Only where the tuner chose the threads, under balanced. 'tried': a smaller team was looked for. Returns the team, or T. */
-    int lookAheadTeam(int const P, int const T, bool &tried) const
-    {
-        tried = false;
-        auto const aheadFits = [&](int const t) {
-            StdPlan const &pl = planOf( P, t );
-            double const ahead = ( lookAheadPossible and pl.parts > 1 ) ? pl.ahead : 0.;
-            return stdPeak( pl.bytes + pl.snapshot + ahead, pl.parts ) <= budget; };
-        if ( not ( autoConc and lookAheadPossible and not oneTessellation
-                   and runModeState().mode == RunMode::Balanced )
-             or aheadFits( T ) )
-            return T;
-        if ( stdTeamSize( T ) <= 2 )   // no smaller team of 2 or more threads exists: nothing to try
-            return T;
-        tried = true;
-        for (int t = stdTeamSize( T ) - 1; t >= 2; --t)
-            if ( stdTeamSize( t ) == t and aheadFits( t ) )
-                return t;
-        return T;
-    }
-
     AutoTuneReport chooseSplit() const;
-    AutoTuneReport reportSplit(int const bestP, int const chosenT, bool const nothingFits) const;
+    AutoTuneReport reportSplit(int const bestP, int const bestT, bool const nothingFits) const;
 };
 
-/* Searches the splits for the coarsest one that fits (or, when none fits, the least demanding). Its threads: with the GPU deposit
-   one tessellation per partition where that fits (more than one partition), else the most threads that fit; without it the most
-   threads, the split then the coarsest that holds them. One tessellation per partition inserts on TBB and walks its tets on every
-   core (averaged_interpolation_1.cc) and needs less memory than a team of the same split, whose sub-domains are each padded. The
-   CPU deposit keeps the most threads. Chosen on Exact GPU runs of TNG100-3, TNG50-3 z=0 and a 256^3 Zel'dovich box at 512^3. */
+// Searches the splits for the most threads that fit, at the coarsest split that holds them (or, when none fits, the
+// least demanding).
 inline AutoTuneReport AutoTuneStdPlanner::chooseSplit() const
 {
     int const pLo = autoPart ? 1 : int(userSplit[0]);
@@ -569,33 +448,25 @@ inline AutoTuneReport AutoTuneStdPlanner::chooseSplit() const
     int bestP = pHi, bestT = 0;
     int leastP = pHi;                      // the split with the smallest predicted peak, for the nothing-fits case
     int const tLeast = autoConc ? 1 : tMax;
-    // a plan's bytes: the busiest partition without a look-ahead and the GPU snapshot (need), at the run's peak
-    // (stdPeak: the loop or the post-processing, whichever holds more); the look-ahead is added once the split is
-    // chosen, as PS-DTFE's, and switched off when it does not fit (below)
-    auto need = [&](int P, int T) { StdPlan const &pl = planOf( P, T ); return pl.bytesNoAhead + pl.snapshot; };
+    // a plan's bytes: the busiest partition (need), at the run's peak (stdPeak: the loop or the post-processing,
+    // whichever holds more)
+    auto need = [&](int P, int T) { return planOf( P, T ).bytes; };
     auto peak = [&](int P, int T) { return stdPeak( need( P, T ), planOf( P, T ).parts ); };
-    bool const lonePreferred = autoConc and gpuDeposit;   // one tessellation per partition first (above)
     for (int P=pLo; P<=pHi; ++P)
     {
         if ( need(P,tLeast) < need(leastP,tLeast) ) leastP = P;
-        if ( lonePreferred and planOf( P, 1 ).parts > 1 and peak( P, 1 ) <= budget )
-        {
-            bestP = P;
-            bestT = 1;
-            break;      // one tessellation per partition at the coarsest split that holds it: done
-        }
         int T = tMax;
         while ( autoConc and T>1 and peak( P, T ) > budget )
             --T;
         if ( peak( P, T ) > budget )
             continue;   // not even one thread fits at this split
-        if ( lonePreferred or T > bestT or (T==bestT and P<bestP) )
+        if ( T > bestT or (T==bestT and P<bestP) )
         {
             bestP = P;
             bestT = T;
         }
-        if ( lonePreferred or T == tMax )
-            break;      // the coarsest split that fits (the GPU deposit), or the full thread count fits: done
+        if ( T == tMax )
+            break;      // the full thread count fits: done
     }
     bool const nothingFits = ( bestT == 0 );
     if ( nothingFits )
@@ -606,18 +477,14 @@ inline AutoTuneReport AutoTuneStdPlanner::chooseSplit() const
     return reportSplit( bestP, bestT, nothingFits );
 }
 
-// Fills the report of the chosen split, keeps the look-ahead with a smaller team under '--run-mode balanced'
-// (lookAheadTeam) or turns off a look-ahead that does not fit, and states the choice.
-inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const chosenT, bool const nothingFits) const
+// Fills the report of the chosen split and states the choice.
+inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const bestT, bool const nothingFits) const
 {
     char buf[512];
-    // the team: the chosen one, or under balanced a smaller one that keeps the look-ahead
-    bool teamTried = false;
-    int const bestT = nothingFits ? chosenT : lookAheadTeam( bestP, chosenT, teamTried );
-    /* The report: the same line PS prints, so the
-       launcher's 'Check memory', run_dtfe.sh AUTO_TUNE_REPORT=1 and the SUMMARY's predicted-vs-measured line work for
-       standard runs too. mc = the threads of a partition (its concurrent sub-triangulations); the partitions run one
-       after the other. perPartition = the busiest partition's bytes on top of 'fixed'. */
+    /* The report: the same line PS prints, so the launcher's 'Check memory', run_dtfe.sh AUTO_TUNE_REPORT=1 and the
+       SUMMARY's predicted-vs-measured line work for standard runs too. mc = the threads of a partition (its concurrent
+       sub-triangulations); the partitions run one after the other. perPartition = the busiest partition's bytes on top
+       of 'fixed'. */
     StdPlan const &chosen = planOf( bestP, bestT );
     report.valid = true;
     report.partition = bestP;
@@ -627,39 +494,7 @@ inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const
     report.pts = ptsBytes;
     report.streamsBudgeted = nPts > 0 ? 1. : 0.;
     report.perPartition = chosen.bytes;
-    report.gpuSnapshot = chosen.snapshot;
-    // the look-ahead (DTFE.cpp): with the GPU deposit and more than one partition, the next partition's
-    // particle copy and tessellations on top of the peak, its builds item by item (StdPlan::ahead):
-    // the gate below, the report, the prediction and the run (stdLookAheadCounted) read this one figure. A plan that fits without it but not with it runs without it
-    // (stdLookAheadOffBudget, as PS-DTFE's psLookAheadOffBudget), and the prediction is then the plan's alone.
-    report.lookAhead = ( lookAheadPossible and chosen.parts > 1 ) ? chosen.ahead : 0.;
-    u.stdLookAheadCounted = report.lookAhead;   // the loop checks the free memory against it (DTFE.cpp)
-    report.fixedLoop = fixedLoop;
-    if ( bestT < chosenT )   // (balanced: the chosen team had no room for it, this one has: lookAheadTeam)
-    {
-        StdPlan const &full = planOf( bestP, chosenT );
-        message << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " look-ahead kept for this run with "
-                << bestT << " threads per partition instead of " << chosenT << " (--run-mode balanced): the busiest "
-                << "partition (~" << chosen.bytes/gb::kMemory << " GB) plus the next one's look-ahead build (~"
-                << report.lookAhead/gb::kMemory << " GB) fit the " << (budget - fixedLoop - chosen.snapshot)/gb::kMemory
-                << " GB the memory budget leaves beside the partition loop's grids and particles, where with "
-                << chosenT << " threads they would not (~" << full.bytes/gb::kMemory << " GB plus ~"
-                << full.ahead/gb::kMemory << " GB).\n" << MESSAGE::Flush;
-    }
-    if ( report.lookAhead > 0. and stdPeak( chosen.bytes + chosen.snapshot + report.lookAhead, chosen.parts ) > budget )
-    {
-        message << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " look-ahead off for this run: the busiest "
-                << "partition (~" << chosen.bytes/gb::kMemory << " GB) plus the next one's look-ahead build (~"
-                << report.lookAhead/gb::kMemory << " GB) do not fit the " << (budget - fixedLoop - chosen.snapshot)/gb::kMemory
-                << " GB the memory budget leaves beside the partition loop's grids and particles; partitions are "
-                << "prepared in turn" << ( teamTried ? " (--run-mode balanced: no smaller team of 2 or more threads "
-                                                       "has room for it either)" : "" ) << ".\n" << MESSAGE::Flush;
-        u.stdLookAheadOffBudget = true;
-        report.lookAhead = 0.;
-        // ... and one tessellation per partition is booked by its phases (stdLonePhases)
-        report.perPartition = chosen.bytesNoAhead;
-    }
-    double const loopPeak = stdPeak( report.perPartition + chosen.snapshot + report.lookAhead, chosen.parts );
+    double const loopPeak = stdPeak( chosen.bytes, chosen.parts );
     // the start-up peak under --scratch-dir (scratchZeroFill): no split lowers it, so the loop still chooses the plan, and this
     // lifts the prediction and the over-budget check where it is the run's peak. Only a run that sizes its full grids before the
     // loop has it: a partitioned one, or one domain on a team (one tessellation of the whole box sizes none ahead: dtfeParallelSingle)
@@ -709,10 +544,10 @@ inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const
                   chosen.vertices/1.e6 );
     snprintf( buf, sizeof(buf),
               "%.3g particles, %s grid, %.3g GB RAM (budget %.3g GB) -> --partition %s, %d thread(s) "
-              "(predicted peak ~%.3g GB%s%s)",
+              "(predicted peak ~%.3g GB%s)",
               N, MESSAGE::printElements( u.gridSize, "x" ).c_str(), ramBytes/gb::kMemory, budget/gb::kMemory,
               MESSAGE::printElements( splitShown, " " ).c_str(),
-              bestT, predicted/gb::kMemory, metalActive ? ", GPU interpolation" : "", vertNote );
+              bestT, predicted/gb::kMemory, vertNote );
     message << "\n" << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " " << buf
             << autoTuneOverrideNote( autoPart, autoConc ) << "\n           memory budget: "
             << budgetWhy << "\n" << MESSAGE::Flush;

@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "cancel.h"
 #include "explore_zoom.h"
 #include "query_client.h"
 
@@ -38,9 +39,7 @@ struct ServerPlan {
     std::string problem;                     // ics_problem ('' when it can start)
     std::string cache_dir;
     QueryServerOptions opts;                 // ServerMixin.server_kwargs as the query client takes them
-    std::vector<std::string> env;            // the program's environment (LAMINA_GPU=auto over ours)
     bool ok() const { return kw && problem.empty(); }
-    QueryServerOptions options() const;      // opts with env (valid while this plan lives)
 };
 ServerPlan server_plan(const OutputSet& o, const ServerInputs& in);
 // the folder's tessellation this plan's server would load
@@ -93,7 +92,7 @@ PointZoomPlan point_zoom_plan(const OutputSet& o, const ZoomRegion& z, int sub =
 // the velocity mass-weighted (choice 45: each point's sum rho_s v_s / sum rho_s, the pixel's sum rho V / sum rho) and the
 // dispersion the pixel's mass-weighted second moment about that mean (the points' own dispersions plus their spread);
 // the fold class OR-ed (a caustic through any of its points marks the pixel).
-// In requests of about kPartSeconds each; 'progress(done, total)' between them, false cancels (throws "cancelled").
+// In requests of about kPartSeconds each; 'progress(done, total)' between them, false cancels (throws Cancelled).
 // 'coarse': given a first picture of the region, of at most kCoarsePoints points on pixels spread evenly over it (the
 // whole zoom's values there), where the zoom has several times as many. 'between': called where no request is out, so
 // that another one may go to the server

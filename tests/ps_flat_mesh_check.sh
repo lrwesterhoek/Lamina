@@ -278,7 +278,7 @@ def zoom(name, source, d, window, *more, env=None, fail=False):
     out = f"{work}/{name}"
     p = subprocess.run([psbin, source, out, *ZOOM, "--tessellation-cache", d, "--grid-window", *map(str, window), *more],
                        capture_output=True, text=True,
-                       env=dict(os.environ, OMP_NUM_THREADS="2", LAMINA_GPU="0", LAMINA_WINDOW_LOAD_PROFILE="1", **(env or {})))
+                       env=dict(os.environ, OMP_NUM_THREADS="2", LAMINA_WINDOW_LOAD_PROFILE="1", **(env or {})))
     if (p.returncode != 0) != fail:
         print(p.stdout[-3000:], p.stderr[-2000:])
         raise SystemExit(f"FAIL {name}: exit status {p.returncode}")

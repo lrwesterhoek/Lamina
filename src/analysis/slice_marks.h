@@ -87,6 +87,7 @@ bool tides_kept(const OutputSet& o, double smoothing);
 // of an output's density, smoothed by 'smoothing' Mpc; the last few stay in memory. Throws std::runtime_error, vol::Cancelled
 std::shared_ptr<const Tides> tides(const std::shared_ptr<const OutputSet>& o, double smoothing, vol::Progress* progress = nullptr);
 std::string tides_key(const OutputSet& o, double smoothing);           // the density's file as it is now, and the smoothing
-int64_t drop_tides();                              // forget those in memory; the bytes freed
+int64_t tides_held();                              // the bytes of those in memory
+int64_t drop_tides();                              // forget them; the bytes freed
 
 }  // namespace lamina::explore::marks

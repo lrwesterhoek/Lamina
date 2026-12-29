@@ -94,6 +94,13 @@ struct ZoomShot {
     std::array<double, 4> window() const;    // zoom_window of its region
 };
 
+// an exact zoom of output o as it is planned, its values still to come
+std::shared_ptr<ZoomShot> exact_shot(std::shared_ptr<const explore::OutputSet> o, const explore::ZoomRegion& z, const explore::ExactPlan& plan);
+// ... its run and its values, on a thread of the caller's; the run's folder is made for it and goes after it. 'z': the region as
+// it was asked for. Nothing where the values are there, else why not ('': cancelled)
+std::optional<std::string> run_exact_zoom(ZoomShot& shot, const explore::ZoomRegion& z, explore::PlanOptions options, explore::ExactRun& run,
+                                          const std::function<void(const explore::ExactStep&)>& step);
+
 // a zoom's region as fractions of its slice's picture, from its top left
 std::array<double, 4> zoom_window(const explore::OutputSet& o, const std::array<int, 2>& rest, const std::array<double, 2>& a0,
                                   const std::array<double, 2>& a1);
@@ -204,7 +211,7 @@ private:
     void begin_progress();
     void say_run(const std::string& text);
     void finished(std::shared_ptr<ZoomShot> shot, const std::string& key, int step);
-    void failed(const std::string& why);
+    void failed(const std::string& why);     // ('': cancelled)
     void ended_quietly();                    // a carried window's evaluation nobody wants any more has ended
     void progress(const explore::ExactStep& s);
     void show_shot(std::shared_ptr<ZoomShot> shot, int step);

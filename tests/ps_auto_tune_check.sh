@@ -6,13 +6,12 @@
 set -euo pipefail
 unset LAMINA_TRIANGULATION_THREADS   # the insert's own switch moves the plans: the suite sets it itself
 unset LAMINA_FACE_GRADIENT   # the gradient route's pin moves the PS plans: the runs name their route, T reads the default
-unset LAMINA_TEST_NAN_SHARE   # the NaN test hook keeps the face walk beside the GPU deposit and its booking off (Z, U)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
 source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
-# the plans asserted here assume the sampled deposit: pin it for every run (both binaries read the pin; W's and Z's own '--exact' beats it).
+# the plans asserted here assume the sampled deposit: pin it for every run (both binaries read the pin; W's own '--exact' beats it).
 export LAMINA_EXACT_AVERAGE=0
 
 N="${N:-64}"; BOX="${BOX:-100.0}"
@@ -215,7 +214,6 @@ check_ok "G the estimate stays physical: 0 < ${sg:-none} < 20 streams/point" \
 
 # ---------- (H) the time-aware split of a small set ----------
 echo ">> H: time-aware split for small sets (speed, not memory)"
-GPU_H=0; grep -q "METAL=1" o_ps/.build_mode 2>/dev/null && GPU_H=1
 COMMON_H=(--input-format 105 --mpc-unit 1 --verbose 2 --auto-tune-report)
 # H1: a slice of the 64^3 box (4.2M points, 16^3 grid) is triangulation-bound -> 2^3 partitions. The split pays
 # only with enough threads (on 4 it rightly stays one domain).
@@ -229,14 +227,6 @@ agrep "H2 a deposit-bound small run keeps one domain" "^AUTO-TUNE-REPORT partiti
 ph=$(sed -n 's/.* predicted_gb=\([0-9.]*\) .*/\1/p' "${TMP}/at_h2.log")
 check_ok "H2 the single-domain report predicts a sane peak: ${ph:-none} GB < 12" \
       "$(awk -v p="${ph:-99}" 'BEGIN{print (p > 0 && p < 12) ? 1 : 0}')"
-# H3 (GPU builds): the GPU deposit serialises on one queue -> a split cannot speed it up
-if [ "${GPU_H}" = 1 ]; then
-    env LAMINA_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/at_h3" --grid 256 --field density_a velocity_a --periodic --gpu \
-        --subsamples 3 "${COMMON_H[@]}" > "${TMP}/at_h3.log" 2>&1
-    agrep "H3 a GPU grid keeps one domain" "^AUTO-TUNE-REPORT partition=1 " "${TMP}/at_h3.log"
-else
-    echo "   SKIP  H3 (this build has no GPU backend)"
-fi
 # H4: the non-periodic clump (48^3) makes no periodic copies, so its single domain is cheap
 # enough to keep (charged the periodic 1.7x it would be split)
 env LAMINA_RAM_GB=64 LAMINA_AUTO_PTS_N=4194304 "${BIN}" "${SNAP_G}" "${TMP}/at_h4" --grid 16 --field density \
@@ -255,7 +245,7 @@ else
 fi
 rm -f "${TMP}"/at_h*.den "${TMP}"/at_h*.streams "${TMP}"/at_h*.hidden_streams
 
-# ---------- (I) very fine grids: the GPU's 2^32-cell sub-grid cap, and a small set's memory ----------
+# ---------- (I) very fine grids: a small set's memory ----------
 echo ">> I: very fine grids (1700^3, grids on scratch)"
 ISCR="${TMPDIR:-/tmp}/dtfe-at-scratch"; mkdir -p "${ISCR}"
 COMMON_I=(--grid 1700 --periodic --field density_a --subsamples 3 --input-format 105 --mpc-unit 1 --verbose 2 --scratch-dir "${ISCR}"
@@ -266,23 +256,8 @@ ob=$(sed -n 's/^AUTO-TUNE-REPORT .*over_budget=\([01]\).*/\1/p' "${TMP}/at_i_cpu
 # The start-up peak: under --scratch-dir each full grid is zero-filled in anonymous memory
 # before its file is mapped over it, so the prediction is at least particles + the grids on the heap + the largest grid.
 su=$(grep -c 'the predicted peak is the start-up one' "${TMP}/at_i_cpu.log" || true)
-check_ok "I1 CPU: a small set on a 1700^3 grid splits for memory (partition ${pi:-none}, over_budget ${ob:-none}; over budget only with the start-up peak named, ${su} line(s))" \
+check_ok "I a small set on a 1700^3 grid splits for memory (partition ${pi:-none}, over_budget ${ob:-none}; over budget only with the start-up peak named, ${su} line(s))" \
       "$([ -n "${pi}" ] && [ "${pi}" -ge 2 ] && { [ "${ob}" = "0" ] || [ "${su:-0}" -ge 1 ]; } && echo 1 || echo 0)"
-env LAMINA_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/at_i_gpu" "${COMMON_I[@]}" --gpu > "${TMP}/at_i_gpu.log" 2>&1
-if grep -q "GPU (--gpu)" "${TMP}/at_i_gpu.log"; then
-    pg=$(sed -n 's/^AUTO-TUNE-REPORT partition=\([0-9]*\) .*/\1/p' "${TMP}/at_i_gpu.log" | head -1)
-    # the split keeps the GPU deposit (the 'GPU deposit' plan, or the cap's own line when the cap decides it) and its
-    # booked sub-grid under the 2^32 cells (LAMINA_AUTO_TUNE_DEBUG's 'booked sub-grid')
-    env LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${SNAP}" "${TMP}/at_i_gpu" "${COMMON_I[@]}" --gpu > "${TMP}/at_i_gpu_dbg.log" 2>&1
-    sg=$(sed -n 's/^AUTO-TUNE-DEBUG PS booked sub-grid: \([0-9]*\) cells.*/\1/p' "${TMP}/at_i_gpu_dbg.log" | tail -1)
-    check_ok "I2 GPU: the tuner splits a 1700^3 grid so each sub-grid stays under 2^32 cells (partition ${pg:-none}, ${sg:-?} cells)" \
-          "$([ -n "${pg}" ] && [ "${pg}" -ge 2 ] && [ -n "${sg}" ] && [ "${sg}" -lt 4294967296 ] \
-              && grep -Eq "GPU deposit|under the 2\^32 cells the GPU kernels number" "${TMP}/at_i_gpu.log" && echo 1 || echo 0)"
-    env LAMINA_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/at_i_user" "${COMMON_I[@]}" --gpu --partition 1 1 1 > "${TMP}/at_i_user.log" 2>&1
-    agrep "I3 GPU: a user's unsplit 1700^3 grid is told which split keeps the GPU" "above the 2\^32 the GPU kernels number" "${TMP}/at_i_user.log"
-else
-    echo "   SKIP  I2/I3 (this build has no GPU backend)"
-fi
 rm -rf "${ISCR}"
 
 # ---------- (J) the machine's free memory over a plan ----------
@@ -359,59 +334,6 @@ for k in K1 K2; do
 done
 K_ARGS=()
 rm -f "${TMP}"/at_k.*
-
-# ---------- (L) the look-ahead and the budget agree ----------
-# At --max-concurrent 1 with the GPU deposit the run prepares the next partition during the deposit.
-echo ">> L: the look-ahead is counted against the budget"
-run_l() {  # $1 = budget in GB, $2 = log
-    env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 LAMINA_AUTO_MINN=1000 LAMINA_MEM_BUDGET_GB="$1" "${BIN}" "${SNAP}" "${TMP}/at_l" \
-        --grid 64 --field density_a --subsamples 3 --input-format 105 --mpc-unit 1 --verbose 2 --periodic --gpu \
-        --partition 2 2 2 --max-concurrent 1 --auto-tune-report > "$2" 2>&1 || true
-}
-run_l 50 "${TMP}/at_l1.log"
-if grep -q "GPU (--gpu)" "${TMP}/at_l1.log"; then
-    p1=$(sed -n 's/^AUTO-TUNE-REPORT .*predicted_gb=\([0-9.]*\) .*/\1/p' "${TMP}/at_l1.log" | head -1)
-    # just under 'one partition + the look-ahead' (~0.1 GB at 2^3 of 64^3 particles), above one partition
-    bl=$(awk -v p="${p1:-0}" 'BEGIN{printf "%.4f", p - 0.03}')
-    run_l "${bl}" "${TMP}/at_l2.log"
-    pl=$(sed -n 's/^AUTO-TUNE-REPORT .*predicted_gb=\([0-9.]*\) .*/\1/p' "${TMP}/at_l2.log" | head -1)
-    ol=$(sed -n 's/^AUTO-TUNE-REPORT .*over_budget=\([01]\).*/\1/p' "${TMP}/at_l2.log" | head -1)
-    check_ok "L a budget ${bl} GB under one partition + look-ahead (${p1:-none} GB): look-ahead off, predicted ${pl:-none} GB, over_budget ${ol:-none}" \
-          "$([ "${ol}" = "0" ] && grep -q "look-ahead off for this run" "${TMP}/at_l2.log" \
-             && ! grep -q "look-ahead off" "${TMP}/at_l1.log" \
-             && awk -v p="${pl:-99}" -v b="${bl}" 'BEGIN{exit !(p <= b)}' && echo 1 || echo 0)"
-else
-    echo "   SKIP  L (this build has no GPU backend)"
-fi
-rm -f "${TMP}"/at_l*
-
-# ---------- (M) the GPU deposit's host snapshot is in the prediction, once ----------
-echo ">> M: the GPU deposit's snapshot is counted once"
-run_m() {  # $1 = --max-concurrent, $2 = log
-    local c="$1" log="$2"
-    env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 "${BIN}" "${SNAP}" "${TMP}/at_m" --grid 256 \
-        --field density_a velocity_a --subsamples 3 --input-format 105 --mpc-unit 1 --verbose 2 \
-        --periodic --gpu --partition 2 2 2 --max-concurrent "$c" --auto-tune-report > "$log" 2>&1 || true
-}
-gb() { sed -n "s/^AUTO-TUNE-REPORT .*$1=\([0-9.]*\) .*/\1/p" "$2" | head -1; }
-m_pair() {  # $1 = the check's name
-    local name="$1" p2 p3 f2 sm lo hi ex
-    run_m 2 "${TMP}/at_m2.log"; run_m 3 "${TMP}/at_m3.log"
-    p2=$(gb predicted_gb "${TMP}/at_m2.log"); p3=$(gb predicted_gb "${TMP}/at_m3.log"); f2=$(gb fixed_gb "${TMP}/at_m2.log")
-    # expected, over the (256/2 + 40)^3 = 4.74M sub-grid cells (+ the per-tet masses), per cell, a unit per pass
-    # (64-bit device words): 24 B of selected grids + 4 B of the 64-bit mass.
-    sm=$(awk -v a="${p2:-0}" -v b="${p3:-0}" -v f="${f2:-0}" 'BEGIN{printf "%.3f", a - f - 2*(b - a)}')
-    lo=0.16; hi=0.25; ex=0.21
-    check_ok "${name}: ${sm} GB beyond 2 partitions (expected ~${ex} GB; predicted ${p2:-none} / ${p3:-none} GB at 2 / 3 in flight)" \
-          "$(awk -v s="${sm}" -v lo="${lo}" -v hi="${hi}" 'BEGIN{exit !(s >= lo && s <= hi)}' && echo 1 || echo 0)"
-}
-run_m 2 "${TMP}/at_m2.log"
-if grep -q "GPU (--gpu)" "${TMP}/at_m2.log"; then
-    m_pair "M the GPU snapshot is counted once"
-else
-    echo "   SKIP  M (this build has no GPU backend)"
-fi
-rm -f "${TMP}"/at_m*
 
 # ---------- (N) the stream estimate on the sample points' slab ----------
 echo ">> N: the sample-point stream estimate on the plane's own slab"
@@ -595,25 +517,19 @@ echo ">> W: --grid-window books the whole window, its deposit's grids once"
 run_w() {  # $1 = log; the rest = extra flags
     local log="$1"; shift
     "${BIN}" "${SNAP}" "${TMP}/at_w" --grid 2048 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a \
-        --gpu --ps-vertex-mass --exact --partition 2 2 2 --max-concurrent 1 \
+        --ps-vertex-mass --exact --partition 2 2 2 --max-concurrent 1 \
         --grid-window 0 "${BOX}" 0 "${BOX}" "$(awk -v b="${BOX}" 'BEGIN{print b/2}')" "$(awk -v b="${BOX}" 'BEGIN{print b/2 + 1e-4}')" \
         "$@" > "${log}" 2>&1 || true
 }
-run_w "${TMP}/at_w0.log" --auto-tune-report
-if grep -q "GPU (--gpu)" "${TMP}/at_w0.log"; then
-    run_w "${TMP}/at_w.log"
-    mw=$("${PY}" - "${TMP}/at_w.log" <<'PYEOF'
+run_w "${TMP}/at_w.log"
+mw=$("${PY}" - "${TMP}/at_w.log" <<'PYEOF'
 import re, sys
 m = re.search(r"memory model\s*:\s*([\d.]+) GB predicted \(auto-tune\) vs ([\d.]+) GB measured", open(sys.argv[1]).read())
 print(f"{m.group(1)} {m.group(2)}" if m else "none none")
 PYEOF
 )
-    hi=$([ "$(uname)" = Darwin ] && echo 1.5 || echo 1000)
-    check_ok "W a window+exact run's prediction covers its peak (predicted / measured GB: ${mw}; at most ${hi}x on macOS)" \
-          "$(echo "${mw}" | awk -v h="${hi}" '$1 != "none" && $1 >= $2 && $1 <= h*$2 {ok=1} END{print ok ? 1 : 0}')"
-else
-    echo "   SKIP  W (this build has no GPU backend)"
-fi
+check_ok "W a window+exact run's prediction covers its peak (predicted / measured GB: ${mw}; at most 1.5x)" \
+      "$(echo "${mw}" | awk '$1 != "none" && $1 >= $2 && $1 <= 1.5*$2 {ok=1} END{print ok ? 1 : 0}')"
 rm -f "${TMP}"/at_w*
 
 # ---------- (Y) dynamic concurrency: more partitions in flight when the memory holds them, same grids ----------
@@ -676,25 +592,6 @@ run_y kill LAMINA_TEST_PLAN_MC=1 LAMINA_FREE_GB=1000 LAMINA_TEST_EXIT_AFTER_PART
 run_y kill LAMINA_TEST_PLAN_MC=1 LAMINA_FREE_GB=1000 -- --resume
 check_ok "Y4 a dynamic run killed after 3 partitions and resumed: the same grids" \
       "$(grep -q -- "--resume: 3 of 27 partitions" "${TMP}/at_y_kill.log" && y_same kill && echo 1 || echo 0)"
-# Y7 (GPU builds): the ledger of an all-GPU run books what the plan books once beside its lanes -- the GPU deposit's
-# host snapshot (one deposit holds the device at a time; no evaluation points, so no lane share) -- once.
-Y7_ARGS=(--input-format 105 --mpc-unit 1 --periodic --grid 192 --field density_a velocity_a --subsamples 3 --partition 2 2 2
-         --verbose 2 --gpu)
-env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 "${BIN}" "${SNAP_Y}" "${TMP}/at_y_g" "${Y7_ARGS[@]}" --auto-tune-report \
-    > "${TMP}/at_y_gr.log" 2>&1 || true
-if grep -q "GPU (--gpu)" "${TMP}/at_y_gr.log"; then
-    env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 LAMINA_TEST_PLAN_MC=1 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${SNAP_Y}" "${TMP}/at_y_g" \
-        "${Y7_ARGS[@]}" > "${TMP}/at_y_g.log" 2>&1 || true
-    sg=$(sed -n 's/^AUTO-TUNE-REPORT .* snapshot_gb=\([0-9.]*\) .*/\1/p' "${TMP}/at_y_gr.log" | head -1)
-    read -r yp yo <<< "$(sed -n 's/^AUTO-TUNE-DEBUG PS dynamic start: partition \([0-9]*\) B, once \([0-9]*\) B,.*/\1 \2/p' \
-                         "${TMP}/at_y_g.log" | head -1)"
-    check_ok "Y7 an all-GPU run books its GPU snapshot once: the start check's once part (${yo:-?} B of the partition's ${yp:-?} B) is the plan's snapshot_gb ${sg:-?}" \
-          "$(awk -v p="${yp:-0}" -v o="${yo:-0}" -v s="${sg:-x}" \
-                 'BEGIN{exit !(s ~ /^[0-9.]+$/ && s > 0.002 && o > 0 && o < p && o/1073741824 - s < 0.0006 && s - o/1073741824 < 0.0006)}' \
-             && echo 1 || echo 0)"
-else
-    echo "   SKIP  Y7 (this build has no GPU backend)"
-fi
 rm -rf "${SNAP_Y}" "${TMP}"/at_y_*
 fi
 
@@ -764,365 +661,6 @@ check_ok "T3 a sampled run without a flag plans as --per-tet-gradient and names 
          && echo 1 || echo 0)"
 rm -f "${TMP}"/at_t*
 
-# ---------- (Z) a GPU lane books the face sums it holds through and after the device's deposit ----------
-# With '--face-gradient' beside the GPU deposit a lane books the larger of two states
-echo ">> Z: a GPU lane books the face sums it holds through and after the device's deposit"
-run_z() {  # $1 = --max-concurrent, $2 = log, rest = options
-    local mc="$1" log="$2"; shift 2
-    env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${SNAP}" \
-        "${TMP}/at_z" --grid 256 --field density_a velocity_a gradient_a dispersion_a \
-        --input-format 105 --mpc-unit 1 --verbose 2 --periodic --exact --gpu --partition 2 2 2 \
-        --max-concurrent "${mc}" --auto-tune-report "$@" > "${log}" 2>&1 || true
-}
-V_GPU=0   # (section V below runs on a GPU build only)
-run_z 1 "${TMP}/at_z_f1.log" --face-gradient
-if grep -q "GPU (--gpu)" "${TMP}/at_z_f1.log"; then
-    V_GPU=1
-    run_z 2 "${TMP}/at_z_f2.log" --face-gradient
-    run_z 1 "${TMP}/at_z_n1.log" --per-tet-gradient; run_z 2 "${TMP}/at_z_n2.log" --per-tet-gradient
-    ( export LAMINA_TEST_NAN_SHARE=50   # (plan-only: the hook only takes the walk beside the device call out of the plan)
-      run_z 1 "${TMP}/at_z_h1.log" --face-gradient; run_z 2 "${TMP}/at_z_h2.log" --face-gradient )
-    r="$("${PY}" - "${TMP}/at_z_f1.log" "${TMP}/at_z_f2.log" "${TMP}/at_z_n1.log" "${TMP}/at_z_n2.log" \
-                   "${TMP}/at_z_h1.log" "${TMP}/at_z_h2.log" <<'PYEOF'
-import re, sys
-t = [open(p, errors="replace").read() for p in sys.argv[1:7]]
-p = [re.search(r"^AUTO-TUNE-REPORT .*predicted_gb=([0-9.]+) ", x, re.M) for x in t]
-cells = re.findall(r"booked sub-grid: (\d+) cells", t[0])
-lane = re.findall(r"PS GPU lane grids: hold (\d+) B/cell, after the hold (\d+) B/cell", t[0])
-# the face sums held beside the hold by the walk beside the device call (the single build; none in the double build)
-walk = re.findall(r"PS face walk beside the GPU deposit: face sums (\d+) B/cell", t[0])
-# what one partition in flight books beside the hold of the device (none with the face sums: their after-hold term
-# has it); "device.s" in the pattern, since bash 3.2 pairs the apostrophes of a here-document in a substitution
-k = [re.search(r"PS one partition in flight: its own sub-grids beside the device.s hold, (\d+) B/cell x \d+ cells "
-               r"= ([0-9.]+) GB", x) for x in t]
-if all(p) and cells and lane:
-    g = [float(m.group(1)) for m in p]
-    kg = [float(m.group(2)) if m else 0. for m in k]
-    per = 2**30/int(cells[-1])
-    plain = g[3] - g[2] + kg[2]
-    extra = ((g[1] - g[0] + kg[0]) - plain)*per
-    hooked = ((g[5] - g[4] + kg[4]) - plain)*per
-    h, a = int(lane[-1][0]), int(lane[-1][1])
-    e = int(walk[-1]) if walk else 0
-    lone = k[2].group(1) if k[2] else "none"
-    nowalk = "PS face walk beside the GPU deposit" not in t[4] + t[5]
-    print(f"{extra:.0f} {max(h + e, a) - h} {h} {a} {e} {lone} {1 if k[0] else 0} {hooked:.0f} {int(nowalk)}")
-else:
-    print("none none none none none none 1 none 0")
-PYEOF
-)"
-    read -r zx zw zh za ze zk zf zn zq <<< "${r}"
-    check_ok "Z the plan books a GPU lane's face pass: +${zx} B/cell with the face sums (the planner's max(hold ${zh} + face walk ${ze}, after the hold ${za}) - hold = ${zw} B/cell)" \
-          "$([ "${zx}" != none ] && awk -v x="${zx}" -v w="${zw}" -v h="${zh}" -v a="${za}" 'BEGIN{exit !(a - h >= 50 && x >= w - 10 && x <= w + 10)}' && echo 1 || echo 0)"
-    check_ok "Z with no walk beside the device call (the NaN test hook) the lane books its state after the hold: +${zn} B/cell (after the hold ${za} - hold ${zh})" \
-          "$([ "${zn}" != none ] && [ "${zq}" = 1 ] && awk -v n="${zn}" -v h="${zh}" -v a="${za}" 'BEGIN{exit !(a - h >= 50 && n >= a - h - 10 && n <= a - h + 10)}' && echo 1 || echo 0)"
-    check_ok "Z one partition in flight books its own sub-grids beside the hold (${zk} B/cell), none with the face sums" \
-          "$([ "${zk}" != none ] && [ "${zf}" = 0 ] && echo 1 || echo 0)"
-    # one partition in flight on the GPU, for real (the pancake at 2^3 with the production fields)
-    if ! precision_double; then
-        env OMP_NUM_THREADS=10 LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 "${BIN}" "${SNAP}" "${TMP}/at_z_g1" --grid 256 \
-            --field density_a velocity_a gradient_a divergence_a shear_a vorticity_a dispersion_a \
-            --input-format 105 --mpc-unit 1 --verbose 2 --periodic --exact --gpu \
-            --partition 2 2 2 --max-concurrent 1 --per-tet-gradient > "${TMP}/at_z_g1.log" 2>&1 || true
-        mz="$("${PY}" - "${TMP}/at_z_g1.log" <<'PYEOF'
-import re, sys
-m = re.search(r"memory model\s*:\s*([\d.]+) GB predicted \(auto-tune\) vs ([\d.]+) GB measured",
-              open(sys.argv[1], errors="replace").read())
-print(f"{m.group(1)} {m.group(2)}" if m else "none none")
-PYEOF
-)"
-        check_ok "Z one partition in flight on the GPU, a real run: predicted / measured GB ${mz} (at least 0.97 of it)" \
-              "$(echo "${mz}" | awk '$1 != "none" && $1 >= 0.97*$2 {ok=1} END{print ok ? 1 : 0}')"
-    fi
-else
-    echo "   SKIP  Z (this build has no GPU backend)"
-fi
-rm -f "${TMP}"/at_z*
-
-# ---------- (V) a mixed run's GPU lane books the host grids it keeps after the lock ----------
-echo ">> V: a mixed run's GPU lane books the host grids it keeps after the lock"
-if precision_double; then
-    echo "   SKIP  V (the single build's mixed lane is the one checked)"
-elif [ "${V_GPU}" != 1 ]; then
-    echo "   SKIP  V (this build has no GPU backend)"
-else
-    SNAP_V="${TMP}/at_v_pancake128.hdf5"
-    "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP_V}" --n 128 --box "${BOX}" --amplitude-factor 1.8 \
-        >/dev/null
-    run_v() {  # $1 = tag, $2 = --max-concurrent, rest = options
-        local tag="$1" mc="$2"; shift 2
-        env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 LAMINA_AUTO_MINN=1000 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${SNAP_V}" \
-            "${TMP}/at_v" --grid 128 --field density_a velocity_a gradient_a dispersion_a \
-            --input-format 105 --mpc-unit 1 --verbose 2 --periodic --exact --gpu --partition 2 2 2 \
-            --max-concurrent "${mc}" --auto-tune-report --per-tet-gradient "$@" > "${TMP}/at_v_${tag}.log" 2>&1 || true
-    }
-    run_v m1 1 --gpu-share 0.5; run_v m2 2 --gpu-share 0.5; run_v g1 1 --gpu-share 1; run_v g2 2 --gpu-share 1
-    r="$("${PY}" - "${TMP}" <<'PYEOF'
-import re, sys
-def lane(tag):  # p(2) - p(1) + what p(1) books beside its lane (the look-ahead, a lone partition its sub-grids), GB
-    p = {}
-    for c in (1, 2):
-        t = open(f"{sys.argv[1]}/at_v_{tag}{c}.log", errors="replace").read()
-        m = re.search(r"^AUTO-TUNE-REPORT .*predicted_gb=([0-9.]+) .*lookahead_gb=([0-9.]+) ", t, re.M)
-        k = re.search(r"PS one partition in flight: .* = ([0-9.]+) GB", t)
-        p[c] = (float(m.group(1)), float(m.group(2)) + (float(k.group(1)) if k else 0.))
-    return p[2][0] - p[1][0] + p[1][1]
-try:
-    t = open(f"{sys.argv[1]}/at_v_m1.log", errors="replace").read()
-    C, G, O, H = (float(x) for x in re.findall(r"PS mixed lane: cpu ([0-9.]+) GB, gpu pre-lock ([0-9.]+) GB, "
-                                               r"once ([0-9.]+) GB, after the lock ([0-9.]+) GB", t)[-1])
-    cells = re.findall(r"booked sub-grid: (\d+) cells", t)[-1]
-    d = lane("g") - lane("m")
-    want = G + O - max(C, G + H)
-    ok = abs(d - want) <= 0.03 and G + H - max(C, G) >= 0.06
-    print(f"{1 if ok else 0}|the all-GPU lane less the mixed one {d:.3f} GB = pre-lock {G:.3f} + once {O:.3f} - "
-          f"max(cpu {C:.3f}, pre-lock + after the lock {H:.3f}) = {want:.3f} GB ({cells} cells booked)")
-except Exception as e:  # a missing report or debug line
-    print(f"0|not read from the plans ({type(e).__name__}: {e})")
-PYEOF
-)"
-    check_ok "V a mixed run's GPU lane books the host grids it keeps after the lock: ${r#*|}" "${r%%|*}"
-    rm -f "${SNAP_V}" "${TMP}"/at_v*
-fi
-
-# ---------- (U) the face walk beside the GPU deposit books its face sums through the device call ----------
-# A '--face-gradient' pass on the GPU walks its face sums on a helper thread while the device deposits
-echo ">> U: the face walk beside the GPU deposit books its face sums through the device call"
-if [ "${V_GPU}" != 1 ]; then
-    echo "   SKIP  U (this build has no GPU backend)"
-else
-    run_u() {  # $1 = tag, rest = options
-        local tag="$1"; shift
-        env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 LAMINA_AUTO_MINN=1000 LAMINA_AUTO_TUNE_DEBUG=1 \
-            "${BIN}" "${SNAP}" "${TMP}/at_u" --grid 256 --field density_a velocity_a gradient_a dispersion_a \
-            --input-format 105 --mpc-unit 1 --verbose 2 --periodic --exact --gpu --gpu-share 1 \
-            --partition 2 2 2 --max-concurrent 2 --auto-tune-report "$@" > "${TMP}/at_u_${tag}.log" 2>&1 || true
-    }
-    run_u n --face-gradient
-    run_u p --per-tet-gradient
-    u_prec=single
-    if precision_double; then u_prec=double; fi
-    # the script goes to a file first: macOS's bash 3.2 misparses this here-document inside $( )
-    cat > "${TMP}/at_u_read.py" <<'PYEOF'
-import re, sys
-def read(tag):  # the log, its report line and its AUTO-TUNE line ("" where missing)
-    try:
-        t = open(f"{sys.argv[1]}/at_u_{tag}.log", errors="replace").read()
-    except OSError:
-        return "", "", ""
-    rep = re.search(r"^AUTO-TUNE-REPORT .*$", t, re.M)
-    tune = re.search(r"^AUTO-TUNE: .* -> --partition.*$", t, re.M)
-    return t, rep.group(0) if rep else "", tune.group(0) if tune else ""
-def gb(line, key):
-    m = re.search(r" " + key + r"=([0-9.]+)", line)
-    return float(m.group(1)) if m else None
-out = []
-W = "face sums held through each device call"   # (the AUTO-TUNE line where the term is booked)
-D = "PS face walk beside the GPU deposit"        # (the planner debug line of the term)
-try:
-    n, p = (read(k) for k in ("n", "p"))
-    if sys.argv[2] == "single":
-        E = float(re.findall(r"PS face walk beside the GPU deposit: face sums (\d+) B/cell", n[0])[-1])
-        C = float(re.findall(r"booked sub-grid: (\d+) cells", n[0])[-1])
-        fw = gb(n[1], "facewalk_gb")
-        # a periodic box stores each face's sums once (3 faces x 5 sums x 8 B; 6 faces where it is not periodic)
-        ok = (E == 120. and fw is not None and abs(fw - E*C/2**30) <= 0.001
-              and re.search(r" facewalk_gb=[0-9.]+ over_budget=[01]$", n[1]) is not None and W in n[2])
-        out.append(f"{int(ok)}|U1 the default books the face sums ({E:.0f} B/cell x {C:.0f} cells = "
-                   f"facewalk_gb {fw}) and says so on the AUTO-TUNE line")
-    else:
-        ok = bool(n[1]) and "facewalk_gb" not in n[1] and bool(n[2]) and W not in n[2] and D not in n[0]
-        out.append(f"{int(ok)}|U1 the double build: no walk beside the deposit, no face sums booked or listed")
-    ok = bool(p[1]) and "facewalk_gb" not in p[1] and bool(p[2]) and W not in p[2] and D not in p[0]
-    out.append(f"{int(ok)}|U2 --per-tet-gradient makes no face sums: none booked or listed")
-except Exception as x:  # a missing report or debug line
-    out.append(f"0|U not read from the plans ({type(x).__name__}: {x})")
-print("\n".join(out))
-PYEOF
-    r="$("${PY}" "${TMP}/at_u_read.py" "${TMP}" "${u_prec}")"
-    [ -n "${r}" ] || r="0|U not read from the plans (no output)"
-    while IFS= read -r u_line; do
-        check_ok "${u_line#*|}" "${u_line%%|*}"
-    done <<< "${r}"
-    rm -f "${TMP}"/at_u*
-fi
-
-# ---------- (Q) the lane share of several partitions in flight ----------
-# Partitions in flight do not reach their largest state at the same moment.
-echo ">> Q: the lane share of several partitions in flight"
-# The share is fitted on the fixed-point moments, the integer mass and no audit (auto_tune.cc laneShareOn): the audit
-# set (the planner reads empty and 0/false/no/off as unset) prints no share line at all
-Q_OFF="${SW_SET}"   # (read before section S)
-# Q6 and Q7 need the parallel insert compiled in (triangulation.cpp's message names it), else a lane has no copies
-Q_TBB=0; grep -aq "parallel, TBB" "${BIN}" && Q_TBB=1
-if precision_double; then
-    echo "   SKIP  Q (the double build books every lane whole)"
-elif [ -n "${Q_OFF}" ]; then
-    echo "   SKIP  Q (${Q_OFF} is set: the plan books no lane share there)"
-else
-QSCR="${TMP}/at_q_scr"; mkdir -p "${QSCR}"
-Q_ARGS=(--field density_a velocity_a --input-format 105 --mpc-unit 1 --verbose 2 --periodic --exact --gpu --partition 2 2 2)
-run_q() {  # $1 = tag, then 'VAR=value' assignments, then '--' and extra options
-    local tag="$1"; shift
-    local envs=()
-    while [ $# -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
-    [ $# -gt 0 ] && shift
-    env OMP_NUM_THREADS=10 LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 LAMINA_AUTO_MINN=1000 LAMINA_AUTO_TUNE_DEBUG=1 \
-        ${envs[@]+"${envs[@]}"} "${BIN}" "${SNAP}" "${TMP}/at_q_${tag}" "${Q_ARGS[@]}" "$@" \
-        > "${TMP}/at_q_${tag}.log" 2>&1 || true
-}
-for c in 1 2 3 4 5; do
-    run_q "g${c}" LAMINA_AUTO_PTS_N=4000000 -- --grid 256 --gpu-share 1 --max-concurrent "${c}" --auto-tune-report
-done
-if grep -q "GPU (--gpu)" "${TMP}/at_q_g1.log"; then
-    if [ "${Q_TBB}" = 1 ]; then
-        run_q f3 LAMINA_AUTO_PTS_N=4000000 -- --grid 256 --gpu-share 1 --parallel-triangulation --max-concurrent 3 --auto-tune-report
-    fi
-    for c in 1 2 6 7; do
-        run_q "m${c}" LAMINA_AUTO_PTS_N=4000000 -- --grid 256 --gpu-share 0.5 --max-concurrent "${c}" --auto-tune-report
-    done
-    for c in 1 2 3; do run_q "n${c}" -- --grid 256 --gpu-share 1 --max-concurrent "${c}" --auto-tune-report; done
-    for c in 1 4; do
-        run_q "c${c}" LAMINA_AUTO_PTS_N=100000 -- --grid 512 --scratch-dir "${QSCR}" --gpu-share 1 --max-concurrent "${c}" \
-            --auto-tune-report
-    done
-    r="$("${PY}" - "${TMP}" "${Q_TBB}" <<'PYEOF'
-import re, sys
-TOL = 0.03
-def read(tag):  # the predicted peak, what it books beside its lanes at one in flight (the look-ahead, and on the GPU
-                # alone the own sub-grids of the partition: the "PS one partition in flight" line) and the last
-                # lane-share line (A, B, C, most in flight) of a log
-    t = open(f"{sys.argv[1]}/at_q_{tag}.log", errors="replace").read()
-    m = re.search(r"^AUTO-TUNE-REPORT .*predicted_gb=([0-9.]+) .*lookahead_gb=([0-9.]+) ", t, re.M)
-    k = re.search(r"PS one partition in flight: .* = ([0-9.]+) GB", t)
-    s = re.findall(r"PS lane share: first lane ([0-9.]+) GB, each other ([0-9.]+) GB, .*scratch grids ([0-9.]+) GB, "
-                   r"used for 2 to ([0-9]+) in flight", t)
-    return (float(m.group(1)), float(m.group(2)) + (float(k.group(1)) if k else 0.),
-            tuple(float(x) for x in s[-1]) if s else None)
-def near(a, b):
-    return abs(a - b) <= TOL
-def q1():
-    p = {c: read(f"g{c}") for c in (1, 2, 3, 4, 5)}
-    A, B, C, most = p[2][2]
-    base = p[1][0] - p[1][1]
-    ok = (most == 4 and A - B > 0.1 and all(near(p[c][0], base + (c - 1)*B) for c in (2, 3, 4))
-          and near(p[5][0], base + 4*A))
-    return ok, (f"all on the GPU: a whole lane {A:.3f} GB, a shared one {B:.3f} GB; 1 to 5 in flight "
-                + " ".join(f"{p[c][0]:.2f}" for c in (1, 2, 3, 4, 5)) + " GB (shared up to 4, whole at 5)"), None
-def q2():
-    p = {c: read(f"m{c}") for c in (1, 2, 6, 7)}
-    A, B, C, most = p[2][2]
-    base = p[1][0] - p[1][1]
-    ok = (most == 6 and A - B > 0.1 and near(p[2][0], base + B) and near(p[6][0], base + 5*B)
-          and near(p[7][0], base + 6*A) and base + 4*A - p[6][0] > 0.2)
-    # the budget of Q5: half way between 6 in flight by the share and 5 whole lanes
-    return ok, (f"'--gpu-share 0.5': a whole lane {A:.3f} GB, a shared one {B:.3f} GB; 1, 2, 6 and 7 in flight "
-                + " ".join(f"{p[c][0]:.2f}" for c in (1, 2, 6, 7)) + " GB (shared up to 6, whole at 7)"), \
-           (p[6][0] + base + 4*A)/2
-def q3():
-    p = {c: read(f"n{c}") for c in (1, 2, 3)}
-    base = p[1][0] - p[1][1]
-    lane = p[2][0] - base
-    ok = all(p[c][2] is None for c in p) and lane > 0.1 and near(p[3][0], base + 2*lane)
-    return ok, (f"no evaluation points: no share, every lane {lane:.2f} GB (1 to 3 in flight "
-                + " ".join(f"{p[c][0]:.2f}" for c in (1, 2, 3)) + " GB)"), None
-def q4():
-    p = {c: read(f"c{c}") for c in (1, 4)}
-    A, B, C, most = p[4][2]
-    base = p[1][0] - p[1][1]
-    want = base + 3*B + min(C, 3*(A - B))
-    ok = C > 0.1 and near(p[4][0], want)
-    return ok, (f"'--scratch-dir': 4 in flight {p[4][0]:.2f} GB = base {base:.2f} + 3 shared lanes of {B:.3f} + the "
-                f"smaller of {C:.3f} GB of scratch grids and the {3*(A - B):.3f} GB the share leaves out"), None
-def q6():
-    p3, f3 = read("g3")[0], read("f3")[0]
-    A, B, C, most = read("g2")[2]
-    T = (f3 - p3)/3
-    ok = 0.02 < T < B
-    # the budget of Q7: 3 in flight by the share fit it without the copies, not with them
-    return ok, (f"'--parallel-triangulation': {T:.3f} GB of insert copies a lane (3 in flight {f3:.2f} GB, "
-                f"{p3:.2f} GB without it)"), p3 + 1.5*T
-def q8():   # one partition in flight on the GPU alone: its own sub-grids beside the hold of the device
-    def lone(tag):
-        t = open(f"{sys.argv[1]}/at_q_{tag}.log", errors="replace").read()
-        m = re.search(r"PS one partition in flight: its own sub-grids beside the device.s hold, (\d+) B/cell x "
-                      r"(\d+) cells = ([0-9.]+) GB", t)
-        return (int(m.group(1)), int(m.group(2)), float(m.group(3))) if m else None
-    n1, n2, m1 = lone("n1"), lone("n2"), lone("m1")
-    ok = (n1 is not None and n1[0] == 30 and n1[2] > 0.05 and abs(n1[0]*n1[1]/2**30 - n1[2]) < 0.001
-          and n2 is None and m1 is None)
-    return ok, ("one partition in flight on the GPU alone, its own sub-grids beside the hold: "
-                + (f"{n1[0]} B/cell x {n1[1]} cells = {n1[2]:.3f} GB" if n1 else "no line")
-                + f"; at two in flight {'none' if n2 is None else 'a line'}, in a mixed run "
-                + f"{'none' if m1 is None else 'a line'}"), None
-checks = ([("Q1", q1), ("Q2", q2), ("Q3", q3), ("Q4", q4)] + ([("Q6", q6)] if sys.argv[2] == "1" else [])
-          + [("Q8", q8)])
-for name, f in checks:
-    try:
-        ok, text, budget = f()
-    except Exception as e:  # a missing report or lane-share line
-        ok, text, budget = False, f"not read from the plans ({type(e).__name__}: {e})", None
-    print(f"{name}|{1 if ok else 0}|{text}")
-    if ok and budget is not None:
-        print(f"BUDGET{name}|{budget:.2f}|")
-PYEOF
-)"
-    qb=""; qb6=""
-    while IFS='|' read -r qn qo qd; do
-        case "${qn}" in
-            BUDGETQ2) qb="${qo}" ;;
-            BUDGETQ6) qb6="${qo}" ;;
-            *) check_ok "${qn} ${qd}" "${qo}" ;;
-        esac
-    done <<< "${r}"
-    if [ -n "${qb}" ]; then
-        run_q run LAMINA_AUTO_PTS_N=4000000 LAMINA_MEM_BUDGET_GB="${qb}" -- --grid 256 --gpu-share 0.5
-        run_q ref LAMINA_AUTO_PTS_N=4000000 LAMINA_MEM_BUDGET_GB="${qb}" -- --grid 256 --gpu-share 0.5 --max-concurrent 1
-        check_ok "Q5 a budget of ${qb} GB (4 whole lanes): the plan is 6 in flight, none added by the dynamic concurrency, the grids of '--max-concurrent 1'" \
-              "$(grep -q -- "--partition 2 2 2 --max-concurrent 6 " "${TMP}/at_q_run.log" \
-                 && grep -q "dynamic concurrency not started: the memory model's lane share" "${TMP}/at_q_run.log" \
-                 && [ -s "${TMP}/at_q_ref.a_den" ] && cmp -s "${TMP}/at_q_ref.a_den" "${TMP}/at_q_run.a_den" \
-                 && cmp -s "${TMP}/at_q_ref.a_vel" "${TMP}/at_q_run.a_vel" && echo 1 || echo 0)"
-    else
-        check_ok "Q5 the run under a budget between the two bookings (no budget: Q2 failed)" 0
-    fi
-    if [ "${Q_TBB}" != 1 ]; then
-        echo "   SKIP  Q6/Q7 (no TBB in this build: a lane has no insert copies to book)"
-    elif [ -n "${qb6}" ]; then
-        run_q f LAMINA_AUTO_PTS_N=4000000 LAMINA_MEM_BUDGET_GB="${qb6}" -- --grid 256 --gpu-share 1 --parallel-triangulation \
-            --auto-tune-report
-        check_ok "Q7 a budget of ${qb6} GB (3 in flight by the share without the insert's copies): the plan is 2 in flight and within the budget" \
-              "$(grep -q "^AUTO-TUNE-REPORT partition=2 mc=2 .*over_budget=0" "${TMP}/at_q_f.log" && echo 1 || echo 0)"
-    else
-        check_ok "Q7 the plan under a budget between the two (no budget: Q6 failed)" 0
-    fi
-    # Q9: with the face walk beside the GPU deposit, each lane beside the first books a quarter of its grid state
-    env OMP_NUM_THREADS=10 LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 LAMINA_AUTO_MINN=1000 LAMINA_AUTO_TUNE_DEBUG=1 \
-        LAMINA_AUTO_PTS_N=4000000 "${BIN}" "${SNAP}" "${TMP}/at_q_face" --grid 256 --field density_a velocity_a gradient_a \
-        --input-format 105 --mpc-unit 1 --verbose 2 --periodic --exact --gpu --face-gradient --gpu-share 1 \
-        --partition 2 2 2 --max-concurrent 2 --auto-tune-report > "${TMP}/at_q_face.log" 2>&1 || true
-    r="$("${PY}" - "${TMP}/at_q_face.log" <<'PYEOF'
-import re, sys
-t = open(sys.argv[1], errors="replace").read()
-try:
-    A, B = (float(x) for x in re.findall(r"PS lane share: first lane ([0-9.]+) GB, each other ([0-9.]+) GB", t)[-1])
-    H, X = (int(x) for x in re.findall(r"PS GPU lane grids: hold (\d+) B/cell, after the hold (\d+) B/cell", t)[-1])
-    F = int(re.findall(r"PS face walk beside the GPU deposit: face sums (\d+) B/cell", t)[-1])
-    C = int(re.findall(r"booked sub-grid: (\d+) cells", t)[-1])
-    want = 0.75 * max(H + F, X) * C / 2**30
-    print(f"{1 if abs((A - B) - want) <= 0.002 else 0}|first lane {A:.3f} GB less a shared one {B:.3f} = {A - B:.3f} GB, "
-          f"3/4 of max({H} + {F}, {X}) B/cell x {C} cells = {want:.3f} GB")
-except Exception as e:  # a missing debug line
-    print(f"0|not read from the plan ({type(e).__name__}: {e})")
-PYEOF
-)"
-    check_ok "Q9 the face walk beside the GPU deposit: each lane beside the first books a quarter of its grid state: ${r#*|}" "${r%%|*}"
-else
-    echo "   SKIP  Q (this build has no GPU backend)"
-fi
-fi
-rm -rf "${TMP}"/at_q_*
-
 # ---------- (AA) the memory split at a budget between two plans ----------
 echo ">> AA: the memory split at a budget between two plans"
 # The CPU exact deposit ('--exact' beats the suite's sampled pin) without the face sums (no gradient field),
@@ -1156,36 +694,6 @@ else
     fi
 fi
 rm -f "${TMP}"/at_aa_*
-
-# ---------- (AB) no freed memory booked ----------
-echo ">> AB: no freed memory booked beside a one-at-a-time loop under --scratch-dir"
-if [ "${V_GPU}" != 1 ]; then
-    echo "   SKIP  AB (this build has no GPU backend)"
-else
-    SNAP_AB="${TMP}/at_ab_pancake128.hdf5"; ABSCR="${TMP}/at_ab_scr"; mkdir -p "${ABSCR}"
-    "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP_AB}" --n 128 --box "${BOX}" --amplitude-factor 1.8 \
-        >/dev/null
-    run_ab() {  # $1 = tag, rest = options: one report of the hand-set plan
-        local tag="$1"; shift
-        env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 "${BIN}" "${SNAP_AB}" "${TMP}/at_ab_${tag}" --grid 128 \
-            --field density_a velocity_a --input-format 105 --mpc-unit 1 --verbose 2 --periodic --exact --gpu \
-            --gpu-share 1 --partition 2 2 2 --max-concurrent 1 --auto-tune-report "$@" \
-            > "${TMP}/at_ab_${tag}.log" 2>&1 || true
-    }
-    run_ab s --scratch-dir "${ABSCR}"; run_ab r
-    ps_="$(gb predicted_gb "${TMP}/at_ab_s.log")"; pr="$(gb predicted_gb "${TMP}/at_ab_r.log")"
-    fs="$(gb fixed_gb "${TMP}/at_ab_s.log")"; fr="$(gb fixed_gb "${TMP}/at_ab_r.log")"
-    las="$(gb lookahead_gb "${TMP}/at_ab_s.log")"; lar="$(gb lookahead_gb "${TMP}/at_ab_r.log")"
-    # (the prediction beyond the full grids and the look-ahead, with the scratch dir less without it)
-    d="$(awk -v a="${ps_:-0}" -v b="${fs:-0}" -v c="${las:-0}" -v e="${pr:-0}" -v f="${fr:-0}" -v g="${lar:-0}" \
-         'BEGIN{printf "%.3f", (a - b - c) - (e - f - g)}')"
-    nk="$(cat "${TMP}/at_ab_s.log" "${TMP}/at_ab_r.log" | grep -c 'readkept_gb' || true)"
-    check_ok "AB one partition at a time on the GPU under '--scratch-dir' books nothing beyond the plan without it (predicted ${ps_:-none} / ${pr:-none} GB; beyond the full grids and the look-ahead ${d} GB apart; ${nk} 'readkept_gb')" \
-          "$([ -n "${ps_}" ] && [ -n "${pr}" ] && [ "${nk}" = 0 ] \
-             && awk -v d="${d}" 'BEGIN{exit !(d <= 0.03 && d >= -0.03)}' && echo 1 || echo 0)"
-    rm -rf "${SNAP_AB}" "${ABSCR}"
-fi
-rm -f "${TMP}"/at_ab_*
 
 echo "------------------------------------------------------------"
 if [ "${FAILS}" -gt 0 ]; then

@@ -2,8 +2,7 @@
 import os
 from pathlib import Path
 
-# The snapshot->redshift ladder and the Planck cosmology below are IDENTICAL for all IllustrisTNG
-# runs (same output times, same parameters), so they are simulation-independent constants here.
+# The snapshot->redshift ladder is the same for all IllustrisTNG runs (same output times).
 SNAPSHOT_TO_REDSHIFT = {
     '000': 20.05,
     '004': 10.00,
@@ -65,16 +64,6 @@ def _box_size_mpc(sim):
 
 
 FIELD_RESOLUTION = 512     # grid of the C++ field outputs; FieldSet.grid_n reads the true value per file
-
-HUBBLE_H = 0.6774          # identical for every IllustrisTNG run (Planck 2015)
-COSMOLOGY = {
-    'H0': 67.74,
-    'Omega_m': 0.3089,
-    'Omega_Lambda': 0.6911,
-    'Omega_b': 0.0486,
-    'sigma8': 0.8159,
-    'n_s': 0.9667,
-}
 
 
 # Gaussian smoothing (grid cells) for the derived-product pipeline (delta, Hessian, void catalogues, critical
@@ -349,7 +338,6 @@ FIELD_LIMITS = {
 }
 
 AXIS_UNITS = "Mpc"
-VELOCITY_UNITS = "km/s"
 DPI = 300                   # every figure (dtfelib.figures.save_figure's default)
 
 FIGURE_FORMATS = ("png", "pdf")     # every figure is written as each of these (save_figure)

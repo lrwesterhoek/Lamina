@@ -2,8 +2,9 @@
 // plot_pk_compare used (dtfelib.spectra.power_spectrum) as the reference for the raw estimate: P(k) = V / N^6
 // |delta_k|^2 of the contrast delta = rho / rho_bar - 1 (the grid's precision, then float32, transformed in float32 as
 // scipy.fft does), averaged over each |k| bin with every stored half-cube mode standing for its conjugate too (k = 0
-// left out); 'n_bins' logarithmic bins from k_f / 2 to k_Ny, or k_f-wide linear ones (0). The sums are numpy's
-// bincount's, mode by mode in C order; the transform is FFTW's (the raw P agrees with scipy's to float32 rounding).
+// left out); 'n_bins' logarithmic bins from k_f / 2 to k_Ny, or k_f-wide linear ones (0). The sums are taken plane by
+// plane of the modes and added in their order, the same on any number of threads; the transform is FFTW's, in place (the raw P
+// agrees with scipy's to float32 rounding).
 //
 // The cell window: a cell-averaged grid (the a_ grids) is the density convolved with the cell, a cube of side h, so each
 // mode carries W(k)^2 = prod_i sinc^2(k_i h / 2) (sinc x = sin x / x): 0.81 at k_Ny / 2 along an axis. P divides it out
@@ -18,6 +19,7 @@
 // curve and a wide k range. Each bin's 68% interval of a Gaussian field's P (chi-square with the bin's mode count) and
 // the 95% band of P / P_true. One HDF5 table.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -32,6 +34,7 @@
 
 #include "cli.h"
 #include "fieldset.h"
+#include "grid.h"
 #include "spectral.h"
 #include "table_io.h"
 #include "theory.h"
@@ -73,9 +76,12 @@ inline double sinc2(double x) {
     return s * s;
 }
 
-// spectra.power_spectrum of the float32 contrast 'g' (destroyed) in a periodic box of 'box' Mpc; P divided by the cell
-// window when 'window'; 'theory' (when given) maps |k|^2 / k_f^2 = i^2 + j^2 + l^2 to the linear and the nonlinear
-// spectrum there, averaged per bin over the modes
+// The values a row of n cells takes in a grid that is transformed in place
+int64_t padded_row(int64_t n) { return 2 * (n / 2 + 1); }
+
+// spectra.power_spectrum of the float32 contrast 'g' (rows of padded_row(n); its transform afterwards) in a periodic box of
+// 'box' Mpc; P divided by the cell window when 'window'; 'theory' (when given) maps |k|^2 / k_f^2 = i^2 + j^2 + l^2 to the
+// linear and the nonlinear spectrum there, averaged per bin over the modes
 Spectrum1D power_spectrum(std::vector<float>& g, int64_t n, double box, int nbins, bool window,
                           const std::function<void(const std::vector<double>&, std::vector<double>&,
                                                    std::vector<double>&)>* theory_at) {
@@ -85,16 +91,12 @@ Spectrum1D power_spectrum(std::vector<float>& g, int64_t n, double box, int nbin
     s.k_ny = kPi * double(n) / box;
     const double kmax = s.k_ny;
     const int64_t h = n / 2 + 1;
-    std::vector<float> spec(size_t(2 * n * n * h));
     {
-        fftwf_plan p = fftwf_plan_dft_r2c_3d(int(n), int(n), int(n), g.data(),
-                                             reinterpret_cast<fftwf_complex*>(spec.data()),
-                                             FFTW_ESTIMATE | FFTW_DESTROY_INPUT);
+        fftwf_plan p = fftwf_plan_dft_r2c_3d(int(n), int(n), int(n), g.data(), reinterpret_cast<fftwf_complex*>(g.data()), FFTW_ESTIMATE);
         if (!p) throw std::runtime_error("FFTW could not plan the transform");
         fftwf_execute(p);
         fftwf_destroy_plan(p);
     }
-    std::vector<float>().swap(g);
     if (nbins <= 0) {
         const int64_t m = int64_t(std::ceil(kmax / s.k_f));
         for (int64_t i = 0; i <= m; i++) s.edges.push_back(s.k_f * (double(i) + 0.5));
@@ -128,50 +130,47 @@ Spectrum1D power_spectrum(std::vector<float>& g, int64_t n, double box, int nbin
     w[0] = 1.0;
     if (n % 2 == 0) w[size_t(h - 1)] = 1.0;
     const double norm = vol / std::pow(double(n), 6.0);
-    std::vector<double> modes(nb, 0.0), psum(nb, 0.0), rsum(nb, 0.0), ksum(nb, 0.0), lsum(nb, 0.0), nsum(nb, 0.0);
-    // np.digitize then np.bincount: every mode in C order, its bin by searchsorted(edges, k, 'right') - 1
+    // every mode in the bin searchsorted(edges, k, 'right') - 1 (np.digitize), the sums per plane of them
+    enum { kModes, kK, kRaw, kP, kLinear, kNonlinear, kSums };
+    using Sums = std::array<double, kSums>;
+    std::vector<Sums> plane(size_t(n) * nb, Sums{});
+#pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < n; i++)
         for (int64_t j = 0; j < n; j++) {
             const double kij = kx[size_t(i)] * kx[size_t(i)] + kx[size_t(j)] * kx[size_t(j)];
             const double wij = wx[size_t(i)] * wx[size_t(j)];
             const int64_t mij = fx[size_t(i)] * fx[size_t(i)] + fx[size_t(j)] * fx[size_t(j)];
-            const size_t row = size_t((i * n + j) * h);
+            const float* const row = g.data() + 2 * (i * n + j) * h;
             for (int64_t l = 0; l < h; l++) {
                 const double kmag = std::sqrt(kij + kz[size_t(l)] * kz[size_t(l)]);
                 const int64_t b =
                     int64_t(std::upper_bound(s.edges.begin(), s.edges.end(), kmag) - s.edges.begin()) - 1;
                 if (b < 0 || b >= int64_t(nb)) continue;
                 const double wt = (i == 0 && j == 0 && l == 0) ? 0.0 : w[size_t(l)];
-                const double re = double(spec[2 * (row + size_t(l))]), im = double(spec[2 * (row + size_t(l)) + 1]);
+                const double re = double(row[2 * l]), im = double(row[2 * l + 1]);
                 const double p = (re * re + im * im) * norm;
-                modes[size_t(b)] += wt;
-                rsum[size_t(b)] += wt * p;
-                psum[size_t(b)] += wt * (p / (wij * wz[size_t(l)]));
-                ksum[size_t(b)] += wt * kmag;
+                Sums& at = plane[size_t(i) * nb + size_t(b)];
+                at[kModes] += wt;
+                at[kK] += wt * kmag;
+                at[kRaw] += wt * p;
+                at[kP] += wt * (p / (wij * wz[size_t(l)]));
                 if (theory_at) {
                     const size_t m = size_t(mij + fz[size_t(l)] * fz[size_t(l)]);
-                    lsum[size_t(b)] += wt * tl[m];
-                    nsum[size_t(b)] += wt * tn[m];
+                    at[kLinear] += wt * tl[m];
+                    at[kNonlinear] += wt * tn[m];
                 }
             }
         }
-    s.modes = modes;
-    s.P.resize(nb);
-    s.P_raw.resize(nb);
-    s.k.resize(nb);
-    if (theory_at) {
-        s.th_lin.resize(nb);
-        s.th_nl.resize(nb);
-    }
     for (size_t b = 0; b < nb; b++) {
-        const bool ok = modes[b] > 0;
-        s.P_raw[b] = ok ? rsum[b] / modes[b] : kNaN;
-        s.P[b] = ok ? psum[b] / modes[b] : kNaN;
-        s.k[b] = ok ? ksum[b] / modes[b] : kNaN;
-        if (theory_at) {
-            s.th_lin[b] = ok ? lsum[b] / modes[b] : kNaN;
-            s.th_nl[b] = ok ? nsum[b] / modes[b] : kNaN;
-        }
+        Sums sum{};
+        for (size_t i = 0; i < size_t(n); i++)
+            for (size_t q = 0; q < kSums; q++) sum[q] += plane[i * nb + b][q];
+        const auto mean = [&](int q) { return sum[kModes] > 0 ? sum[size_t(q)] / sum[kModes] : kNaN; };
+        s.modes.push_back(sum[kModes]);
+        s.k.push_back(mean(kK));
+        s.P.push_back(mean(kP));
+        s.P_raw.push_back(mean(kRaw));
+        if (theory_at) s.th_lin.push_back(mean(kLinear)), s.th_nl.push_back(mean(kNonlinear));
     }
     return s;
 }
@@ -233,21 +232,24 @@ int run_spectrum(int argc, char** argv) {
         const int64_t n = fs.grid_n();
         const double box = fs.meta.box_mpc, z = fs.meta.redshift;
         const int bytes = fs.dtype_bytes("density");
+        blocks_or_refuse({"the power spectrum needs", n, bytes == 4 ? 4. : 12.}, free_memory_room());      // (the transform is in place)
         std::string cosmo_source;
         const theory::Cosmo c = theory::snapshot_cosmology(fs.root(), &cosmo_source);
         const bool window = !raw && !no_window;          // a cell average carries the cell's window; a point value none
         // delta = density(units='mean') - 1 in the grid's precision, then float32 (power_spectrum's astype)
         // (a float32 grid read as float32 and shifted in place: no double copy beside it)
+        const int64_t row = padded_row(n);
         std::vector<float> g;
         if (bytes == 4) {
-            g = fs.density_mean_as<float>();
+            g = fs.density_mean_as<float>(row);
 #pragma omp parallel for schedule(static)
             for (int64_t i = 0; i < int64_t(g.size()); i++) g[size_t(i)] = g[size_t(i)] - 1.0f;
         } else {
             const std::vector<double> rho = fs.density_mean();
-            g.resize(rho.size());
+            large_zeros(g, n * n * row);
 #pragma omp parallel for schedule(static)
-            for (int64_t i = 0; i < int64_t(rho.size()); i++) g[size_t(i)] = float(rho[size_t(i)] - 1.0);
+            for (int64_t i = 0; i < n * n; i++)
+                for (int64_t l = 0; l < n; l++) g[size_t(i * row + l)] = float(rho[size_t(i * n + l)] - 1.0);
         }
         const std::function<void(const std::vector<double>&, std::vector<double>&, std::vector<double>&)> th =
             [&](const std::vector<double>& k, std::vector<double>& lin, std::vector<double>& nl) {

@@ -73,7 +73,7 @@ def t_not_smoothing():
     """The point of the raw radius: on the SAME void it does not depend on the smoothing that found the centre."""
     from dtfelib import raw_radius as rr
     from dtfelib import pipeline
-    from dtfelib import fields as dtfe
+    from dtfelib import gridtools as dtfe
     g = _tophat([[32, 32, 32]])
     d08 = []
     for sig in (1.0, 3.0):

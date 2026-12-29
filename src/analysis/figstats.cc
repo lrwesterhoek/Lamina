@@ -39,6 +39,14 @@ std::vector<double> histogram_density(const std::vector<int64_t>& counts, const 
     return d;
 }
 
+std::vector<double> histogram_share(const std::vector<double>& x, const std::vector<double>& edges) {
+    const std::vector<int64_t> counts = histogram(x, edges);
+    const double n = double(std::count_if(x.begin(), x.end(), [](double v) { return std::isfinite(v); }));
+    std::vector<double> d(counts.size(), 0.0);
+    for (size_t i = 0; n > 0 && i < d.size(); i++) d[i] = double(counts[i]) / (n * (edges[i + 1] - edges[i]));
+    return d;
+}
+
 Kde::Kde(const std::vector<std::vector<double>>& data) {
     d_ = int(data.size());
     n_ = d_ ? data[0].size() : 0;
@@ -171,33 +179,6 @@ namespace {
 
 double gauss(double x, const double* p) { return p[0] * std::exp(-(x - p[1]) * (x - p[1]) / (2.0 * p[2] * p[2])); }
 
-// the 3 x 3 system M d = b by Gaussian elimination with partial pivoting; false when singular
-bool solve3(double M[9], double b[3], double d[3]) {
-    int idx[3] = {0, 1, 2};
-    for (int c = 0; c < 3; c++) {
-        int piv = c;
-        for (int r = c + 1; r < 3; r++)
-            if (std::fabs(M[r * 3 + c]) > std::fabs(M[piv * 3 + c])) piv = r;
-        if (!(std::fabs(M[piv * 3 + c]) > 0)) return false;
-        if (piv != c) {
-            for (int k = 0; k < 3; k++) std::swap(M[c * 3 + k], M[piv * 3 + k]);
-            std::swap(b[c], b[piv]);
-        }
-        for (int r = c + 1; r < 3; r++) {
-            const double f = M[r * 3 + c] / M[c * 3 + c];
-            for (int k = c; k < 3; k++) M[r * 3 + k] -= f * M[c * 3 + k];
-            b[r] -= f * b[c];
-        }
-    }
-    (void)idx;
-    for (int r = 2; r >= 0; r--) {
-        double s = b[r];
-        for (int k = r + 1; k < 3; k++) s -= M[r * 3 + k] * d[k];
-        d[r] = s / M[r * 3 + r];
-    }
-    return std::isfinite(d[0]) && std::isfinite(d[1]) && std::isfinite(d[2]);
-}
-
 }  // namespace
 
 GaussFit fit_gaussian(const std::vector<double>& xs, const std::vector<double>& ys) {
@@ -238,10 +219,11 @@ GaussFit fit_gaussian(const std::vector<double>& xs, const std::vector<double>& 
         }
         bool moved = false;
         while (lam < 1e20) {
-            double M[9], b[3] = {-g[0], -g[1], -g[2]}, d[3];
-            for (int k = 0; k < 9; k++) M[k] = A[k];
-            for (int a = 0; a < 3; a++) M[a * 4] += lam * std::max(A[a * 4], 1e-300);
-            if (!solve3(M, b, d)) {
+            std::array<double, 9> M;
+            double d[3];
+            for (size_t k = 0; k < 9; k++) M[k] = A[k];
+            for (size_t a = 0; a < 3; a++) M[a * 4] += lam * std::max(A[a * 4], 1e-300);
+            if (!solve3(M, {-g[0], -g[1], -g[2]}, d)) {
                 lam *= 4;
                 continue;
             }

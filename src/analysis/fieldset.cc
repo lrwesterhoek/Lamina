@@ -4,6 +4,7 @@
 #include "grid.h"
 #include "h5util.h"
 #include "manifest.h"
+#include "runlog.h"
 
 #include <algorithm>
 #include <atomic>
@@ -56,8 +57,6 @@ const std::vector<std::string> kCoarseMass = coarse_rule_suffixes("mass");
 const std::vector<std::string> kCoarseGasMass = coarse_rule_suffixes("gas-mass");
 
 bool contains(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
-
-std::string name_of(const std::string& p) { return fs::path(p).filename().generic_string(); }
 
 }  // namespace
 
@@ -594,17 +593,9 @@ std::string sized_grid_prefix(const std::string& dir, const std::string& base) {
     return best;
 }
 
-static std::string expand_user(const std::string& p) {
-    if (p == "~" || starts_with(p, "~/")) {
-        const char* home = std::getenv("HOME");
-        if (home && *home) return std::string(home) + p.substr(1);
-    }
-    return p;
-}
-
 std::string require_data_root() {
     const char* env = ::Env::value("LAMINA_DATA_ROOT");
-    if (env && *env) return py_path(expand_user(env));
+    if (env && *env) return py_path(runlog::expand_user(env));
     fail("no data folder: set LAMINA_DATA_ROOT to the folder that holds the simulations");
 }
 
@@ -695,7 +686,9 @@ SnapshotMeta read_snapshot_meta(const std::string& combined) {
             H5Fclose(f);
         }
     }
-    m.hubble_h = need("HubbleParam")[0];
+    const auto h = h5::snapshot_value(h5::open_file(combined), "HubbleParam");
+    if (!h) fail(combined + ": no Header/HubbleParam");
+    m.hubble_h = *h;
     if (!h5_attr_exists(combined, "Header", "HFreeUnits")) mass /= m.hubble_h;
     m.particle_mass = mass;
     m.redshift = need("Redshift")[0];
@@ -844,18 +837,21 @@ float FieldSet::scale_factor32(const std::string& name) const {
 }
 
 template <class T>
-std::vector<T> FieldSet::load_as(const std::string& name, bool scaled) const {
+std::vector<T> FieldSet::load_as(const std::string& name, bool scaled, int64_t row) const {
     const std::string p = field_path(name);
     if (!fs::exists(p)) fail(p + " (field '" + name + "', method '" + method + "')");
     const int item = dtype_bytes(name);
     if (sizeof(T) < size_t(item)) fail(p + ": a float64 grid, not read as float32");
     const int64_t n = grid_n(), count = n * n * n * field_info(name)->ncomp;
     if (!std::ifstream(p, std::ios::binary)) fail("cannot open " + p);
+    // read in runs of 'len' values, kept 'step' apart: the rows, or a whole chunk
+    const bool rows = row > n;
+    const int64_t chunk = rows ? std::max<int64_t>(1, (int64_t(1) << 21) / n) * n : int64_t(1) << 21;     // values a thread takes at a time
+    const int64_t len = rows ? n : chunk, step = rows ? row : chunk;
     std::vector<T> out;
-    large_zeros(out, count);
+    large_zeros(out, rows ? count / n * row : count);
     const float fac = scaled ? scale_factor32(name) : 1.0f;
     const bool own_type = sizeof(T) == size_t(item);
-    const int64_t chunk = int64_t(1) << 21;              // values a thread reads at a time
     std::atomic<bool> cut{false};
 #pragma omp parallel
     {
@@ -863,36 +859,39 @@ std::vector<T> FieldSet::load_as(const std::string& name, bool scaled) const {
         std::vector<float> buf;
 #pragma omp for schedule(dynamic, 1)
         for (int64_t c = 0; c < (count + chunk - 1) / chunk; c++) {
-            if (cut) continue;
-            const int64_t at = c * chunk, m = std::min(chunk, count - at);
-            if (!own_type) buf.resize(size_t(m));
-            char* const to = own_type ? reinterpret_cast<char*>(out.data() + at) : reinterpret_cast<char*>(buf.data());
-            if (!f.seekg(std::streamoff(at) * item) || !f.read(to, std::streamsize(m) * item)) {
-                cut = true;
-                continue;
+            if (!cut) f.seekg(std::streamoff(c * chunk) * item);
+            for (int64_t at = c * chunk; at < std::min((c + 1) * chunk, count) && !cut; at += len) {
+                const int64_t m = std::min(len, count - at);
+                T* const to = out.data() + at / len * step;
+                if (!own_type) buf.resize(size_t(m));
+                if (!f.read(own_type ? reinterpret_cast<char*>(to) : reinterpret_cast<char*>(buf.data()), std::streamsize(m) * item)) {
+                    cut = true;
+                    break;
+                }
+                // the factor in the file's type (float32: v * fac in float32), then widened where the result is double
+                if (!own_type)
+                    for (int64_t i = 0; i < m; i++) to[i] = T(fac != 1.0f ? buf[size_t(i)] * fac : buf[size_t(i)]);
+                else if (fac != 1.0f)
+                    for (int64_t i = 0; i < m; i++) to[i] = to[i] * T(fac);
             }
-            // the factor in the file's type (float32: v * fac in float32), then widened where the result is double
-            if (!own_type)
-                for (int64_t i = 0; i < m; i++) out[size_t(at + i)] = T(fac != 1.0f ? buf[size_t(i)] * fac : buf[size_t(i)]);
-            else if (fac != 1.0f)
-                for (int64_t i = 0; i < m; i++) out[size_t(at + i)] = out[size_t(at + i)] * T(fac);
         }
     }
     if (cut) fail(p + ": shorter than " + std::to_string(count) + " values");
     return out;
 }
-template std::vector<float> FieldSet::load_as<float>(const std::string&, bool) const;
-template std::vector<double> FieldSet::load_as<double>(const std::string&, bool) const;
+template std::vector<float> FieldSet::load_as<float>(const std::string&, bool, int64_t) const;
+template std::vector<double> FieldSet::load_as<double>(const std::string&, bool, int64_t) const;
 
 std::vector<double> FieldSet::load(const std::string& name, bool scaled) const { return load_as<double>(name, scaled); }
 
 template <class T>
-std::vector<T> FieldSet::density_mean_as() const {
-    std::vector<T> raw = load_as<T>("density");
+std::vector<T> FieldSet::density_mean_as(int64_t row) const {
+    std::vector<T> raw = load_as<T>("density", true, row);
     // the convention from every 997th value (FieldSet._density_convention)
+    const int64_t n = grid_n(), step = std::max(n, row);
     double s = 0;
     int64_t c = 0;
-    for (size_t i = 0; i < raw.size(); i += 997, c++) s += double(raw[i]);
+    for (int64_t i = 0; i < n * n * n; i += 997, c++) s += double(raw[size_t(i / n * step + i % n)]);
     const double m = c ? s / double(c) : 1.0;
     std::string conv;
     if (m > 0.2 && m < 5.0) {
@@ -918,8 +917,8 @@ std::vector<T> FieldSet::density_mean_as() const {
     }
     return raw;
 }
-template std::vector<float> FieldSet::density_mean_as<float>() const;
-template std::vector<double> FieldSet::density_mean_as<double>() const;
+template std::vector<float> FieldSet::density_mean_as<float>(int64_t) const;
+template std::vector<double> FieldSet::density_mean_as<double>(int64_t) const;
 
 std::vector<double> FieldSet::density_mean() const { return density_mean_as<double>(); }
 

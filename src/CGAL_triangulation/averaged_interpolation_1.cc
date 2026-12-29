@@ -32,44 +32,13 @@
 #include <stdio.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <exception>
-#include <limits>
-#include <new>
-#include <system_error>
 #include <thread>
-#include <type_traits>
 #include <vector>
 #include <gsl/gsl_qrng.h>
 #ifdef OPEN_MP
 #include <omp.h>
-#endif
-
-#ifndef PHASE_SPACE
-// The standard binary's GPU deposit counters (the PS binary's are in ps_interpolation.cc): the failed GPU command
-// buffers of the run by cause -- [0] innocent victim, [1] timeout, [2] out of memory, [3] other; they sum to
-// dtfeGpuRetries -- counted by dtfe_metal_host.cc, read by run_progress.h and DTFE.cpp's closing line; and the
-// sub-domain deposits meant for the GPU (asked or picked) that ran on the CPU instead (DTFE.cpp's closing warning).
-// Defined in every standard build, GPU or not.
-std::atomic<int> dtfeGpuRetries{ 0 };
-std::atomic<int> dtfeGpuRetriesByCause[4] = { { 0 }, { 0 }, { 0 }, { 0 } };
-static std::atomic<int> dtfeGpuFallbacks{ 0 };
-int dtfeGpuFallbacksTaken(bool reset)
-{
-    return reset ? dtfeGpuFallbacks.exchange( 0 ) : dtfeGpuFallbacks.load();
-}
-#endif
-
-// GPU deposit (METAL=1 build, 3D only); the CPU loop below remains the fallback. MY_SCALAR
-// evaluates arbitrary user C++ per sample, which cannot run on the GPU. (The program's pick of the device reads the
-// same builds: user_options.cc GPU_PATH_BUILT, and avg1GpuUsable's conditions but its cell count: gpuPathRuns.)
-#if defined(DTFE_GPU) && NO_DIM==3 && !defined(MY_SCALAR)
-#define DTFE_GPU_ACTIVE
-#include <algorithm>
-#include <utility>
-#include "gpu_host.h"
 #endif
 
 // --exact: analytic cell∩tet moments (vendored r3d, Powell & Abel 2015, in 3D; the
@@ -255,11 +224,11 @@ int checkCellPosition(Cell &cell,
     return MULTIPLE_GRID_CELLS;
 }
 
-/* The exact average's GRID FRAME. Its deposits (the CPU's r3d / ps_clip2d clipping, the GPU kernel, the face pass)
-   form a tetrahedron's geometry relative to the corner of the FULL grid's cell holding its base vertex (user_options.h
-   gridFrame): exact double differences that narrow to floats whose rounding does not depend on the sub-domain, with
-   cells named by their global index minus the sub-grid's origin, so every sub-domain computes the same shares. The
-   Monte-Carlo average keeps checkCellPosition's sub-domain frame and its bytes. */
+/* The exact average's GRID FRAME. Its deposits (the r3d / ps_clip2d clipping, the face pass) form a tetrahedron's
+   geometry relative to the corner of the FULL grid's cell holding its base vertex (user_options.h gridFrame): exact
+   double differences that narrow to floats whose rounding does not depend on the sub-domain, with cells named by their
+   global index minus the sub-grid's origin, so every sub-domain computes the same shares. The Monte-Carlo average keeps
+   checkCellPosition's sub-domain frame and its bytes. */
 struct GridFrame
 {
     double origin[NO_DIM], dxG[NO_DIM];
@@ -407,7 +376,7 @@ static inline void avg1Announce(MESSAGE::Message &message, size_t *nGrid, Box &b
         message << "\nComputing interpolation of the fields volume averaged over the sampling cell on a regular "
                 << MESSAGE::printElements( nGrid, NO_DIM, "*" ) << " grid in the region "
                 << boxCoordinates.print()
-                << ". The volume average integrates the linear interpolant EXACTLY over every grid-cell/tetrahedron intersection (--exact: r3d on the CPU, a z-sweep on the GPU; '--subsamples' is ignored).\n"
+                << ". The volume average integrates the linear interpolant EXACTLY over every grid-cell/tetrahedron intersection (--exact: r3d; '--subsamples' is ignored).\n"
                 << "\t Done: " << MESSAGE::Flush;
     else
         message << "\nComputing interpolation of the fields volume averaged over the sampling cell on a regular "
@@ -449,242 +418,6 @@ static void avg1OnThreads(int const n, Work const &work)
     if ( n > 0 ) work( 0 );
     for (std::thread &x : pool) x.join();
 }
-
-#ifdef DTFE_GPU_ACTIVE
-// Whether this pass may use the GPU deposit: useMetal, at most one scalar component and fewer than 2^32 cells in the
-// pass's own grid; a pass over the cap takes the CPU with a warning and a counted fall-back (as psGpuEligible).
-static inline bool avg1GpuUsable(User_options &userOptions, Field &field, size_t const gridSize)
-{
-    bool tryMetal = userOptions.useMetal;   // (--exact runs on the GPU too: depositExactAverage)
-    if ( field.momentum or field.density_gradient )   // the CPU's only (User_options::checkExactExtras keeps it there)
-        tryMetal = false;
-#ifdef SCALAR
-    if ( tryMetal and (field.scalar or field.scalar_gradient) and noScalarComp != 1 )
-    {
-        MESSAGE::Warning warning( userOptions.verboseLevel );
-        warning << "the GPU interpolation supports ONE scalar component (this build has NO_SCALARS=" << noScalarComp << "); using the CPU interpolation for this pass.\n" << MESSAGE::EndWarning;
-        tryMetal = false;
-        ++dtfeGpuFallbacks;
-    }
-#endif
-    // the single-cell fast path ships 32-bit flat grid indices to the GPU: the cap is gpuCellCap (gpu_host.h: 2^32
-    // cells; the test hook LAMINA_TEST_GPU_CELL_CAP lowers it)
-    if ( tryMetal and gridSize >= gpuCellCap() )
-    {
-        MESSAGE::Warning warning( userOptions.verboseLevel );
-        warning << "the GPU interpolation does not support 2^32 or more grid cells in one pass; using the CPU interpolation.\n" << MESSAGE::EndWarning;
-        tryMetal = false;
-        ++dtfeGpuFallbacks;
-    }
-    return tryMetal;
-}
-
-// The GPU pass's options, grid geometry, field flags and per-tetrahedron arrays, as references, for the phases
-// after the extraction walk.
-struct Avg1GpuCtx
-{
-    User_options &userOptions;
-    MESSAGE::Message &message;
-    size_t *nGrid;
-    size_t gridSize;
-    bool exactAvg, fDen, fVel, fGrad, fScal, fSGrad, needVel, needScal;
-    int mortonShift;
-    std::vector<float> &tetVerts, &tetDens, &tetVels, &tetScal, &tetVols;
-    std::vector<uint32_t> &tetCnts, &tetFlats, &tetKeys;
-    std::vector<int32_t> &tetCells;    // each tetrahedron's base cell, the frame of its positions (GridFrame; 0 = the region's corner)
-    double dxDeposit[3];               // the kernel's cell size: the grid frame's for the exact average, the sub-domain's for Monte Carlo
-};
-
-// Sorts v ascending on up to 'threads' threads: contiguous runs sorted at once, then merged pairwise. The elements
-// are distinct (a strict total order), so the result is the one std::sort gives, at any thread count.
-template <typename T>
-static void avg1ParallelSort(std::vector<T> &v, int const threads)
-{
-    size_t const n = v.size();
-    size_t const runs = size_t( std::max( 1, std::min( threads, int( std::min( n / 65536, size_t(64) ) ) ) ) );
-    if ( runs <= 1 )
-    {
-        std::sort( v.begin(), v.end() );
-        return;
-    }
-    std::vector<size_t> edge( runs + 1 );
-    for (size_t r = 0; r <= runs; ++r) edge[r] = n * r / runs;
-    avg1OnThreads( int( runs ), [&](int const r) { std::sort( v.begin() + edge[r], v.begin() + edge[r+1] ); } );
-    std::vector<T> merged( n );
-    for (size_t width = 1; width < runs; width *= 2)
-    {   // runs [r, r + width) and [r + width, r + 2 width) into one; a run without a partner is copied
-        size_t const pairs = ( runs + 2*width - 1 ) / ( 2*width );
-        avg1OnThreads( int( pairs ), [&](int const i) {
-            size_t const r = size_t(i) * 2*width;
-            size_t const lo = edge[r], mid = edge[std::min( runs, r + width )], hi = edge[std::min( runs, r + 2*width )];
-            std::merge( v.begin() + lo, v.begin() + mid, v.begin() + mid, v.begin() + hi, merged.begin() + lo ); } );
-        v.swap( merged );
-    }
-}
-
-// Orders the tetrahedra along a Morton curve of their base cell before dispatch, so threads running together deposit
-// into neighbouring cells (the deposit is bound by its atomics). The order is (key, index), the same on any number of
-// 'threads'; the permutation is applied one array at a time, so only a single extra copy is alive.
-static inline void avg1MortonOrder(Avg1GpuCtx &c, int const threads)
-{
-    std::vector<float> &tetVerts = c.tetVerts, &tetDens = c.tetDens, &tetVels = c.tetVels, &tetScal = c.tetScal,
-                       &tetVols = c.tetVols;
-    std::vector<uint32_t> &tetCnts = c.tetCnts, &tetFlats = c.tetFlats, &tetKeys = c.tetKeys;
-    std::vector<int32_t> &tetCells = c.tetCells;
-    bool const needVel = c.needVel, needScal = c.needScal;
-    int const mortonShift = c.mortonShift;
-    size_t const nT = tetCnts.size();
-    int const nTh = int( std::max<size_t>( 1, std::min( size_t( std::max( 1, threads ) ), nT / 65536 ) ) );
-    auto range = [&](int const th, size_t &lo, size_t &hi) { lo = nT * size_t(th) / size_t(nTh); hi = nT * size_t(th + 1) / size_t(nTh); };
-    std::vector< std::pair<uint32_t,uint32_t> > order(nT);
-    avg1OnThreads( nTh, [&](int const th) {
-        size_t lo, hi;
-        range( th, lo, hi );
-        for (size_t t=lo; t<hi; ++t)
-            order[t] = std::make_pair( tetKeys[t], uint32_t(t) ); } );
-    std::vector<uint32_t>().swap( tetKeys );
-    avg1ParallelSort( order, nTh );
-    if ( Env::flag( { "LAMINA_GPU_TIMING" } ) )
-    {   // how many distinct base cells the 32 consecutive work items of a SIMD group touch
-        // (16-sample items; a lower bound on the cell sharing a SIMD-group reduction could use)
-        size_t lane = 0, distinct = 0, groups = 0, sumDistinct = 0; uint32_t last = ~0u;
-        for (size_t i=0; i<nT; ++i)
-        {
-            uint32_t const n = tetCnts[order[i].second];
-            size_t const items = n ? (n + 15) / 16 : 1;
-            for (size_t k=0; k<items; ++k)
-            {
-                if ( lane==0 ) { distinct = 0; last = ~0u; }
-                if ( order[i].first != last ) { ++distinct; last = order[i].first; }
-                if ( ++lane == 32 ) { lane = 0; ++groups; sumDistinct += distinct; }
-            }
-        }
-        fprintf( stderr, "DTFE Metal order: %zu tetrahedra, %zu SIMD groups of 32 items, %.1f distinct base cells per group (Morton shift %d)\n",
-                 nT, groups, groups ? double(sumDistinct)/double(groups) : 0., mortonShift );
-    }
-    // one array in the new order: its w entries per tetrahedron gathered on the threads, then swapped in
-    auto permute = [&](auto &a, size_t const w) {
-        typename std::remove_reference<decltype(a)>::type s( nT * w );
-        avg1OnThreads( nTh, [&](int const th) {
-            size_t lo, hi;
-            range( th, lo, hi );
-            for (size_t i=lo; i<hi; ++i)
-            {
-                size_t const src = order[i].second;
-                for (size_t k=0; k<w; ++k) s[i*w+k] = a[src*w+k];
-            } } );
-        a.swap( s ); };
-    permute( tetVerts, 12 );
-    permute( tetDens, 4 );
-    if ( needVel ) permute( tetVels, 12 );
-    if ( needScal ) permute( tetScal, 4 );
-    permute( tetVols, 1 );
-    permute( tetCnts, 1 );
-    permute( tetFlats, 1 );
-    permute( tetCells, 3 );
-}
-
-// Deposits the extracted tetrahedra on the GPU into a grid of its own that is copied into the output. False: the CPU
-// loop interpolates this pass.
-static inline bool avg1GpuDispatch(Avg1GpuCtx &c, Avg1Grids const &grids, std::vector<Real> &quasiRandomNumbers_buf)
-{
-    User_options &userOptions = c.userOptions;
-    MESSAGE::Message &message = c.message;
-    size_t *nGrid = c.nGrid;
-    size_t const gridSize = c.gridSize;
-    bool const exactAvg = c.exactAvg, fDen = c.fDen, fVel = c.fVel, fGrad = c.fGrad, fScal = c.fScal, fSGrad = c.fSGrad;
-    std::vector<float> &tetVerts = c.tetVerts, &tetDens = c.tetDens, &tetVels = c.tetVels, &tetScal = c.tetScal,
-                       &tetVols = c.tetVols;
-    std::vector<uint32_t> &tetCnts = c.tetCnts, &tetFlats = c.tetFlats;
-    std::vector<int32_t> &tetCells = c.tetCells;
-    std::vector<Real>                         *density = grids.density;
-    std::vector< Pvector<Real,noVelComp> >    *velocity = grids.velocity;
-    std::vector< Pvector<Real,noGradComp> >   *velocity_gradient = grids.velocity_gradient;
-    std::vector< Pvector<Real,noScalarComp> > *scalar = grids.scalar;
-    std::vector< Pvector<Real,noScalarGradComp> > *scalar_gradient = grids.scalar_gradient;
-    bool metalDeposited = false;
-    std::vector<float> sobolTable( quasiRandomNumbers_buf.begin(), quasiRandomNumbers_buf.end() );
-    double dxv[3] = { c.dxDeposit[0], c.dxDeposit[1], c.dxDeposit[2] };   // (the grid frame's for the exact average)
-    size_t const nTetsDeposited = tetCnts.size();   // the deposit call consumes (frees) the arrays
-    DTFEGpuGrids gpuOut;
-    std::string metalErr;
-    message << gpuBackendName() << " GPU (" << gpuDeviceName() << ", " << nTetsDeposited << " tetrahedra) ... " << MESSAGE::Flush;
-
-    // The deposit into a grid of its own (the host's per-call path). A deposit that fails AFTER its upload consumed
-    // the arrays (the retry policy gave up) warns too, so a runtime fallback to the CPU loop below is never silent --
-    // the suites' 'using the CPU interpolation' check relies on it.
-    bool perCallOk = false, perCallFailed = false;
-    if ( not tetCnts.empty() )
-    {
-        // the run-wide units of the five grids (fixed_units.h RunUnits, set before any split: DTFE.cpp
-        // runUnitsSetup), which an exact batch sums in (dtfe_gpu_fixed.h dtfeBatchParams)
-        static_assert( RU_DENSITY == 0 and RU_VELOCITY == 1 and RU_GRADIENT == 2 and RU_SCALAR == 3
-                       and RU_SCALAR_GRADIENT == 4, "the run-wide slots of the standard grids are fxScale's order" );
-        RunUnits const &ru = userOptions.runUnits;
-        DTFEGpuRunUnits units;
-        units.on = ru.filled;
-        for (int g=0; g<5; ++g)
-        {
-            units.has[g] = ru.has( RU_DENSITY + g );
-            units.K[g] = ru.K[RU_DENSITY + g];
-            units.capBits[g] = ru.capBits( RU_DENSITY + g );
-        }
-        perCallOk = dtfeGpuDepositAveraged1( tetVerts, tetDens, tetVels, tetScal, tetVols, tetCnts, tetFlats, tetCells,
-                                             sobolTable, dxv, nGrid, fDen, fVel, fGrad, fScal, fSGrad, exactAvg, units,
-                                             gpuOut, metalErr );
-        perCallFailed = not perCallOk;
-    }
-    if ( perCallOk )
-    {
-        for (size_t i=0; i<gridSize; ++i)
-        {
-            if (fDen) (*density)[i] = Real(gpuOut.density[i]);
-#ifdef VELOCITY
-            if (fVel)
-                for (size_t j=0; j<noVelComp; ++j)
-                    (*velocity)[i][j] = Real(gpuOut.velocity[i*3+j]);
-            if (fGrad)
-                for (size_t q=0; q<noGradComp; ++q)
-                    (*velocity_gradient)[i][q] = Real(gpuOut.grad[i*9+q]);
-#endif
-#ifdef SCALAR
-            if (fScal)  (*scalar)[i][0] = Real(gpuOut.scalar[i]);
-            if (fSGrad) for (int q=0; q<NO_DIM; ++q) (*scalar_gradient)[i][q] = Real(gpuOut.scalar_grad[i*3+q]);
-#endif
-        }
-        metalDeposited = true;
-    }
-    else if ( perCallFailed )
-    {
-        MESSAGE::Warning warning( userOptions.verboseLevel );
-        warning << "DTFE " << gpuBackendName() << " deposit unavailable (" << metalErr << "); using the CPU interpolation.\n" << MESSAGE::EndWarning;
-        ++dtfeGpuFallbacks;
-    }
-    else if ( nTetsDeposited == 0 )
-        metalDeposited = true;              // no tetrahedra in the region: nothing to deposit either way
-    return metalDeposited;
-}
-#else
-// Warns once that an asked GPU ('--gpu' or LAMINA_GPU: gpuRequest) needs a GPU build of this binary; the pass runs on
-// the CPU. (The program never picks the GPU in such a build: user_options.cc GPU_PATH_BUILT names this guard's builds;
-// MY_SCALAR, a source switch it cannot see, is the exception, and a picked GPU takes the CPU without a word here.)
-static inline void avg1NoGpuWarning(User_options &userOptions)
-{
-    if ( userOptions.useMetal and not userOptions.gpuPicked )
-    {
-#ifndef PHASE_SPACE
-        ++dtfeGpuFallbacks;
-#endif
-        static bool warned = false;
-        if ( !warned )
-        {
-            warned = true;
-            MESSAGE::Warning warning( userOptions.verboseLevel );
-            warning << userOptions.gpuRequest() << " requested but this binary was built without GPU support (rebuild with METAL=1 on a Mac; or NO_DIM!=3 / MY_SCALAR); using the CPU interpolation.\n" << MESSAGE::EndWarning;
-        }
-    }
-}
-#endif // DTFE_GPU_ACTIVE
 
 // Divides the accumulated contributions by the grid-cell volume, which turns them into volume averages.
 static inline void avg1Normalize(Field &field, Avg1Grids const &grids, Real const gridCellVolume)
@@ -742,7 +475,7 @@ struct Avg1Words
     std::vector<FxCarryList> lists[RU_N];       // [grid][thread]
     // one share of grid g into component 'at' by thread th: its integer at the unit (the exact product rounded to
     // nearest even, fxShare); a share without one below the cap (a NaN, an infinity) adds nothing and is counted in the
-    // grid's slot, as the GPU's guard does. Shares below 2^63 units take the 64-bit add (fxAddOwned64: same result).
+    // grid's slot. Shares below 2^63 units take the 64-bit add (fxAddOwned64: same result).
     inline void add(int const th, int const g, size_t const at, Real const share)
     {
         double const product = double( share ) * scale[g];
@@ -1406,8 +1139,8 @@ static inline void avg1McTet(Avg1CpuCtx const &C, McCell &mc, double vertexMatri
     }
 }
 
-#if NO_DIM==3   // (the 3D walks only: the GPU extraction and the face pass)
-// The finite cells in walk order, cut into blocks of kAvg1Block for the walks that several threads share block by
+#if NO_DIM==3   // (the face pass's walk)
+// The finite cells in walk order, cut into blocks of kAvg1Block for the walk that several threads share block by
 // block (avg1ForBlocks): each block's first cell (a block ends where the next begins, the last one at the end).
 static size_t const kAvg1Block = size_t(1) << 15;
 static std::vector<Finite_cells_iterator> avg1CellBlocks(DT &dt)
@@ -1673,47 +1406,6 @@ static void avg1FacePass( DT &dt, GridFrame const &F, Bbox &fullBox, size_t *nGr
     if ( words ) fxCarryFinish( *words, lists, "the face gradient ('--face-gradient')" );
 }
 
-// The face pass beside the GPU deposit: avg1FacePass on a thread of its own while the caller waits in the device call,
-// joined right after. It reads the tessellation and writes its own sums only, which stand whatever the call does. A
-// thread the system refuses leaves 'started' false: the pass then runs after the deposit. The destructor joins, so
-// an exception cannot leave the pass running on a tessellation being torn down.
-struct Avg1FaceBeside
-{
-    std::thread th;
-    std::exception_ptr error;
-    double sec = 0.;        // the pass's wall time
-    bool started = false;
-    Avg1FaceBeside() = default;
-    Avg1FaceBeside(Avg1FaceBeside const &) = delete;
-    Avg1FaceBeside &operator=(Avg1FaceBeside const &) = delete;
-    ~Avg1FaceBeside() { if ( th.joinable() ) th.join(); }
-    template <typename Pass>
-    void start(Pass const &pass)
-    {
-        try
-        {
-            th = std::thread( [this, &pass]
-            {
-                try
-                {
-                    auto const t0 = std::chrono::steady_clock::now();
-                    pass();
-                    sec = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
-                }
-                catch (...) { error = std::current_exception(); }
-            } );
-            started = true;
-        }
-        catch (std::system_error const &) { started = false; }
-        catch (std::bad_alloc const &) { started = false; }
-    }
-    // waits for the pass; an exception it met is thrown here, on the caller's thread
-    void join()
-    {
-        if ( th.joinable() ) th.join();
-        if ( error ) std::rethrow_exception( error );
-    }
-};
 #endif
 
 // Volume-averaged grid interpolation (method 1): quasi-Monte-Carlo sampling inside each Delaunay cell,
@@ -1725,7 +1417,7 @@ void interpolateGrid_averaged_1(DT &dt,
 {
     size_t *nGrid = &(userOptions.gridSize[0]); // grid size along each axis
     size_t const NN = userOptions.noPoints;     // average random points per grid cell
-    // --exact: analytic cell∩tet integration of the linear interpolant (3D CPU only)
+    // --exact: analytic cell∩tet integration of the linear interpolant
     bool const exactAvg = userOptions.exactAverage;
     size_t const minNN = NN/6 + 1;              // minimum sample points per Delaunay cell
     Real const minRatio = 1./6.;                // vol(Delaunay)/vol(grid) below which minNN is used
@@ -1798,11 +1490,10 @@ void interpolateGrid_averaged_1(DT &dt,
         return;
     }
 #if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
-    // --face-gradient (the default): the face pass at the end supplies the velocity gradient and
-    // overwrites the deposit's, so the deposits -- the CPU loops and the GPU kernels, which read this 'field' --
-    // skip their per-tetrahedron gradient (9 of the 13 components of a velocity run; the gradient's share of
-    // the deposit). LAMINA_FACE_CHECK=1 keeps it: the check compares the two. The grids were zeroed above with
-    // the full field; the flag is restored before the face pass, whose output avg1Normalize then divides.
+    // --face-gradient (the default): the face pass at the end supplies the velocity gradient and overwrites the
+    // deposit's, so the deposit loops, which read this 'field', skip their per-tetrahedron gradient (9 of the 13
+    // components of a velocity run). LAMINA_FACE_CHECK=1 keeps it: the check compares the two. The grids were zeroed
+    // above with the full field; the flag is restored before the face pass, whose output avg1Normalize then divides.
     bool const faceSuppliesGradient = userOptions.faceGradient and field.velocity_gradient and not Env::flag( "LAMINA_FACE_CHECK" );
     if ( faceSuppliesGradient ) field.velocity_gradient = false;
 #endif
@@ -1826,7 +1517,7 @@ void interpolateGrid_averaged_1(DT &dt,
 
 
     // The Monte-Carlo average: every tetrahedron maps the first n entries of ONE shared Sobol table into itself. From
-    // CGAL's vertex(0) that is a BIAS (mass loss of an '_a' grid), so CPU loop and GPU extraction both apply (1) the
+    // CGAL's vertex(0) that is a BIAS (mass loss of an '_a' grid), so the loop applies (1) the
     // hashed vertex order (mcVertexOrder) and (2) centring: each sample value shifts by grad f . delta, delta = sum_j
     // c_j (v_j - v_0), c_j = 1/(D+1) - mean_j(n) over the table prefix, so the n values of a linear field sum to
     // n f(centroid) exactly (tests/dtfe_mc_average_check.sh). --exact takes the same vertex order.
@@ -1854,344 +1545,8 @@ void interpolateGrid_averaged_1(DT &dt,
         for (int j=0; j<NO_DIM; ++j)
             c[j] = 1./double(NO_DIM+1) - prefixSum[n*NO_DIM+j] / double(n); };
 
-#if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
-    // --face-gradient: the face pass (avg1FacePass) and its sums. With the GPU deposit it runs beside the device call
-    // (Avg1FaceBeside), otherwise after the deposit, below; LAMINA_FACE_CHECK compares its sums with the deposit's
-    // gradient, so there it runs after the deposit too. The sums: the run-wide words at the face unit (fixed_units.h
-    // RU_FACE), whatever the deposit -- exact, Monte-Carlo or GPU -- so every route gives the same face gradient
-    // (avg1RunWords: the single build); otherwise the double sums.
-    bool const faceOn = userOptions.faceGradient and ( field.velocity_gradient or faceSuppliesGradient );
-    bool const faceCheck = Env::flag( "LAMINA_FACE_CHECK" );
-    RunUnits const &ru = userOptions.runUnits;
-    bool const faceOnWords = avg1RunWords( userOptions ) and ru.has( RU_FACE );
-    std::vector<double> faceAcc;
-    std::vector<unsigned char> faceDegen;
-    FxWords faceWords;
-    faceWords.K = ru.K[RU_FACE];
-    // (its threads counted here, on the caller's thread: a thread of the pass's own is outside the partition's OpenMP
-    // team, which coresPerTeam divides the cores by)
-    int const faceThreads = exactAverageThreads();
-    auto facePass = [&]() {
-        avg1FacePass( dt, frame, fullBoxExact, nGrid, faceThreads, faceAcc, faceCheck ? &faceDegen : nullptr,
-                      faceOnWords ? &faceWords : nullptr, ru.cap( RU_FACE ) ); };
-    Avg1FaceBeside faceBeside;
-#endif
-
-    // GPU deposit (--gpu, GPU build): extract flat per-tetrahedron arrays using the CPU
-    // loop's own helpers (classification, sample counts, volumes -- so both paths make identical
-    // decisions), dispatch metal/dtfe_deposit.metal::depositAveraged1, and copy the grids back.
-    // Any failure (no device, kernel compile, buffer alloc) falls back to the CPU loop below.
-    bool metalDeposited = false;
-#ifdef DTFE_GPU_ACTIVE
-    bool tryMetal = avg1GpuUsable( userOptions, field, gridSize );
-    if ( tryMetal )
-    {
-        bool const fDen = field.density;
-        bool fVel = false, fGrad = false;
-#ifdef VELOCITY
-        fVel  = field.velocity;
-        fGrad = field.velocity_gradient;
-#endif
-        bool const needVel = fVel or fGrad;
-        bool fScal = false, fSGrad = false;     // the scalar (one component) and its gradient
-#ifdef SCALAR
-        fScal  = field.scalar;
-        fSGrad = field.scalar_gradient;
-#endif
-        bool const needScal = fScal or fSGrad;
-
-        // the single-cell share's volume (the exact kernel reads a tetrahedron's volume only there):
-        // canonicalTetVolume, the same whatever CGAL's labelling of the cell, where the CPU's exact sums take the
-        // run-wide words too (avg1RunWords: the single build); CGAL's otherwise, and for the sample count
-        bool const canonicalVolumes = exactAvg and avg1RunWords( userOptions );
-
-        std::vector<float>    tetVerts, tetDens, tetVels, tetScal, tetVols;
-        std::vector<uint32_t> tetCnts, tetFlats, tetKeys;
-        std::vector<int32_t>  tetCells;
-        // Morton key of a grid cell (sub-grid coordinates clamped into the grid; axes coarsened to
-        // <= 1024 cells so 3 x 10 bits suffice)
-        int mortonShift = 0;
-        for (int d=0; d<NO_DIM; ++d)
-            while ( (nGrid[d] >> mortonShift) > 1024 ) ++mortonShift;
-        auto spread = [](uint32_t v) {
-            v &= 0x3ff; v = (v | (v << 16)) & 0x030000ff; v = (v | (v << 8)) & 0x0300f00f;
-            v = (v | (v << 4)) & 0x030c30c3; v = (v | (v << 2)) & 0x09249249; return v; };
-        auto mortonKey = [&](int const cell[NO_DIM]) {
-            uint32_t key = 0;
-            for (int d=0; d<NO_DIM; ++d)
-            {
-                long c = cell[d]; if ( c < 0 ) c = 0; if ( c >= long(nGrid[d]) ) c = long(nGrid[d]) - 1;
-                key |= spread( uint32_t(c >> mortonShift) ) << d;
-            }
-            return key; };
-
-        // One tetrahedron's entries of the arrays (makeRecord, from a cell inside the region), and the grid cells its
-        // dummy-point flags reach (TEST_PADDING: into incD / incF, the density's and the other fields' lists)
-        struct TetRecord
-        {
-            float verts[(NO_DIM+1)*NO_DIM], dens[NO_DIM+1], vels[(NO_DIM+1)*noVelComp], scal[NO_DIM+1], vol;
-            int32_t cell[NO_DIM];
-            uint32_t cnt, flat, key;
-        };
-        size_t const wVerts = (NO_DIM+1)*NO_DIM, wDens = NO_DIM+1, wVels = (NO_DIM+1)*noVelComp, wScal = NO_DIM+1;
-        auto makeRecord = [&](Finite_cells_iterator itC, TetRecord &r, std::vector<size_t> *incD, std::vector<size_t> *incF)
-        {
-            (void)incD; (void)incF;
-            // the CPU loop's vertex order (mcVertexOrder: the hashed order); the kernels take vertex 0 as the base,
-            // in the order given
-            McCell mc = mcVertexOrder( itC );
-            double vertexMatrix[NO_DIM][NO_DIM];
-            int baseGridCell[NO_DIM];
-            Real basePosition[NO_DIM];
-            TetFrame tf{};
-            bool single;
-            if ( exactAvg )
-            {   // the grid frame: the base cell's corner is this tetrahedron's origin
-                tf = tetFrame( mc, frame, vertexMatrix );
-                single = tf.single;
-                for (int d=0; d<NO_DIM; ++d)
-                {
-                    baseGridCell[d] = tf.cell[d];
-                    basePosition[d] = Real( double(mc.v[0]->point()[d]) - double(boxCoordinates[2*d]) );   // (TEST_PADDING's sampling below)
-                }
-            }
-            else
-                single = checkCellPosition( mc, boxCoordinates, dx, vertexMatrix, baseGridCell, basePosition ) == SINGLE_GRID_CELL;
-            (void)basePosition;
-            Real cellVolume = volume( dt, itC );
-
-            size_t index;
-            uint32_t cnt = 0, flat = 0;
-            if ( single and isGridCellIndex( baseGridCell, nGrid, &index ) )
-                flat = uint32_t(index);   // cnt 0 = deposit the centroid value at 'flat'
-            else
-                cnt = uint32_t( sampleCount( cellVolume ) );
-
-            // Centring on the GPU without a kernel change: the kernels evaluate a sample as
-            // f_0 + grad f . p with grad f built from the vertex DIFFERENCES f_j - f_0, so adding the same
-            // constant C = sum_j c_j (f_j - f_0) (= grad f . delta of the CPU loop) to all NO_DIM+1 vertex
-            // values shifts every sample value by C and leaves the gradient alone. Only for sampled tets:
-            // the single-cell fast path (cnt 0) deposits the vertex mean, which is exact already.
-            bool const centreThis = centreMC and cnt > 0;
-            double cw[NO_DIM] = {};
-            if ( centreThis ) centreWeights( cnt, cw );
-            auto shiftOf = [&](double const f[NO_DIM+1]) {
-                double c = 0.;
-                for (int j=0; j<NO_DIM; ++j) c += cw[j] * (f[j+1] - f[0]);
-                return c; };
-
-            // vertex positions: the exact average's relative to its base cell's corner (tetFrame, in double, so the
-            // narrowed floats are the same in every sub-domain), with that cell beside them; the Monte-Carlo
-            // average's relative to the region's lower corner (subtracted in double, so the narrowed floats match the
-            // CPU's Real basePosition exactly), cell 0
-            for (int v=0; v<NO_DIM+1; ++v)
-                for (int d=0; d<NO_DIM; ++d)
-                    r.verts[v*NO_DIM+d] = float( double(mc.v[v]->point()[d]) - ( exactAvg ? tf.corner[d] : double(boxCoordinates[2*d]) ) );
-            for (int d=0; d<NO_DIM; ++d)
-                r.cell[d] = exactAvg ? int32_t(tf.cell[d]) : 0;
-            if ( centreThis )
-            {
-                double f[NO_DIM+1];
-                for (int v=0; v<NO_DIM+1; ++v) f[v] = double( mc.v[v]->info().density() );
-                double const c = shiftOf( f );
-                for (int v=0; v<NO_DIM+1; ++v) r.dens[v] = float(f[v] + c);
-            }
-            else
-                for (int v=0; v<NO_DIM+1; ++v)
-                    r.dens[v] = float(mc.v[v]->info().density());
-            // LAMINA_TEST_NAN_SHARE (ps_deposit_params.h): this tetrahedron's vertex densities NaN, so the
-            // kernel's density shares of it are NaN and the non-finite guard drops and counts them
-            if ( fixedShareTestNanEvery() and fixedShareTestNan( double(mc.v[0]->point()[0]), double(mc.v[0]->point()[1]),
-                                                                 double(mc.v[0]->point()[2]) ) )
-                for (int v=0; v<NO_DIM+1; ++v) r.dens[v] = std::numeric_limits<float>::quiet_NaN();
-#ifdef VELOCITY
-            if ( needVel )
-            {
-                double c[noVelComp] = {};
-                if ( centreThis )
-                    for (size_t j=0; j<noVelComp; ++j)
-                    {
-                        double f[NO_DIM+1];
-                        for (int v=0; v<NO_DIM+1; ++v) f[v] = double( mc.v[v]->info().velocity(j) );
-                        c[j] = shiftOf( f );
-                    }
-                for (int v=0; v<NO_DIM+1; ++v)
-                    for (size_t j=0; j<noVelComp; ++j)
-                        r.vels[size_t(v)*noVelComp+j] = centreThis ? float( double(mc.v[v]->info().velocity(j)) + c[j] )
-                                                                   : float( mc.v[v]->info().velocity(j) );
-            }
-#endif
-#ifdef SCALAR
-            if ( needScal )
-            {
-                double f[NO_DIM+1];
-                for (int v=0; v<NO_DIM+1; ++v) f[v] = double( mc.v[v]->info().myScalar()[0] );
-                double const c = centreThis ? shiftOf( f ) : 0.;
-                for (int v=0; v<NO_DIM+1; ++v)
-                    r.scal[v] = centreThis ? float(f[v] + c) : float(mc.v[v]->info().myScalar()[0]);
-            }
-#endif
-            r.vol = ( canonicalVolumes and cnt == 0 ) ? float( canonicalTetVolume( itC ) ) : float(cellVolume);
-            r.cnt = cnt;
-            r.flat = flat;
-            r.key = mortonKey( baseGridCell );
-
-#ifdef TEST_PADDING
-            // the GPU deposits this tetrahedron's field values; replicate only the dummy-cell
-            // REPORTING here (dummy tetrahedra live near the padded boundary, so this is cheap)
-            bool dummyNeighbors = hasDummyNeighbor( itC );
-            bool dummyVertices = hasDummyVertex( itC );
-            if ( dummyNeighbors or dummyVertices )
-            {
-                if ( cnt==0 )
-                {
-                    if ( dummyNeighbors ) updateDummyGridCells( size_t(flat), incD );
-                    if ( dummyVertices ) updateDummyGridCells( size_t(flat), incF );
-                }
-                else
-                {
-                    std::vector<Point> randomPoints(cnt);
-                    quasiRandomPointsInCell( vertexMatrix, cnt, quasiRandomNumbers, randomPoints.data() );
-                    for (size_t i=0; i<cnt; ++i)
-                        if ( isGridCellIndex( nGrid, dx, randomPoints[i], basePosition, &index ) )
-                        {
-                            if ( dummyNeighbors ) updateDummyGridCells( index, incD );
-                            if ( dummyVertices ) updateDummyGridCells( index, incF );
-                        }
-                }
-            }
-#endif
-        };
-
-        /* The walk over the cells, in CGAL's order. One thread (a sub-domain of a team): one pass appending each record
-           (arrays reserved for all finite cells). On a whole tessellation's threads: the blocks (avg1CellBlocks), one
-           pass counting each block's cells inside the region, then each block's records written at its offset; the
-           arrays and dummy lists are those of the one-thread walk. */
-        int const nWalk = exactAverageThreads();
-#ifdef TEST_PADDING
-        std::vector<size_t> *const walkD = &incompleteCells_d, *const walkF = &incompleteCells;
-#else
-        std::vector<size_t> *const walkD = nullptr, *const walkF = nullptr;
-#endif
-        Timer tExtract; tExtract.start();
-        if ( nWalk <= 1 )
-        {
-            size_t const nKept = dt.number_of_finite_cells();
-            tetVerts.reserve( nKept*wVerts );
-            tetDens.reserve( nKept*wDens );
-            if ( needVel ) tetVels.reserve( nKept*wVels );
-            if ( needScal ) tetScal.reserve( nKept*wScal );
-            tetVols.reserve( nKept );
-            tetCnts.reserve( nKept );
-            tetFlats.reserve( nKept );
-            tetKeys.reserve( nKept );
-            tetCells.reserve( nKept*NO_DIM );
-            TetRecord r;
-            for (Finite_cells_iterator itC = dt.finite_cells_begin(); itC != dt.finite_cells_end(); ++itC)
-            {
-                if ( cellOutsideRegion(dt, itC, depositBox) )
-                    continue;
-                makeRecord( itC, r, walkD, walkF );
-                tetVerts.insert( tetVerts.end(), r.verts, r.verts + wVerts );
-                tetCells.insert( tetCells.end(), r.cell, r.cell + NO_DIM );
-                tetDens.insert( tetDens.end(), r.dens, r.dens + wDens );
-                if ( needVel ) tetVels.insert( tetVels.end(), r.vels, r.vels + wVels );
-                if ( needScal ) tetScal.insert( tetScal.end(), r.scal, r.scal + wScal );
-                tetVols.push_back( r.vol );
-                tetCnts.push_back( r.cnt );
-                tetFlats.push_back( r.flat );
-                tetKeys.push_back( r.key );
-            }
-        }
-        else
-        {
-            std::vector<Finite_cells_iterator> const blockStart = avg1CellBlocks( dt );
-            Finite_cells_iterator const cellsEnd = dt.finite_cells_end();
-            size_t const nBlocks = blockStart.size();
-            std::vector<size_t> offset( nBlocks + 1, 0 );   // the records before block b
-            avg1ForBlocks( nWalk, nBlocks, [&](size_t const b) {
-                Finite_cells_iterator itC = blockStart[b];
-                size_t n = 0;
-                for (size_t j = 0; j < kAvg1Block and itC != cellsEnd; ++j, ++itC)
-                    if ( not cellOutsideRegion( dt, itC, depositBox ) ) ++n;
-                offset[b+1] = n; } );
-            for (size_t b = 0; b < nBlocks; ++b) offset[b+1] += offset[b];
-            size_t const nTet = offset[nBlocks];
-            tetVerts.resize( nTet*wVerts );
-            tetDens.resize( nTet*wDens );
-            if ( needVel ) tetVels.resize( nTet*wVels );
-            if ( needScal ) tetScal.resize( nTet*wScal );
-            tetVols.resize( nTet );
-            tetCnts.resize( nTet );
-            tetFlats.resize( nTet );
-            tetKeys.resize( nTet );
-            tetCells.resize( nTet*NO_DIM );
-            std::vector< std::vector<size_t> > blockD( nBlocks ), blockF( nBlocks );   // (TEST_PADDING)
-            avg1ForBlocks( nWalk, nBlocks, [&](size_t const b) {
-                Finite_cells_iterator itC = blockStart[b];
-                size_t k = offset[b];
-                TetRecord r;
-                for (size_t j = 0; j < kAvg1Block and itC != cellsEnd; ++j, ++itC)
-                {
-                    if ( cellOutsideRegion( dt, itC, depositBox ) )
-                        continue;
-                    makeRecord( itC, r, &blockD[b], &blockF[b] );
-                    std::copy( r.verts, r.verts + wVerts, tetVerts.begin() + std::ptrdiff_t( k*wVerts ) );
-                    std::copy( r.cell, r.cell + NO_DIM, tetCells.begin() + std::ptrdiff_t( k*NO_DIM ) );
-                    std::copy( r.dens, r.dens + wDens, tetDens.begin() + std::ptrdiff_t( k*wDens ) );
-                    if ( needVel ) std::copy( r.vels, r.vels + wVels, tetVels.begin() + std::ptrdiff_t( k*wVels ) );
-                    if ( needScal ) std::copy( r.scal, r.scal + wScal, tetScal.begin() + std::ptrdiff_t( k*wScal ) );
-                    tetVols[k] = r.vol;
-                    tetCnts[k] = r.cnt;
-                    tetFlats[k] = r.flat;
-                    tetKeys[k] = r.key;
-                    ++k;
-                } } );
-#ifdef TEST_PADDING
-            // the blocks' flagged cells in walk order, each skipping a repeat of the one before (updateDummyGridCells),
-            // as the one-thread walk appends them
-            for (size_t b = 0; b < nBlocks; ++b)
-            {
-                for (size_t const g : blockD[b]) updateDummyGridCells( g, walkD );
-                for (size_t const g : blockF[b]) updateDummyGridCells( g, walkF );
-            }
-#else
-            (void)walkD; (void)walkF;
-#endif
-        }
-
-        Avg1GpuCtx gpu{ userOptions, message, nGrid, gridSize, exactAvg, fDen, fVel, fGrad, fScal, fSGrad, needVel,
-                        needScal, mortonShift, tetVerts, tetDens, tetVels, tetScal, tetVols, tetCnts, tetFlats, tetKeys,
-                        tetCells, { exactAvg ? frame.dxG[0] : double(dx[0]), exactAvg ? frame.dxG[1] : double(dx[1]),
-                                    exactAvg ? frame.dxG[2] : double(dx[2]) } };
-        printComputationTime( &tExtract, &userOptions, "GPU deposit: the tetrahedra's arrays (extraction)" );
-        Timer tOrder; tOrder.start();
-        avg1MortonOrder( gpu, nWalk );
-        printComputationTime( &tOrder, &userOptions, "GPU deposit: the tetrahedra's Morton order" );
-#if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
-        if ( faceOn and not faceCheck ) faceBeside.start( facePass );
-#endif
-        Timer tGpu; tGpu.start();
-        metalDeposited = avg1GpuDispatch( gpu, grids, quasiRandomNumbers_buf );
-        printComputationTime( &tGpu, &userOptions, "GPU deposit (upload, dispatch, read-back)" );   // (phase_totals.h)
-#if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
-        if ( faceBeside.started )
-        {   // what is left of the pass after the device call: the caller's time (the rest ran beside the call)
-            Timer tWait; tWait.start();
-            faceBeside.join();
-            printComputationTime( &tWait, &userOptions, "face gradient pass: wait after the GPU deposit" );
-        }
-#endif
-    }
-#else
-    avg1NoGpuWarning( userOptions );
-#endif // DTFE_GPU_ACTIVE
-
-
-    engineNote::deposit( exactAvg ? "cell by cell" : "samples", metalDeposited );
-    if ( not metalDeposited )
-    {
-    // The CPU loop runs on nT = exactAverageThreads() threads, for the exact and the Monte-Carlo average alike. The x
+    engineNote::deposit( exactAvg ? "cell by cell" : "samples" );
+    // The loop runs on nT = exactAverageThreads() threads, for the exact and the Monte-Carlo average alike. The x
     // planes are dealt out in interleaved slabs of slabW planes; EVERY thread walks every Delaunay cell in order but
     // deposits only into its own slabs, so each grid cell gets its contributions in the single-threaded order:
     // bit-identical at any thread count. A thread skips a cell outside its slabs before the inverse and the clipping or
@@ -2208,8 +1563,7 @@ void interpolateGrid_averaged_1(DT &dt,
                 << slabW << " x planes) " << MESSAGE::Flush;
     std::vector< std::vector<size_t> > incD( static_cast<size_t>( nT ) ), incF( static_cast<size_t>( nT ) );   // TEST_PADDING's flagged cells, per thread
     // --exact: the run-wide words of the grids this loop deposits (Avg1Words; avg1RunWords says when), zeroed, 8 B per
-    // component beside the Real grids until the loop's end. A pass the GPU handed back ('using the CPU interpolation')
-    // runs this same loop on them.
+    // component beside the Real grids until the loop's end.
     Avg1Words words;
     bool wordsOn = false;
 #ifndef MY_SCALAR
@@ -2258,8 +1612,7 @@ void interpolateGrid_averaged_1(DT &dt,
     }
 #endif
     // the single-cell share's volume: canonicalTetVolume, the same whatever CGAL's labelling of the cell, where the
-    // exact sums take the run-wide words (as the GPU extraction's); CGAL's for the Monte-Carlo average and the sample
-    // count
+    // exact sums take the run-wide words; CGAL's for the Monte-Carlo average and the sample count
     bool const canonicalVolumes = exactAvg and avg1RunWords( userOptions );
     Avg1CpuCtx const cpu{ field, grids, nGrid, dx, quasiRandomNumbers, centreMC, nT, slabW,
                           wordsOn ? &words : nullptr };
@@ -2480,30 +1833,26 @@ void interpolateGrid_averaged_1(DT &dt,
             FxCarryList().swap( f.carry );
         }
     }
-    }   // end of the CPU interpolation (skipped when the Metal deposit succeeded)
 
 
 #if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
     // --face-gradient: the velocity gradient's cell integrals from the faces (avg1FacePass) replace the deposit's;
     // LAMINA_FACE_CHECK=1 first compares them (one 'FACE-CHECK' line on stderr per call, i.e. per sub-domain)
-    if ( faceSuppliesGradient ) field.velocity_gradient = true;   // (the deposits skipped it; see the top)
-    if ( faceOn )
+    // (the run-wide words at the face unit, fixed_units.h RU_FACE, whatever the deposit; the double build sums in double)
+    if ( faceSuppliesGradient ) field.velocity_gradient = true;   // (the deposit skipped it; see the top)
+    if ( userOptions.faceGradient and field.velocity_gradient )
     {
-        std::vector<double> &acc = faceAcc;
-        std::vector<unsigned char> &degen = faceDegen;
-        if ( faceBeside.started )   // (beside the GPU call: its own wall time, of which only the wait was the caller's)
-        {
-            PhaseTotals::add( "face gradient pass (--face-gradient)", faceBeside.sec );
-            message << MESSAGE::cGreen() << "  >>> Time: " << faceBeside.sec
-                    << " sec. (face gradient pass (--face-gradient), beside the GPU deposit)" << MESSAGE::cReset() << "\n"
-                    << MESSAGE::Flush;
-        }
-        else
-        {
-            Timer tFace; tFace.start();
-            facePass();
-            printComputationTime( &tFace, &userOptions, "face gradient pass (--face-gradient)" );   // (phase_totals.h)
-        }
+        bool const faceCheck = Env::flag( "LAMINA_FACE_CHECK" );
+        RunUnits const &ru = userOptions.runUnits;
+        bool const faceOnWords = avg1RunWords( userOptions ) and ru.has( RU_FACE );
+        std::vector<double> acc;
+        std::vector<unsigned char> degen;
+        FxWords faceWords;
+        faceWords.K = ru.K[RU_FACE];
+        Timer tFace; tFace.start();
+        avg1FacePass( dt, frame, fullBoxExact, nGrid, exactAverageThreads(), acc, faceCheck ? &degen : nullptr,
+                      faceOnWords ? &faceWords : nullptr, ru.cap( RU_FACE ) );
+        printComputationTime( &tFace, &userOptions, "face gradient pass (--face-gradient)" );   // (phase_totals.h)
         // component i's integral in double: from the words (their exact integer, rounded once), or the double sum
         auto faceAt = [&](size_t const i) -> double
         { return faceOnWords ? fxToReal<double>( fxValue( faceWords, i ), faceWords.K ) : acc[i]; };

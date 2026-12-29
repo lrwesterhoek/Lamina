@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -26,6 +25,7 @@
 #include "fieldset.h"
 #include "grid_input.h"
 #include "npstats.h"
+#include "sample_stats.h"
 #include "spectral.h"
 #include "table_io.h"
 #include "theory.h"
@@ -41,13 +41,9 @@ namespace {
 namespace po = boost::program_options;
 namespace fs = std::filesystem;
 
-void say(const std::string& s) { std::cerr << s << std::endl; }
+constexpr double kPerCell = 21.0;        // bytes a cell at the most: the density, the velocity and a level's averages
 
-std::string gfmt(double v, int digits = 6) {
-    char b[64];
-    std::snprintf(b, sizeof b, "%.*g", digits, v);
-    return b;
-}
+void say(const std::string& s) { std::cerr << s << std::endl; }
 
 // convergence.block_average: the mean over f^3 blocks (summed in double, as numpy's float64 mean), as float32
 Grid<float> block_average(const Grid<float>& g, int f) {
@@ -105,18 +101,6 @@ VecGrid block_average_velocity(const VecGrid& v, const Grid<float>& rho, int f, 
                 }
             }
     return out;
-}
-
-// convergence.distinct_rows: well resolved, with a crossing R_v, distinct
-std::vector<int64_t> distinct_rows(const VoidCatalogue& cat) {
-    const std::vector<double> r = r_v_mpc_of(cat, "crossing");
-    std::vector<uint8_t> sel(cat.size());
-    for (size_t i = 0; i < sel.size(); i++) sel[i] = cat.well_resolved[i] && std::isfinite(r[i]);
-    const std::vector<uint8_t> keep = distinct_mask(cat, sel);
-    std::vector<int64_t> rows;
-    for (size_t i = 0; i < keep.size(); i++)
-        if (keep[i]) rows.push_back(int64_t(i));
-    return rows;
 }
 
 std::vector<std::array<double, 3>> centres_frac(const VoidCatalogue& cat, const std::vector<int64_t>& rows) {
@@ -447,28 +431,19 @@ void write_changes(TableWriter& tw, const Match& m, const VoidCatalogue& ref, co
         }
         names.push_back(name);
         count.push_back(int64_t(x.size()));
-        std::vector<double> boot, y;
-        for (int s = 0; s < kBoot && !x.empty(); s++) {
-            y.clear();
-            for (size_t t = 0; t < x.size(); t++) y.push_back(x[size_t(rng.below(int64_t(x.size())))]);
-            boot.push_back(np_median(y));
-        }
-        const std::vector<double> q = boot.empty() ? std::vector<double>{NAN, NAN} : np_percentiles(boot, {16., 84.});
-        change.insert(change.end(), {x.empty() ? NAN : np_median(x), q[0], q[1]});
+        const std::array<double, 2> q = band(bootstrap(x, kBoot, rng, np_median));
+        change.insert(change.end(), {np_median(x), q[0], q[1]});
     }
     if (a.have && b.have && a.multi > 0) {
         names.push_back("multi_volume");
         count.push_back(int64_t(a.blocks.size()));
-        std::vector<double> boot;
-        for (int s = 0; s < kBoot && !a.blocks.empty() && b.blocks.size() == a.blocks.size(); s++) {
+        std::vector<size_t> blocks;
+        for (size_t i = 0; i < a.blocks.size() && a.blocks.size() == b.blocks.size(); i++) blocks.push_back(i);
+        const std::array<double, 2> q = band(bootstrap(blocks, kBoot, rng, [&](const std::vector<size_t>& pick) {
             double u = 0, v = 0;
-            for (size_t t = 0; t < a.blocks.size(); t++) {
-                const size_t i = size_t(rng.below(int64_t(a.blocks.size())));
-                u += a.blocks[i], v += b.blocks[i];
-            }
-            if (u > 0) boot.push_back(v / u - 1.);
-        }
-        const std::vector<double> q = boot.empty() ? std::vector<double>{NAN, NAN} : np_percentiles(boot, {16., 84.});
+            for (size_t i : pick) u += a.blocks[i], v += b.blocks[i];
+            return u > 0 ? v / u - 1. : NAN;
+        }));
         change.insert(change.end(), {b.multi / a.multi - 1., q[0], q[1]});
     }
     tw.strings("change_names", names);
@@ -520,12 +495,6 @@ void write_frame(TableWriter& tw, const OutputInput& in, const CatalogueResult& 
     tw.attr("method", in.method);
     tw.attr("prefix", in.prefix);
     tw.attr("snap", in.snap);
-}
-
-// the catalogue of 'in' at the full grid unless --coarsen says otherwise (the convergence's native level)
-CatalogueResult native_catalogue(const OutputInput& in, CatalogueOptions o) {
-    if (o.coarsen <= 0) o.coarsen = 1;
-    return catalogue_for(in, o, "lamina convergence", say);
 }
 
 }  // namespace
@@ -594,9 +563,10 @@ int run_convergence(int argc, char** argv) {
             say("lamina convergence: " + in.root + ": the convergence needs a periodic 3D box");
             return 1;
         }
+        o = with_blocks(in, o);             // the first level: the grid itself, or the averages memory has room for
         CatalogueResult ref;
         try {
-            ref = native_catalogue(in, o);
+            ref = catalogue_for(in, o, "lamina convergence", say);
         } catch (const CatalogueRefused& e) {
             say(std::string("lamina convergence: ") + e.what());
             return 1;
@@ -617,8 +587,9 @@ int run_convergence(int argc, char** argv) {
                 return 1;
             }
             CatalogueResult other;
+            o.coarsen = ref.k;
             try {
-                other = native_catalogue(in2, o);
+                other = catalogue_for(in2, o, "lamina convergence", say);
             } catch (const CatalogueRefused& e) {
                 say(std::string("lamina convergence: ") + e.what());
                 return 1;
@@ -659,13 +630,14 @@ int run_convergence(int argc, char** argv) {
             tw.close();
             say("lamina convergence: " + std::to_string(s.n_ref) + " distinct voids of " + in.root + " against " +
                 std::to_string(s.n_test) + " of " + in2.root + ": " + std::to_string(s.n_matched) + " matched (" +
-                std::to_string(s.n_mutual) + " mutual), R_v ratio " + gfmt(s.ratio_pct[1], 4) +
-                (sr.have && sp.have ? ", multi-stream volume " + gfmt(100 * sr.multi, 3) + "% and " + gfmt(100 * sp.multi, 3) + "%" : "") +
+                std::to_string(s.n_mutual) + " mutual), R_v ratio " + fmt_g(s.ratio_pct[1], 4) +
+                (sr.have && sp.have ? ", multi-stream volume " + fmt_g(100 * sr.multi, 3) + "% and " + fmt_g(100 * sp.multi, 3) + "%" : "") +
                 " -> " + out);
             return 0;
         }
 
         // (a) the grid: the full grid and its block averages
+        need_whole_grid(in, o, "the convergence needs", kPerCell);
         const double lo = rv_range[0] * sigma, hi = rv_range[1] * sigma;
         Grid<float> rho = read_density(in, int(in.n / n));
         const bool has_vel = !no_velocity && !in.field_path("velocity").empty();
@@ -709,7 +681,7 @@ int run_convergence(int argc, char** argv) {
                 oc.light = true;             // (the match takes the voids' cells and crossing radii)
                 oc.density = same ? &rho_l : nullptr;
                 if (oc.smooth_cells > 0) {
-                    oc.smooth_mpc = oc.smooth_cells * (in.frame.cell_mpc * double(in.n / n));
+                    oc.smooth_mpc = smoothing_mpc(in, oc);
                     oc.smooth_cells = 0;
                 }
                 try {
@@ -784,7 +756,7 @@ int run_convergence(int argc, char** argv) {
                                " minima, " + std::to_string(rows.size()) + " distinct";
             if (f > 1)
                 line += "; matched " + std::to_string(s.n_matched) + " (" + std::to_string(s.n_mutual) + " mutual), R_v ratio " +
-                        gfmt(s.ratio_pct[1], 4) + ", offset " + gfmt(s.offset_med_sigma, 3) + " sigma";
+                        fmt_g(s.ratio_pct[1], 4) + ", offset " + fmt_g(s.offset_med_sigma, 3) + " sigma";
             say(line);
         }
         tw.attr("n_levels", int64_t(used.size()));

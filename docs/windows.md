@@ -6,10 +6,7 @@ Linux and macOS). [install.md](install.md#windows) describes the release's zip.
 
 ## What differs from Linux and macOS
 
-- The GPU: the 3D view and Explore's mean-field sums use Direct3D 11 through Qt's RHI (`LAMINA_RHI=vulkan` picks Vulkan,
-  `LAMINA_RHI=opengl` the 3D view's OpenGL). On an integrated GPU, which shares the computer's memory, and on Windows'
-  software renderer the CPU makes the mean-field sums unless `LAMINA_GPU_SUMS=auto`. DTFE and PS-DTFE run on the CPU, as
-  on Linux (no Metal).
+- The GPU: the 3D view uses Direct3D 11 through Qt's RHI (`LAMINA_RHI=vulkan` picks Vulkan, `LAMINA_RHI=opengl` OpenGL).
 - Stopping a run: the Stop button and `lamina run`'s Ctrl-C stop gracefully as elsewhere (a partitioned run keeps its
   checkpoint). Windows has no signals between programs, so each program listens for its own stop event.
 - The run scripts: the app and `lamina run` start the `scripts/run_*.sh` drivers as `lamina run` itself, so no bash is

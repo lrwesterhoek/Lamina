@@ -101,7 +101,7 @@ def _oracle():
 def _renamed_reference():
     """The frozen reference (tests/reference/gui) predates the DTFE_* -> LAMINA_* rename (python/dtfelib/_legacy_env.py):
     its modules are imported with each renamed variable's old name replaced by the new one, so it reads and writes the
-    variables the app does (and finds void_outlines.py in tests/oracle/tools). The files on disk stay as they were."""
+    variables the app does (and finds what only it uses in tests/oracle). The files on disk stay as they were."""
     import importlib.machinery
     import importlib.util
     import re
@@ -116,6 +116,10 @@ def _renamed_reference():
     def renamed(src):
         # and python/tools/void_outlines.py, which lives on as the oracle's (tests/oracle/tools)
         src = src.replace('"python" / "tools"', '"tests" / "oracle" / "tools"')
+        # and the names of dtfelib that live on as the oracle's (tests/oracle/dtfelib)
+        for old, new in (("from dtfelib.io import", "from dtfelib.records import"), ("dtfelib import fields", "dtfelib import gridtools"),
+                         ("from dtfelib import config\n        c = config.", "from dtfelib import spectra\n        c = spectra.")):
+            src = src.replace(old, new)
         return re.sub(r"\bDTFE_[A-Z0-9_]*[A-Z0-9]\b", lambda m: new_of.get(m.group(0), m.group(0)), src)
 
     class Loader(importlib.machinery.SourceFileLoader):
@@ -174,6 +178,27 @@ def gpu_env():
         display = ":" + number
         _XVFB.append(display)
     return dict(env, DISPLAY=display, QT_QPA_PLATFORM="xcb")
+
+
+_PEAK = """import os, subprocess, sys
+p = subprocess.Popen(sys.argv[2:])
+_, status, use = os.wait4(p.pid, 0)
+with open(sys.argv[1], "w") as f:
+    f.write(str(use.ru_maxrss))
+sys.exit(1 if status else 0)"""
+
+
+def peak_bytes(cmd, tmp, env=None):
+    """The most memory a run of the program 'cmd' held, in bytes (its number passes through the folder 'tmp'); an error with
+    the run's output when it fails. A small process of its own starts it: a child's peak begins at its parent's size, and a
+    suite's own grids would hide it."""
+    if not hasattr(os, "wait4"):
+        raise Skip("no wait4 here (a program's peak memory)")
+    note = Path(tmp) / "peak"
+    p = subprocess.run([sys.executable, "-S", "-c", _PEAK, str(note), *map(str, cmd)], capture_output=True, text=True,
+                       env={**os.environ, **(env or {})})
+    assert p.returncode == 0, p.stdout[-600:] + p.stderr[-600:]
+    return int(note.read_text()) * (1 if sys.platform == "darwin" else 1024)
 
 
 def data_root():

@@ -148,11 +148,17 @@ public:
     // kept for a second look go. Bytes freed
     int64_t job_started(bool heavy);
     void job_ended();                             // the caps lift
-    // the machine runs short of memory (macOS's memory-pressure event; the window's handler): a warning lets go of what
+    // the machine runs short of memory (the window hears of it, MainWindow::memory_short): a warning lets go of what
     // the map on screen does not need (flow grids, 3D volumes, the zooms kept for a second look, the cube cache down to
     // its run-time cap); critical: all a job start lets go, and Back's zoom levels but the last. The map shown stays
     // drawn. Bytes freed
     int64_t memory_pressure(bool critical);
+    // what the views keep for their next pictures: its bytes in all, and by cache (tests); let go of from the quickest to make
+    // again on where all of it takes over kKeptShare of the memory (bytes freed)
+    static constexpr double kKeptShare = 0.6;
+    int64_t kept_bytes() const;
+    boost::json::object kept_dump() const;
+    int64_t limit_kept();
     bool grid_on() const;                         // the figure grid is on screen in place of the map
     ShownSlice shown_slice() const;               // the slice of the map and the part of it on screen (Grids: From Explore)
     std::function<void(const std::string&)> status;
@@ -309,7 +315,6 @@ private:
     void answered(std::vector<double> x, std::shared_ptr<PointFields> f);
     void answer_at(const std::string& place);
     void drop_answer();
-    int64_t let_go_zooms(bool levels);            // the zooms and nested squares not shown; 'levels': Back's too, but the last
     std::shared_ptr<explore::OutputSet> current_output() const;
     std::vector<std::shared_ptr<const explore::OutputSet>> output_list() const;
     double cell_mpc(const explore::OutputSet& o) const;     // the cell's side (Mpc; 1 without a box: cells)
@@ -418,11 +423,11 @@ private:
     // 'done' on the window's, if this is still there
     void preset_read(std::function<void()> read, std::function<void()> done);
     int preset_reads_ = 0;                        // ... going on
-    // whether emptied_divergence of the output shown opens no file; else its header is read on a thread, and with
+    // whether emptied_divergence of the output shown opens no file; else its cosmology is read on a thread, and with
     // 'place' the preset on is placed again then
     bool cosmology_read(bool place = false);
     std::string divergence_reach();
-    std::string cosmology_of_;                    // the snapshot read there last (as well as it can be)
+    std::string cosmology_of_;                    // the output it was read for last (as well as it can be)
     std::map<std::string, QComboBox*> preset_menus_;
     std::map<std::string, MissingPresets*> missing_;          // beside each
     MissingPresets::Queue missing_queue() const { return {queue_job, run_again}; }
@@ -711,6 +716,14 @@ private:
     void say_title(const MapResult& r);           // ... over the map
 
     std::shared_ptr<KeptMaps> kept_maps_;         // the maps finished last and those made ahead (next_maps)
+    struct KeptCache {
+        const char* name;
+        std::function<int64_t()> bytes;           // the app's own (not a mapped file's pages, which the system takes back itself)
+        std::function<int64_t(bool all)> let_go;  // what the picture shown can do without, or all of it; the bytes freed
+        bool of_a_run = false;                    // each made by a run of its own: a light job leaves them
+    };
+    std::vector<KeptCache> kept_;                 // every cache there is (register_caches)
+    void register_caches();
     // the maps that one more click is likely to ask for after 'q': its axes, fields, components, redshifts, smoothings;
     // made on the quiet thread once the view has rested (quiet_work.h)
     std::vector<MapRequest> next_maps(const MapRequest& q) const;

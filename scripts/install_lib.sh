@@ -43,6 +43,6 @@ build_failed_hint() {
     echo "---- the last ${n} lines of the build log (${log}):"
     tail -n "$n" "$log" 2>/dev/null || true
     echo "---- the usual causes: a header missing (make deps-check names it and the install command), a compiler"
-    echo "     the Makefile does not know (make test-platform), a GPU toolkit without its compiler (--cpu builds"
-    echo "     without it), or a half-installed Xcode Command Line Tools (finish it, then rerun)."
+    echo "     the Makefile does not know (make test-platform), or a half-installed Xcode Command Line Tools (finish it,"
+    echo "     then rerun)."
 }

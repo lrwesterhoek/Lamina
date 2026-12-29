@@ -148,7 +148,11 @@ def hide_picture(im, p: dict) -> None:
         im.set_visible(False)
 
 
-def draw_contours(ax, contours, um) -> None:
+def dashes(look: dict, name: str) -> tuple:
+    return (0, tuple(look[name]))
+
+
+def draw_contours(ax, contours, um, look: dict) -> None:
     """The contour lines as on screen: each level in its colour, width and dash (data coordinates)."""
     from matplotlib.collections import LineCollection
     for c in contours or ():
@@ -156,7 +160,7 @@ def draw_contours(ax, contours, um) -> None:
                 for ln in c["lines"] if len(ln) >= 2]
         if segs:
             ax.add_collection(LineCollection(segs, colors=[tuple(c["colour"])], linewidths=float(c["width"]),
-                                             linestyles=(0, (4, 3)) if c["dashed"] else "solid", capstyle="round",
+                                             linestyles=dashes(look, "dash") if c["dashed"] else "solid", capstyle="round",
                                              joinstyle="round", zorder=3))
 
 
@@ -390,51 +394,47 @@ def draw_flow(ax, f, um, size: float, width: float = 1.0, full: bool = False) ->
     return bottom
 
 
-def draw_voids(ax, v, um) -> None:
+def draw_voids(ax, v, um, look: dict) -> None:
     """The void outlines, centres and the field's own extrema as on screen, in the axes' unit."""
     if not v:
         return
     from matplotlib.lines import Line2D
     from matplotlib.patches import Ellipse
     k0, k1 = um.k
-    amber = (1.0, 0.75, 0.2)
+    amber = tuple(look["amber"])
     for rings, colour, dotted in ((v.get("rings") or (), "white", False), (v.get("regions") or (), amber, True)):
         for r in rings:
             x, y, rx, ry, a = (float(t) for t in r[:5])
             dashed = bool(r[5]) if len(r) > 5 else False
             rx2, ry2, a2 = G.scale_ellipse(rx, ry, a, k0, k1)
-            ls = (0, (1, 2)) if dotted else (0, (4, 3)) if dashed else "-"
+            ls = dashes(look, "dots") if dotted else dashes(look, "dash") if dashed else "-"
             width, dark = (float(r[6]), bool(r[7])) if len(r) > 7 else (1.0, False)
             for lw, c in ((0.7 * width + 0.9, (*[float(dark)] * 3, 0.65)), (0.7 * width, "black" if dark else colour)):
                 ax.add_patch(Ellipse((float(um.x(x)), float(um.y(y))), 2 * rx2, 2 * ry2, angle=a2, fill=False, lw=lw,
                                      ec=c, ls=ls, clip_on=True, zorder=6))
     for x, y, own in v.get("marks") or ():
         for mew, ec in ((1.6, (0, 0, 0, 0.65)), (0.7, "white")):
-            ax.add_line(Line2D([um.x(x)], [um.y(y)], ls="none", marker="o", ms=G.MARK_PT, mew=mew, mec=ec,
-                               mfc="white" if own else "none", clip_on=True, zorder=6))
+            ax.add_line(Line2D([um.x(x)], [um.y(y)], ls="none", marker="o", ms=look["centre_size"], mew=mew,
+                               mec=ec, mfc="white" if own else "none", clip_on=True, zorder=6))
     for x, y, own in v.get("points") or ():
         for mew, ec in ((2.0, (0, 0, 0, 0.65)), (0.9, amber)):
-            ax.add_line(Line2D([um.x(x)], [um.y(y)], ls="none", marker="+", ms=6 if own else 4, mew=mew, mec=ec,
-                               clip_on=True, zorder=6))
+            ax.add_line(Line2D([um.x(x)], [um.y(y)], ls="none", marker="+", ms=look["extremum_size"][0 if own else 1],
+                               mew=mew, mec=ec, clip_on=True, zorder=6))
 
 
-CRIT_MARKER = {0: "o", 1: "x", 2: "^", 3: "+"}
-CRIT_COLOUR = {0: (80, 150, 255), 1: (60, 200, 110), 2: (200, 110, 255), 3: (255, 90, 80)}
-
-
-def draw_critical(ax, pts, um) -> None:
-    """The critical points as on screen: minima circles, 1-saddles crosses, 2-saddles triangles, maxima pluses, each
-    kind in its colour; those on the slice's own layer large."""
+def draw_critical(ax, pts, um, look: dict) -> None:
+    """The critical points as on screen: each kind (minima, 1-saddles, 2-saddles, maxima) with its marker and colour;
+    those on the slice's own layer large."""
     if not pts:
         return
     from matplotlib.lines import Line2D
     for x, y, kind, own in pts:
-        kind = int(kind)
-        col = tuple(c / 255 for c in CRIT_COLOUR.get(kind, (255, 255, 255)))
-        ms = 5.0 if own else 3.2
+        marker, rgb = look["critical"][int(kind)]
+        col = tuple(c / 255 for c in rgb)
+        ms = look["critical_size"][0 if own else 1]
         for mew, ec in ((2.2 if own else 1.6, (0, 0, 0, 0.7)), (1.1 if own else 0.7, col)):
-            ax.add_line(Line2D([um.x(x)], [um.y(y)], ls="none", marker=CRIT_MARKER.get(kind, "o"), ms=ms, mew=mew,
-                               mec=ec, mfc="none", clip_on=True, zorder=7))
+            ax.add_line(Line2D([um.x(x)], [um.y(y)], ls="none", marker=marker, ms=ms, mew=mew, mec=ec,
+                               mfc="none", clip_on=True, zorder=7))
 
 
 MARK_WIDTH = 0.7     # the marks' widths and sizes in the standard figure, of those on screen
@@ -450,7 +450,7 @@ def draw_mark_dot(ax, x, y, shape: str, size: float, colour, k: float, **kw) -> 
         ax.add_line(Line2D(x, y, ls="none", marker="x" if shape == "x" else "o", ms=size, mew=mew, mec=c, mfc="none", **kw))
 
 
-def draw_marks(ax, layers, um, size: float, top: float = 0.98) -> None:
+def draw_marks(ax, layers, um, size: float, look: dict, top: float = 0.98) -> None:
     """Lines, dots and words over the map (the caustic skeleton, tides, a wall between voids) as on screen, and what
     their colours are at the top right ('top': of the axes' height, where that begins)."""
     if not layers:
@@ -458,7 +458,7 @@ def draw_marks(ax, layers, um, size: float, top: float = 0.98) -> None:
     from matplotlib.collections import LineCollection
     from matplotlib.lines import Line2D
     from matplotlib.patches import FancyBboxPatch
-    k = MARK_WIDTH * flow_scale(ax)
+    k, (dash, gap) = MARK_WIDTH * flow_scale(ax), look["dash"]
     key = []
     for m in layers:
         for ln in m.get("lines") or ():
@@ -471,7 +471,7 @@ def draw_marks(ax, layers, um, size: float, top: float = 0.98) -> None:
             w = float(ln["width"]) * k
             cap = "butt" if ln.get("dashed") else "round"
             for lw, c in ([(w + k, (0, 0, 0, 0.59))] if ln.get("edge", True) else []) + [(w, tuple(ln["colour"]))]:
-                ls = (0, (4 * w / lw, 3 * w / lw)) if ln.get("dashed") else "-"
+                ls = (0, (dash * w / lw, gap * w / lw)) if ln.get("dashed") else "-"
                 ax.add_collection(LineCollection(runs, colors=[c], linewidths=lw, linestyles=ls, capstyle=cap,
                                                  joinstyle="round", zorder=5.5), autolim=False)
         for d in m.get("dots") or ():
@@ -517,21 +517,21 @@ def draw_marks(ax, layers, um, size: float, top: float = 0.98) -> None:
                           transform=ax.transAxes, zorder=10, clip_on=False)
 
 
-def overlays(ax, p: dict, opts: dict, um, raw_opts: dict, size: float = 6.0, full: bool = False) -> None:
+def overlays(ax, p: dict, opts: dict, um, raw_opts: dict, look: dict, size: float = 6.0, full: bool = False) -> None:
     ov = p.get("overlay") or {}
     below = None                                  # the flow lines' key, the marks' under it
     draw_vectors(ax, ov.get("vectors"), um)
-    draw_contours(ax, ov.get("contours"), um)
+    draw_contours(ax, ov.get("contours"), um, look)
     draw_labels(ax, ov.get("labels"), um, size)
     if opts["arrows"]:
         draw_arrows(ax, ov.get("arrows"), um, size)
         bottom = draw_flow(ax, ov.get("flow"), um, size, opts.get("flow_width", 1.0), full)
         below = bottom - 0.015 if (ov.get("flow") or {}).get("key") else None
     if opts["voids"]:
-        draw_voids(ax, ov.get("voids"), um)
+        draw_voids(ax, ov.get("voids"), um, look)
     if raw_opts.get("critical", True):
-        draw_critical(ax, ov.get("critical"), um)
-    draw_marks(ax, ov.get("marks"), um, size, below or 0.98)
+        draw_critical(ax, ov.get("critical"), um, look)
+    draw_marks(ax, ov.get("marks"), um, size, look, below or 0.98)
 
 
 def view_ext(ext, view):
@@ -663,7 +663,7 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
         def overlay(ax):
             ax.set_xlim(ext[0], ext[1])
             ax.set_ylim(ext[2], ext[3])
-            overlays(ax, p, opts, um, raw, full=True)
+            overlays(ax, p, opts, um, raw, b["style"], full=True)
             prune_labels(ax.figure, FS.FULL_DPI)
         FS.write_pixels(out, rgb, fmt, overlay if need else None, transparent=opts["transparent"])
         return MAP_ALONE if b.get("phase") else ""
@@ -720,7 +720,7 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             FS.fit_width(fig, opts, opts["dpi"], (lambda: part_labels(fig, cb, p)) if cb else None)
             if phase:
                 sizes()
-            overlays(ax, p, opts, um, raw, 6.0 * s)       # (their widths and keys are of the figure as wide as it is asked)
+            overlays(ax, p, opts, um, raw, b["style"], 6.0 * s)       # (their widths and keys are of the figure as wide as it is asked)
             ax.set_xlim(vext[0], vext[1])
             ax.set_ylim(vext[2], vext[3])
             across = data.shape[1] * (vext[1] - vext[0]) / (ext[1] - ext[0]) if ext[1] > ext[0] else data.shape[1]
@@ -765,7 +765,7 @@ def draw_zoom_links(fig, axes, pairs, cols: int, lw: float) -> None:
             fig.add_artist(c)
 
 
-def draw_pixel_voids(ax, v) -> None:
+def draw_pixel_voids(ax, v, look: dict) -> None:
     """A full-resolution grid's void outlines and centres (picture pixels, y down), each clipped to its panel's tile."""
     from matplotlib.lines import Line2D
     from matplotlib.patches import Ellipse, Rectangle
@@ -780,13 +780,13 @@ def draw_pixel_voids(ax, v) -> None:
         width, dark = line if line else (1.0, False)
         for lw, col in ((0.7 * width + 0.9, (*[float(dark)] * 3, 0.65)), (0.7 * width, "black" if dark else "white")):
             e = Ellipse((x, y), 2 * rx, 2 * ry, angle=-a, fill=False, lw=lw, ec=col,
-                        ls=(0, (4, 3)) if dashed else "-", zorder=6)
+                        ls=dashes(look, "dash") if dashed else "-", zorder=6)
             ax.add_patch(e)
             e.set_clip_path(clip(c))
     for x, y, own, c in v.get("marks") or ():
         for mew, ec in ((1.6, (0, 0, 0, 0.65)), (0.7, "white")):
-            ln = Line2D([x], [y], ls="none", marker="o", ms=G.MARK_PT, mew=mew, mec=ec, mfc="white" if own else "none",
-                        zorder=6)
+            ln = Line2D([x], [y], ls="none", marker="o", ms=look["centre_size"], mew=mew, mec=ec,
+                        mfc="white" if own else "none", zorder=6)
             ax.add_line(ln)
             ln.set_clip_path(clip(c))
 
@@ -824,9 +824,9 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             ax.set_xlim(0, W)
             ax.set_ylim(H, 0)
             draw_vectors(ax, vectors, FS.UnitMap())
-            draw_contours(ax, lines, FS.UnitMap())
+            draw_contours(ax, lines, FS.UnitMap(), b["style"])
             if pv:
-                draw_pixel_voids(ax, pv)
+                draw_pixel_voids(ax, pv, b["style"])
             if links:
                 draw_pixel_links(ax, links)
         FS.write_pixels(out, rgb, fmt, overlay if (vectors or lines or pv or links) else None, transparent=opts["transparent"])
@@ -884,10 +884,10 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             light_picture(im, folder, p)
             hide_picture(im, p)
             draw_vectors(ax, (p.get("overlay") or {}).get("vectors"), um)
-            draw_contours(ax, (p.get("overlay") or {}).get("contours"), um)
+            draw_contours(ax, (p.get("overlay") or {}).get("contours"), um, b["style"])
             draw_labels(ax, (p.get("overlay") or {}).get("labels"), um, 5.0 * fs)     # choice 30
             if opts["voids"]:                                    # the panel's own voids, as on screen
-                draw_voids(ax, (p.get("overlay") or {}).get("voids"), um)
+                draw_voids(ax, (p.get("overlay") or {}).get("voids"), um, b["style"])
             ax.set_xlim(e[0], e[1])
             ax.set_ylim(e[2], e[3])
             if bare and zoom:                # no axes, but each panel framed (its lines end on the frame)

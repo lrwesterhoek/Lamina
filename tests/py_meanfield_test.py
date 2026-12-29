@@ -16,9 +16,8 @@ from _harness import REPO, Skip, check as _check, setup, summary
 
 setup("meanfield_figs_", paths=("python",), mpl_agg=False)
 # the binary checks run DTFE and PS-DTFE themselves: at the binaries' earlier defaults, as tests/lib.sh pins them for
-# the shell suites (performance, the CPU unless '--gpu'); a caller's own value stays
+# the shell suites (performance); a caller's own value stays
 os.environ.setdefault("LAMINA_RUN_MODE", "performance")
-os.environ.setdefault("LAMINA_GPU", "0")
 
 
 def check(name, fn):
@@ -134,7 +133,7 @@ def t_plane():
     """mean_field_plane: the plane 'index' normal to 'axis' of mean_field_derivatives' result, from one
     pass in slabs -- the normal derivative as the periodic kernel irfft(i k) summed along the line, the in-plane ones
     as 1-D FFTs of the plane; an array in memory (its slabs threaded) gives the slab reader's bits exactly."""
-    from dtfelib import fields
+    from dtfelib import fields, gridtools
     rng = np.random.default_rng(11)
     names = fields.MEAN_FIELD_NAMES
     for n, dtype, tol in ((24, np.float32, 2e-6), (15, np.float64, 1e-11)):
@@ -144,24 +143,24 @@ def t_plane():
         for axis in range(3):
             for index in (0, 4, 7, n - 1):                                    # the faces, a slab's first and last layer
                 src = _Slabs(v)
-                got = fields.mean_field_plane(src, 40.0, names, axis, index, slab_bytes=slab)
+                got = gridtools.mean_field_plane(src, 40.0, names, axis, index, slab_bytes=slab)
                 assert src.asked[0] == (0, 4) and src.asked[-1][1] == n and len(src.asked) == -(-n // 4), src.asked
                 if index in (0, 7):                 # an array in memory has its slabs done threaded: the same bits
-                    assert np.array_equal(fields.mean_field_gradient_plane(v, 40.0, axis, index, slab_bytes=slab),
-                                          fields.mean_field_gradient_plane(_Slabs(v), 40.0, axis, index,
+                    assert np.array_equal(gridtools.mean_field_gradient_plane(v, 40.0, axis, index, slab_bytes=slab),
+                                          gridtools.mean_field_gradient_plane(_Slabs(v), 40.0, axis, index,
                                                                            slab_bytes=slab)), (n, axis, index)
                 for nm in names:
                     want = np.take(cube[nm], index, axis=axis)
                     assert got[nm].dtype == want.dtype and got[nm].shape == want.shape, (nm, got[nm].dtype, want.shape)
                     err = float(np.abs(got[nm].astype(np.float64) - want).max() / np.abs(want).max())
                     assert err < tol, (n, np.dtype(dtype).name, axis, index, nm, err)
-    g = fields.mean_field_gradient_plane(v, 40.0, 1, 3)
+    g = gridtools.mean_field_gradient_plane(v, 40.0, 1, 3)
     assert g.shape == (15, 15, 3, 3) and g.dtype == np.float64
-    assert np.array_equal(fields.mean_field_from_gradient(g, "divergence", real=np.float64)["divergence"],
+    assert np.array_equal(gridtools.mean_field_from_gradient(g, "divergence", real=np.float64)["divergence"],
                           np.trace(g, axis1=-2, axis2=-1)), "the divergence is the trace"
     for bad in ((np.zeros((4, 4, 4)), 0, 0), (np.zeros((4, 4, 4, 3)), 3, 0), (np.zeros((4, 4, 4, 3)), 0, 4)):
         try:
-            fields.mean_field_gradient_plane(bad[0], 1.0, bad[1], bad[2])
+            gridtools.mean_field_gradient_plane(bad[0], 1.0, bad[1], bad[2])
             raise AssertionError(f"accepted {bad[0].shape} axis {bad[1]} index {bad[2]}")
         except ValueError:
             pass
@@ -245,7 +244,7 @@ def t_written_grids():
     ignored once the velocity grid is written again; skipped when up to date, for standard DTFE and a face-gradient
     run; nothing written when the memory is short."""
     from dtfelib import FieldSet, fields
-    from dtfelib import io as IO
+    from dtfelib import records as IO
     n, box, z = 16, 50.0, 1.0
     root = Path(tempfile.mkdtemp(prefix="mf_written_"))
     lamina = REPO / "lamina"

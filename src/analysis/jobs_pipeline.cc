@@ -14,7 +14,7 @@
 
 #include "explore_server.h"
 #include "jobs.h"
-#include "jobs_detail.h"
+#include "job_options.h"
 #include "preset_needs.h"
 #include "proc.h"
 #include "util.h"
@@ -159,18 +159,6 @@ std::optional<int64_t> size_of(const std::string& p) {
     return int64_t(st.st_size);
 }
 
-std::vector<std::string> list_dir(const std::string& d) {
-    std::vector<std::string> out;
-    if (DIR* dir = ::opendir(d.c_str())) {
-        while (const dirent* e = ::readdir(dir)) {
-            const std::string n = e->d_name;
-            if (n != "." && n != "..") out.push_back(n);
-        }
-        ::closedir(dir);
-    }
-    return out;
-}
-
 // glob 'snapdir_*/combined_[0-9][0-9][0-9].hdf5' under sp, sorted as pathlib sorts the paths (by their parts)
 std::vector<std::pair<std::string, std::string>> combined_files(const std::string& sp) {
     std::vector<std::pair<std::string, std::string>> out;
@@ -193,12 +181,6 @@ std::string with_suffix(const std::string& p, const std::string& suffix) {   // 
     const auto dot = p.rfind('.');
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash + 1)) return p.substr(0, dot) + suffix;
     return p + suffix;
-}
-
-std::string joined(const std::vector<std::string>& v, const std::string& sep) {
-    std::string out;
-    for (size_t k = 0; k < v.size(); k++) out += (k ? sep : "") + v[k];
-    return out;
 }
 
 // the '--sample-points' file of a run's command: the unquoted path up to the next option
@@ -261,88 +243,30 @@ void PipelineSpec::normalise() {
 }
 
 PipelineSpec PipelineSpec::from_dict(const json::object& d) {
-    PipelineSpec s;
-    auto str = [&](const char* k, std::string& out) {
-        if (const json::value* v = d.if_contains(k); v && v->is_string()) out = std::string(v->as_string());
-    };
-    auto boolean = [&](const char* k, bool& out) {
-        if (const json::value* v = d.if_contains(k)) out = truthy(*v);
-    };
-    auto integer = [&](const char* k, int64_t& out) {
-        if (const json::value* v = d.if_contains(k))
-            if (const auto i = runlog::py_int(*v)) out = *i;
-    };
-    auto real = [&](const char* k, double& out) {
-        if (const json::value* v = d.if_contains(k))
-            if (const auto f = runlog::py_float(*v)) out = *f;
-    };
-    auto strs = [&](const char* k, std::vector<std::string>& out) {
-        if (const json::value* v = d.if_contains(k); v && v->is_array()) {
-            out.clear();
-            for (const auto& x : v->as_array()) out.push_back(machine::py_str(x));
-        }
-    };
-    str("data_root", s.data_root);
-    strs("sims", s.sims);
-    if (const json::value* v = d.if_contains("snapshots"); v && v->is_array())
-        for (const auto& x : v->as_array())
-            if (const auto i = runlog::py_int(x)) s.snapshots.push_back(*i);
-    boolean("own_snapshots", s.own_snapshots);
-    boolean("slice", s.slice);
-    integer("nu", s.nu);
-    str("axis", s.axis);
-    str("center", s.center);
-    integer("planes", s.planes);
-    real("thickness", s.thickness);
-    integer("supersample", s.supersample);
-    str("window", s.window_);
-    boolean("vel_grad", s.vel_grad);
-    integer("grid", s.grid);
-    strs("fields", s.fields);
-    str("quality", s.quality);
-    str("run_mode", s.run_mode);
-    boolean("caustics", s.caustics);
-    boolean("caustic_cusps", s.caustic_cusps);
-    str("tess_cache", s.tess_cache);
-    str("tess_folder", s.tess_folder);
-    boolean("keep_tess", s.keep_tess);
-    boolean("brick_grids", s.brick_grids);
-    boolean("mean_field_grids", s.mean_field_grids);
-    str("mean_field_extra", s.mean_field_extra);
-    str("tng_fields", s.tng_fields);
-    str("tables", s.tables);
-    str("stream_twins", s.stream_twins);
-    str("density_weighted", s.density_weighted);
-    boolean("start_over", s.start_over);
-    str("output_prefix", s.output_prefix);
-    str("scratch_dir", s.scratch_dir);
-    boolean("force", s.force);
-    boolean("plan_only", s.plan_only);
-    boolean("render", s.render);
-    str("render_fields", s.render_fields);
-    str("render_project", s.render_project);
-    real("render_smooth", s.render_smooth);
-    real("render_smooth_derivatives", s.render_smooth_derivatives);
-    boolean("render_fixed_range", s.render_fixed_range);
-    boolean("render_force", s.render_force);
-    if (const json::value* v = d.if_contains("maps"); v && v->is_object()) s.maps = *v;
+    PipelineSpec s = read_options<PipelineSpec>(d);
+    if (!s.maps.is_object()) s.maps = nullptr;
     // a saved figures folder that is the old default (python/figures, saved verbatim) reads as today's default
-    str("figures_root", s.figures_root_);
     if (!s.figures_root_.empty() && py_path(s.figures_root_) == py_path(places().repo + "/python/figures"))
         s.figures_root_ = figures_root();
-    boolean("adaptive", s.adaptive);
-    if (const json::value* v = d.if_contains("plan")) s.plan = *v;
-    str("plan_key", s.plan_key);
-    // (a key saved while jobs still had a 'favor': the runs are those of its default)
+    // (a key saved while jobs still had a 'favor' or a device: the runs are those of its default, on the CPU)
     boost::system::error_code ec;
-    if (json::value key = parse_json(s.plan_key, ec); !ec && key.is_object())
-        if (json::object& o = key.as_object(); o.contains("favor") && py_equal(o["favor"], json::value("accuracy"))) {
+    if (json::value key = parse_json(s.plan_key, ec); !ec && key.is_object()) {
+        json::object& o = key.as_object();
+        bool old = false;
+        if (o.contains("favor") && py_equal(o["favor"], json::value("accuracy"))) {
             o.erase("favor");
             if (s.keep_tess) o["keep_tess"] = true;          // (the keys of that time named it only where it was off)
             else o.erase("keep_tess");
-            s.plan_key = py_json_dumps(sorted(key));
+            old = true;
         }
-    integer("plan_nu", s.plan_nu);
+        if (json::value* v = o.if_contains("advanced"); v && v->is_object())
+            if (json::object& adv = v->as_object(); adv.contains("gpu") && is_false(adv["gpu"])) {
+                adv.erase("gpu");
+                if (adv.empty()) o.erase("advanced");
+                old = true;
+            }
+        if (old) s.plan_key = py_json_dumps(sorted(key));
+    }
     if (const json::value* v = d.if_contains("advanced")) s.advanced = *v;
     s.normalise();
     return s;
@@ -363,70 +287,9 @@ std::vector<std::pair<int64_t, std::string>> values_of_slice(const std::string& 
     return out;
 }
 
-json::object PipelineSpec::to_dict() const {
-    json::array sv;
-    for (const auto& x : sims) sv.emplace_back(x);
-    json::object d;
-    d["data_root"] = data_root;
-    d["sims"] = sv;
-    if (!snapshots.empty()) d["snapshots"] = json::array(snapshots.begin(), snapshots.end());   // (written only when set)
-    if (own_snapshots) d["own_snapshots"] = true;                              // (written only when set)
-    if (!slice) d["slice"] = false;                                            // (written only when off)
-    d["nu"] = nu;
-    d["axis"] = axis;
-    d["center"] = center;
-    d["planes"] = planes;
-    d["thickness"] = thickness;
-    d["supersample"] = supersample;
-    d["window"] = window_;
-    d["vel_grad"] = vel_grad;
-    d["grid"] = grid;
-    d["fields"] = str_array(fields);
-    d["quality"] = quality;
-    d["run_mode"] = run_mode;
-    d["caustics"] = caustics;
-    d["caustic_cusps"] = caustic_cusps;
-    d["tess_cache"] = tess_cache;
-    if (!tess_folder.empty()) d["tess_folder"] = tess_folder;
-    d["keep_tess"] = keep_tess;
-    if (!brick_grids) d["brick_grids"] = false;
-    if (!mean_field_grids) d["mean_field_grids"] = false;
-    if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
-    if (!tng_fields.empty()) d["tng_fields"] = tng_fields;                     // (written only when set)
-    if (!tables.empty()) d["tables"] = tables;                                 // (written only when set)
-    if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
-    if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
-    d["start_over"] = start_over;
-    d["output_prefix"] = output_prefix;
-    d["scratch_dir"] = scratch_dir;
-    d["force"] = force;
-    d["plan_only"] = plan_only;
-    d["render"] = render;
-    d["render_fields"] = render_fields;
-    d["render_project"] = render_project;
-    d["render_smooth"] = render_smooth;
-    d["render_smooth_derivatives"] = render_smooth_derivatives;
-    d["render_fixed_range"] = render_fixed_range;
-    d["render_force"] = render_force;
-    if (maps.is_object()) d["maps"] = maps;                                    // (written only when set)
-    d["figures_root"] = figures_root_;
-    d["adaptive"] = adaptive;
-    d["plan"] = plan;
-    d["plan_key"] = plan_key;
-    if (plan_nu) d["plan_nu"] = plan_nu;                                       // (written only when set)
-    const Advanced adv = job_advanced(*this);
-    if (!adv.empty()) d["advanced"] = advanced_object(adv);
-    return d;
-}
+json::object PipelineSpec::to_dict() const { return with_advanced(saved_options(*this), *this); }
 
-std::string PipelineSpec::memory_key() const {
-    std::vector<std::string> ignore = {"sims",         "snapshots", "own_snapshots", "maps", "nu", "force",  "plan_only", "adaptive",  "plan",
-                                       "plan_key",     "plan_nu", "figures_root", "center", "thickness",
-                                       "start_over",   "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra",
-                                       "tng_fields",   "tables"};
-    for (const char* k : kPipelineRenderKeys) ignore.push_back(k);
-    return memory_key_of(*this, ignore);
-}
+std::string PipelineSpec::memory_key() const { return memory_key_of(*this, option_keys<PipelineSpec>(kNotMemory)); }
 
 std::string PipelineSpec::plane_json(const std::string& sim, int64_t n) const {
     return join(sim_dir(sim, data_root), "hires_plane_" + axis + std::to_string(n ? n : nu) + ".json");
@@ -484,8 +347,6 @@ std::optional<bool> PipelineSpec::plane_matches(const std::string& sim, int64_t 
 
 Step PipelineSpec::check_step(const std::string& sim, const std::vector<int64_t>& snaps, int64_t n) const {
     std::vector<std::string> argv = {places().repo + "/scripts/run_ps_dtfe.sh", "-s", sim, "-g", std::to_string(grid)};
-    const QualityMode m = mode();
-    if (m.gpu && *m.gpu) argv.push_back("-m");
     std::vector<int64_t> sn = snaps;
     std::sort(sn.begin(), sn.end());
     for (const auto x : sn) argv.push_back(std::to_string(x));

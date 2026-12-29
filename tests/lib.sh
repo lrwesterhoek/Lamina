@@ -5,8 +5,8 @@
 # every run that names no '--exact' / '--sampled'.
 source "$(dirname "${BASH_SOURCE[0]}")/../scripts/legacy_env.sh"   # DTFE_* settings from before the rename
 unset LAMINA_EXACT_AVERAGE
-# The run mode and the device: the suites' runs were written for the programs' earlier defaults (performance, and the
-# CPU unless '--gpu'), so both are pinned here, which also overrides a login export.
+# The run mode: the suites' runs were written for the programs' earlier default (performance), pinned here, which also
+# overrides a login export; so is the processor for the zoom's forces.
 export LAMINA_RUN_MODE=performance
 export LAMINA_GPU=0
 # The whole log: the suites read its details (short_log_test.py: the short one).
@@ -26,19 +26,6 @@ build_target() {
         BUILD_MODE="$(cat "$3/.build_mode" 2>/dev/null || true)"
         make "$2" ${BUILD_MODE:+"$BUILD_MODE"} >/dev/null
     fi
-}
-
-# gpu_backend_of <object folder>: the GPU backend stamp the Makefile's mode check left there ('metal', the only
-# backend), empty when there is none.
-gpu_backend_of() {
-    if [ -f "$1/.gpu_mode_metal" ]; then echo metal; else echo ""; fi
-}
-
-# require_gpu_backend <object folder>: exits 0 with a SKIP line unless the folder exists without '.gpu_mode_off' and
-# carries the Metal stamp.
-require_gpu_backend() {
-    if [ ! -d "$1" ] || [ -f "$1/.gpu_mode_off" ]; then echo "SKIP: $1 carries no GPU stamp (build with METAL=1)"; exit 0; fi
-    if [ -z "$(gpu_backend_of "$1")" ]; then echo "SKIP: $1 is not a Metal build"; exit 0; fi
 }
 
 # A suite that cannot run (a binary or a feature missing) exits 0 with a SKIP line.
@@ -125,10 +112,8 @@ ps_checkpoint_dir() {
 }
 # key_of <output>: the settings key block of its checkpoint (the header is text; the grids follow it)
 key_of() { LC_ALL=C sed -n '/^key-begin$/,/^key-end$/p;/^header-end$/q' "$1.runlog.checkpoint/checkpoint" 2>/dev/null; }
-# mode_of <log>: the value of the 'run mode' line (the last one: a later line replaces the header's); share_of <log>: of
-# the header's 'GPU share' line
+# mode_of <log>: the value of the 'run mode' line (the last one: a later line replaces the header's)
 mode_of()  { LC_ALL=C sed -n 's/^[[:space:]]*run mode *: //p' "$1" | tail -n 1; }
-share_of() { LC_ALL=C sed -n 's/^[[:space:]]*GPU share *: //p' "$1" | head -n 1; }
 # no_checkpoint_why <child log> [folder]: for a kill case that found no checkpoint, the binary's own reason (its
 # 'could not be written' warning carries the room rule's 'only N GB free' text) and the volume's free space.
 no_checkpoint_why() {

@@ -94,21 +94,6 @@ bool has_zoom_root(const std::string& s) {
     return false;
 }
 
-// pathlib's name of a path string: its last part that is not '' or '.'
-std::string path_name(const std::string& p) {
-    std::string last;
-    size_t i = 0;
-    while (i <= p.size()) {
-        size_t j = p.find('/', i);
-        if (j == std::string::npos) j = p.size();
-        const std::string part = p.substr(i, j - i);
-        if (!part.empty() && part != ".") last = part;
-        i = j + 1;
-    }
-    // a path that is only '/' parts has the name ''
-    return last;
-}
-
 std::string join(const std::string& a, const std::string& b) { return a == "." ? b : a + "/" + b; }
 
 // fnmatch of 'snapdir_*' / '*.runlog.progress' (pathlib: case-sensitive on POSIX, hidden names included)
@@ -444,7 +429,7 @@ RunArgs parse_run_args(const std::string& args_in) {
     const std::string s = py_strip(args_in);
     const auto m = match_argv(s);
     if (!m) return d;
-    d.exe = path_name(s.substr(0, m->exe_end));
+    d.exe = name_of(s.substr(0, m->exe_end));
     d.input = s.substr(m->in_start, m->in_end - m->in_start);
     d.output = py_strip(s.substr(m->out_start, m->out_end - m->out_start));
     for (const std::string* path : {&d.output, &d.input}) {
@@ -452,7 +437,7 @@ RunArgs parse_run_args(const std::string& args_in) {
         if (!sm) continue;
         d.snap = sm->second;
         const size_t start = sm->first;
-        d.sim = path_name(path->substr(0, start + ((*path)[start] == '/' ? 1 : 0)));
+        d.sim = name_of(path->substr(0, start + ((*path)[start] == '/' ? 1 : 0)));
         break;
     }
     return d;
@@ -552,7 +537,7 @@ std::vector<RunningEntry> running_now(const std::vector<std::string>& files, con
         if (const auto it = info.find(p.pid); it != info.end() && it->second.first) e.elapsed_s = *it->second.first;
         e.output = tool_folder(p);
         const RunArgs d = parse_run_args("DTFE x.hdf5 " + e.output);
-        e.sim = d.snap ? d.sim : path_name(e.output);
+        e.sim = d.snap ? d.sim : name_of(e.output);
         e.snap = d.snap;
         if (e.sim.empty()) e.sim = "\xE2\x80\x94";
         e.state = "running";
@@ -757,8 +742,6 @@ std::vector<std::string> running_cells(const RunningEntry& e) {
     if (!gb)
         if (const json::value* v = get("rss_gb")) gb = runlog::py_float(*v);
     std::string state = e.state;
-    if (const json::value* v = get("gpu_retries"); v && state == "running")
-        if (const auto n = runlog::py_int(*v); n && *n) state += ", " + runlog::retries_text(*n);
     char snap[32] = "";
     if (e.snap) std::snprintf(snap, sizeof snap, "%03lld", static_cast<long long>(*e.snap));
     const std::string mem = gb ? gb::memory(*gb * gb::kMemory) : dash;

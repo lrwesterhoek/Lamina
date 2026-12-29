@@ -349,14 +349,6 @@ std::string join(const std::string& a, const std::string& b) {
 }
 
 bool stat_ok(const std::string& p, struct stat& st) { return ::stat(p.c_str(), &st) == 0; }
-bool is_file(const std::string& p) {
-    struct stat st;
-    return stat_ok(p, st) && S_ISREG(st.st_mode);
-}
-bool is_dir(const std::string& p) {
-    struct stat st;
-    return stat_ok(p, st) && S_ISDIR(st.st_mode);
-}
 
 // os.stat's st_mtime as CPython computes it (seconds + nanoseconds * 1e-9 in double)
 double mtime_of(const struct stat& st) {
@@ -370,19 +362,6 @@ std::optional<double> mtime(const std::string& p) {
     struct stat st;
     if (!stat_ok(p, st)) return std::nullopt;
     return mtime_of(st);
-}
-
-// The entries of a folder in the order the file system lists them (os.scandir), without '.' and '..'.
-std::vector<std::string> list_dir(const std::string& d) {
-    std::vector<std::string> out;
-    DIR* dir = ::opendir(d.c_str());
-    if (!dir) return out;
-    while (const dirent* e = ::readdir(dir)) {
-        const std::string n = e->d_name;
-        if (n != "." && n != "..") out.push_back(n);
-    }
-    ::closedir(dir);
-    return out;
 }
 
 std::optional<std::string> read_bytes(const std::string& p, int64_t offset = 0, int64_t count = -1) {
@@ -632,10 +611,6 @@ std::string py_str(const json::value& v) {
 
 }  // namespace
 
-std::string retries_text(int64_t total) {
-    return total ? std::to_string(total) + (total == 1 ? " GPU retry" : " GPU retries") : "";
-}
-
 std::string progress_text(const json::object* d) {
     if (!d || d->empty()) return "";
     std::vector<std::string> bits;
@@ -669,11 +644,6 @@ std::string progress_text(const json::object* d) {
         }
         if (const json::value* r = get("rss_gb")) {
             if (const auto v = py_float(*r)) bits.push_back(fmt_fixed(*v, 1) + " GB");
-        }
-        const json::value* g = get("gpu_retries");
-        if (truthy(g)) {
-            const auto n = py_int(*g);
-            if (n && *n) bits.push_back(retries_text(*n));
         }
     }
     std::string out;
@@ -751,10 +721,9 @@ int64_t to_int(std::string_view s) {
     return v;
 }
 
-}  // namespace
-
-std::string read_device(std::string_view t, size_t pos, size_t endpos) {
-    const size_t end = std::min(endpos, t.size());
+// The device that a run's header names in t[pos, end): 'cpu', 'gpu' (runs of older versions) or ''
+std::string read_device(std::string_view t, size_t pos, size_t end) {
+    if (t.substr(pos, end - pos).find("the GPU deposit was removed") != std::string_view::npos) return "cpu";   // (with --gpu)
     std::string val;
     bool any = false;
     size_t p = line_start_from(t, pos, end);
@@ -774,6 +743,8 @@ std::string read_device(std::string_view t, size_t pos, size_t endpos) {
     if (starts_with(val, "CPU")) return "cpu";
     return val.find(" GPU") != std::string::npos ? "gpu" : "";
 }
+
+}  // namespace
 
 // ===================================================================================================== records
 bool RunRecord::older() const { return !command.empty() && header_run_mode.empty(); }
@@ -1667,14 +1638,13 @@ std::vector<Note> stale_reasons(const RunRecord& rec) {
     return out;
 }
 
-EstimateQuery query_of(const std::vector<std::string>& argv, const std::string& run_mode, std::optional<bool> gpu) {
+EstimateQuery query_of(const std::vector<std::string>& argv, const std::string& run_mode) {
     RunRecord r;
     if (!argv.empty()) r.binary = basename_of(argv[0]);
     for (const auto& a : argv) r.command += (r.command.empty() ? "" : " ") + a;
     EstimateQuery q;
     q.grid = r.grid().value_or(0);
     q.estimator = r.estimator();
-    q.gpu = gpu;
     q.sliced = r.sliced();
     q.precision = r.precision();
     q.dim = r.dim();
@@ -1702,7 +1672,7 @@ std::pair<std::vector<times::Timing>, times::Timing> grid_timings(const std::vec
     std::vector<times::Timing> runs;
     for (const auto& r : records) {
         if (!r.ok || r.shortened || r.older() || !r.wall_seconds || !r.grid() || r.estimator() != q.estimator ||
-            (q.gpu && r.gpu() != *q.gpu) || r.sliced() != q.sliced || r.precision() != q.precision || r.dim() != q.dim ||
+            r.gpu() || r.sliced() != q.sliced || r.precision() != q.precision || r.dim() != q.dim ||
             (!q.run_mode.empty() && r.run_mode() != q.run_mode) || (q.exact && r.exact() != *q.exact) ||
             (q.nsub && r.nsub() != q.nsub) || r.method() != q.method)
             continue;

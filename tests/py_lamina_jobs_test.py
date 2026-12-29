@@ -89,8 +89,7 @@ def py_report(d):
          "command": {"argv": argv, "env": env}, "shell_line": s.shell_line(),
          "steps": [_job_reports.step_json(st) for st in steps],
          "script": script, "summary": rs.job_summary("grids", s), "precision": rs.job_precision(s),
-         "mixes": rs.job_mixes(s), "partition": rs.job_partition(s),
-         "concurrency": rs.job_concurrency(s), "memory_budget": rs.job_memory_budget(s),
+         "partition": rs.job_partition(s), "concurrency": rs.job_concurrency(s), "memory_budget": rs.job_memory_budget(s),
          "advanced_refused": [list(kv) for kv in rs.advanced_refused(s).items()],
          "advanced_rows": list(rs.advanced_rows(s)), "advanced_text": rs.advanced_text(s),
          "advanced_problems": [list(p) for p in rs.advanced_problems(s)]}

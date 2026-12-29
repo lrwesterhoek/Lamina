@@ -50,7 +50,7 @@ static inline void psFixedToReal(PSPassCtx const &passCtx, PSGridsCtx const &gri
     // Grid by grid (fxg), each grid's words freed before the next is converted; the mass words last, into the float density
     // (see massFx) that the rho/rho_bar conversion reads. The 4 B float grid and the 8 B words briefly coexist.
     psCentralMoments( passCtx, gridsCtx, fx );   // (from all three sums' words)
-    for (int g = 0; g < PS_FX_CPU_N; ++g) fx.toReal( g );
+    for (int g = 0; g < PS_FX_N; ++g) fx.toReal( g );
     if ( fx.face )   // --face-gradient: the face sums, the same way (normalizePhaseSpace turns them into the gradient)
     {
         if ( fx.faceCompact )   // (each face once: its upper cell's lower face)
@@ -81,9 +81,9 @@ static inline void psFixedToReal(PSPassCtx const &passCtx, PSGridsCtx const &gri
         } );
         massFx.release();
         massFxOn = false;
-        // The dispersion's own mass normalizer (dispWeight) sums the very shares this grid sums, at the same sites (the GPU's
-        // dispw likewise), so it takes these exact sums too (a float sum of its own would part from them at the last bit);
-        // dispWeight may be EMPTY here (dwOffL in the loop).
+        // The dispersion's own mass normalizer (dispWeight) sums the very shares this grid sums, at the same sites, so it takes
+        // these exact sums too (a float sum of its own would part from them at the last bit); dispWeight may be EMPTY here
+        // (dwOffL in the loop).
         if ( dispNeedsOwnWeight )
             dispWeight = quantities->density;
     }
@@ -204,11 +204,6 @@ static inline void psMassAuditLine(PSPassCtx const &passCtx, bool const massAudi
           << " (c) deg0 " << audit.deg0 << " [" << audit.nDeg0 << " vertices; kept tets touching one " << audit.nTetsDeg0 << "]"
           << " (d) dropped " << audit.nDropped << " owned tets (rho_bar V_lag " << audit.dropped << "), after the filter "
           << audit.after << " [" << audit.nAfter << "]";
-        if ( audit.gpuHanded >= 0. )
-            s << " (e) gpu handed " << audit.gpuHanded << " deferred " << audit.gpuDeferred << " fixed-point " << audit.gpuFixed
-              << " (handed-deferred-fixed " << ( audit.gpuHanded - audit.gpuDeferred - audit.gpuFixed ) << ")"
-              << " float grid " << audit.gpuFloat << " (rel " << rel(audit.gpuFloat, audit.gpuFixed) << ")"
-              << " released " << audit.released << " gained " << audit.releasedGain;
         s << " (f) cpu tets " << audit.cpuTets << " [" << audit.nCpuTets << "] shares " << audit.cpuShares
           << " gained " << audit.cpuGain << " (shares/tets-1 " << rel(audit.cpuShares, audit.cpuTets)
           << ", gained/shares-1 " << rel(audit.cpuGain, audit.cpuShares) << ")"
@@ -363,13 +358,10 @@ static inline void psExportStreams(PSPassCtx const &passCtx, PSGridsCtx const &g
 }
 
 // The pass's phase split and the run's totals so far (psPhaseTotalUs), one line each.
-static inline void psPhaseReport(PSPassCtx const &passCtx, double (&phaseSec)[PS_PH_N], bool const metalDeposited,
-                                 std::vector<uint32_t> &deferredOrd)
+static inline void psPhaseReport(PSPassCtx const &passCtx, double (&phaseSec)[PS_PH_N])
 {
     MESSAGE::Message &message = passCtx.message;
-    size_t const nDeferredHere = metalDeposited ? deferredOrd.size() : 0;
     for (int k = 0; k < PS_PH_N; ++k) psPhaseTotalUs[k] += (long long)( phaseSec[k] * 1e6 );
-    psPhaseTotalDeferred += (long long)nDeferredHere;
     int const nPasses = ++psPhasePasses;
     {
         std::ostringstream line, total;
@@ -382,11 +374,6 @@ static inline void psPhaseReport(PSPassCtx const &passCtx, double (&phaseSec)[PS
             if ( phaseSec[k] <= 0. && tot <= 0. ) continue;   // a phase this build/run never enters
             line  << (first ? "" : ", ") << psPhaseName[k] << " " << phaseSec[k] << " s";
             total << (first ? "" : ", ") << psPhaseName[k] << " " << tot << " s";
-            if ( k == PS_PH_DEFERRED )
-            {
-                line  << " (" << nDeferredHere << " tets)";
-                total << " (" << psPhaseTotalDeferred.load() << " tets)";
-            }
             first = false;
         }
         message << MESSAGE::cGreen() << "  >>> field interpolation phases: " << line.str() << "\n"

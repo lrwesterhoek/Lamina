@@ -14,26 +14,22 @@ VoidShares void_shares(TableWriter& t, const OutputInput& in, const CatalogueOpt
     const double kNan = std::numeric_limits<double>::quiet_NaN();
     const CatalogueResult cr = catalogue_for(in, o, who, say);
     const VoidCatalogue& cat = cr.cat;
-    const std::vector<double> r_all = r_v_mpc_of(cat, "crossing");
-    std::vector<uint8_t> sel(cat.size());
-    for (size_t i = 0; i < cat.size(); i++) sel[i] = cat.well_resolved[i] && std::isfinite(r_all[i]);
-    if (!keep_overlaps) sel = distinct_mask(cat, sel);
-    std::vector<int64_t> index;
+    const VoidSample voids = void_sample(cat, r_v_mpc_of(cat, "crossing"), false, keep_overlaps);
+    const std::vector<int64_t>& index = voids.rows;
+    const std::vector<double>& r_mpc = voids.r;
     std::vector<Cell> cells;
     std::vector<std::array<double, 3>> centres;
-    std::vector<double> r_mpc, r_cells;
-    for (size_t i = 0; i < cat.size(); i++) {
-        if (!sel[i]) continue;
-        index.push_back(int64_t(i));
+    std::vector<double> r_cells;
+    for (size_t v = 0; v < index.size(); v++) {
+        const Cell& at = cat.coords[size_t(index[v])];
         std::array<double, 3> f{};
         Cell c{};
         for (size_t a = 0; a < 3; a++) {
-            f[a] = (double(cat.coords[i][a]) + 0.5) / double(cat.frame.n);
+            f[a] = (double(at[a]) + 0.5) / double(cat.frame.n);
             c[a] = std::min<int64_t>(g - 1, int64_t(f[a] * double(g)));
         }
         centres.push_back(f), cells.push_back(c);
-        r_mpc.push_back(r_all[i]);
-        r_cells.push_back(r_all[i] / cat.frame.cell_mpc * double(g) / double(cat.frame.n));
+        r_cells.push_back(r_mpc[v] / cat.frame.cell_mpc * double(g) / double(cat.frame.n));
     }
     VoidShares out;
     out.x = {0.25, 0.5, 0.75, 1.0};

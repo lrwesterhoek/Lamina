@@ -6,7 +6,6 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
-#include <QPointer>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStandardItemModel>
@@ -15,12 +14,12 @@
 #include <algorithm>
 #include <array>
 #include <set>
-#include <thread>
 #include <utility>
 
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_hires.h"
 #include "../analysis/explore_voids.h"
+#include "../analysis/json_get.h"
 #include "../analysis/presets3d.h"
 #include "explore_3d_ui.h"
 #include "explore_canvas.h"
@@ -31,6 +30,7 @@
 #include "explore_voids_ui.h"
 #include "explore_zoom_ui.h"
 #include "folders.h"
+#include "off_window.h"
 #include "widgets.h"
 #include "wrap_row.h"
 
@@ -40,7 +40,6 @@ namespace json = boost::json;
 namespace ex = lamina::explore;
 
 namespace {
-std::string ss_of(const json::value& v) { return std::string(v.as_string()); }
 bool loose(std::string_view key) { return !key.empty() && key[0] == '~'; }
 std::string control(std::string_view key) { return std::string(loose(key) ? key.substr(1) : key); }
 constexpr std::string_view kPanels = "grid_rows";      // among a preset's settings: the figure grid's panels (GridPanel::rows)
@@ -253,7 +252,7 @@ std::shared_ptr<void> ExploreControls::by_preset() {
 
 json::object ExploreControls::own_now(const PresetOn& on, json::object now) const {
     // (its field is not among those of the output shown: what the menu went to is nobody's choice)
-    if (const json::value* f = on.as_set.if_contains("field"); f && f->is_string() && field_->findData(qs(ss_of(*f))) < 0)
+    if (const json::value* f = on.as_set.if_contains("field"); f && f->is_string() && field_->findData(qs(json_str(*f))) < 0)
         for (const char* k : {"field", "component"})
             if (const json::value* v = on.as_set.if_contains(k)) now[k] = *v;
     json::object own = own_state(on.own, on.as_set, now);
@@ -273,9 +272,9 @@ json::object ExploreControls::own_now(const PresetOn& on, json::object now) cons
     }
     // (a cell of the grid, chosen while the preset had a stack off: the stack's slice there)
     if (const json::value *h = own.if_contains("hires"), *a = own.if_contains("axis"), *k = own.if_contains("index");
-        by_hand && current_ && current_->dim == 3 && stack_shown_.empty() && h && h->is_string() && ex::is_stack(ss_of(*h)) && a && a->is_int64() && k && k->is_int64())
+        by_hand && current_ && current_->dim == 3 && stack_shown_.empty() && h && h->is_string() && ex::is_stack(json_str(*h)) && a && a->is_int64() && k && k->is_int64())
         try {
-            own["index"] = ex::stack_index_for(*current_, ss_of(*h), k->as_int64(), int(a->as_int64()));
+            own["index"] = ex::stack_index_for(*current_, json_str(*h), k->as_int64(), int(a->as_int64()));
         } catch (const std::exception&) {        // (it has gone)
         }
     return own;
@@ -298,12 +297,12 @@ json::object ExploreControls::end_preset(bool back, bool next) {
         const json::value *f = own.if_contains("field"), *c = own.if_contains("component");
         if (!f || !c || !c->is_string() || value_of(field_) != *f) return;
         set_value(component_, *c);
-        if (value_of(component_) != *c) component_kept_ = qs(ss_of(*c)), fill_component();       // (not in this view's menu: there again where it is)
+        if (value_of(component_) != *c) component_kept_ = qs(json_str(*c)), fill_component();       // (not in this view's menu: there again where it is)
     };
     // the user's field is not among those of the output shown, and the preset's is: the first, as show_output has it
     const auto field_there = [&] {
         const json::value *f = own.if_contains("field"), *set = on.as_set.if_contains("field");
-        if (f && f->is_string() && set && *set != *f && value_of(field_) == *set && field_->findData(qs(ss_of(*f))) < 0) field_->setCurrentIndex(0);
+        if (f && f->is_string() && set && *set != *f && value_of(field_) == *set && field_->findData(qs(json_str(*f))) < 0) field_->setCurrentIndex(0);
     };
     // (panels opened by hand since: the user's own stay, others go back with the map from the preset's field)
     grid_apart_ = back && !still && grid_->shown() && grid_follow_ && (users || !grid_->shows({grid_follow_->field, grid_follow_->component}));
@@ -330,7 +329,7 @@ json::object ExploreControls::end_preset(bool back, bool next) {
                 continue;
             }
             const json::value* set = on.set.if_contains(*key);
-            const bool lost = w == field_ && set && set->is_string() && field_->findData(qs(ss_of(*set))) < 0;      // (not here: own_now)
+            const bool lost = w == field_ && set && set->is_string() && field_->findData(qs(json_str(*set))) < 0;      // (not here: own_now)
             if (!w || !set || (value_of(w) != *set && !lost)) continue;
             const bool grey = !w->isEnabled();       // (by the preset's picture)
             if (grey) w->setEnabled(true);
@@ -346,7 +345,7 @@ json::object ExploreControls::end_preset(bool back, bool next) {
         // the hi-res slice, also one that a place in the box took away; of a stack its own slice
         if (const json::value* h = own.if_contains("hires"); h && h->is_string() && value_of(hires_) != *h) {
             set_value(hires_, *h);
-            if (hires_data().empty() && hires_looks_ > 0) hires_wait_ = ss_of(*h);        // (its menu is still looked up: hires_look brings it)
+            if (hires_data().empty() && hires_looks_ > 0) hires_wait_ = json_str(*h);        // (its menu is still looked up: hires_look brings it)
             const json::value *a = own.if_contains("axis"), *k = own.if_contains("index");
             if (stays && !stack_shown_.empty() && a && k && a->is_int64() && k->is_int64())
                 axis_->setCurrentIndex(int(a->as_int64())), index_->setValue(int(k->as_int64()));
@@ -492,17 +491,13 @@ void ExploreControls::panels_along(const std::shared_ptr<const ex::OutputSet>& f
 
 std::array<std::string, 2> ExploreControls::own_shown() const {
     const PresetOn& on = *preset_on_;
-    const auto of = [](const json::object& d, const char* k) {
-        const json::value* v = d.if_contains(k);
-        return v && v->is_string() ? ss_of(*v) : std::string();
-    };
-    const std::string its = of(on.as_set, "field");
+    const std::string its = jget::str(on.as_set, "field");
     const std::string shows = component_kept_.isEmpty() ? ss(component_->currentData().toString()) : ss(component_kept_);
-    if (!its.empty() && field_->findData(qs(its)) >= 0 && (ss(field_->currentData().toString()) != its || shows != of(on.as_set, "component"))) {
+    if (!its.empty() && field_->findData(qs(its)) >= 0 && (ss(field_->currentData().toString()) != its || shows != jget::str(on.as_set, "component"))) {
         const GridFollow now = map_now();          // (another one by hand)
         return {now.field, now.component};
     }
-    const std::string field = of(on.own, "field"), component = of(on.own, "component");
+    const std::string field = jget::str(on.own, "field"), component = jget::str(on.own, "component");
     return {field, component == "magnitude" && !ex::is_shear_field(field) ? "norm" : component};
 }
 
@@ -562,14 +557,10 @@ void ExploreControls::preset_page(const std::string& layout, const json::array& 
 
 void ExploreControls::preset_read(std::function<void()> read, std::function<void()> done) {
     preset_reads_++;
-    std::thread([self = QPointer<ExploreControls>(this), read = std::move(read), done = std::move(done)] {
-        read();
-        QMetaObject::invokeMethod(qApp, [self, done] {
-            if (!self) return;
-            self->preset_reads_--;
-            done();
-        });
-    }).detach();
+    off_window(this, [read = std::move(read)] { return read(), true; }, [done = std::move(done)](ExploreControls& x, bool) {
+        x.preset_reads_--;
+        done();
+    });
 }
 
 void ExploreControls::marks_redraw(const std::optional<SliceGeom>& g) {
@@ -625,7 +616,7 @@ void ExploreControls::restore_preset(const json::object& d, json::object as_set)
     const auto of = [&](const char* k) { return d.if_contains(k); };
     const json::value *id = of("id"), *view = of("view"), *before = of("before"), *set = of("set"), *own = of("own");
     if (!id || !id->is_string() || !before || !before->is_object() || !set || !set->is_object() || !own || !own->is_object()) return;
-    PresetOn on{.id = ss_of(*id), .before = before->as_object(), .set = set->as_object(), .own = own->as_object(), .as_set = std::move(as_set),
+    PresetOn on{.id = json_str(*id), .before = before->as_object(), .set = set->as_object(), .own = own->as_object(), .as_set = std::move(as_set),
                 .restored = true, .place_set = keep_frac_, .axis_own = keep_axis_, .axis_set = keep_axis_, .out = current_, .last = current_};
     for (size_t k = 0; k < kPictureKeys.size(); k++)
         if (view && view->is_string() && view->as_string() == kPictureKeys[k]) on.view = Picture(k);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # PS-DTFE --ps-halo-release correctness on the Zel'dovich pancake and a --crossed-waves snapshot.
-#   A releases tetrahedra, mean density kept   B single-stream cells bit-identical   C partition/thread invariance   D GPU parity
+#   A releases tetrahedra, mean density kept   B single-stream cells bit-identical   C partition/thread invariance
 # Usage: tests/ps_halo_release_check.sh [--no-build]
 
 set -euo pipefail
@@ -24,8 +24,6 @@ echo "============================================================"
 
 build_target "${1:-}" PS-DTFE o_ps
 [ -x "${BIN}" ] || { echo "FAIL: ${BIN} not built"; exit 1; }
-GPU_BUILT=0
-[ -f o_ps/.gpu_mode_off ] || GPU_BUILT=1
 
 # capture FIRST -- piping the binary straight into grep -q would SIGPIPE it under pipefail
 # a help that fails is a broken binary, not a missing feature (skip_or_fail, tests/lib.sh)
@@ -67,29 +65,20 @@ echo ">> run 5: pancake, released, --partition 2 2 2, 1 thread"
 run 1 "${TMP}/phr_pan_p1" "${SNAP_PAN}" --periodic --ps-halo-release "${D}" --partition 2 2 2
 echo ">> run 6: pancake, released, --partition 2 2 2, ${NPROC} threads"
 run "${NPROC}" "${TMP}/phr_pan_pN" "${SNAP_PAN}" --periodic --ps-halo-release "${D}" --partition 2 2 2
-if [ "${GPU_BUILT}" -eq 1 ]; then
-    echo ">> run 7: pancake, released, --gpu (GPU parity)"
-    run 1 "${TMP}/phr_pan_gpu" "${SNAP_PAN}" --periodic --ps-halo-release "${D}" --gpu
-else
-    echo ">> run 7 skipped (CPU-only build: no GPU parity to check)"
-fi
 
 released_count() {  # sum of the per-pass 'released N halo-interior' lines in a log
     grep -o 'released [0-9]* halo-interior' "$1" 2>/dev/null | awk '{s+=$2} END {print s+0}'
 }
 REL_PAN="$(released_count "${TMP}/phr_pan_rel.log")"
 REL_CRW="$(released_count "${TMP}/phr_crw_rel.log")"
-REL_GPU=0
-[ "${GPU_BUILT}" -eq 1 ] && REL_GPU="$(released_count "${TMP}/phr_pan_gpu.log")"
 
 echo ">> checking the numbers ..."
-"${PY}" - "${TMP}" "${GRID}" "${GPU_BUILT}" "${REL_PAN}" "${REL_CRW}" "${REL_GPU}" <<'PY'
+"${PY}" - "${TMP}" "${GRID}" "${REL_PAN}" "${REL_CRW}" <<'PY'
 import sys
 import numpy as np
 import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
-tmp, grid, gpu, rel_pan, rel_crw, rel_gpu = (sys.argv[1], int(sys.argv[2]), int(sys.argv[3]),
-                                             int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]))
+tmp, grid, rel_pan, rel_crw = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 ncell = grid ** 3
 fails = []
 
@@ -147,27 +136,6 @@ for ext, nc in ((".den", 1), (".a_den", 1), (".vel", 3)):
     scale = float(np.abs(f1).max()) + 1e-30
     dmax = float(np.abs(f1 - fN).max()) / scale
     check(f"C partitioned{ext} thread-invariant", dmax < 1e-3, f"max rel = {dmax:.3e}")
-
-# ---------- (D) GPU parity ----------
-if gpu:
-    check("D GPU released count == CPU", rel_gpu == rel_pan,
-          f"gpu {rel_gpu} vs cpu {rel_pan} (classification must be identical)")
-    dg = load(f"{tmp}/phr_pan_gpu", ".den")
-    sg = load(f"{tmp}/phr_pan_gpu", ".streams")
-    df = load(f"{tmp}/phr_pan_rel", ".den")
-    sf = load(f"{tmp}/phr_pan_rel", ".streams")
-    eq = float((sf == sg).mean())
-    mrel = float(np.abs(df - dg).mean() / (np.abs(df).max() + 1e-30))
-    if _os.environ.get("LAMINA_TEST_PRECISION") == "double":
-        # the double build gives the float GPU kernels float copies of its double tetrahedra (ps_double_check D5),
-        # so exact equality is a single-build contract
-        check("D GPU streams match CPU (double build: float kernel geometry)", eq >= 1 - 1e-4,
-              f"{eq*100:.4f}% equal (at least 99.99%)")
-    else:
-        check("D GPU streams match CPU", eq == 1.0, f"{eq*100:.4f}% equal (exact inside test on both: must be 100%)")
-    check("D GPU density matches CPU", mrel < 1e-4, f"mean rel = {mrel:.3e}")
-else:
-    print("   SKIP D GPU parity (CPU-only build)")
 
 print("-" * 60)
 if fails:

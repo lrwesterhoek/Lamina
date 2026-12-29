@@ -1,6 +1,6 @@
 /* The run's progress sidecar '<output>.runlog.progress': a small JSON file ({pid, phase, done, total, elapsed_s, eta_s,
-   rss_gb, gpu_retries, gpu_retries_by_cause, predicted_gb, peak_gb, updated}) rewritten at every phase change and
-   partition so the launcher can follow a run. Memory is in GB (gb_units.h), -1 = unknown. */
+   rss_gb, predicted_gb, peak_gb, updated}) rewritten at every phase change and partition so the launcher can follow a
+   run. Memory is in GB (gb_units.h), -1 = unknown. */
 
 /* Written atomically ('.tmp.<pid>' then rename). Removed on success and by the atexit handler on an error (throwError
    ends in exit(), which skips main()'s destructors); a leftover means a live or killed run, or phase 'rescued' (exit 3:
@@ -8,7 +8,6 @@
 #ifndef RUN_PROGRESS_H
 #define RUN_PROGRESS_H
 
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -23,19 +22,6 @@
 #include "user_options.h"
 #include "env_knobs.h"
 #include "gb_units.h"
-
-#ifdef PHASE_SPACE
-// failed GPU command buffers (3 failures of one chunk send the partition to the CPU), counted by the GPU host
-// (ps_metal_host.cc), defined in ps_interpolation.cc
-extern std::atomic<int> psGpuRetries;
-extern std::atomic<int> psGpuRetriesByCause[4];   // innocent, timeout, oom, other
-#else
-// the standard binary's, same policy (dtfe_metal_host.cc), defined in averaged_interpolation_1.cc; zero in a CPU-only build
-extern std::atomic<int> dtfeGpuRetries;
-extern std::atomic<int> dtfeGpuRetriesByCause[4];   // innocent, timeout, oom, other
-// the sub-domain deposits since the last reset that were meant for the GPU (asked or picked) and ran on the CPU instead
-int dtfeGpuFallbacksTaken(bool reset = false);
-#endif
 
 struct RunProgress
 {
@@ -82,8 +68,8 @@ inline double runProgressRss()
 }
 
 // the peak memory of this process so far, in bytes; -1 when unknown. macOS: the peak physical footprint (the
-// ledger /usr/bin/time -l reports as 'peak memory footprint'; it includes the GPU's shared buffers), else the
-// maximum RSS. *maxRss (optional) gets the maximum RSS in bytes either way (ru_maxrss: bytes on macOS, KB on Linux)
+// ledger /usr/bin/time -l reports as 'peak memory footprint'), else the maximum RSS. *maxRss (optional) gets the maximum
+// RSS in bytes either way (ru_maxrss: bytes on macOS, KB on Linux)
 inline double runProgressPeak(double *maxRss = nullptr)
 {
     double rss = -1.;
@@ -163,25 +149,6 @@ inline double runProgressLoopPeak()
     return p.loopPeak;
 }
 
-inline int runProgressGpuRetries()
-{
-#ifdef PHASE_SPACE
-    return psGpuRetries.load();
-#else
-    return dtfeGpuRetries.load();
-#endif
-}
-
-// the failed attempts of one cause: 0 innocent victim, 1 timeout, 2 out of memory, 3 other
-inline int runProgressGpuRetries(int cause)
-{
-#ifdef PHASE_SPACE
-    return ( cause >= 0 and cause < 4 ) ? psGpuRetriesByCause[cause].load() : 0;
-#else
-    return ( cause >= 0 and cause < 4 ) ? dtfeGpuRetriesByCause[cause].load() : 0;
-#endif
-}
-
 // (re)writes the sidecar from the current state; the caller holds the mutex
 inline void runProgressWriteLocked(RunProgress &p)
 {
@@ -189,21 +156,14 @@ inline void runProgressWriteLocked(RunProgress &p)
     double const elapsed = std::chrono::duration<double>( std::chrono::steady_clock::now() - p.start ).count();
     double const rss = runProgressRss();
     double const peak = runProgressPeak();
-    // the four causes loaded ONCE and the total written as THEIR sum: a host bumps psGpuRetries and
-    // the cause's counter as two increments, and this write may run while another partition's deposit fails
-    // (--max-concurrent >= 2), so five separate loads could print a total its causes do not add up to
-    int byCause[4];
-    for ( int k = 0; k < 4; ++k ) byCause[k] = runProgressGpuRetries( k );
-    int const retries = byCause[0] + byCause[1] + byCause[2] + byCause[3];
     std::string const tmp = p.path + ".tmp." + std::to_string( long( ::getpid() ) );
     FILE *f = std::fopen( tmp.c_str(), "w" );
     if ( not f ) return;   // the output folder is not writable now: the progress is a convenience, never fatal
     std::fprintf( f, "{\"pid\": %ld, \"phase\": \"%s\", \"done\": %ld, \"total\": %ld, \"elapsed_s\": %.1f, "
-                     "\"eta_s\": %.1f, \"rss_gb\": %.3f, \"gpu_retries\": %d, \"gpu_retries_by_cause\": "
-                     "{\"innocent\": %d, \"timeout\": %d, \"oom\": %d, \"other\": %d}, \"predicted_gb\": %.3f, "
+                     "\"eta_s\": %.1f, \"rss_gb\": %.3f, \"predicted_gb\": %.3f, "
                      "\"peak_gb\": %.3f, \"updated\": %ld}\n",
                   long( ::getpid() ), p.phase.c_str(), p.done, p.total, elapsed, p.eta,
-                  rss < 0. ? -1. : rss / gb::kMemory, retries, byCause[0], byCause[1], byCause[2], byCause[3],
+                  rss < 0. ? -1. : rss / gb::kMemory,
                   p.predicted < 0. ? -1. : p.predicted / gb::kMemory, peak < 0. ? -1. : peak / gb::kMemory,
                   long( std::time( nullptr ) ) );
     bool const ok = std::fflush( f ) == 0;

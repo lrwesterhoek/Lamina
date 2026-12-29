@@ -185,22 +185,7 @@ struct AutoTuneReport
     bool   valid = false;
     int    partition = 1, maxConcurrent = 1;
     double predicted = 0., fixed = 0., budget = 0., pts = 0.;   // bytes
-    double fixedLoop = 0.;      // standard DTFE: 'fixed' while the partition loop runs (its grids only; 0: as fixed)
-    double perPartition = 0.;   // bytes each partition in flight adds; under PS-DTFE's lane share the first adds laneOnce
-                                // more (the run's memory gate waits for perPartition + laneOnce + gpuSnapshot)
-    double lookAhead = 0.;      // bytes the partition look-ahead adds to 'predicted' (0: none runs)
-    double gpuSnapshot = 0.;    // bytes of the GPU deposit's host snapshot (with --grid-window: and of the deposit's window
-                                // grids), held by ONE partition at a time (in 'predicted')
-    bool   mixedLanes = false;  // PS-DTFE: a mixed run's split ('--gpu-share' < 1): gpuSnapshot is also the GPU lock
-                                // holder's device and host grids (booked once: onceBytes)
-    double laneOnce = 0.;       // PS-DTFE lane share (auto_tune.cc laneShareCut): what the first partition in flight holds
-                                // beyond each other one, in 'predicted' once (0: every lane booked whole)
-    double onceBytes = 0.;      // PS-DTFE: what 'predicted' books once beside its lanes, whatever the count in flight:
-                                // gpuSnapshot (one deposit holds the GPU at a time) and laneOnce (0 on the CPU). The
-                                // dynamic concurrency's ledger books it once and each lane as 'predicted' does
-                                // (DTFE.cpp psOnceBytes; PartitionMemoryGate::once)
-    double predictedWholeLanes = 0.;   // ... 'predicted' with every lane whole: the staged merge's park room
-    int    inFlightCap = 0;     // ... the most partitions in flight that booking holds for (0: no limit)
+    double perPartition = 0.;   // bytes each partition in flight adds
     double streamsEstimate = -1., streamsBudgeted = 0.;
     // PS-DTFE, for the partition loop's dynamic concurrency: whether the tuner chose the concurrency (a
     // user's --max-concurrent is kept as given), and what the run still allocates once its partitions are in flight --
@@ -213,9 +198,6 @@ struct AutoTuneReport
     // over it (ScratchAlloc::ZeroFillScope): the particles + the grids on the heap + the largest pre-sized grid.
     // 'predicted' is at least this (0: no scratch-backed grid, or Linux, where the scope is a no-op)
     double reservePeak = 0.;
-    // PS-DTFE with the face walk beside the GPU deposit (ps_interpolation.cc PSEarlyFaceWalk): the face sums' words
-    // one partition holds through its device call, booked beside every lane's hold (in 'predicted'; 0: no such walk)
-    double faceWalk = 0.;
     // PS-DTFE: the bytes of the full-size grids, in memory or under '--scratch-dir': all of them at their most, the ones of
     // the partition loop (a checkpoint's size), and what the partitions in flight add under '--scratch-dir'
     double fullGrids = 0., loopGrids = 0., scratchLanes = 0.;
@@ -224,38 +206,24 @@ struct AutoTuneReport
     std::string line() const
     {
         if ( not valid ) return "AUTO-TUNE-REPORT unsupported";
-        // (the GPU snapshot and the look-ahead are in 'predicted' too, listed so a check can see each term, and so
-        // are the face walk's words and the scratch folder's bytes, only where there are any, so every other line stays
-        // as it was; the parsers read key=value pairs, and over_budget stays last)
-        char walk[64] = "", file[64] = "", slow[240] = "";
-        if ( faceWalk > 0. ) snprintf( walk, sizeof(walk), "facewalk_gb=%.3f ", faceWalk/gb::kMemory );
+        // (the scratch folder's bytes only where there are any; the parsers read key=value pairs, and over_budget stays last)
+        char file[64] = "", slow[240] = "";
         if ( scratch > 0. ) snprintf( file, sizeof(file), "scratch_b=%.0f ", scratch );
         if ( not slower.empty() ) snprintf( slow, sizeof(slow), "slower=%s ", slower.c_str() );
         char b[800];
         snprintf( b, sizeof(b), "AUTO-TUNE-REPORT partition=%d mc=%d predicted_gb=%.2f budget_gb=%.2f "
-                  "fixed_gb=%.2f pts_gb=%.3f streams_est=%.3f streams_budget=%.3f snapshot_gb=%.3f lookahead_gb=%.3f "
-                  "%s%s%sover_budget=%d",
+                  "fixed_gb=%.2f pts_gb=%.3f streams_est=%.3f streams_budget=%.3f %s%sover_budget=%d",
                   partition, maxConcurrent, predicted/gb::kMemory, budget/gb::kMemory, fixed/gb::kMemory, pts/gb::kMemory,
-                  streamsEstimate, streamsBudgeted, gpuSnapshot/gb::kMemory, lookAhead/gb::kMemory, walk, file, slow,
-                  predicted > budget ? 1 : 0 );
+                  streamsEstimate, streamsBudgeted, file, slow, predicted > budget ? 1 : 0 );
         return b;
     }
 };
 
-// Chooses --partition / --max-concurrent when the user did not give them (auto_tune.cc). 'metalActive' =
-// the GPU deposit will actually run (flag given AND compiled in). Mutates userOptions.
+// Chooses --partition / --max-concurrent when the user did not give them (auto_tune.cc). Mutates userOptions.
 AutoTuneReport autoTunePartitioning(User_options &u,
                                     size_t const nParticles,
                                     bool const userSampling,
-                                    bool const metalActive,
                                     std::vector<Particle_data> const *particles = nullptr);
-
-/* '--gpu-share auto' (PS-DTFE; DTFE.cpp psResolveGpuShare, before the plan): the per mille of a partitioned '--gpu' run's
-   exact deposits that run on the GPU, the rest on the free cores. In performance (single build, no LAMINA_MASS_AUDIT,
-   from LAMINA_AUTO_MINN particles, >= 4 start-up threads N0): 50*lround(20/(1 + rho (N0 - 1.8))) clamped to [500, 1000]
-   (rho 0.09, fitted on the 10-core M1 Max); else 1000. everyMode ('--gpu-share mixed') applies the model in gentle and
-   balanced too, on the mode's own threads. 'why' says which rule decided, beginning with the run mode. */
-long autoTuneGpuShare(User_options const &u, double nParticles, std::string &why, bool everyMode);
 
 /* '--serve' on data too large for ONE tessellation: turn it into a composite server (ps_point_eval.cc) of n^3
    partitions, when '--tessellation-cache' lets them live on disk (without it a composite holds more than one
@@ -263,15 +231,6 @@ long autoTuneGpuShare(User_options const &u, double nParticles, std::string &why
    per vertex for the cell index. Picks the smallest n (2..8) leaving room for two partitions beside the particles,
    then as many concurrent builds as fit. A user-given --partition is never touched. */
 void autoTuneServe(User_options &u, size_t const nParticles);
-
-#ifndef PHASE_SPACE
-/* What the standard partition loop's LOOK-AHEAD holds for one partition (DTFE.cpp): the builds of its thread
-   sub-domains (each padded again on its own sub-box) and, for a team, its padded particle copy. The UNIFORM count:
-   'nOwn' particles in the partition, box lengths 'len', per-side padding 'pad', split 'tGrid' threads per axis. The
-   plan (auto_tune.cc) counts the same; the loop checks the free memory against this before each one. */
-double stdLookAheadBytes(User_options const &u, double const nOwn, double const len[NO_DIM],
-                         double const pad[NO_DIM], size_t const tGrid[NO_DIM]);
-#endif
 
 /* The partition MEMORY GATE: a partition waits (2 s steps) while the free memory minus the headroom is below what one
    partition adds (AutoTuneReport::perPartition) AND another is in flight; with none in flight it always starts, so
@@ -288,17 +247,12 @@ struct PartitionMemoryGate
     /* DYNAMIC CONCURRENCY (DTFE.cpp starts more loop threads than the plan's mc; single build only). Up to 'floor'
        partitions pass by the rule above; one more only while the LEDGER holds it: the free memory at loop start less
        the headroom, the reserve (what the run still allocates: reserveEnd, the first merge's grids, the unmerged
-       point records) and the run's growth beside its partitions holds need - once for every partition in flight plus
-       this one, within the budget, and the live free memory still holds one 'need'. 'live': partitions in flight. */
+       point records) and the run's growth beside its partitions holds 'need' for every partition in flight plus this
+       one, within the budget, and the live free memory still holds one 'need'. 'live': partitions in flight. */
     bool dynamic = false;
     int floor = 1, total = 1, finished = 0, maxInFlight = 0;
     double reserveEnd = 0., reserveFirstMerge = 0., reserveRecords = 0., budget = 0.;
     double startFree = -1., startOwn = -1.;
-    /* 'once' is the part of 'need' that one partition at a time holds (AutoTuneReport::onceBytes): the GPU deposit's host
-       snapshot (with the lock holder's device and host grids in a MIXED split) and, under the lane share, what the
-       first partition holds beyond the others (laneOnce). The ledger books it once and need - once per partition in
-       flight; the live check keeps the whole 'need'. 0: every partition books 'need' in full (a CPU run). */
-    double once = 0.;
     double (*footprint)() = nullptr;
     std::atomic<int> *live = nullptr;
     double reserve() const
@@ -311,10 +265,8 @@ struct PartitionMemoryGate
         if ( not ( free >= 0. ) or free - headroom < need ) return false;       // the machine now (other programs)
         double const own = footprint != nullptr ? footprint() : -1.;
         if ( startFree < 0. or startOwn < 0. or own < 0. ) return false;
-        double const lane = need - once;
-        double const booked = double(inFlight) * lane + ( inFlight > 0 ? once : 0. );
-        double const other = std::max( 0., ( own - startOwn ) - booked );     // the run's growth beside its partitions
-        double const all = double( inFlight + 1 ) * lane + once;
+        double const other = std::max( 0., ( own - startOwn ) - double(inFlight) * need );   // the run's growth beside its partitions
+        double const all = double( inFlight + 1 ) * need;
         if ( startFree - headroom - reserve() - other < all ) return false;
         if ( budget > 0. and startOwn + other + all + reserve() > budget ) return false;
         return true;

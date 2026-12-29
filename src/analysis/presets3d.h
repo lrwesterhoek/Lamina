@@ -103,7 +103,8 @@ struct Built {
 std::shared_ptr<const Built> build(const Request& q, vol::Progress* progress = nullptr,
                                    const std::function<void(std::shared_ptr<const Built>)>& first = nullptr);
 std::shared_ptr<const Built> kept(const Request& q);         // this request's, when it is kept (else null)
-int64_t drop();                                  // forget them, and the skeletons in memory; the bytes freed
+int64_t held();                                  // their bytes, and those of the skeletons in memory
+int64_t drop();                                  // forget them; the bytes freed
 
 // the voids' spheres here: out to where the matter inside is a fifth of the mean density (the grid as it is, unsmoothed);
 // a catalogue with hardly any of those (early times): the ellipsoids' mean radius, then R_v

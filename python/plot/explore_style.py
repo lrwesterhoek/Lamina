@@ -1,5 +1,5 @@
-"""The Explore figure's matplotlib style pieces that python/plot/plot_explore_figure.py needs: an ellipse in axes of
-unequal scale, a void centre's mark size. The Qt app draws the screen the same way (src/app/explore_save.cc)."""
+"""The Explore figure's geometry that python/plot/plot_explore_figure.py needs: an ellipse in axes of unequal scale. (The
+overlays' colours, dashes and sizes come with the figure: src/app/overlay_style.h.)"""
 
 from __future__ import annotations
 
@@ -17,6 +17,3 @@ def scale_ellipse(rx: float, ry: float, angle: float, k0: float, k1: float) -> t
     w, U = np.linalg.eigh(D @ R @ np.diag([rx * rx, ry * ry]) @ R.T @ D)
     angle = float(np.degrees(np.arctan2(U[1, 1], U[0, 1])))
     return float(np.sqrt(max(w[1], 0.0))), float(np.sqrt(max(w[0], 0.0))), angle
-
-
-MARK_PT = 3.2                   # a void centre's mark in a saved figure (points across; the screen's is 5 pixels)

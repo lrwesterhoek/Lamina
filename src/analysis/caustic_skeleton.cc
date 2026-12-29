@@ -485,13 +485,9 @@ std::optional<Inputs> inputs_of(const std::string& snapshot, const std::string& 
     const auto a0 = scale(ics), a1 = redshift && *redshift > -1 ? std::optional<double>(1 / (1 + *redshift)) : scale(snapshot);
     if (!a0 || !a1) return no("needs the redshifts in the files' headers");
     if (*a0 > 0.5 * *a1) return no("needs initial conditions from long before the snapshot");
-    flow::Cosmology c;                                  // the header's, else IllustrisTNG's (flow::cosmology)
-    if (const auto om = header_value(snapshot, "Omega0"); om && *om > 0 && *om <= 1.5) {
-        c.Om = *om, c.OL = header_value(snapshot, "OmegaLambda").value_or(1.0 - *om);
-        if (const auto w0 = header_value(snapshot, "DarkEnergyW0")) c.de = {*w0, header_value(snapshot, "DarkEnergyWa").value_or(0.0)};
-    }
-    in.growth = growth_d(*a1, c.Om, c.OL, c.de) / growth_d(*a0, c.Om, c.OL, c.de);
-    in.a = *a1, in.om = c.Om, in.ol = c.OL, in.de = c.de;
+    in.a = *a1, in.cosmo = cosmology(snapshot, snapshot);
+    const theory::Cosmo& c = in.cosmo.c;
+    in.growth = growth_d(*a1, c.omega_m, c.omega_l, c.de) / growth_d(*a0, c.omega_m, c.omega_l, c.de);
     // (remembered per file: the app asks on every change, also while another thread is reading with HDF5)
     auto rows = [](const std::string& file) {
         try {
@@ -557,10 +553,11 @@ std::optional<Inputs> inputs(const OutputSet& out, const std::string& ics, const
 
 FoldTimes::FoldTimes(const Inputs& in) {
     constexpr int kSteps = 600;                         // (over three decades of a: redshifts to a few 1e-5)
-    const double now = growth_d(in.a, in.om, in.ol, in.de), low = std::log(1e-3);
+    const theory::Cosmo& c = in.cosmo.c;
+    const double now = growth_d(in.a, c.omega_m, c.omega_l, c.de), low = std::log(1e-3);
     for (int i = 0; i <= kSteps; i++) {
         const double x = std::log(in.a) + low * (1 - double(i) / kSteps);
-        x_.push_back(x), d_.push_back(i == kSteps ? 0.0 : std::log(growth_d(std::exp(x), in.om, in.ol, in.de) / now));
+        x_.push_back(x), d_.push_back(i == kSteps ? 0.0 : std::log(growth_d(std::exp(x), c.omega_m, c.omega_l, c.de) / now));
     }
 }
 
@@ -1073,10 +1070,22 @@ std::shared_ptr<const Skeleton> skeleton(const Inputs& in, double smoothing, Pro
     return s;
 }
 
-int64_t drop() {
-    std::lock_guard<std::mutex> l(g_lock);
+namespace {
+int64_t held_locked() {
     int64_t b = 0;
     for (const auto& [k, s] : g_memory) b += s->bytes();
+    return b;
+}
+}  // namespace
+
+int64_t held() {
+    std::lock_guard<std::mutex> l(g_lock);
+    return held_locked();
+}
+
+int64_t drop() {
+    std::lock_guard<std::mutex> l(g_lock);
+    const int64_t b = held_locked();
     free_later(g_memory);
     g_refused.clear();
     return b;

@@ -18,9 +18,6 @@ SNAP="demo/z0_64.gadget"
 [ -f "$SNAP" ] || { echo "FAIL: $SNAP is missing (it is tracked in the repository)"; exit 1; }
 TMP="${LAMINA_TEST_TMP}/dtfe_mc_average_check"
 mkdir -p "$TMP"
-OBJ="$DTFE_OBJ"
-GPU=0
-[ -n "$(gpu_backend_of "$OBJ")" ] && GPU=1
 
 C=(--grid 64 --periodic --field density_a velocity_a)
 # run <name> [env assignments ...] -- [extra args ...]   (--padding 12 unless the extra args give one)
@@ -44,14 +41,6 @@ run s -- --subsamples 2
 run p -- --sampled --partition 2 2 2 --max-concurrent 1
 run t OMP_NUM_THREADS=1 -- --sampled
 run d -- --sampled --padding 20
-if [ "$GPU" = "1" ]; then
-    echo ">> GPU build: --gpu"
-    run g -- --sampled --gpu
-    grep -q " GPU (" "$TMP/g.log" || { echo "FAIL: the --gpu run did not attempt the GPU (see $TMP/g.log)"; exit 1; }
-    grep -q "using the CPU interpolation" "$TMP/g.log" && { echo "FAIL: the --gpu run fell back to the CPU (see $TMP/g.log)"; exit 1; }
-else
-    echo ">> A5 SKIP: $OBJ carries no GPU stamp (a METAL=1 build runs it)"
-fi
 echo ">> A6: 'velocityStd_a' with method 1, --exact and --cic (rejected), and with --average-method 2"
 V=(--grid 16 --periodic --padding 12 --field density_a velocityStd_a)
 A6=""
@@ -91,10 +80,10 @@ for b in "${DISP_BINS[@]}"; do   # (the error comes before the snapshot is read,
     A8="$A8 $(basename "$b"):$rc:$said:$grid"
 done
 
-"$PY" - "$TMP" "$GPU" "$A6" "$A7" "$A8" <<'PYEOF'
+"$PY" - "$TMP" "$A6" "$A7" "$A8" <<'PYEOF'
 import numpy as np, os, sys
 REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
-tmp, gpu = sys.argv[1], sys.argv[2] == "1"
+tmp = sys.argv[1]
 fails = 0
 def check(tag, ok, msg):
     global fails
@@ -124,30 +113,21 @@ for name, what in (("p", "--partition 2 2 2"), ("t", "OMP_NUM_THREADS=1"), ("d",
 nv, ev = rd("n", "a_vel").reshape(-1, 3), rd("e", "a_vel").reshape(-1, 3)
 mom = float(np.abs(nv.sum(0) - ev.sum(0)).max() / np.abs(ev).sum(0).max())
 check("A4", mom < 1e-4, f"box sum of '.a_vel' against --exact: {mom:.1e} of sum|v| (< 1e-4)")
-if gpu:
-    g = rd("g")
-    dg = g.mean() - 1
-    scale = float(np.abs(n).max())
-    meanrel = abs(float(g.mean() - n.mean())) / scale
-    frac = float((np.abs(g - n) > 1e-3 * scale).sum()) / n.size
-    check("A5", abs(dg) < MEAN_TOL and meanrel < 1e-5 and frac < 1e-3,
-          f"--gpu: box mean - 1 {dg:+.2e}; against the CPU: mean {meanrel:.1e} of the peak (< 1e-5), "
-          f"cells > 1e-3 of the peak apart {frac:.1e} (< 1e-3)")
-rejected = [c.split(":") for c in sys.argv[3].split()]
+rejected = [c.split(":") for c in sys.argv[2].split()]
 good = [tag for tag, rc, said in rejected if rc == "1" and said == "1"]
 bad = [f"{tag} (exit {rc}{'' if said == '1' else ', no error text'})" for tag, rc, said in rejected if tag not in good]
 std = rd("v_m2", "a_velStd")
 check("A6", len(good) == 3 and std.size == 16 ** 3 and np.isfinite(std).all() and (std >= 0).all() and std.mean() > 0,
       f"velocityStd_a rejected with exit 1 and its error by {', '.join(good) or 'none'}"
       f"{'; NOT by ' + ', '.join(bad) if bad else ''}; --average-method 2 writes {std.size} finite cells >= 0 (mean {std.mean():.3g})")
-disp = [c.split(":") for c in sys.argv[4].split()]
+disp = [c.split(":") for c in sys.argv[3].split()]
 good = [tag for tag, rc, said in disp if rc == "1" and said == "1"]
 bad = [f"{tag} (exit {rc}{'' if said == '1' else ', no error text'})" for tag, rc, said in disp if tag not in good]
 check("A7", len(disp) >= 2 and not bad,
       f"dispersion fields rejected with exit 1 and the PS-DTFE error by {', '.join(good) or 'none'}"
       f"{'; NOT by ' + ', '.join(bad) if bad else ''}"
       f"{'' if any(t.startswith('DTFE-2d/') for t, _, _ in disp) else ' (./DTFE-2d not built: 3D only)'}")
-m3 = [c.split(":") for c in sys.argv[5].split()]
+m3 = [c.split(":") for c in sys.argv[4].split()]
 good = [tag for tag, rc, said, grid in m3 if rc == "1" and said == "1" and grid == "0"]
 bad = [f"{tag} (exit {rc}{'' if said == '1' else ', no error text'}{'' if grid == '0' else ', a grid written'})"
        for tag, rc, said, grid in m3 if tag not in good]

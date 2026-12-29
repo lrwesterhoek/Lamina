@@ -8,55 +8,10 @@ Gamma beside the splashback radius More, Diemer & Kravtsov (2015) and Diemer (20
 'lamina phase-halos' measures everything; this script draws its table and keeps it beside the figures."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-from pathlib import Path
-
 import numpy as np
 
-from dtfelib import config, lamina
+from dtfelib import lamina
 from dtfelib import figures as style
-from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
-
-OUTPUT_DIR = Path(config.figures_path("phase_halos"))
-
-# lamina phase-halos' defaults (the GUI's figure set repeats them; only a changed value is passed on)
-DEFAULTS = dict(halo_source="auto", halos="groups", mass="", min_particles=100, streams="streams",
-                stream_edges=(3.0, 10.0, 30.0, 100.0), particles="auto", x_max=3.0, x_bins=15, profile_min_cells=2.0,
-                n_boot=200, seed=0, min_count=5, boundary="steepest", boundary_level=0.5, log_x_min=0.1, log_x_max=6.0,
-                log_bins=60, sg_window=15, sg_order=4, sp_min=0.8, rho_min_particles=1000, stack_coverage=0.8,
-                rho_satellites="keep", dk14="fixed")
-FLAGS = tuple(DEFAULTS)
-ACCRETION_DLNA, GAMMA_EDGES = float(np.log(1.5)), (0.5, 1.5, 3.0)
-ACCRETION_DEFAULTS = dict(gamma="dyn", gamma_mass="m200m")
-
-
-def lamina_args(args) -> list:
-    """The phase-halos options of the parsed arguments: each one only when it is not lamina's default."""
-    a = []
-    for k in FLAGS:
-        v, d = getattr(args, k), DEFAULTS[k]
-        if isinstance(d, tuple):
-            v = tuple(map(float, v))
-            if v != d:
-                a += ["--" + k.replace("_", "-"), *map(repr, v)]
-        elif isinstance(d, float):
-            if abs(float(v) - d) > 1e-6 * max(1.0, abs(d)):
-                a += ["--" + k.replace("_", "-"), repr(float(v))]
-        elif v != d:
-            a += ["--" + k.replace("_", "-"), str(v)]
-    if args.mass_edges:
-        a += ["--mass-edges", *map(repr, map(float, args.mass_edges))]
-    if args.trees_dir:
-        a += ["--trees-dir", str(args.trees_dir)]
-    if args.accretion:
-        a.append("--accretion")
-        if abs(float(args.accretion_dlna) - ACCRETION_DLNA) > 1e-6:
-            a += ["--accretion-dlna", repr(float(args.accretion_dlna))]
-        if tuple(map(float, args.gamma_edges)) != GAMMA_EDGES:
-            a += ["--gamma-edges", *map(repr, map(float, args.gamma_edges))]
-        for k, d in ACCRETION_DEFAULTS.items():
-            if getattr(args, k) != d:
-                a += ["--" + k.replace("_", "-"), str(getattr(args, k))]
-    return [str(x) for x in a]
 
 
 # ---------------------------------------------------------------------------------------------------------- labels
@@ -408,93 +363,16 @@ def summary(t) -> str:
 
 
 def draw(t, base, sim) -> list:
-    """The figures of one table at '<base>_<suffix>_<name>.png'; the suffixes drawn."""
-    base = Path(base)
-    base.parent.mkdir(parents=True, exist_ok=True)
-    where = (sim, style.at_redshift(float(t["@redshift"])))
-    return [suffix for suffix, fn in (("box", plot_box), ("centres", plot_centres), ("profiles", plot_profiles),
-                                      ("halos", plot_halos), ("outside", plot_outside), ("splashback", plot_splashback),
-                                      ("accretion", plot_accretion))
-            if fn(t, where, Path(f"{base}_{suffix}.png"))]
+    return lamina.draw_figures(t, base, sim, (("box", plot_box), ("centres", plot_centres), ("profiles", plot_profiles),
+                                              ("halos", plot_halos), ("outside", plot_outside),
+                                              ("splashback", plot_splashback), ("accretion", plot_accretion)))
 
 
 # ---------------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
-    parser = make_parser("Halos against stream count and collapse class, and their splashback boundary.")
-    add_snaps_arg(parser, help="snapshots (default: --snap)")
-    g = parser.add_argument_group("halos")
-    g.add_argument("--halo-source", choices=("auto", "catalogue", "trees"), default=DEFAULTS["halo_source"])
-    g.add_argument("--halos", choices=("groups", "centrals", "subhalos"), default=DEFAULTS["halos"])
-    g.add_argument("--mass", choices=("", "m200c", "m200m", "fof", "subhalo"), default=DEFAULTS["mass"])
-    g.add_argument("--min-particles", type=int, default=DEFAULTS["min_particles"])
-    add_list_arg(g, "--mass-edges", kind=float, default=None, metavar="MSUN")
-    g.add_argument("--trees-dir", type=Path, default=None)
-    g = parser.add_argument_group("phase space")
-    g.add_argument("--streams", choices=("streams", "cell_streams"), default=DEFAULTS["streams"])
-    add_list_arg(g, "--stream-edges", kind=float, default=list(DEFAULTS["stream_edges"]), metavar="N")
-    g.add_argument("--particles", choices=("auto", "yes", "no"), default=DEFAULTS["particles"])
-    g = parser.add_argument_group("profiles")
-    g.add_argument("--x-max", type=float, default=DEFAULTS["x_max"])
-    g.add_argument("--x-bins", type=int, default=DEFAULTS["x_bins"])
-    g.add_argument("--profile-min-cells", type=float, default=DEFAULTS["profile_min_cells"])
-    g.add_argument("--n-boot", type=int, default=DEFAULTS["n_boot"])
-    g.add_argument("--seed", type=int, default=DEFAULTS["seed"])
-    g.add_argument("--min-count", type=int, default=DEFAULTS["min_count"])
-    g = parser.add_argument_group("boundary and splashback radius")
-    g.add_argument("--boundary", choices=("steepest", "fraction"), default=DEFAULTS["boundary"],
-                   help="steepest: the steepest fall of the stream count; fraction: where the share touched by a fold falls below --boundary-level")
-    g.add_argument("--boundary-level", type=float, default=DEFAULTS["boundary_level"])
-    g.add_argument("--log-x-min", type=float, default=DEFAULTS["log_x_min"])
-    g.add_argument("--log-x-max", type=float, default=DEFAULTS["log_x_max"])
-    g.add_argument("--log-bins", type=int, default=DEFAULTS["log_bins"])
-    g.add_argument("--sg-window", type=int, default=DEFAULTS["sg_window"])
-    g.add_argument("--sg-order", type=int, default=DEFAULTS["sg_order"])
-    g.add_argument("--sp-min", type=float, default=DEFAULTS["sp_min"])
-    g.add_argument("--stack-coverage", type=float, default=DEFAULTS["stack_coverage"])
-    g.add_argument("--rho-min-particles", type=int, default=DEFAULTS["rho_min_particles"])
-    g.add_argument("--dk14", choices=("fixed", "free", "none"), default=DEFAULTS["dk14"],
-                   help="Diemer & Kravtsov (2014) fit: some slopes fixed, all free, or none")
-    g.add_argument("--rho-satellites", choices=("keep", "remove"), default=DEFAULTS["rho_satellites"],
-                   help="density profiles with (keep) or without (remove) satellites")
-    g = parser.add_argument_group("accretion")
-    g.add_argument("--accretion", action="store_true",
-                   help="profiles and boundary by accretion rate")
-    g.add_argument("--accretion-dlna", type=float, default=ACCRETION_DLNA)
-    add_list_arg(g, "--gamma-edges", kind=float, default=list(GAMMA_EDGES), metavar="GAMMA")
-    g.add_argument("--gamma", choices=("dyn", "dlna"), default=ACCRETION_DEFAULTS["gamma"])
-    g.add_argument("--gamma-mass", choices=("m200m", "subhalo"), default=ACCRETION_DEFAULTS["gamma_mass"])
-    add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
-    args = parser.parse_args(argv)
-    style.apply()
-    use_data_root(args.data_root)
-    lamina.binary()
-    snaps = args.snaps if args.snaps else [args.snap]
-    out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim
-    out_dir.mkdir(parents=True, exist_ok=True)
-    opts = lamina_args(args)
-    failed, written = [], []
-    for snap in snaps:
-        work = out_dir / f".phase_halos_{snap:03d}.h5"
-        print(f"  snapshot {snap:03d}:")
-        try:
-            lamina.run("phase-halos", *lamina.output_args(args.sim, snap, args.method, args.prefix), "-o", work, *opts)
-            t = lamina.read_table(work)
-        except (FileNotFoundError, RuntimeError, OSError) as e:
-            print(f"  snapshot {snap:03d}: {e}")
-            work.unlink(missing_ok=True)
-            failed.append(snap)
-            continue
-        z = float(t["@redshift"])
-        tag = args.prefix or t["@method"]
-        base = out_dir / f"phase_halos_{tag}_{t['@halos']}_{t['@mass']}_{t['@stream_field']}_z{z:.2f}"
-        work.replace(f"{base}.h5")
-        drawn = draw(t, base, args.sim)
-        print(f"    {summary(t)}")
-        print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
-        written.append(base)
-    print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))
-    raise SystemExit(1 if failed or not written else 0)
+    lamina.figure_job("phase-halos", "Halos against stream count and collapse class, and their splashback boundary.", draw, summary,
+                      lambda t: f"{t['@halos']}_{t['@mass']}_{t['@stream_field']}", argv=argv)
 
 
 if __name__ == "__main__":

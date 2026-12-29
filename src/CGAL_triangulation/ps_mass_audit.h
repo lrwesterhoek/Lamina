@@ -18,7 +18,7 @@
 
 namespace PSMassAudit
 {
-    // read once. 2 adds the per-particle closure on ONE domain only (partition < 0): pass --partition 1 1 1 or --gpu
+    // read once. 2 adds the per-particle closure on ONE domain only (partition < 0): pass --partition 1 1 1
     inline int level()
     {
         static int const v = int( Env::integer( "LAMINA_MASS_AUDIT", 0 ) );

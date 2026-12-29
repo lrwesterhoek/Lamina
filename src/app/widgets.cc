@@ -43,9 +43,6 @@ void emit_all(const Callbacks& cbs) {
         if (f) f();
 }
 
-QString qs(const std::string& s) { return QString::fromStdString(s); }
-std::string ss(const QString& s) { return s.toStdString(); }
-
 QLayout* flush(QLayout* layout) {
     layout->setContentsMargins(0, 0, 0, 0);
     return layout;

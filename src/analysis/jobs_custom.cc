@@ -18,7 +18,7 @@
 #include "fieldset.h"
 #include "h5util.h"
 #include "jobs.h"
-#include "jobs_detail.h"
+#include "job_options.h"
 #include "launcher_text.h"
 #include "preset_needs.h"
 #include "proc.h"
@@ -46,11 +46,6 @@ std::string stem_of(const std::string& p) {        // Path(p).stem
     const auto k = n.rfind('.');
     if (k == std::string::npos || k == 0 || k + 1 == n.size()) return n;
     return n.substr(0, k);
-}
-std::string joined(const std::vector<std::string>& v, const std::string& sep) {
-    std::string out;
-    for (size_t k = 0; k < v.size(); k++) out += (k ? sep : "") + v[k];
-    return out;
 }
 std::string option_name(const std::string& t) { return t.substr(0, t.find('=')); }   // t.split('=', 1)[0]
 
@@ -106,19 +101,17 @@ bool has_path(hid_t loc, const std::string& path) {
     return true;
 }
 
-// float(attrs[name]) of /Header: one value, else nullopt (as Python's float() of a longer array raises)
+// float(attrs[name]) of /Header: one value, else nullopt (as Python's float() of a longer array raises), but SWIFT's BoxSize,
+// a 3-vector
 std::optional<double> header_attr_read(const std::string& path, const char* name) {
     const h5::Gate gate;
     try {
         const h5::Id f = open_quiet(path);
         if (!f.ok()) throw Unread{};
         if (!has_path(f, "Header")) return std::nullopt;
-        if (const auto s = h5::swift_header_value(f, name)) return s;     // (SWIFT's BoxSize is a 3-vector)
         const h5::Id g(H5Oopen(f, "Header", H5P_DEFAULT));
-        if (!g.ok() || !h5::has_attr(g, name)) return std::nullopt;
-        const auto v = h5::attr_doubles(g, name);
-        if (v.size() != 1) return std::nullopt;
-        return v[0];
+        if (!g.ok() || !h5::has_attr(g, name) || (h5::attr_doubles(g, name).size() != 1 && !h5::is_swift(f))) return std::nullopt;
+        return h5::header_value(f, name);
     } catch (const std::exception&) {
         return std::nullopt;
     }
@@ -323,81 +316,8 @@ bool starts_as_given(const CustomSpec& s) {
 }  // namespace
 
 CustomSpec CustomSpec::from_dict(const json::object& d) {
-    CustomSpec s;
-    auto str = [&](const char* k, std::string& out) {
-        if (const json::value* v = d.if_contains(k); v && v->is_string()) out = std::string(v->as_string());
-    };
-    auto boolean = [&](const char* k, bool& out) {
-        if (const json::value* v = d.if_contains(k)) out = truthy(*v);
-    };
-    auto integer = [&](const char* k, int64_t& out) {
-        if (const json::value* v = d.if_contains(k))
-            if (const auto i = runlog::py_int(*v)) out = *i;
-    };
-    auto real = [&](const char* k, double& out) {
-        if (const json::value* v = d.if_contains(k))
-            if (const auto f = runlog::py_float(*v)) out = *f;
-    };
-    auto reals = [&](const char* k, std::vector<double>& out) {
-        if (const json::value* v = d.if_contains(k); v && v->is_array()) {
-            out.clear();
-            for (const auto& x : v->as_array())
-                if (const auto f = runlog::py_float(x)) out.push_back(*f);
-        }
-    };
-    auto strs = [&](const char* k, std::vector<std::string>& out) {
-        if (const json::value* v = d.if_contains(k); v && v->is_array()) {
-            out.clear();
-            for (const auto& x : v->as_array()) out.push_back(machine::py_str(x));
-        }
-    };
-    str("input_file", s.input_file);
-    integer("input_type", s.input_type);
-    integer("dim", s.dim_);
-    real("mpc_unit", s.mpc_unit);
-    boolean("periodic", s.periodic);
-    reals("box", s.box);
-    str("estimator", s.estimator_);
-    str("lagrangian", s.lagrangian);
-    str("lagrangian_file", s.lagrangian_file);
-    integer("grid", s.grid);
-    str("quality", s.quality);
-    strs("fields", s.fields);
-    str("run_mode", s.run_mode);
-    boolean("vertex_mass", s.vertex_mass);
-    boolean("caustics", s.caustics);
-    boolean("caustic_cusps", s.caustic_cusps);
-    str("precision", s.precision);
-    real("alpha_shape", s.alpha_shape);
-    str("scalar_dataset", s.scalar_dataset);
-    str("output_dir", s.output_dir);
-    str("output_name", s.output_name);
-    str("scratch_dir", s.scratch_dir);
-    str("tess_cache", s.tess_cache);
-    str("tess_folder", s.tess_folder);
-    boolean("keep_tess", s.keep_tess);
-    boolean("brick_grids", s.brick_grids);
-    str("mean_field_extra", s.mean_field_extra);
-    str("tables", s.tables);
-    str("stream_twins", s.stream_twins);
-    str("density_weighted", s.density_weighted);
-    boolean("start_over", s.start_over);
-    boolean("after_steps", s.after_steps);
+    CustomSpec s = read_options<CustomSpec>(d);
     if (!d.contains("after_steps") && !d.contains("stream_twins")) s.stream_twins = "all";      // (saved before these keys: every run wrote them)
-    str("sample_points", s.sample_points);
-    boolean("pts_vel_grad", s.pts_vel_grad);
-    reals("window", s.window);
-    real("halo_release", s.halo_release_);
-    boolean("per_stream", s.per_stream);
-    boolean("per_stream_ids", s.per_stream_ids);
-    str("elements", s.elements);
-    str("lattice_sites", s.lattice_sites);
-    integer("subdivide", s.subdivide);
-    integer("cell_streams", s.cell_streams);
-    boolean("flat_tets", s.flat_tets);
-    str("extra_args", s.extra_args);
-    integer("demo_n", s.demo_n);
-    str("demo_file", s.demo_file);
     if (const json::value* v = d.if_contains("advanced")) s.advanced = *v;
     if (const json::value* v = d.if_contains("smooth_sites"); v && s.elements == "smooth") {      // (as settings_sidecar has them)
         json::object o = s.advanced.is_object() ? s.advanced.as_object() : json::object();
@@ -410,79 +330,10 @@ CustomSpec CustomSpec::from_dict(const json::object& d) {
     return s;
 }
 
-json::object CustomSpec::to_dict() const {
-    auto nums = [](const std::vector<double>& v) {
-        json::array a;
-        for (const double x : v) a.emplace_back(x);
-        return a;
-    };
-    json::object d;
-    d["input_file"] = input_file;
-    d["input_type"] = input_type;
-    d["dim"] = dim_;
-    d["mpc_unit"] = mpc_unit;
-    d["periodic"] = periodic;
-    d["box"] = nums(box);
-    d["estimator"] = estimator_;
-    d["lagrangian"] = lagrangian;
-    d["lagrangian_file"] = lagrangian_file;
-    d["grid"] = grid;
-    d["quality"] = quality;
-    d["fields"] = str_array(fields);
-    d["run_mode"] = run_mode;
-    d["vertex_mass"] = vertex_mass;
-    d["caustics"] = caustics;
-    d["caustic_cusps"] = caustic_cusps;
-    d["precision"] = precision;
-    d["alpha_shape"] = alpha_shape;
-    d["scalar_dataset"] = scalar_dataset;
-    d["output_dir"] = output_dir;
-    d["output_name"] = output_name;
-    d["scratch_dir"] = scratch_dir;
-    d["tess_cache"] = tess_cache;
-    d["sample_points"] = sample_points;
-    d["pts_vel_grad"] = pts_vel_grad;
-    d["window"] = nums(window);
-    d["halo_release"] = halo_release_;
-    d["per_stream"] = per_stream;
-    d["per_stream_ids"] = per_stream_ids;
-    // (the cells and per-stream values only when set: a job without them saves as the launcher's did)
-    if (elements != "delaunay") d["elements"] = elements;
-    if (lattice_sites != "positions") d["lattice_sites"] = lattice_sites;
-    if (subdivide != 2) d["subdivide"] = subdivide;
-    if (cell_streams != 0) d["cell_streams"] = cell_streams;
-    if (flat_tets) d["flat_tets"] = true;
-    // (the steps after the run and what else a simulation's grids get, only when set)
-    if (!tess_folder.empty()) d["tess_folder"] = tess_folder;
-    if (keep_tess) d["keep_tess"] = true;
-    if (!brick_grids) d["brick_grids"] = false;
-    if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;
-    if (!tables.empty()) d["tables"] = tables;
-    if (!stream_twins.empty()) d["stream_twins"] = stream_twins;
-    if (!density_weighted.empty()) d["density_weighted"] = density_weighted;
-    if (start_over) d["start_over"] = true;
-    d["after_steps"] = after_steps;
-    d["extra_args"] = extra_args;
-    d["demo_n"] = demo_n;
-    d["demo_file"] = demo_file;
-    const Advanced adv = job_advanced(*this);
-    if (!adv.empty()) d["advanced"] = advanced_object(adv);
-    return d;
-}
+json::object CustomSpec::to_dict() const { return with_advanced(saved_options(*this), *this); }
 
-std::string CustomSpec::memory_key() const {
-    return memory_key_of(*this, {"output_dir", "output_name", "demo_n", "demo_file", "tess_cache", "tess_folder",
-                                "brick_grids", "tables", "start_over", "after_steps"});
-}
+std::string CustomSpec::memory_key() const { return memory_key_of(*this, option_keys<CustomSpec>(kNotMemory)); }
 
-std::set<std::string> CustomSpec::extra_device_flags() const {
-    std::set<std::string> out;
-    for (const auto& t : extra_options(extra_args)) {
-        const std::string n = option_name(t);
-        if (n == "--gpu" || (estimator_ == "ps" && n == "--gpu-share")) out.insert(n);
-    }
-    return out;
-}
 std::optional<bool> CustomSpec::extra_names_route() const {
     for (const auto& t : extra_options(extra_args)) {
         if (t.rfind("--", 0) != 0) continue;
@@ -521,9 +372,6 @@ std::string CustomSpec::sheet_folder() const {
 std::vector<std::string> CustomSpec::own_command() const {
     const QualityMode m = mode();
     const bool ps = estimator_ == "ps", three = dim_ != 2;
-    // the lattice cells and the per-stream records deposit on the CPU: no GPU options for them
-    const bool cpu_only = ps && (lattice() || cell_streams > 0);
-    const bool gpu = m.gpu.value_or(false) && three && extra_device_flags().empty() && !cpu_only;
     std::vector<std::string> a = {binary(),        expanded(input_file), output_root(),       "--grid",
                                   std::to_string(grid), "--input-format", std::to_string(input_type), "--mpc-unit",
                                   g_text(mpc_unit)};
@@ -551,8 +399,7 @@ std::vector<std::string> CustomSpec::own_command() const {
             a.insert(a.end(), {"--ps-lagrangian-input", expanded(lagrangian_file)});
         // (lattice cells take each sub-tetrahedron's own gradient: no route flag, the binary refuses the face route)
         const std::string route = three && !*extra_names_route() && !lattice() ? face_gradient_env(*this) : "";
-        const std::pair<bool, const char*> flags[] = {{gpu, "--gpu"},
-                                                      {vertex_mass && !smooth(), "--ps-vertex-mass"},
+        const std::pair<bool, const char*> flags[] = {{vertex_mass && !smooth(), "--ps-vertex-mass"},
                                                       {caustics, "--ps-caustics"},
                                                       {caustic_cusps, "--ps-caustic-cusps"},
                                                       {route == "1", "--face-gradient"},
@@ -560,9 +407,6 @@ std::vector<std::string> CustomSpec::own_command() const {
                                                       {m.parallel_triangulation && three, "--parallel-triangulation"}};
         for (const auto& [on, flag] : flags)
             if (on) a.push_back(flag);
-        if (m.deposit == "exact" && m.gpu != std::optional<bool>(false) && extra_device_flags().empty() &&
-            !cpu_only && gpu_built("ps", precision, int(dim_)))
-            a.insert(a.end(), {"--gpu-share", m.gpu_share});
         if (lattice()) {
             a.insert(a.end(), {"--ps-elements", cells()});
         }
@@ -597,7 +441,6 @@ std::vector<std::string> CustomSpec::own_command() const {
             for (const double v : window) a.push_back(num(v));
         }
     } else {
-        if (gpu) a.push_back("--gpu");
         a.push_back(m.deposit == "exact" ? "--exact" : "--sampled");
         a.insert(a.end(), {"--padding", g_text(kStandardPadding)});
     }
@@ -646,7 +489,6 @@ Env CustomSpec::run_env() const {
     for (const auto& [k, v] : opts.items())
         if (k != "TESSELLATION_CACHE") env.set(k, v);
     env.set("LAMINA_FACE_GRADIENT", "");
-    env.update(gpu_pin_env(mode().gpu));
     return env;
 }
 
@@ -678,7 +520,7 @@ std::vector<Step> CustomSpec::steps() const {
         // checkout whose setup built no lamina (2D or double precision only)
         const std::string lamina = places().repo + "/lamina";
         std::vector<std::string> g;
-        if (is_file(lamina))
+        if (is_program(lamina))
             g = {lamina, "demo-snapshot"};
         else
             g = {analysis_python(), places().repo + "/tests/generate_ps_test_data.py"};
@@ -885,7 +727,7 @@ Problems CustomSpec::problems() const {
     if (py_strip(output_dir).empty()) out.emplace_back("error", "Choose an output folder");
     else if (od.find("Mobile Documents") != std::string::npos)
         out.emplace_back("warning", "The output folder is on iCloud Drive: a local one is faster");
-    if (!is_file(binary()) && precision == "single") out.emplace_back("error", not_built(estimator_, precision, int(d)));
+    if (!is_program(binary()) && precision == "single") out.emplace_back("error", not_built(estimator_, precision, int(d)));
     for (auto& p : scratch_problems(scratch_dir)) out.push_back(p);
     for (auto& p : run_option_problems(*this)) out.push_back(p);
     for (auto& p : advanced_problems(*this)) out.push_back(p);
@@ -924,7 +766,6 @@ Problems CustomSpec::problems() const {
                 if (mine.count(n)) twice.push_back(n);
             if (!twice.empty())
                 out.emplace_back("error", "Extra options: " + joined(twice, ", ") + (twice.size() > 1 ? " are" : " is") + " already set on the tab");
-            if (!ps && theirs.count("--gpu-share")) out.emplace_back("error", "Extra options: --gpu-share needs PS-DTFE, take it out");
         }
     }
     return out;
@@ -950,7 +791,6 @@ runlog::EstimateQuery earlier_runs_query(const JobSpec& s, const std::string& si
     q.particles = double(dm_particles(sim).value_or(0));
     q.points = points;
     q.estimator = s.estimator();
-    q.gpu = m.gpu;
     q.sliced = points > 0;
     q.precision = job_precision(s);
     q.run_mode = s.run_mode;
@@ -1046,10 +886,10 @@ std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vecto
         add(fates, "void fates", snapshots.size());
     }
     if (s.keep_tess && !s.smooth()) {               // (the smooth sheet: kept by the run itself)
-        // (a PS-DTFE run in partitions writes it itself, as it goes: tool_run.cc keep_flat_args; exact averages on the CPU go in
+        // (a PS-DTFE run in partitions writes it itself, as it goes: tool_run.cc keep_flat_args; exact averages go in
         // partitions from kFlatMinN particles on, the others where the memory asks for it)
         const bool writes = ps && q.precision == "single" && s.tess_cache.empty() && job_partition(s) != 1;
-        const bool splits = q.exact && !q.gpu && q.particles >= memory_budget::kFlatMinN;
+        const bool splits = q.exact && q.particles >= memory_budget::kFlatMinN;
         // (each while it leaves the disk its free space)
         size_t fresh = 0;
         double taken = 0;

@@ -9,7 +9,6 @@
 #include <QLabel>
 #include <QMetaObject>
 #include <QPainter>
-#include <QPointer>
 #include <QSpinBox>
 
 #include <algorithm>
@@ -17,7 +16,6 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
-#include <thread>
 #include <utility>
 
 #include "../analysis/phase_line.h"
@@ -29,6 +27,7 @@
 #include "explore_tab.h"
 #include "explore_voids_ui.h"
 #include "explore_zoom_ui.h"
+#include "off_window.h"
 #include "phase_chart.h"
 #include "widgets.h"
 
@@ -173,28 +172,30 @@ ViewPreset::Placed ExploreControls::phase_place() {
     s.search = std::make_shared<ex::vol::Progress>();
     auto job = s.search;
     const std::string snapshot = server_->plan_options(current_).snapshot;
-    const QPointer<ExploreControls> self(this);
-    std::thread([self, job, out = s.out, centre = s.centre, radius = s.radius, snapshot] {
+    struct Found {
         std::optional<ph::Wall> wall;
         double spacing = 0;
         std::string why = "no wall found around this void";
         bool failed = false;
+    };
+    off_window(this, [job, out = s.out, centre = s.centre, radius = s.radius, snapshot] {
+        Found f;
         try {
-            wall = ph::find_wall(out, centre, radius, job.get());
-            spacing = ph::particle_spacing(*out, snapshot);
+            f.wall = ph::find_wall(out, centre, radius, job.get());
+            f.spacing = ph::particle_spacing(*out, snapshot);
         } catch (const std::exception& e) {
-            why = e.what(), failed = true;
+            f.why = e.what(), f.failed = true;
         }
-        QMetaObject::invokeMethod(qApp, [self, job, wall, spacing, why, failed] {
-            if (!self || !self->phase_ || self->phase_->search != job) return;      // (another void, or another preset, meanwhile)
-            self->phase_->stop();
-            self->phase_->wall = wall, self->phase_->spacing = spacing;
-            if (failed) self->phase_->row = -1;          // (chosen again: searched again)
-            self->preset_placed(wall ? "" : why);
-            if (wall) self->phase_show();
-            self->phase_follow();
-        }, Qt::QueuedConnection);
-    }).detach();
+        return f;
+    }, [job](ExploreControls& x, const Found& f) {
+        if (!x.phase_ || x.phase_->search != job) return;      // (another void, or another preset, meanwhile)
+        x.phase_->stop();
+        x.phase_->wall = f.wall, x.phase_->spacing = f.spacing;
+        if (f.failed) x.phase_->row = -1;            // (chosen again: searched again)
+        x.preset_placed(f.wall ? "" : f.why);
+        if (f.wall) x.phase_show();
+        x.phase_follow();
+    });
     return {"", true};
 }
 

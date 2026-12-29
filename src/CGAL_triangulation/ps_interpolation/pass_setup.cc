@@ -1,8 +1,8 @@
 // Part of ps_interpolation.cc (included in order inside its #ifdef PHASE_SPACE, never compiled alone). The pass's setup:
-// sub-grid box, sample positions, audit count, moment grids, GPU eligibility, debug self-checks, fixed-point units.
+// sub-grid box, sample positions, audit count, moment grids, the lazy degrees' self-check, fixed-point units.
 
 // The pass's sub-grid box: the --grid-window box, or (psUseSubgrid) the Eulerian bbox of the partition's kept cells.
-static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
+static inline void psSubgridBox(PSPassCtx const &passCtx)
 {
     DT &dt = passCtx.dt;   // (PS_FOREACH_FINITE_CELL)
     User_options &userOptions = passCtx.userOptions;
@@ -15,13 +15,11 @@ static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
     size_t (&subDims)[NO_DIM] = passCtx.subDims;
     if ( userOptions.psUseSubgrid && !windowMode )
     {
-        psKeptCells = 0;
         std::vector<char> touched[NO_DIM];
         for (int d = 0; d < NO_DIM; ++d) touched[d].assign(nGrid[d], char(0));
 #if NO_DIM==3
         if ( PSFlatPartition const *const flat = userOptions.psFlat.get() )
         {   // (its tetrahedra left their marks: psFlatTessellate)
-            psKeptCells = flat->mesh.tets() + flat->left.size() / 4;
             for (int d = 0; d < NO_DIM; ++d)
             {
                 long const n = long( nGrid[d] ), zero = n + n / 2;
@@ -41,7 +39,6 @@ static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
             PSCellGeometry geo;   // dummy/ownership/hull/degeneracy filters (no inverse check here)
             if ( !psFilterCell(cell, userOptions, boxCoordinates, false, NULL, geo) ) continue;
             PosReal (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
-            ++psKeptCells;
             PosReal eLo[NO_DIM],eHi[NO_DIM];
             for (int d=0;d<NO_DIM;++d){eLo[d]=ep[0][d];eHi[d]=ep[0][d];}
             for (int v=1;v<=NO_DIM;++v) for (int d=0;d<NO_DIM;++d){ if(ep[v][d]<eLo[d])eLo[d]=ep[v][d]; if(ep[v][d]>eHi[d])eHi[d]=ep[v][d]; }
@@ -87,7 +84,7 @@ static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
     // only, so the pass's tests against "the window" (this box) take the same tets and cells
     if ( windowMode && userOptions.psWindowCropOn )
         for (int d = 0; d < NO_DIM; ++d) { subOrigin[d] = userOptions.psWindowCropLo[d]; subDims[d] = userOptions.psWindowCropDims[d]; }
-    // LAMINA_TEST_CHECK_WINDOW_CROP=1: checks that claim on every owned tet, its cell span widened by a cell each side (either
+    // LAMINA_TEST_CHECK_WINDOW_CROP=1: checks that claim on every owned tet, its cell span widened by a cell each side (the
     // deposit's rounding, the sampled ring): on each axis, every window cell of a span that reaches the window lies in the crop
     if ( windowMode && userOptions.psWindowCropOn && Env::flag( "LAMINA_TEST_CHECK_WINDOW_CROP" ) )
     {
@@ -316,73 +313,14 @@ static inline void psAllocMoments(PSPassCtx const &passCtx, bool const haveVel, 
     }
 }
 
-#if defined(PS_GPU) && NO_DIM==3
-// Clears tryMetal (with a warning) for a pass the GPU cannot deposit: cusps, a multi-component scalar, 2^32 cells. The
-// program's pick of the device never picks the GPU where the options already tell; what only the pass can tell (its cells,
-// the sub-grid it deposits) takes the CPU with the warning and a counted fall-back, for a picked GPU as for an asked one.
-static inline void psGpuEligible(PSPassCtx const &passCtx, size_t const subTotal, bool &tryMetal)
-{
-    User_options &userOptions = passCtx.userOptions;
-#ifdef SCALAR
-    Field &field = passCtx.field;
-#endif
-    size_t const noTotalCells = passCtx.noTotalCells;
-    // The A3/A4 indicators of --ps-caustic-cusps fit each near-fold tet over its vertex ring (a CGAL neighbour gather), which
-    // only the CPU deposit has: a GPU deposit would leave bits 7 and 8 unset. So such a run deposits on the CPU.
-    if ( tryMetal && userOptions.psCausticCusps )
-    {
-        static std::atomic<bool> told{ false };
-        if ( !told.exchange( true ) )
-        {
-            MESSAGE::Warning warning( userOptions.verboseLevel );
-            warning << "--ps-caustic-cusps needs the CPU deposit (its stencil gathers the triangulation's neighbours); "
-                    << userOptions.gpuRequest() << " is not used for the deposit of this run.\n" << MESSAGE::EndWarning;
-        }
-        tryMetal = false;
-    }
-#ifdef SCALAR
-    if ( tryMetal && (field.scalar || field.scalar_gradient) && noScalarComp != 1 )
-    {
-        MESSAGE::Warning warning( userOptions.verboseLevel );
-        warning << "the GPU deposit supports ONE scalar component (this build has NO_SCALARS=" << noScalarComp << "); using the CPU deposit for this pass.\n" << MESSAGE::EndWarning;
-        tryMetal = false;
-        ++psGpuFallbacks;
-    }
-#endif
-    // The kernels index cells with a 32-bit 'uint flat' (metal/ps_deposit.metal). Above 2^32 cells it wraps, and as the buffers
-    // are LARGER than 2^32 the wrapped index stays in bounds: atomics would land in the wrong cells silently. Fall back to the
-    // CPU instead (as the standard-DTFE guard in averaged_interpolation_1.cc). Checked on subTotal, the PARTITION's sub-box
-    // (a finer --partition can bring a big grid back under it); the cap is gpuCellCap (gpu_host.h: 2^32; the test hook
-    // LAMINA_TEST_GPU_CELL_CAP lowers it).
-    if ( tryMetal and noTotalCells > size_t(UINT32_MAX) )
-    {   // the deferred tets are mapped back to their cells through 32-bit finite-cell ordinals
-        MESSAGE::Warning warning( userOptions.verboseLevel );
-        warning << "the GPU deposit does not support 2^32 or more Delaunay cells per triangulation (this one has "
-                << noTotalCells << "); using the CPU deposit for this pass. A finer --partition splits them.\n"
-                << MESSAGE::EndWarning;
-        tryMetal = false;
-        ++psGpuFallbacks;
-    }
-    if ( tryMetal and subTotal >= gpuCellCap() )
-    {
-        MESSAGE::Warning warning( userOptions.verboseLevel );
-        warning << "the GPU deposit does not support 2^32 or more cells per partition sub-grid (this one has "
-                << subTotal << "); using the CPU deposit for this pass. "
-                << "A finer --partition would bring the sub-grid back under the cap.\n" << MESSAGE::EndWarning;
-        tryMetal = false;
-        ++psGpuFallbacks;
-    }
-}
-#endif
-
-// LAMINA_TEST_DEGREES: checks the lazily computed vertex degrees of a GPU --grid-window pass against the full pass.
-static inline void psDebugDegreesCheck(PSPassCtx const &passCtx, bool const degreesLazy, bool const metalDeposited)
+// LAMINA_TEST_DEGREES: checks the lazily computed vertex degrees of a --grid-window pass against the full pass.
+static inline void psDebugDegreesCheck(PSPassCtx const &passCtx)
 {
     DT &dt = passCtx.dt;
     User_options &userOptions = passCtx.userOptions;
     Box &boxCoordinates = passCtx.boxCoordinates;
-    if ( degreesLazy && metalDeposited && Env::flag( "LAMINA_TEST_DEGREES" ) )
-    {   // self-check of the lazy degrees: every vertex the extraction computed must carry the full pass's count
+    if ( Env::flag( "LAMINA_TEST_DEGREES" ) )
+    {   // every vertex the bound walk computed must carry the full pass's count
         std::unordered_map<void const*, int32_t> full;
         size_t degDropped = 0;
         PS_FOREACH_FINITE_CELL
@@ -406,60 +344,19 @@ static inline void psDebugDegreesCheck(PSPassCtx const &passCtx, bool const degr
     }
 }
 
-// Whether the bounds of the GPU extraction (fx.gpuBounds) stand in for the bound walk's after a GPU deposit: only where the two
-// are the same words. Both take the tet mass in double; the two are checked equal (LAMINA_TEST_FX_BOUNDS) in a single build only,
-// so only there; and under the NaN test hook (LAMINA_TEST_NAN_SHARE) the extraction's bound leaves the hooked tets' mass out
-// while the walk keeps it.
-static inline bool psFxBoundsFromGpu(bool const metalDeposited, PSFxState const &fx)
-{
-    return metalDeposited && fx.gpuBoundsValid && std::is_same<Real, float>::value && fixedShareTestNanEvery() == 0;
-}
-
-// LAMINA_TEST_FX_BOUNDS: checks the bounds taken over from the GPU extraction (psFxBoundsFromGpu) against the bound
-// walk's, word for word (the moment grids' bounds and the 3 face bounds), and stops the run on a difference. Only
-// where they are used: a pass with face sums (--face-gradient) after a GPU deposit.
-static inline void psDebugFxBoundsCheck(PSPassCtx const &passCtx, PSFxState const &fx, bool const metalDeposited,
-                                        bool const psVertexMass)
-{
-    if ( !fx.face || !psFxBoundsFromGpu( metalDeposited, fx ) || !Env::flag( "LAMINA_TEST_FX_BOUNDS" ) ) return;
-    PSFixedBounds const walk = psFxBoundWalk( passCtx, fx, psVertexMass );
-    PSFixedBounds const &gpu = fx.gpuBounds;
-    int bad = 0;
-    for (int g = 0; g < PS_FX_CPU_N; ++g) bad += std::memcmp( &walk.B[g], &gpu.B[g], sizeof(double) ) != 0;
-    bad += std::memcmp( &walk.faceS, &gpu.faceS, sizeof(double) ) != 0;
-    bad += std::memcmp( &walk.faceN, &gpu.faceN, sizeof(double) ) != 0;
-    bad += std::memcmp( &walk.faceP, &gpu.faceP, sizeof(double) ) != 0;
-    std::fprintf( stderr, "LAMINA_TEST_FX_BOUNDS: %d bounds of the GPU extraction checked against the bound walk, %d differ\n",
-                  PS_FX_CPU_N + 3, bad );
-    if ( bad ) throwError( "LAMINA_TEST_FX_BOUNDS: the GPU extraction's bounds differ from the bound walk's." );
-}
-
-// The three units alone (S, N, P), the rule psFaceUnits applies: false when a bound gives none.
-static inline bool psFaceScales(PSFixedBounds const &fb, float (&sc)[3], bool const momentum = true)
-{
-    float sS = 0.f, sN = 0.f, sP = 0.f;
-    bool const units = psMomentFixedScale( fb.faceS, sS ) && psMomentFixedScale( fb.faceN, sN ) && sS > 0.f && sN > 0.f
-                       && ( !momentum || ( psMomentFixedScale( fb.faceP, sP ) && sP > 0.f ) );
-    if ( !units ) return false;
-    sc[0] = sS;
-    sc[1] = sN;
-    sc[2] = sP;
-    return true;
-}
-// The face sums' units (--face-gradient) from a pass's bounds, and their zeroed words (int64: the walk's or the
-// dynamic team's threads add in any order) for every cell of the pass. False, with nothing changed, when a bound gives
-// no unit.
+// The face sums' units (--face-gradient) from a pass's bounds, and their zeroed words (int64: the threads add in any
+// order) for every cell of the pass. False, with nothing changed, when a bound gives no unit.
 static inline bool psFaceUnits(PSFxState &fx, PSFixedBounds const &fb, size_t const totalGrid)
 {
-    float sc[3] = { 0.f, 0.f, 0.f }, sR = 0.f;
-    if ( fx.faceVelocity && !psFaceScales( fb, sc, fx.faceMomentum ) ) return false;
+    auto unit = [](double const bound, float &scale) { return psMomentFixedScale( bound, scale ) && scale > 0.f; };
+    float sS = 0.f, sN = 0.f, sP = 0.f, sR = 0.f, sM = 0.f;
+    if ( fx.faceVelocity && !( unit( fb.faceS, sS ) && unit( fb.faceN, sN ) && ( !fx.faceMomentum || unit( fb.faceP, sP ) ) ) )
+        return false;
     // 'densityGradient_a': the face density's unit (its bound: the density times the section area, PSFixedBounds::addFace)
-    if ( fx.faceDensity && !( psMomentFixedScale( fb.faceR, sR ) && sR > 0.f ) ) return false;
+    if ( fx.faceDensity && !unit( fb.faceR, sR ) ) return false;
     // the density-weighted derivatives' whole momentum vector: the normal momentum's bound holds every component (vMax
     // bounds each), so its unit
-    float sM = 0.f;
-    if ( fx.faceMomentum3 && !( psMomentFixedScale( fb.faceP, sM ) && sM > 0.f ) ) return false;
-    float const sS = sc[0], sN = sc[1], sP = sc[2];
+    if ( fx.faceMomentum3 && !unit( fb.faceP, sM ) ) return false;
     size_t const faces = fx.faceCompact ? NO_DIM : 2 * NO_DIM;   // per cell: its lower faces, or lower and upper
     if ( fx.faceVelocity )
     {
@@ -513,11 +410,9 @@ static inline double psVertexMassBound(DT &dt, User_options const &userOptions)
 }
 
 // The CPU deposit's fixed-point units: the mass accumulator and the moment grids' units.
-static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, bool const metalDeposited,
-                                   PSFxState &fx, bool const psVertexMass, PSFixedBounds const *const preBounds = nullptr)
+static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, PSFxState &fx,
+                                   bool const psVertexMass, PSFixedBounds const *const preBounds)
 {
-    PSFxWords (&fxg)[PS_FX_CPU_N] = fx.fxg;
-    auto fxBoundWalk = [&]() { return psFxBoundWalk( passCtx, fx, psVertexMass ); };
     DT &dt = passCtx.dt;
     User_options &userOptions = passCtx.userOptions;
     Quantities *quantities = passCtx.quantities;
@@ -526,28 +421,24 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
     PSFxWords &massFx = gridsCtx.massFx;
     float &massFxScale = gridsCtx.massFxScale;
     bool &massFxOn = gridsCtx.massFxOn;
-    bool const (&fxSel)[PS_FX_CPU_N] = gridsCtx.fxSel;
+    bool const (&fxSel)[PS_FX_N] = gridsCtx.fxSel;
     bool const massFxWanted = gridsCtx.massFxWanted, fxMomWanted = gridsCtx.fxMomWanted;
     // preBounds: the bound walk already ran for this pass (the empty-pass test in ps_interpolation.cc), with fx.kept as here
     PSFixedBounds walkBounds = preBounds ? *preBounds : PSFixedBounds();
     bool walked = preBounds != nullptr;
-    // the pass's bounds, once per pass whoever asks first (moment grids, face sums): the bound
-    // walk, or after a GPU deposit the sums its extraction made over the same tets (fx.gpuBounds; only the face sums ask then)
-    bool const boundsFromGpu = psFxBoundsFromGpu( metalDeposited, fx );
+    // the pass's bounds, walked once whoever asks first (moment grids, face sums)
     auto bounds = [&]() -> PSFixedBounds const &
     {
-        if ( boundsFromGpu ) return fx.gpuBounds;
-        if ( !walked ) { walkBounds = fxBoundWalk(); walked = true; }
+        if ( !walked ) { walkBounds = psFxBoundWalk( passCtx, fx, psVertexMass ); walked = true; }
         return walkBounds;
     };
 
-    // The CPU deposits the whole pass (no GPU, or declined or gave up): its mass accumulator is allocated here, the density (double
-    // build) or the fixed-point grid from zero (massFx). Its unit must hold the pass's mass before the loop sees a tet, so it
-    // comes from an upper bound found in one walk over the vertices (psVertexMassBound), under --grid-window too, as a GPU window
-    // deposit takes it (PSFixedUnits.massTotal): every run of a partition sums its shares in the same unit.
-    if ( !metalDeposited && field.density && !massFxWanted )
+    // The mass accumulator: the density (double build) or the fixed-point grid from zero (massFx). Its unit must hold the pass's
+    // mass before the loop sees a tet, so it comes from an upper bound found in one walk over the vertices (psVertexMassBound),
+    // under --grid-window too: every run of a partition sums its shares in the same unit.
+    if ( field.density && !massFxWanted )
         quantities->density.assign( totalGrid, Real(0.) );   // the float (double build: double) accumulator
-    else if ( !metalDeposited && field.density )
+    else if ( field.density )
     {
 #if NO_DIM==3
         auto const window = TessellationCache::windowLoaded( dt );   // (from a flat mesh: the part's vertices do not make the bound)
@@ -567,17 +458,17 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
             quantities->density.assign( totalGrid, Real(0.) );   // (no vertices / no mass: the float grid)
     }
 
-    // The CPU deposits the whole pass and the moment grids are to be fixed-point sums (fxg): their units need bounds before the
-    // loop deposits. No cheap vertex walk bounds the gradients or volumes, so they come from the bound walk (fxBoundWalk; under
-    // --grid-window the window's tets only). DW is not accumulated when the mass grid is this pass's own words.
-    if ( !metalDeposited && fxMomWanted )
+    // The moment grids as fixed-point sums (fxg): their units need bounds before the loop deposits. No cheap vertex walk bounds
+    // the gradients or volumes, so they come from the bound walk (psFxBoundWalk; under --grid-window the window's tets only). DW
+    // is not accumulated when the mass grid is this pass's own words.
+    if ( fxMomWanted )
     {
         bool any = false;
-        for (int g = 0; g < PS_FX_CPU_N; ++g) any = any || ( fxSel[g] && !( g == PS_FX_DW && massFxOn ) );
+        for (int g = 0; g < PS_FX_N; ++g) any = any || ( fxSel[g] && !( g == PS_FX_DW && massFxOn ) );
         if ( any )
         {
             PSFixedBounds const &fb = bounds();
-            for (int g = 0; g < PS_FX_CPU_N; ++g)
+            for (int g = 0; g < PS_FX_N; ++g)
             {
                 if ( !fxSel[g] || ( g == PS_FX_DW && massFxOn ) ) continue;
                 bool const byFaces = g == PS_FX_GRAD && fx.face && !passCtx.windowMode && Env::tristate( "LAMINA_MESH_DEPOSIT" ) != 0;
@@ -587,14 +478,12 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
             }
         }
         else
-            for (int g = 0; g < PS_FX_CPU_N; ++g)
+            for (int g = 0; g < PS_FX_N; ++g)
                 if ( !( g == PS_FX_DW && massFxOn ) ) fx.ensureReal( g );   // (nothing selected: a no-op)
     }
     // --face-gradient: the face sums' units, from the same bounds; their int64 words for every cell of the pass. No unit (a
-    // bound that is not finite): the face gradient is off for the pass. Under a GPU deposit the words are psFaceWalk's and the
-    // units come from the bounds the extraction summed (same sums as the walk's); where those do not stand in (double build,
-    // NaN test hook) the bound walk runs once more. (fx.faceWalked: the walk beside the GPU deposit already filled the words.)
-    if ( fx.face && !fx.faceWalked )
+    // bound that is not finite): the face gradient is off for the pass.
+    if ( fx.face )
     {
         bool const units = psFaceUnits( fx, bounds(), totalGrid );
         if ( !units && fx.faceDensity )
@@ -613,10 +502,5 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
                     << "'--face-gradient' is off for this pass (its gradient stays the stream average).\n" << MESSAGE::EndWarning;
         }
     }
-    if ( !metalDeposited )
-    {   // (--verbose 3) the CPU deposit's units, as the GPU's are logged after its deposit
-        float sc[PS_FX_N];
-        for (int g = 0; g < PS_FX_N; ++g) sc[g] = fxg[g].w.empty() ? 0.f : fxg[g].scale;
-        fx.logUnits( "CPU", massFxOn ? massFxScale : 0.f, sc );
-    }
+    fx.logUnits( massFxOn ? massFxScale : 0.f );
 }

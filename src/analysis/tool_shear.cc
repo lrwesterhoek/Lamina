@@ -566,16 +566,12 @@ int run_shear(int argc, char** argv) {
         }
         const bool cube = stats == "cube";
         if (cube) {
-            // the five cubes and the slabs held beside them (one component's of the maps' sigma for the 5-component
-            // shear, nine of the 9-component gradient)
-            const double slab = 3.0 * double(2 * radius_of(ncomp == 5 ? sigma_maps : std::max(sigma_stats, sigma_maps)) + 1) * double(n) *
-                                double(n) * double(bytes);
-            const double need = 5.0 * double(n) * double(n) * double(n) * double(bytes) + (ncomp == 5 ? 1 : 9) * slab;
-            const double avail = available_memory_bytes();
-            if (avail > 0 && need > 0.9 * avail)
-                throw std::runtime_error("the whole-cube statistics need " + fmt_g(need / gb::kMemory, 3) + " GB for the five "
-                                         "components, " + fmt_g(avail / gb::kMemory, 3) + " GB is free (--stats slices: the "
-                                         "three middle slices only)");
+            // the five cubes and what is held beside them: the velocity and a component made of it, afterwards the slabs (one
+            // component's of the maps' sigma for the 5-component shear, nine of the 9-component gradient)
+            const double plane = double(n) * double(n) * double(bytes), made = mode == "mean" ? 4.0 * double(n) * plane : 0;
+            const double slab = 3.0 * double(2 * radius_of(ncomp == 5 ? sigma_maps : std::max(sigma_stats, sigma_maps)) + 1) * plane;
+            blocks_or_refuse({"the whole-cube statistics need", n, 5.0 * bytes, std::max(made, (ncomp == 5 ? 1 : 9) * slab)},
+                             0.9 * free_memory_room(), 1, "--stats slices: the three middle slices only");
         }
         std::vector<double> sigmas{sigma_stats};
         if (sigma_maps != sigma_stats) sigmas.push_back(sigma_maps);

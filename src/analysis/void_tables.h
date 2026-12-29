@@ -74,7 +74,8 @@ std::string no_particles(const std::string& density);
 std::shared_ptr<const Tree> read_tree(const std::string& file);
 std::shared_ptr<const Fates> read_fates(const std::string& file);
 void prune(const std::string& keep);                     // (table_io.h prune_kept)
-int64_t drop();                                          // forget those in memory; the bytes freed
+int64_t held();                                          // the bytes of those in memory
+int64_t drop();                                          // forget them; the bytes freed
 // the helper's memory; 'particles': an axis of the run followed through several outputs (their list by ID)
 double need_gb(int64_t n, double sigma_cells, size_t outputs = 1, int64_t particles = 0);
 

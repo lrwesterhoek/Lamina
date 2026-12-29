@@ -62,19 +62,17 @@ Status binary_status(const std::string& name) {
     const std::string exe = join(places().repo, name);
     const std::string precision = ends_with(name, "-double") ? "double" : "single";
     const int dim = name.find("-2d") != std::string::npos ? 2 : 3;
-    if (!is_file(exe)) return {false, name + ": not built" + (dim == 2 || precision == "double" ? " (optional)" : "")};
+    if (!is_program(exe)) return {false, name + ": not built" + (dim == 2 || precision == "double" ? " (optional)" : "")};
     const std::string est = name.rfind("PS-DTFE", 0) == 0 ? "ps" : "dtfe";
-    const std::string backend = gpu_backend(est, precision, dim);
-    const std::string gpu = backend.empty() ? "CPU only" : "with GPU (" + backend + ")";
     // (the parallel Delaunay insertion needs the tbb library at build time; 3D only)
     const std::string tbb = est == "ps" && dim == 3 && !tbb_built(precision) ? " \xC2\xB7 no TBB: slower" : "";
     const bool old = older_than_source(exe, objdir(est, precision, dim));
-    return {true, version_of(exe, name) + " \xC2\xB7 " + gpu + tbb + (old ? kOld : ""), old};
+    return {true, version_of(exe, name) + tbb + (old ? kOld : ""), old};
 }
 
 Status lamina_status() {
     const std::string exe = join(places().repo, "lamina");
-    if (!is_file(exe)) return {false, "lamina: not built"};
+    if (!is_program(exe)) return {false, "lamina: not built"};
     const bool old = older_than_source(exe, join(places().repo, "o_lamina"));
     return {true, version_of(exe, "lamina") + (old ? kOld : ""), old};
 }
@@ -115,7 +113,7 @@ std::string find_analysis_python() {
     const std::string venv = expanded(venv_env && *venv_env ? std::string(venv_env) : "~/.venvs/dtfe-gui") +
                              "/bin/python3";
     std::vector<std::string> seen;
-    for (const std::string& c : {path_py, is_file(venv) ? venv : std::string()}) {
+    for (const std::string& c : {path_py, is_program(venv) ? venv : std::string()}) {
         if (c.empty() || contains(seen, c)) continue;
         seen.push_back(c);
         if (has_packages(c)) return c;
@@ -128,9 +126,6 @@ std::vector<std::string> build_command(bool double_pair, int dim) {
     std::vector<std::string> cmd = {"make", "DTFE", "PS-DTFE"};
     if (!double_pair && dim == 3) cmd.emplace_back("lamina");
     cmd.push_back("-j" + std::to_string(n ? n : 4));
-#ifdef __APPLE__
-    if (dim == 3) cmd.emplace_back("METAL=1");   // the GPU code is Metal-only: elsewhere the build is CPU-only
-#endif
     if (double_pair) cmd.emplace_back("DOUBLE=1");
     if (dim == 2) cmd.emplace_back("DIM=2");
     return cmd;

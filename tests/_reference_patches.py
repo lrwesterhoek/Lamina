@@ -120,23 +120,19 @@ def apply_split_log():
 
 
 def apply_quality():
-    """No job has a choice of its devices beside the Advanced one: an exact deposit in single precision stays on the CPU, and a
-    slice stack gets the Device alone, as its share of the partitions. A saved 'favor' changes nothing."""
+    """DTFE and PS-DTFE run on the CPU: no job has a choice of its device, in the Advanced settings, a command or its settings,
+    and a saved one, or a saved 'favor', changes nothing. '--gpu' and '--gpu-share' among the extra options say so in the log."""
+    import runspec_custom as rc
     if getattr(rs, "_lamina_quality", False):
         return
     rs._lamina_quality = True
-    advanced, memory_key, stack = rs.apply_advanced, rs._memory_key, rs.RunSpec.stack_command
-    rs.job_favor = lambda spec: "accuracy"
-    rs.apply_advanced = lambda mode, spec: dataclasses.replace(advanced(mode, spec), favor="")
+    memory_key, run_env, problems = rs._memory_key, rs.ps_run_env, rc.CustomSpec.problems
+    rs.ADVANCED_KEYS = tuple(k for k in rs.ADVANCED_KEYS if k != "gpu")
+    rs.gpu_built = lambda *a, **k: False
+    rs.gpu_pin_env = lambda gpu: {}
+    rs.ps_run_env = lambda spec: {k: v for k, v in run_env(spec).items() if k != "GPU_SHARE"}
     rs._memory_key = lambda spec, ignore: memory_key(spec, (*ignore, "favor"))
-
-    def stack_command(self, snap):
-        argv, env = stack(self, snap)
-        if "--favor" in argv:
-            i = argv.index("--favor")
-            argv[i:i + 2] = [] if argv[i + 1] == "accuracy" or "--gpu-share" in argv else ["--gpu-share", "0.4"]
-        return argv, env
-    rs.RunSpec.stack_command = stack_command
+    rc.CustomSpec.problems = lambda self: [p for p in problems(self) if "--gpu-share is a PS-DTFE option" not in p[1]]
 
 
 def apply_stack_memory():

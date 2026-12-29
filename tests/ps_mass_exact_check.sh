@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The PS-DTFE mass grid is exact on the CPU too: CPU shares go into the same fixed-point words as the GPU's.
+# The PS-DTFE mass grid is exact: every tetrahedron's shares go into fixed-point words (src/fixed_units.h).
 #   X4  LAMINA_MASS_AUDIT=1: every pass gained all its shares (skipped without the audit)   X6  the audit only observes
-# Usage: tests/ps_mass_exact_check.sh [--no-build]   (GPU halves SKIP on a CPU build)
+# Usage: tests/ps_mass_exact_check.sh [--no-build]
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
@@ -13,11 +13,6 @@ if [ "${1:-}" != "--no-build" ] && ! precision_double; then
     make PS-DTFE $(cat o_ps/.build_mode 2>/dev/null || true) >/dev/null || { echo "FAIL: build"; exit 1; }
 fi
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
-OBJ="$PS_OBJ"
-GPU=0                                                     # any one GPU backend stamp will do (gpu_mass_check.sh)
-if [ -d "$OBJ" ] && [ ! -f "$OBJ/.gpu_mode_off" ]; then
-    [ -n "$(gpu_backend_of "$OBJ")" ] && GPU=1
-fi
 TMP="${LAMINA_TEST_TMP}/ps_mass_exact_check"
 rm -rf "$TMP"; mkdir -p "$TMP"   # (X4 reads every log in the folder: none of an earlier run)
 LAT="$TMP/lattice32.hdf5"; PAN="$TMP/pancake64.hdf5"; CW="$TMP/crossed32.hdf5"
@@ -27,11 +22,10 @@ LAT="$TMP/lattice32.hdf5"; PAN="$TMP/pancake64.hdf5"; CW="$TMP/crossed32.hdf5"
 "$PY" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "$PAN" --n 64 >/dev/null || { echo "FAIL data gen"; exit 1; }
 
 echo "============================================================"
-echo " PS-DTFE exact mass grid (${PS_BIN}; GPU halves: $([ $GPU = 1 ] && echo yes || echo 'no GPU build: SKIP'))"
+echo " PS-DTFE exact mass grid (${PS_BIN})"
 echo "============================================================"
 t0=$SECONDS
-# run <tag> <snapshot> [env assignments...] -- <PS-DTFE args...>: a non-zero exit fails the suite; a --gpu run
-# must have run the GPU deposit (no CPU fallback)
+# run <tag> <snapshot> [env assignments...] -- <PS-DTFE args...>: a non-zero exit fails the suite
 run() {
     local tag="$1" snap="$2"; shift 2
     local envs=()
@@ -40,29 +34,14 @@ run() {
     rm -f "$TMP/$tag".*
     env LAMINA_MASS_AUDIT=1 ${envs[@]+"${envs[@]}"} "${PS_BIN}" "$snap" "$TMP/$tag" --periodic --input-format 105 --mpc-unit 1 --verbose 2 \
         --field density_a velocity_a "$@" > "$TMP/$tag.log" 2>&1 || { echo "FAIL: $tag exited non-zero (see $TMP/$tag.log)"; exit 1; }
-    case " $* " in
-        *" --gpu "*)
-            grep -q "using the CPU deposit\|deposit unavailable\|ran on the CPU instead" "$TMP/$tag.log" \
-                && { echo "FAIL: $tag fell back to the CPU (see $TMP/$tag.log)"; exit 1; }
-            grep -q " GPU deposit (\|run total over .*GPU deposit" "$TMP/$tag.log" \
-                || { echo "FAIL: $tag did not run the GPU deposit (see $TMP/$tag.log)"; exit 1; } ;;
-    esac
-    return 0
 }
 L=(--grid 2 --subsamples 16)
 P=(--grid 4 --subsamples 4 --ps-vertex-mass --partition 1 1 1)
-echo ">> X1 lattice (deferral-heavy), CPU"
-run lat_cpu_p1 "$LAT" -- "${L[@]}" --partition 1 1 1
-run lat_cpu_p2 "$LAT" -- "${L[@]}" --partition 2 2 2
-if [ "$GPU" = 1 ]; then
-    echo ">> X1 lattice, GPU (and its deferred tets on 1 and 4 CPU threads: X3)"
-    run lat_gpu_p1 "$LAT" LAMINA_DEPOSIT_THREADS=4 -- "${L[@]}" --partition 1 1 1 --gpu
-    run lat_gpu_p1_t1 "$LAT" LAMINA_DEPOSIT_THREADS=1 -- "${L[@]}" --partition 1 1 1 --gpu
-    run lat_gpu_p2 "$LAT" -- "${L[@]}" --partition 2 2 2 --gpu
-    run lat_gpu_rel "$LAT" -- "${L[@]}" --partition 1 1 1 --gpu --ps-halo-release 1.2
-    run lat_gpu_p1_na "$LAT" LAMINA_DEPOSIT_THREADS=4 LAMINA_MASS_AUDIT=0 -- "${L[@]}" --partition 1 1 1 --gpu
-fi
-echo ">> X2/X3 pancake (heavy accumulation), CPU on 1 thread, 4 (copy mode) and 4 (slab mode)"
+echo ">> X1 lattice"
+run lat_p1 "$LAT" -- "${L[@]}" --partition 1 1 1
+run lat_p2 "$LAT" -- "${L[@]}" --partition 2 2 2
+run lat_rel "$LAT" -- "${L[@]}" --partition 1 1 1 --ps-halo-release 1.2
+echo ">> X2/X3 pancake (heavy accumulation), 1 thread, 4 (copy mode) and 4 (slab mode)"
 run pan_t1 "$PAN" LAMINA_DEPOSIT_THREADS=1 -- "${P[@]}"
 run pan_t4c "$PAN" LAMINA_DEPOSIT_THREADS=4 LAMINA_DEPOSIT_SLABS=0 -- "${P[@]}"
 run pan_t4s "$PAN" LAMINA_DEPOSIT_THREADS=4 LAMINA_DEPOSIT_SLABS=1 -- "${P[@]}"
@@ -73,11 +52,11 @@ for t in 1 4 10; do
         --grid 64 --subsamples 2 --ps-caustics --partition 1 1 1
 done
 
-"$PY" - "$TMP" "$GPU" "${LAMINA_TEST_PRECISION}" <<'PYEOF'
+"$PY" - "$TMP" "${LAMINA_TEST_PRECISION}" <<'PYEOF'
 import re, sys
 import numpy as np
 from pathlib import Path
-tmp, gpu, double = Path(sys.argv[1]), sys.argv[2] == "1", sys.argv[3] == "double"
+tmp, double = Path(sys.argv[1]), sys.argv[2] == "double"
 REAL = np.float64 if double else np.float32
 fails = 0
 def check(tag, ok, msg):
@@ -103,37 +82,17 @@ def same(a, b, what, tag="X3"):
     else:
         check(tag, len(x) > 0 and x == y, f"{what}: '.a_den' byte-identical ({len(x)} bytes)")
 
-mean_ok("lat_cpu_p1", "lattice, CPU, one domain")
-mean_ok("lat_cpu_p2", "lattice, CPU, 2^3 partitions", TOL_SPLIT)
-if gpu:
-    log = (tmp / "lat_gpu_p1.log").read_text()
-    m = re.search(r"GPU deposit \(.*?\), (\d+) tetrahedra \((\d+) with a sample on a face", log)
-    frac = int(m.group(2)) / max(1, int(m.group(1))) if m else 0.
-    check("X1", frac > 0.3, f"the lattice is deferral-heavy on the GPU: {m.group(2) if m else '?'} of "
-          f"{m.group(1) if m else '?'} tetrahedra deferred to the CPU ({frac:.0%}, > 30%)")
-    mean_ok("lat_gpu_p1", "lattice, GPU, one domain")
-    mean_ok("lat_gpu_p2", "lattice, GPU, 2^3 partitions", TOL_SPLIT)
-    rel = re.search(r"released (\d+) halo-interior", (tmp / "lat_gpu_rel.log").read_text())
-    check("X1", rel is not None and int(rel.group(1)) > 0, f"--ps-halo-release 1.2 released {rel.group(1) if rel else 'no'} tetrahedra")
-    mean_ok("lat_gpu_rel", "lattice, GPU, --ps-halo-release 1.2")
-    same("lat_gpu_p1_t1", "lat_gpu_p1", "lattice, GPU, the deferred tets on 1 vs 4 CPU threads")
-    def deferred_threads(tag):
-        m = re.search(r"GPU-deferred tetrahedra on the CPU in [0-9.eE+-]+ s \((\d+) threads?\)", (tmp / f"{tag}.log").read_text())
-        return int(m.group(1)) if m else None
-    t1, t4 = deferred_threads("lat_gpu_p1_t1"), deferred_threads("lat_gpu_p1")
-    s4 = re.search(r"GPU-deferred tetrahedra on the CPU in SLAB mode: (\d+) threads", (tmp / "lat_gpu_p1.log").read_text())
-    slab4 = s4 is not None and t4 is not None and int(s4.group(1)) == t4
-    check("X3", t1 == 1 and t4 is not None and t4 > 1 and slab4, f"the deferred tets ran on {t1} thread(s) and on {t4} "
-          f"({'slab mode' if slab4 else 'NOT slab mode'}); want 1, and more than 1 in slab mode")
-    same("lat_gpu_p1_na", "lat_gpu_p1", "lattice, GPU, LAMINA_MASS_AUDIT=0 vs 1", "X6")
-else:
-    print("  SKIP X1/X3 GPU halves: no GPU build")
-mean_ok("pan_t1", "pancake, CPU, 1 thread")
+mean_ok("lat_p1", "lattice, one domain")
+mean_ok("lat_p2", "lattice, 2^3 partitions", TOL_SPLIT)
+rel = re.search(r"released (\d+) halo-interior", (tmp / "lat_rel.log").read_text())
+check("X1", rel is not None and int(rel.group(1)) > 0, f"--ps-halo-release 1.2 released {rel.group(1) if rel else 'no'} tetrahedra")
+mean_ok("lat_rel", "lattice, --ps-halo-release 1.2")
+mean_ok("pan_t1", "pancake, 1 thread")
 slab = re.search(r"CPU deposit in SLAB mode: (\d+) threads", (tmp / "pan_t4s.log").read_text())
 check("X3", slab is not None and int(slab.group(1)) > 1, f"the slab run used slab mode ({slab.group(1) if slab else 'NOT'} threads)")
-same("pan_t1", "pan_t4c", "pancake, CPU, 1 thread vs 4 (copy mode)")
-same("pan_t1", "pan_t4s", "pancake, CPU, 1 thread vs 4 (slab mode)")
-same("pan_t4c_na", "pan_t4c", "pancake, CPU, 4 threads (copy mode), LAMINA_MASS_AUDIT=0 vs 1", "X6")
+same("pan_t1", "pan_t4c", "pancake, 1 thread vs 4 (copy mode)")
+same("pan_t1", "pan_t4s", "pancake, 1 thread vs 4 (slab mode)")
+same("pan_t4c_na", "pan_t4c", "pancake, 4 threads (copy mode), LAMINA_MASS_AUDIT=0 vs 1", "X6")
 
 # X7: the copy mode on 1/4/10 threads, its counts and flags shared -- the thread count from the log, every file cmp'ed
 SHARED = {".a_streams", ".a_hidden_streams", ".caustic", ".causticClass"}   # integer counts, flags, masks
@@ -184,7 +143,7 @@ if rows:
     check("X4", abs(wt[1]) < 1e-7, f"LAMINA_MASS_AUDIT: grid/tets-1 worst {wt[1]:+.1e} ({wt[0]}; |.| < 1e-7)")
 elif not cut:
     print("  SKIP X4: this binary prints no LAMINA_MASS_AUDIT lines")
-print("RESULT:", "PASS  (the mass grid is exact and thread-independent on the CPU, and after a GPU deposit)"
+print("RESULT:", "PASS  (the mass grid is exact and thread-independent)"
       if not fails else f"FAIL ({fails} check(s))")
 sys.exit(1 if fails else 0)
 PYEOF

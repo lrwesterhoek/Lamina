@@ -9,8 +9,9 @@
 
 namespace lamina {
 
+// (flow lines, volumes and whole-grid loads throw a kind of their own, all of them this one)
 struct Cancelled : std::runtime_error {
-    Cancelled() : std::runtime_error("cancelled") {}
+    explicit Cancelled(const char* why = "cancelled") : std::runtime_error(why) {}
 };
 
 inline const std::atomic<bool>*& cancel_flag_here() {

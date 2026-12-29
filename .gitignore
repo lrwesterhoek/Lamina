@@ -99,10 +99,6 @@ tests/tmp/
 *.npz
 *.mp4
 
-#  Metal build artifacts
-metal/*.metallib
-metal/*.air
-
 #  Generated analysis-figure directories (tracked PNGs at figures/ top level stay)
 figures/*/
 HANDOFF.md

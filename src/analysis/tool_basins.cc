@@ -11,7 +11,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -44,12 +43,6 @@ namespace fs = std::filesystem;
 
 void say(const std::string& s) { std::cerr << s << std::endl; }
 
-std::string gfmt(double v, int digits = 4) {
-    char b[64];
-    std::snprintf(b, sizeof b, "%.*g", digits, v);
-    return b;
-}
-
 const std::vector<std::string> kClasses{"grows", "shrinks", "merged", "crushed", "none"};
 enum : int8_t { kGrows = 0, kShrinks = 1, kMerged = 2, kCrushed = 3, kNone = 4 };
 constexpr int64_t kMinCore = 10;   // fewer particles in a core: no volume from their second moments
@@ -78,11 +71,7 @@ struct Particles {
 };
 
 double scale_factor(const std::string& combined, double z) {
-    const h5::Id f = h5::open_file(combined);
-    if (const auto s = h5::swift_header_value(f, "Time")) return *s;
-    const h5::Id hdr = h5::open_group(f, "Header");
-    if (h5::has_attr(hdr, "Time")) return h5::attr_doubles(hdr, "Time").at(0);
-    return 1. / (1. + z);
+    return h5::header_value(h5::open_file(combined), "Time").value_or(1. / (1. + z));
 }
 
 double det3(const std::array<double, 6>& t) {   // xx yy zz xy xz yz
@@ -242,9 +231,7 @@ int run_basins(int argc, char** argv) {
             for (size_t i = 0; i < raw.v.size(); i++) raw.v[i] += 1.f;
             std::vector<Cell> at;
             for (int64_t c : b.cell) at.push_back({c / (b.n * b.n), (c / b.n) % b.n, c % b.n});
-            VoidSettings about;        // (the catalogue's 256 directions a shell are 3% off for one void in three, 8% for a few)
-            about.raw_dirs = 4096;
-            r08 = raw_radii(raw, at, fr, about).r_cells;
+            r08 = raw_radii(raw, at, fr, VoidSettings()).r_cells;
             for (double& x : r08) x *= fr.cell_mpc;
             return b;
         };
@@ -259,8 +246,8 @@ int run_basins(int argc, char** argv) {
                                  (double(c % n0) + 0.5) / double(n0)};
         }
         const double r_core = core * sigma / box;
-        say("lamina basins: snapshot " + snaps[ref].in.snap + " (a = " + gfmt(snaps[ref].a) + "): " + std::to_string(nv) +
-            " basins at " + gfmt(sigma) + " Mpc smoothing on " + std::to_string(n0) + "^3 cells");
+        say("lamina basins: snapshot " + snaps[ref].in.snap + " (a = " + fmt_g(snaps[ref].a, 4) + "): " + std::to_string(nv) +
+            " basins at " + fmt_g(sigma, 4) + " Mpc smoothing on " + std::to_string(n0) + "^3 cells");
 
         // the basin of every particle at the reference snapshot, by ID, and whether it is in the core
         std::vector<uint32_t> who;             // of ID id0 + i
@@ -586,9 +573,9 @@ int run_basins(int argc, char** argv) {
             for (size_t c = 0; c < kClasses.size(); c++)
                 if (c < 4 || cc[c]) line += "  " + kClasses[c] + " " + std::to_string(cc[c]);
             if (s != ref)
-                say("lamina basins: " + snaps[ref].in.snap + " -> " + snaps[s].in.snap + " (a = " + gfmt(snaps[s].a) + "): " +
+                say("lamina basins: " + snaps[ref].in.snap + " -> " + snaps[s].in.snap + " (a = " + fmt_g(snaps[s].a, 4) + "): " +
                     std::to_string(std::accumulate(cc.begin(), cc.end(), int64_t(0))) + " voids:" + line + ";  core volume x " +
-                    gfmt(cv.empty() ? std::nan("") : np_median(cv)) + "  (" + gfmt(omp_get_wtime() - t1, 3) + " s)");
+                    fmt_g(cv.empty() ? std::nan("") : np_median(cv), 4) + "  (" + fmt_g(omp_get_wtime() - t1, 3) + " s)");
         }
         // the same slab across the first axis at every snapshot, two smoothing lengths deep, where most of the voids that
         // are gone at the last one had their minimum; and the basins in its middle plane at the reference snapshot
@@ -618,7 +605,7 @@ int run_basins(int argc, char** argv) {
         }
         if (most_cells) write_cells(tw, r, most_cells);
         tw.close();
-        say("lamina basins: -> " + out + " (" + gfmt(omp_get_wtime() - t0, 3) + " s)");
+        say("lamina basins: -> " + out + " (" + fmt_g(omp_get_wtime() - t0, 3) + " s)");
         return 0;
     } catch (const std::exception& e) {
         say(std::string("lamina basins: ") + e.what());

@@ -9,6 +9,7 @@
 #   C  COMPOSITE SERVER (C6: --ps-vertex-mass on partitions read back from the cache, in parallel or one at a time)
 #   L  PER-STREAM LAGRANGIAN POSITIONS AND SCALARS
 #   A  Estimator.from_arrays: numpy arrays in, bit-identical to the snapshot-file server
+#   B  PECULIAR VELOCITIES: the same particles at a = 0.25 in Gadget HDF5, SWIFT and binary (formats 1 and 2, both byte orders)
 #   T  the tessellation cache keys on --periodic
 #   P  THE STANDARD SERVER'S PADDING: dtfelib.Estimator passes '--padding 15' to the standard binary
 # Usage: tests/point_exact_serve_check.sh [--no-build]
@@ -88,13 +89,6 @@ run "${DTFE_BIN}"    "${TMP}/pxs_st_p"    --sample-points "${PARTS}"   --padding
 # the grid deposit on the cell-centre grid itself (nSub=1: one sample per cell, at its centre)
 RUN_GRID="${GRID}" run "${PS_BIN}" "${TMP}/pxs_dep"    --partition 1 1 1
 RUN_GRID="${GRID}" run "${PS_BIN}" "${TMP}/pxs_dep_P2" --partition 2 2 2
-GPU_BUILT=0
-OBJ_PS="$PS_OBJ"
-[ -f ${OBJ_PS}/.gpu_mode_off ] || GPU_BUILT=1
-if [ "${GPU_BUILT}" -eq 1 ]; then
-    RUN_GRID="${GRID}" run "${PS_BIN}" "${TMP}/pxs_dep_gpu"    --partition 1 1 1 --gpu
-    RUN_GRID="${GRID}" run "${PS_BIN}" "${TMP}/pxs_dep_gpu_P2" --partition 2 2 2 --gpu
-fi
 # reference outputs for the --serve round trip: every optional point output switched on
 run "${PS_BIN}" "${TMP}/pxs_ps_full" --sample-points "${PARTS}" --ps-per-stream --ps-per-stream-ids --partition 1 1 1 \
     --pts-den-grad --pts-vel-grad
@@ -116,14 +110,13 @@ set -e
 
 echo ">> checks"
 PYTHONPATH="${ROOT}/python${PYTHONPATH:+:${PYTHONPATH}}" \
-"${PY}" - "${TMP}" "${SNAP}" "${CENTRES}" "${PARTS}" "${GPU_BUILT}" "${BOX}" "${N}" "${TESS_BASE}" "${PLANE}" <<'PY'
+"${PY}" - "${TMP}" "${SNAP}" "${CENTRES}" "${PARTS}" "${BOX}" "${N}" "${TESS_BASE}" "${PLANE}" <<'PY'
 import sys
 import h5py
 import numpy as np
 import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp, snap, centres, parts = sys.argv[1:5]
-gpu_built = sys.argv[5] == "1"
 fails = []
 
 def check(tag, ok, msg):
@@ -158,24 +151,6 @@ check("D1", g1.size == s_c.size and nd == 0 and np.array_equal(g1, np.rint(g1)),
       f"{g1.size} cells differ (must be 0)")
 check("D2", np.array_equal(g1, g2), f"--partition 2 2 2 grid '.streams' byte-identical: "
       f"{int((g1 != g2).sum())} cells differ")
-if gpu_built:
-    u1 = np.fromfile(f"{tmp}/pxs_dep.hidden_streams", dtype=REAL)
-    for tag, root in (("D3", "pxs_dep_gpu"), ("D4", "pxs_dep_gpu_P2")):
-        gs = np.fromfile(f"{tmp}/{root}.streams", dtype=REAL)
-        gu = np.fromfile(f"{tmp}/{root}.hidden_streams", dtype=REAL)
-        nd = int((gs != g1).sum()) + int((gu != u1).sum())
-        if _os.environ.get("LAMINA_TEST_PRECISION") == "double":
-            # the double build hands the float GPU kernels float copies of its tetrahedra.
-            check(tag, nd <= 1e-4 * g1.size,
-                  f"--gpu{' --partition 2 2 2' if tag == 'D4' else ''} vs CPU (double build): '.streams' "
-                  f"{int((gs != g1).sum())} and '.hidden_streams' {int((gu != u1).sum())} cells differ "
-                  f"(at most {1e-4 * g1.size:.0f}: float kernel geometry)")
-        else:
-            check(tag, nd == 0,
-                  f"--gpu{' --partition 2 2 2' if tag == 'D4' else ''} vs CPU: '.streams' "
-                  f"{int((gs != g1).sum())} and '.hidden_streams' {int((gu != u1).sum())} cells differ (must be 0)")
-else:
-    print("   SKIP D3/D4 (CPU-only build)")
 
 st_c = pts("pxs_st_c", "streams", np.int32)
 st_p = pts("pxs_st_p", "streams", np.int32)
@@ -239,7 +214,7 @@ with Estimator(snap, mpc_unit=1, per_stream=True, per_stream_ids=True, density_g
 # fill a thin layer of the box); the answers equal --sample-points on the same plane, one tessellation and the composite's
 # split, whose partitions are flat meshes in memory (single precision), or with LAMINA_FLAT_PARTITION=0 CGAL's tessellations
 # (they earn their index after 8 walks: the 9th and 10th requests go through it, the log says so)
-PL = np.fromfile(sys.argv[9]).reshape(-1, 3)
+PL = np.fromfile(sys.argv[8]).reshape(-1, 3)
 def same_plane(f, root):
     return (np.array_equal(f.density, pts(root, "den")) and np.array_equal(f.streams, pts(root, "streams", np.int32))
             and np.array_equal(f.velocity.ravel(), pts(root, "vel"))
@@ -343,7 +318,7 @@ with Estimator(snap, partition=2, **kw) as est:
     check("C1", est.n_partitions == 8 and same_as_ref(comp, "pxs_ps_comp_ref"),
           f"PS composite ({est.n_partitions} partitions in memory) == --sample-points --partition 2 2 2, every output")
 import os, shutil, glob
-tess = f"{sys.argv[8]}/C"
+tess = f"{sys.argv[7]}/C"
 shutil.rmtree(tess, ignore_errors=True); os.makedirs(tess)
 with Estimator(snap, partition=2, tessellation_cache=tess, resident=1, **kw) as est:
     a = est(P); b = est(P[:40])
@@ -372,8 +347,8 @@ check("C3", ok, "standard composite, " + "; ".join(msg))
 import subprocess
 os.environ["LAMINA_MEM_BUDGET_GB"] = "0.02"
 try:
-    os.makedirs(f"{sys.argv[8]}/A")
-    with Estimator(snap, mpc_unit=1, tessellation_cache=f"{sys.argv[8]}/A") as est:
+    os.makedirs(f"{sys.argv[7]}/A")
+    with Estimator(snap, mpc_unit=1, tessellation_cache=f"{sys.argv[7]}/A") as est:
         auto = est(P)
         nparts = est.n_partitions
 finally:
@@ -392,7 +367,7 @@ import re
 def budget_session(budget_gb, requests, name):
     """a composite session from the C2 cache under LAMINA_SERVE_BUDGET_GB; its answers, its reported
     resident count and its progress log"""
-    log = f"{sys.argv[8]}/{name}.log"
+    log = f"{sys.argv[7]}/{name}.log"
     os.environ["LAMINA_SERVE_BUDGET_GB"] = repr(float(budget_gb))
     try:
         with Estimator(snap, partition=2, tessellation_cache=tess, progress=True, log_path=log, **kw) as est:
@@ -440,7 +415,7 @@ check("C5", ok5, "automatic resident set by bytes: " + "; ".join(msg5))
 # parallel load once skipped it: every point density read 0)
 vm = {}
 for label, extra in (("parallel", {}), ("one at a time", {"resident": 1})):
-    tess6 = f"{sys.argv[8]}/C6_{len(vm)}"
+    tess6 = f"{sys.argv[7]}/C6_{len(vm)}"
     shutil.rmtree(tess6, ignore_errors=True); os.makedirs(tess6)
     with Estimator(snap, mpc_unit=1, partition=2, tessellation_cache=tess6, options=["--ps-vertex-mass"], **extra) as est:
         vm[label] = est(P)
@@ -451,7 +426,7 @@ check("C6", ok6 and float(vm["parallel"].density.min()) > 0.0,
       + ", ".join(f"{k} loads min density {float(f.density.min()):.3g}" for k, f in vm.items()))
 
 # ---------------- L: per-stream Lagrangian positions and scalars
-L = float(sys.argv[6])
+L = float(sys.argv[5])
 counts = np.diff(comp.offsets.astype(np.int64))
 X = np.repeat(P, counts, axis=0)
 s = X - comp.stream_lagrangian
@@ -461,7 +436,7 @@ check("L1", err < 5e-5 and comp.stream_lagrangian.min() >= 0 and comp.stream_lag
       f"x - q(x) = v/100 on every stream: max error {err:.1e} Mpc (float rounding); q inside the box")
 qq = comp.stream_lagrangian
 e2 = float(np.abs(comp.stream_scalar - (np.sin(2*np.pi*qq[:, 0]/L) + 0.5*np.cos(2*np.pi*qq[:, 1]/L))).max())
-h = L / float(sys.argv[7])
+h = L / float(sys.argv[6])
 bound = 1.5 * (h*np.sqrt(3))**2 / 8 * (2*np.pi/L)**2
 seg = np.repeat(np.arange(len(P)), counts)
 mean = np.bincount(seg, comp.stream_scalar, len(P)) / counts
@@ -493,6 +468,59 @@ check("A1", same and not tmpdir.exists() and lin.streams.min() == 1
       and float(np.abs(lin.scalar - [2., 0.]).max()) < 1e-5,
       "from_arrays: bit-identical to the snapshot server (PS); temp file removed; a negative-"
       "coordinate standard cloud reproduces a linear field")
+
+# ---------------- B: the velocities of a snapshot at a = 0.25, whatever its format
+sys.path.insert(0, "tests")
+import _quijote_sim as Q
+from pathlib import Path
+a, boxb, nb = 0.25, 100.0, 16
+qb = Q.lattice(nb, 2, boxb)
+xb, vb = Q.particles(qb, boxb, a, 8.0, 0.3)      # crosses its shells: a dispersion too
+idb = np.arange(1, nb ** 3 + 1, dtype="<u4")
+head = Q.header(nb ** 3, nb ** 3, 1, boxb, a, 1.0, 0.3, 0.7)
+ic = Path(tmp) / "pxs_b_ic.hdf5"
+Q.write_hdf5(ic, head, qb.astype("<f4"), vb, idb, False)
+files = {"HDF5": Path(tmp) / "pxs_b.hdf5", "SWIFT": Path(tmp) / "pxs_b_swift.hdf5"}
+Q.write_hdf5(files["HDF5"], head, xb, vb, idb, False)
+Q.write_hdf5(files["SWIFT"], {**head, "Code": np.bytes_("SWIFT"), "Time": 0.01, "Scale-factor": [a]}, xb,
+             (vb * np.sqrt(a)).astype("<f4"), idb, False)
+with h5py.File(files["SWIFT"], "r+") as fh:
+    fh.create_group("Cosmology").attrs.update({"Omega_m": [0.3], "Omega_lambda": [0.7], "h": [0.7]})
+for fmt in (1, 2):
+    for order, name in (("<", "little"), (">", "big")):
+        files[f"binary {fmt}, {name} endian"] = Path(tmp) / f"pxs_b_{fmt}_{name}"
+        Q.write_binary(files[f"binary {fmt}, {name} endian"], head, xb, vb, idb, fmt, order)
+at = np.random.default_rng(8).uniform(0, boxb, (300, 3))
+VEL = {"velocity": 0.5, "stream_velocity": 0.5, "velocity_gradient": 0.5, "dispersion": 1.0}      # exponent of a
+def ask(phase_space, path, **kw):
+    if phase_space:
+        kw.update(per_stream=True, lagrangian_input=ic)
+    with Estimator(path, mpc_unit=1, phase_space=phase_space, velocity_gradient=True, partition=1, **kw) as est:
+        return est(at)
+for phase_space in (True, False):
+    raw, said = ask(phase_space, files["HDF5"], peculiar=False), []
+    names = [k for k in VEL if getattr(raw, k) is not None and np.any(getattr(raw, k))]
+    for name, path in files.items():
+        got = ask(phase_space, path)
+        off = max(float(np.abs(getattr(got, k) / a ** VEL[k] - getattr(raw, k)).max() / np.abs(getattr(raw, k)).max()) for k in names)
+        said += [] if off < (1e-5 if name == "SWIFT" else 1e-14) else [f"{name}: off by {off:.3g}"]
+    check("B1" if phase_space else "B2", not said and len(names) == (4 if phase_space else 2),
+          f"{'PS-DTFE' if phase_space else 'DTFE'}, {', '.join(names)} at a = {a}: peculiar in {', '.join(files)}"
+          + (f" -- {'; '.join(said)}" if said else ""))
+timeless = Path(tmp) / "pxs_b_timeless.hdf5"
+Q.write_hdf5(timeless, {k: v for k, v in head.items() if k != "Time"}, xb, vb, idb, False)
+zero = Path(tmp) / "pxs_b_zero"
+Q.write_binary(zero, {**head, "Time": 0.0}, xb, vb, idb)
+def refusal(path, **kw):
+    try:
+        ask(False, path, **kw)
+    except ValueError as e:
+        return str(e)
+    return ""
+given = ask(False, timeless, scale_factor=a).velocity
+check("B3", "scale_factor" in refusal(timeless) and "scale_factor" in refusal(zero) and "scale_factor" in refusal(timeless, scale_factor=-1)
+      and np.array_equal(given, ask(False, files["HDF5"]).velocity) and np.array_equal(ask(False, timeless, peculiar=False).velocity, raw.velocity),
+      "a header without a (or with 0) is an error that names scale_factor; scale_factor=a and peculiar=False go without it")
 
 # ---------------- T: the cache keys on --periodic
 np_log = open(f"{tmp}/pxs_T_np.log").read()

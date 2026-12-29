@@ -1,5 +1,5 @@
 # Sourced by the shell suites: the precision they run at. LAMINA_TEST_PRECISION=single (default) uses ./PS-DTFE and ./DTFE
-# (float32 grids), =double uses ./PS-DTFE-double and ./DTFE-double ('make DTFE PS-DTFE DOUBLE=1 [METAL=1]', float64 grids).
+# (float32 grids), =double uses ./PS-DTFE-double and ./DTFE-double ('make DTFE PS-DTFE DOUBLE=1', float64 grids).
 # Grids are read with LAMINA_TEST_REAL; .pts_* outputs have fixed types. PS_BIN / DTFE_BIN name the pair, PS_OBJ / DTFE_OBJ its object folders.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 case "${LAMINA_TEST_PRECISION:-single}" in

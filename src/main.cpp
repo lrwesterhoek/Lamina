@@ -413,7 +413,7 @@ try
                 std::snprintf( planned, sizeof planned, ", %.2f GB planned", runProgressPredicted()/gb::kMemory );
             std::cout << MESSAGE::cYellowD() << "   peak memory (RSS) : " << MESSAGE::cReset()
                       << MESSAGE::cMagenta() << std::setprecision(4) << peakGB << " GB" << MESSAGE::cReset();
-            shorter << planned;
+            shorter << planned << MESSAGE::Flush;
             std::cout << "\n" << std::flush;
         }
         // the auto-tuner's predicted peak against the measured one: a model that drifts low shows up in every runlog

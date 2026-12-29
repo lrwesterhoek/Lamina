@@ -9,12 +9,9 @@
 
 #include <array>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
-#include <thread>
 
 #include <boost/json.hpp>
 
@@ -63,8 +60,6 @@ extern std::function<bool(const std::string&, const std::string&)> heavy_ok_test
 // a search of whole_s seconds ahead of the tick, begun since_s ago, that is asked for now: whether one started again at
 // the normal priority ends sooner
 bool ahead_lags(double whole_s, double since_s);
-// the answers of the searches kept by the overlays' panels, over their limit: the one used longest ago goes first
-constexpr double kKeptSearchBytes = 256e6;
 // what a row under Overlays says of one, for a preset: that one has no tick beside it ("...: tick again to start")
 std::string preset_words(std::string row);
 
@@ -91,12 +86,13 @@ public:
     // output the next step of the Redshift menu shows, null: none). True: one is searched for; ahead_done follows it
     bool ahead(std::shared_ptr<const explore::OutputSet> next);
     std::function<void()> ahead_done;
-    bool running() const { return search_ != nullptr; }        // a search, asked for or ahead
+    bool running() const { return finds_.going() != nullptr; } // a search, asked for or ahead
     // the search running stops where nobody waits for it; 'memory': it is short, not tried again for a minute
     void stop_ahead(bool memory = false);
     std::function<void()> asked;                               // a search the person waits for starts
     std::function<bool()> map_coming;                          // the output's map is drawn before its voids are searched for
-    int64_t let_go();                                          // memory is short: the catalogues not shown (bytes)
+    int64_t held() const { return int64_t(finds_.held()); }    // the bytes of the catalogues kept
+    int64_t let_go() { return finds_.let_go(); }               // memory is short: those not shown go (bytes)
     // a heavy job starts (explore_voids.stop_void_search: a catalogue search costs ~80 B per cell): the search stops and
     // the grid panels' queue is forgotten; the map's own search stopped is said under the rows (the next tick or output
     // change asks again)
@@ -147,12 +143,7 @@ public:
     int queued() const { return int(queue_.size()); }          // tests: grid panels' catalogues waiting
 
 private:
-    struct Entry {
-        std::shared_ptr<explore::VoidCatalogue> cat;
-        std::string error;
-        double bytes = 0;
-        int64_t used = 0;                                      // when it was shown last (uses_)
-    };
+    using Entry = OverlayFinds<explore::VoidCatalogue>::Find;
     std::string key_of(const explore::OutputSet& o, double sigma) const;
     const Entry* entry() const;                                // the shown output's, at the committed smoothing
     std::optional<int64_t> pick(double x, double y) const;     // the row under image (x, y): outlines, then marks
@@ -166,7 +157,6 @@ private:
                       bool agreed = false);
     void ended(const std::shared_ptr<OverlaySearch>& s);
     void stop();
-    void keep(const std::string& key, Entry e);
     std::string why_not() const;                               // why this map can have no voids ('' when it can)
     void show_rows();                                          // the options' rows: shown, enabled
     void show_picked();
@@ -199,23 +189,13 @@ private:
     int sigma_way_ = 0;                                        // the way it was last stepped (0: typed)
     std::string refused_;
     bool asking_ = false;                                      // whether a long search may start: nothing ahead meanwhile
-    std::map<std::string, Entry> cache_;
-    int64_t uses_ = 0;
-    std::map<std::string, double> ahead_not_;                  // keys not tried ahead (again) before this time: one that
-                                                               // failed never, one that had no room a while later
-    std::set<std::string> no_room_;                            // let go of for others (keep) while this map is shown: not
-                                                               // found ahead again
-    std::shared_ptr<OverlaySearch> search_;                    // the search going
-    std::shared_ptr<Entry> found_;                             // what it finds
-    std::string search_key_;
-    std::shared_ptr<const explore::OutputSet> search_out_;
+    OverlayFinds<explore::VoidCatalogue> finds_{[this] { return out_ ? key_of(*out_, sigma_now_) : std::string(); }};
+    std::shared_ptr<const explore::OutputSet> search_out_;     // the search going is of
     bool search_queued_ = false;                               // it is a grid panel's
     double search_sigma_ = 0;                                  // its smoothing (0: production)
-    double last_asked_ = -1e9;                                 // when one was last asked for (a box held down asks for many)
     OverlaySearcher* searcher_ = nullptr;
     bool map_first_ = false;                                   // the output's map is on its way: the search follows it
     QTimer* map_wait_ = nullptr;
-    bool ahead_ = false;                                       // it is one ahead that nobody waits for
     std::vector<std::shared_ptr<const explore::OutputSet>> queue_;      // grid panels' outputs waiting, in order
     double t0_ = 0;
     std::optional<times::Expected> est_;

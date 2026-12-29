@@ -230,6 +230,11 @@ int64_t cells_for(int64_t n, double box, double smoothing) {
 
 std::mutex g_lock;
 std::list<std::pair<std::string, std::shared_ptr<const Tides>>>& g_tides = *new std::list<std::pair<std::string, std::shared_ptr<const Tides>>>;
+int64_t held_locked() {
+    int64_t n = 0;
+    for (const auto& [_, t] : g_tides) n += t->bytes();
+    return n;
+}
 }  // namespace
 
 namespace {
@@ -411,16 +416,19 @@ std::shared_ptr<const Tides> tides(const std::shared_ptr<const OutputSet>& o, do
     std::lock_guard<std::mutex> l(g_lock);
     if (vol::volumes_capped()) return t;                // (a job runs)
     g_tides.emplace_back(key, t);
-    int64_t bytes = 0;
-    for (const auto& [_, x] : g_tides) bytes += x->bytes();
+    int64_t bytes = held_locked();
     while (g_tides.size() > 1 && (bytes > kKept || g_tides.size() > 8)) bytes -= g_tides.front().second->bytes(), g_tides.pop_front();
     return t;
 }
 
+int64_t tides_held() {
+    std::lock_guard<std::mutex> l(g_lock);
+    return held_locked();
+}
+
 int64_t drop_tides() {
     std::lock_guard<std::mutex> l(g_lock);
-    int64_t n = 0;
-    for (const auto& [_, t] : g_tides) n += t->bytes();
+    const int64_t n = held_locked();
     g_tides.clear();
     return n;
 }

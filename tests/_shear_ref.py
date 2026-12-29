@@ -5,7 +5,7 @@ lamina's table against."""
 import numpy as np
 
 from dtfelib import config
-from dtfelib import fields as dtfe
+from dtfelib import gridtools as dtfe
 
 smooth_components = dtfe.smooth_components     # per component, dtfe.smooth_field (periodic); sigma <= 0: as is
 

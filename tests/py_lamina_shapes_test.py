@@ -6,9 +6,9 @@ gaussian_kde with Scott's bandwidth, dtfelib.theory, dtfelib.figures), on a synt
     fractions by p and by T, the central contrast's range;
   * the e and p histograms (numpy's bin rule);
   * the KDEs of (b/a, c/a) on the triangle, of (e, p) on BBKS's wedge, of b/a and c/a alone, their levels enclosing
-    95/68/50% of the voids (figures.sample_hdr_levels) and the mean points: to 1e-9;
+    95/68/50% of the voids (gridtools.sample_hdr_levels) and the mean points: to 1e-9;
   * BBKS's joint (e, p) pdf of Gaussian-field minima and its levels (theory.minima_shape_joint_pdf,
-    figures.grid_hdr_levels): to 1e-9.
+    gridtools.grid_hdr_levels): to 1e-9.
 Usage:  python3 tests/py_lamina_shapes_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import os
@@ -138,7 +138,7 @@ def t_histograms():
 
 def t_kdes():
     from scipy.stats import gaussian_kde
-    from dtfelib import figures as style
+    from dtfelib import gridtools
     t = table()
     ok = t["axis_valid"].astype(bool)
     ba, ca = t["ba"][ok], t["ca"][ok]
@@ -149,7 +149,7 @@ def t_kdes():
     Z = np.full(X.shape, np.nan)
     Z[inside] = kde(np.vstack([X[inside], Y[inside]]))
     close(t["kde_axis"], Z, TOL, "KDE of b/a, c/a")
-    close(t["kde_axis_levels"], style.sample_hdr_levels(kde(np.vstack([ba, ca])), (0.95, 0.68, 0.5)), TOL, "axis levels")
+    close(t["kde_axis_levels"], gridtools.sample_hdr_levels(kde(np.vstack([ba, ca])), (0.95, 0.68, 0.5)), TOL, "axis levels")
     close(t["kde_axis_mean"], [np.mean(ba), np.mean(ca)], 1e-13, "axis mean")
     okb = t["bbks_valid"].astype(bool)
     e, p = t["e"][okb], t["p"][okb]
@@ -160,7 +160,7 @@ def t_kdes():
     Zb = np.full(E.shape, np.nan)
     Zb[wedge] = kb(np.vstack([E[wedge], P[wedge]]))
     close(t["kde_bbks"], Zb, TOL, "KDE of e, p")
-    close(t["kde_bbks_levels"], style.sample_hdr_levels(kb(np.vstack([e, p])), (0.95, 0.68, 0.5)), TOL, "e, p levels")
+    close(t["kde_bbks_levels"], gridtools.sample_hdr_levels(kb(np.vstack([e, p])), (0.95, 0.68, 0.5)), TOL, "e, p levels")
     x1 = np.linspace(0, 1, 400)
     close(t["kde1_ba"], gaussian_kde(ba, bw_method="scott")(x1), TOL, "KDE of b/a")
     close(t["kde1_ca"], gaussian_kde(ca, bw_method="scott")(x1), TOL, "KDE of c/a")
@@ -168,13 +168,13 @@ def t_kdes():
 
 def t_theory():
     from dtfelib import theory
-    from dtfelib import figures as style
+    from dtfelib import gridtools
     t = table()
     th = theory.minima_shape_joint_pdf()
     close(t["theory_e"], th["e"], 0, "theory e")
     close(t["theory_p"], th["p"], 0, "theory p")
     close(t["theory_pdf"], th["pdf"], TOL, "theory pdf")
-    close(t["theory_levels"], style.grid_hdr_levels(th["pdf"], (0.95, 0.68, 0.5)), TOL, "theory levels")
+    close(t["theory_levels"], gridtools.grid_hdr_levels(th["pdf"], (0.95, 0.68, 0.5)), TOL, "theory levels")
 
 
 def t_another_smoothing():

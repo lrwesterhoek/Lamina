@@ -804,14 +804,11 @@ inline int writeTriangulationBlocks(std::streambuf &sb, Tr const &dt)
     return good ? 1 : -1;
 }
 
-/* The parse's threads (LAMINA_TESSELLATION_LOAD_THREADS=N sets them; 1 = the one-thread parse): the run mode's budget,
-   shared among the loads in flight, at most 8. The structure is the same at every count: the cells are CREATED in file
-   order on the calling thread (the containers' iteration order is CGAL's reader's), only the handles they store are set
-   on the others, each cell and each vertex by one thread. */
+/* The parse's threads: the run mode's budget, shared among the loads in flight, at most 8. The structure is the same at
+   every count: the cells are CREATED in file order on the calling thread (the containers' iteration order is CGAL's
+   reader's), only the handles they store are set on the others, each cell and each vertex by one thread. */
 inline size_t parseThreads()
 {
-    static long const env = Env::integer( "LAMINA_TESSELLATION_LOAD_THREADS", 0 );
-    if ( env > 0 ) return size_t( env );
     unsigned const hw = unsigned( dtfeHardwareThreads() );
     int const loads = std::max( 1, activeLoads().load() );
     return std::max<size_t>( 1, std::min<size_t>( 8, size_t(hw) / size_t(loads) ) );
@@ -1174,14 +1171,14 @@ inline std::shared_ptr<WindowLoad const> windowLoaded(DT const &dt)
     return w;
 }
 
-// Whether this partition's load may be the window load: a CPU --grid-window deposit whose loop keeps the window's cells
+// Whether this partition's load may be the window load: a --grid-window deposit whose loop keeps the window's cells
 // (the kept list: no mass audit, halo release or cusp stencil), not the
-// server, not on the GPU (the caller rules out point evaluation and the composite server's own loads).
+// server (the caller rules out point evaluation and the composite server's own loads).
 inline bool windowLoadWanted(User_options const &o)
 {
 #if defined(PHASE_SPACE) && NO_DIM == 3
     static bool const on = Env::integer( "LAMINA_WINDOW_LOAD", 1 ) != 0;
-    if ( not on or useCgalIO() or not o.psWindowOn or o.psServe or o.psUseMetal or o.psCausticCusps ) return false;
+    if ( not on or useCgalIO() or not o.psWindowOn or o.psServe or o.psCausticCusps ) return false;
     if ( o.psHaloRelease > Real(0.) ) return false;
     if ( Env::integer( "LAMINA_MASS_AUDIT", 0 ) != 0 ) return false;
     if ( o.gridSize.size() < size_t(NO_DIM) or o.region.coords.size() < size_t(2*NO_DIM) ) return false;

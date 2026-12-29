@@ -105,7 +105,7 @@ int64_t particles_for_groups(const std::string& file, const OutputInput& in, dou
 // the middle of the densest cell one of their particles is in. 'k': the cells of the grid in one of 'density', which is let go:
 // the groups need the more memory
 Halos groups_of(const std::string& file, const OutputInput& in, Grid<float>& density, int k, const theory::Cosmo& cosmo) {
-    const SoSnapshot s = read_so_snapshot(file, file);
+    const SoSnapshot s = read_so_snapshot(file, cosmo);
     const int64_t np = s.first[2], n = density.n0;
     const Frame& frame = in.frame;
     const double cell = frame.cell_mpc * k, box = frame.box_mpc();
@@ -152,7 +152,13 @@ Halos groups_of(const std::string& file, const OutputInput& in, Grid<float>& den
 }
 
 Halos catalogue_halos(const OutputInput& in) {
-    const SnapshotOf at = snapshot_of(in, "lamina nexus");
+    const SnapshotOf at = [&] {
+        try {
+            return snapshot_of(in);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(in.root + ": " + e.what());
+        }
+    }();
     const HaloSet set = read_halos(at.sim_root, at.snap, HaloRequest{});
     Halos out;
     out.source = set.origin, out.mass_name = "M200c";

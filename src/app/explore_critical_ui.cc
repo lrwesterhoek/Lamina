@@ -1,5 +1,7 @@
 #include "explore_critical_ui.h"
 #include "explore_rows.h"
+#include "overlay_style.h"
+#include "text.h"
 #include "wrap_row.h"
 
 #include <QCheckBox>
@@ -29,7 +31,7 @@
 #include "../analysis/critical.h"
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_view.h"
-#include "../analysis/free_later.h"
+#include "../analysis/json_get.h"
 #include "../analysis/npstats.h"
 #include "../analysis/util.h"
 
@@ -39,8 +41,6 @@ namespace ex = lamina::explore;
 namespace json = boost::json;
 
 namespace {
-QString qs(const std::string& s) { return QString::fromStdString(s); }
-
 const char* const kKinds[4] = {"minima", "saddle1", "saddle2", "maxima"};
 const char* const kKindName[4] = {"minimum", "1-saddle", "2-saddle", "maximum"};
 const char* const kKindLabel[4] = {"minima", "1-saddles", "2-saddles", "maxima"};
@@ -79,13 +79,6 @@ std::vector<double> nums(const json::object& o, const char* k) {
     return out;
 }
 
-double now_s() {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-constexpr double kHurryS = 0.6;            // a search asked for this soon after another: a box or a menu held down
-constexpr int kHurryMs = 400;              // ... starts once nothing else is asked for this long (what is on disk at once)
-constexpr double kNoRoomS = 60;            // no room for a search ahead: tried again after this
 constexpr double kManyAhead = 1e5;         // the points of a box: more are not searched for ahead of a smoothing or a redshift
 constexpr size_t kManyValues = 20000;      // the distributions of more points are made off the window's thread
 
@@ -258,8 +251,7 @@ void paint_distributions(QPainter& p, const Distributions& d, QSize size, const 
     for (const auto& [k, v] : d.kinds) {
         const std::vector<double>& s = v.sorted;
         if (s.empty()) continue;
-        const auto& c = kCritColour[size_t(k)];
-        const QPen pen(QColor(c[0], c[1], c[2]), 1.6);
+        const QPen pen(look::critical(k), 1.6);
         p.setPen(pen);
         p.save();
         p.setClipRect(pdf_r);
@@ -390,7 +382,7 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
         b->setText(QString::fromUtf8(kKindGlyph[k]) + " " + kKindLabel[k]);
         b->setCheckable(true);
         b->setChecked(true);
-        const auto& c = kCritColour[size_t(k)];
+        const auto& c = look::kCritical[size_t(k)].rgb;
         b->setStyleSheet(QString("QToolButton:checked { font-weight: bold } QToolButton:checked:enabled { color: rgb(%1,%2,%3) }")
                              .arg(c[0])
                              .arg(c[1])
@@ -441,9 +433,7 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
     };
     connect(tick_, &QCheckBox::toggled, this, [this, redraw](bool on) {
         show_rows();
-        if (on)
-            for (auto it = cache_.begin(); it != cache_.end();)
-                it = it->second.error.empty() ? std::next(it) : cache_.erase(it);
+        if (on) finds_.forget_errors();
         request();
         redraw();
     });
@@ -557,18 +547,16 @@ double CritPanel::need_gb(const Target& t) const {
 }
 
 const CritPanel::Entry* CritPanel::entry() const {
-    if (!tick_->isChecked() || !why_not().empty()) return nullptr;
-    auto it = cache_.find(now_.key);
-    return it == cache_.end() ? nullptr : &it->second;
+    return tick_->isChecked() && why_not().empty() ? finds_.get(now_.key) : nullptr;
 }
 
 void CritPanel::request() {
-    if (!tick_->isChecked() || !why_not().empty() || cache_.count(now_.key)) return;
-    if (search_ && search_for_.key == now_.key) {
-        if (!ahead_) return;
+    if (!tick_->isChecked() || !why_not().empty() || finds_.has(now_.key)) return;
+    if (finds_.key() == now_.key) {
+        if (!finds_.ahead()) return;
         const double since = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
         if (!ahead_lags(est_ ? est_->seconds : 0, since)) {     // found ahead meanwhile: now asked for
-            ahead_ = false;
+            finds_.ask_for_it();
             ticker_->start();
             if (asked) asked();
             note();
@@ -603,19 +591,7 @@ bool CritPanel::ahead(std::shared_ptr<const ex::OutputSet> next, double step) {
         if (next) add(std::move(next), sigma_);
         if (stepped && sigma_ - sigma_way_ * step > 0) add(out_, sigma_ - sigma_way_ * step);
     }
-    if (search_) {
-        const bool likely = std::any_of(wanted.begin(), wanted.end(), [&](const Target& t) { return t.key == search_for_.key; });
-        if (!ahead_ || likely) return ahead_;
-        stop();                                // (one ahead that is not the next any more)
-    }
-    for (const Target& t : wanted) {
-        if (cache_.count(t.key)) continue;
-        if (const auto it = ahead_not_.find(t.key); it != ahead_not_.end() && now_s() < it->second) continue;
-        ahead_ = true;
-        start_search(t);
-        return true;
-    }
-    return false;
+    return finds_.look_ahead(wanted, [this] { stop(); }, [this](const Target& t) { start_search(t); });
 }
 
 void CritPanel::start_search(const Target& t, bool agreed) {
@@ -628,10 +604,10 @@ void CritPanel::start_search(const Target& t, bool agreed) {
     s->argv.insert(s->argv.end(), {"--cache-dir", cache_dir_});
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.remove("CLICOLOR_FORCE");
-    if (ahead_) env.insert("LAMINA_BACKGROUND", "1");   // (a few threads on a lower priority, util.h)
+    if (finds_.ahead()) env.insert("LAMINA_BACKGROUND", "1");   // (a few threads on a lower priority, util.h)
     for (const QString& e : env.toStringList()) s->env.push_back(e.toStdString());
     s->need_gb = need_gb(t);
-    s->ahead = ahead_;
+    s->ahead = finds_.ahead();
     s->agreed = agreed;
     auto e = std::make_shared<Entry>();
     s->read = [e, op = t.out](const std::string& line) {           // (on the search's thread)
@@ -640,7 +616,7 @@ void CritPanel::start_search(const Target& t, bool agreed) {
         try {
             const json::value v = lamina::parse_json(line);
             const json::object& j = v.as_object();
-            e->res = std::make_shared<CritResult>(read_critical(j));
+            e->what = std::make_shared<CritResult>(read_critical(j));
             if (op->box) {
                 const json::array& lo = j.at("lo_mpc").as_array();
                 for (axes = 0; axes < 3 && axes < lo.size(); axes++) at[axes] = num(lo[axes]);
@@ -648,102 +624,49 @@ void CritPanel::start_search(const Target& t, bool agreed) {
         } catch (const std::exception&) {
             throw std::runtime_error(ex::kUnreadable);
         }
-        for (const CritPoints& p : e->res->kinds) e->bytes += double(p.nu.size()) * 80;
+        for (const CritPoints& p : e->what->kinds) e->bytes += double(p.nu.size()) * 80;
         if (!op->box) return;
         const auto lo = op->lo(), len = op->length();
-        bool same = std::fabs(e->res->box - len[0]) <= 1e-6 * len[0];
+        bool same = std::fabs(e->what->box - len[0]) <= 1e-6 * len[0];
         for (size_t a = 0; a < axes; a++) same = same && std::fabs(at[a] - lo[a]) <= 1e-6 * len[0];
         if (!same) throw std::runtime_error(ex::kOtherBox);
     };
-    search_ = s;
-    found_ = e;
+    const bool waited_for = finds_.begin(s, t.key, e);
     search_for_ = t;
     if (!agreed) {
         t0_ = std::chrono::steady_clock::now();
         const double cell = o.length()[0] / double(o.n);
         est_ = times::expect(times::smoothed_search("critical points", o.n, t.sigma > 0 ? t.sigma / cell : ex::standard_sigma(o) / cell, t.fld));
     }
-    if (!ahead_) {
-        if (now_s() - last_asked_ < kHurryS) s->rest_ms = kHurryMs;
-        last_asked_ = now_s();
+    if (waited_for) {
         if (asked) asked();
         ticker_->start();
     }
     searcher_->start(std::move(s));
-    if (!ahead_) note();                       // (one ahead is said nowhere)
+    if (waited_for) note();                    // (one ahead is said nowhere)
 }
 
 void CritPanel::stop_ahead(bool memory) {
-    if (!search_ || !ahead_) return;
-    if (memory) ahead_not_[search_for_.key] = now_s() + kNoRoomS;
+    if (!finds_.ahead()) return;
+    if (memory) finds_.put_off();
     stop();
 }
 
 void CritPanel::stop() {
-    ahead_ = false;
     ticker_->stop();
-    if (!search_) return;
-    search_->stop = true;                      // (its thread ends the program and waits until its memory is given back)
-    search_.reset();
-    found_.reset();
+    finds_.stop();
     search_for_ = Target{};
 }
 
-// points or an error found; the points over the limit go, those shown longest ago first
-void CritPanel::keep(const std::string& key, Entry e) {
-    e.used = ++uses_;
-    cache_[key] = std::move(e);
-    double all = 0;
-    for (const auto& [k, v] : cache_) all += v.bytes;
-    while (all > kKeptSearchBytes) {
-        auto old = cache_.end();
-        for (auto it = cache_.begin(); it != cache_.end(); ++it)
-            if (it->second.res && it->first != now_.key && it->first != key && (old == cache_.end() || it->second.used < old->second.used)) old = it;
-        if (old == cache_.end()) break;
-        all -= old->second.bytes;
-        cache_.erase(old);
-    }
-}
-
-int64_t CritPanel::let_go() {
-    double freed = 0;
-    std::vector<std::shared_ptr<const void>> gone;
-    for (auto it = cache_.begin(); it != cache_.end();) {
-        if (!it->second.res || it->first == now_.key) {
-            ++it;
-            continue;
-        }
-        freed += it->second.bytes;
-        gone.push_back(it->second.res);
-        it = cache_.erase(it);
-    }
-    free_later(gone);
-    return int64_t(freed);
-}
-
 void CritPanel::ended(const std::shared_ptr<OverlaySearch>& s) {
-    if (s != search_) return;
     const Target t = search_for_;
-    if (!ahead_ && s->end == OverlaySearch::End::no_room) {      // asked for since: the person may be asked
-        start_search(t);
+    if (!finds_.over(s, [&] { return memory_question(owner_, "Find the critical points", s->need_gb, s->memory, confirm_heavy); },
+                     [&](bool agreed) { start_search(t, agreed); }))
         return;
-    }
-    std::string error = s->error;
-    if (s->end == OverlaySearch::End::memory_short) {
-        error = memory_question(owner_, "Find the critical points", s->need_gb, s->memory, confirm_heavy);
-        if (s != search_) return;              // (something else was asked for meanwhile)
-        if (error.empty()) {
-            start_search(t, true);
-            return;
-        }
-    }
-    const bool quiet = ahead_;                 // a search ahead: kept, said nowhere
-    const auto found = found_;
+    const bool quiet = finds_.ahead();         // a search ahead: kept, said nowhere
+    finds_.finish();
     stop();
-    if (s->end == OverlaySearch::End::read) keep(t.key, *found);
-    else if (!quiet) keep(t.key, Entry{nullptr, error});
-    else ahead_not_[t.key] = s->end == OverlaySearch::End::no_room ? now_s() + kNoRoomS : INFINITY;     // (asked for later: tried
-    note();                                                                                             // again, and said then)
+    note();
     refresh_dist();
     if (changed && !quiet) changed();
     request();
@@ -800,28 +723,19 @@ json::object CritPanel::state() const {
 }
 
 void CritPanel::restore_state(const json::object& d, bool tick) {
-    auto ticked = [&](const char* k) {
-        const json::value* v = d.if_contains(k);
-        return v && v->is_bool() && v->as_bool();
-    };
-    auto limit = [&](const char* k) {
-        const json::value* v = d.if_contains(k);
-        return v && v->is_number() ? v->to_number<double>() : 0.0;
-    };
-    cut_ = {limit("persistence_ln"), limit("persistence_sigma")};
+    cut_ = {jget::num(d, "persistence_ln"), jget::num(d, "persistence_sigma")};
     {
         const QSignalBlocker b0(persist_), b1(box_), b2(smooth_);
         persist_->setValue(cut_[size_t(unit_)]);
-        box_->setChecked(ticked("voids_rule"));
-        const json::value* s = d.if_contains("smoothing");
-        smooth_->setCurrentIndex(s && s->is_string() && s->as_string() == "voids" ? 1 : 0);
+        box_->setChecked(jget::flag(d, "voids_rule"));
+        smooth_->setCurrentIndex(jget::str(d, "smoothing") == "voids" ? 1 : 0);
     }
     if (const json::value* v = d.if_contains("kinds"); v && v->is_array())
         for (size_t k = 0; k < 4; k++) {
             const QSignalBlocker quiet(kind_[k]);
             kind_[k]->setChecked(std::find(v->as_array().begin(), v->as_array().end(), json::value(kKinds[k])) != v->as_array().end());
         }
-    if (tick && ticked("on") && !tick_->isChecked()) tick_->setChecked(true);
+    if (tick && jget::flag(d, "on") && !tick_->isChecked()) tick_->setChecked(true);
     else if (changed) changed();
 }
 
@@ -837,7 +751,9 @@ std::optional<CritLayer> CritPanel::layer(std::shared_ptr<const ex::OutputSet> o
     if (g.smooth_mpc != map_sigma_ && g.smooth_mpc > 0 && map_sigma_ > 0) sigma_way_ = g.smooth_mpc > map_sigma_ ? 1 : -1;
     map_sigma_ = g.smooth_mpc;
     sigma_ = pick_sigma();
-    now_ = target(out_, sigma_);
+    Target t = target(out_, sigma_);
+    if (t.key != now_.key) finds_.another_map();
+    now_ = std::move(t);
     set_unit(crit_field(g.field));
     shown_.clear();
     reach_ = std::max(3.0, 0.012 * std::max(g.n0, g.n1));
@@ -846,9 +762,9 @@ std::optional<CritLayer> CritPanel::layer(std::shared_ptr<const ex::OutputSet> o
     const Entry* e = entry();
     note();
     refresh_dist();
-    if (!e || !e->res) return std::nullopt;
-    cache_[now_.key].used = ++uses_;
-    const CritResult& r = *e->res;
+    if (!e || !e->what) return std::nullopt;
+    finds_.show(now_.key);
+    const CritResult& r = *e->what;
     CritLayer L;
     for (int k = 0; k < 4; k++) {
         if (!kind_[size_t(k)]->isChecked()) continue;
@@ -875,15 +791,15 @@ std::string CritPanel::hover_text(double x, double y) const {
     }
     if (!best) return "";                      // the hit test first: the result's key stats the density file
     const Entry* e = entry();
-    if (!e || !e->res) return "";
-    const CritPoints& p = e->res->kinds[size_t(best->kind)];
+    if (!e || !e->what) return "";
+    const CritPoints& p = e->what->kinds[size_t(best->kind)];
     const size_t i = size_t(best->row);
     char b[320];
     std::string pers;
     if (std::isfinite(p.persistence[i])) {
         char q[80];
         std::snprintf(q, sizeof q, ", persistence %.2f%s", p.persistence[i],
-                      e->res->unit == "ln(1+delta)" ? " in ln(1+δ)" : " σ");
+                      e->what->unit == "ln(1+delta)" ? " in ln(1+δ)" : " σ");
         pers = q;
     }
     // the curvature in the map's own unit (the grid's times its scale factor) per Mpc²
@@ -901,16 +817,16 @@ void CritPanel::note() {
     std::string t;
     if (tick_->isChecked()) {
         if (!why_not().empty()) {
-        } else if (search_ && !ahead_ && search_for_.key == now_.key) {
+        } else if (finds_.waited_for() && finds_.key() == now_.key) {
             t = "Finding the critical points: " + progress_text();
         } else if (const Entry* e = entry()) {
-            if (!e->res) {
+            if (!e->what) {
                 t = "No critical points: " + e->error;
             } else {
                 for (int k = 0; k < 4; k++)
                     if (kind_[size_t(k)]->isChecked())
-                        t += (t.empty() ? "" : ", ") + std::to_string(counts(e->res)[size_t(k)]) + " " + kKindLabel[k];
-                if (!t.empty()) t += " in the box · smoothed at " + mpc_text(e->res->sigma);
+                        t += (t.empty() ? "" : ", ") + std::to_string(counts(e->what)[size_t(k)]) + " " + kKindLabel[k];
+                if (!t.empty()) t += " in the box · smoothed at " + mpc_text(e->what->sigma);
             }
         }
     }
@@ -920,8 +836,8 @@ void CritPanel::note() {
 
 std::string CritPanel::progress_text() const {
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
-    const double prog = search_ ? search_->share.load() : 0, read_f = search_ ? search_->read_share.load() : -1;
-    const double read_s = search_ ? search_->read_s.load() : 0;
+    const auto& s = finds_.going();
+    const double prog = s ? s->share.load() : 0, read_f = s ? s->read_share.load() : -1, read_s = s ? s->read_s.load() : 0;
     char b[64];
     if (prog <= 0) {
         std::snprintf(b, sizeof b, "%.0f s ", secs);
@@ -940,11 +856,11 @@ void CritPanel::refresh_dist() {
         return;
     }
     const Entry* e = entry();
-    const bool any = e && e->res;
+    const bool any = e && e->what;
     // (each map drawn comes here: made again only of other points)
     char of[128] = "none";
     if (any)
-        std::snprintf(of, sizeof of, "%p %.17g %d %d%d%d%d ", static_cast<const void*>(e->res.get()), persist_->value(), int(box_->isChecked()),
+        std::snprintf(of, sizeof of, "%p %.17g %d %d%d%d%d ", static_cast<const void*>(e->what.get()), persist_->value(), int(box_->isChecked()),
                       int(kind_[0]->isChecked()), int(kind_[1]->isChecked()), int(kind_[2]->isChecked()), int(kind_[3]->isChecked()));
     if (dist_of_ == of + (any ? now_.key : "")) return;
     dist_of_ = of + (any ? now_.key : "");
@@ -956,14 +872,14 @@ void CritPanel::refresh_dist() {
     for (int k = 0; k < 4; k++) {
         if (!kind_[size_t(k)]->isChecked()) continue;
         std::vector<double> v;
-        for (int64_t i : rows(*e->res, k)) v.push_back(e->res->kinds[size_t(k)].nu[size_t(i)]);
+        for (int64_t i : rows(*e->what, k)) v.push_back(e->what->kinds[size_t(k)].nu[size_t(i)]);
         d[k] = std::move(v);
     }
-    std::string t = out_->title + ": " + field_text(e->res->field) + ", smoothed at " + mpc_text(e->res->sigma) + ", whole box";
+    std::string t = out_->title + ": " + field_text(e->what->field) + ", smoothed at " + mpc_text(e->what->sigma) + ", whole box";
     if (persist_->value() > 0) {
         char q[80];
         std::snprintf(q, sizeof q, ", persistence ≥ %g%s", persist_->value(),
-                      e->res->unit == "ln(1+delta)" ? " in ln(1+δ)" : " σ");
+                      e->what->unit == "ln(1+delta)" ? " in ln(1+δ)" : " σ");
         t += q;
     }
     if (box_->isChecked()) t += ", the voids' rule only";
@@ -979,17 +895,17 @@ json::object CritPanel::dump() const {
     d["tip"] = tick_->toolTip().toStdString();
     d["smooth"] = smooth_->currentIndex() == 1 ? "voids" : "map";
     d["sigma"] = sigma_;
-    d["progress"] = search_ ? search_->share.load() : 0.0;
+    d["progress"] = finds_.going() ? finds_.going()->share.load() : 0.0;
     d["persist"] = persist_->text().toStdString();
     d["suffix"] = persist_->suffix().toStdString();
     const Entry* e = entry();
-    d["error"] = e && !e->res ? json::value(e->error) : json::value(nullptr);
+    d["error"] = e && !e->what ? json::value(e->error) : json::value(nullptr);
     json::array rws;
-    if (e && e->res)
+    if (e && e->what)
         for (int k = 0; k < 4; k++) {
             json::array a;
             if (kind_[size_t(k)]->isChecked())
-                for (int64_t i : rows(*e->res, k)) a.push_back(i);
+                for (int64_t i : rows(*e->what, k)) a.push_back(i);
             rws.push_back(a);
         }
     d["rows"] = rws;

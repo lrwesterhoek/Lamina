@@ -43,8 +43,8 @@ struct Inputs {
     double box = 0;                              // Mpc
     double growth = 0;                           // D(snapshot) / D(initial conditions)
     int64_t particles = 0;
-    double a = 1, om = 0.3089, ol = 0.6911;      // the snapshot's scale factor and its header's cosmology: what the growth is of
-    DarkEnergy de;
+    double a = 1;                                // the snapshot's scale factor
+    theory::FoundCosmo cosmo;                    // its cosmology: what the growth is of
 };
 // nullopt and 'why' when it cannot be made: no snapshot, no initial conditions, not a whole periodic box
 std::optional<Inputs> inputs(const OutputSet& o, const std::string& ics, const std::vector<std::string>& ic_roots,
@@ -94,6 +94,7 @@ Skeleton read(const std::string& path);
 std::string kept_file(const Inputs& in, double smoothing);
 bool kept(const Inputs& in, double smoothing);
 std::shared_ptr<const Skeleton> skeleton(const Inputs& in, double smoothing, vol::Progress* progress = nullptr);
-int64_t drop();                                  // forget those in memory; the bytes freed
+int64_t held();                                  // the bytes of those in memory
+int64_t drop();                                  // forget them; the bytes freed
 
 }  // namespace lamina::explore::skel

@@ -194,6 +194,7 @@ json::object output_json(const std::string& title, const ex::OutputSet& o) {
     for (double v : o.lo()) lo.emplace_back(v);
     for (double v : o.length()) len.emplace_back(v);
     const auto snapf = o.snapshot_file();
+    const theory::FoundCosmo cosmo = ex::cosmology(o);
     return json::object{{"title", title},
                         {"root", o.root},
                         {"otitle", o.title},
@@ -217,7 +218,7 @@ json::object output_json(const std::string& title, const ex::OutputSet& o) {
                         {"scalar_unit", o.scalar_units().second},
                         {"snapshot_file", snapf ? json::value(*snapf) : json::value(nullptr)},
                         {"hubble", opt_num(o.hubble())},
-                        {"header_hubble", opt_num(o.header_hubble())},
+                        {"header_hubble", cosmo.no_h ? json::value(nullptr) : json::value(cosmo.c.h)},
                         {"per_field", per}};
 }
 
@@ -452,10 +453,11 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
             fl::drop_flow_grids();
             const auto g = fl::flow_grid(o);
             const auto samples = g->sample(nums_in(r.if_contains("points")));
-            const auto c = fl::cosmology(*o);
+            const theory::FoundCosmo c = ex::cosmology(*o);
             json::object res{{"m", g->m}, {"d", g->d}, {"vmax", num_out(g->vmax)}, {"a", num_out(g->a)},
                              {"periodic", g->periodic}, {"source", g->source}, {"samples", nums_out(samples)},
-                             {"cosmo", json::array{num_out(c.H0), num_out(c.Om), num_out(c.OL)}},
+                             {"cosmo", json::array{num_out(100.0 * c.c.h), num_out(c.c.omega_m), num_out(c.c.omega_l)}},
+                             {"cosmo_from", c.source}, {"hubble", num_out(fl::hubble_rate(g->a, c.c))},
                              {"level", fl::flow_level(o->n)}};
             if (r.contains("values")) {
                 const auto vals = g->values();
@@ -489,7 +491,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         if (op == "steps") {
             std::vector<std::shared_ptr<const fl::FlowGrid>> grids;
             for (const auto& b : fl::between(q.chain, num("z0", 0), num("z1", 0))) grids.push_back(fl::flow_grid(b));
-            const fl::Flow flow(grids, fl::cosmology(*o));
+            const fl::Flow flow(grids, ex::cosmology(*o).c);
             const auto x = nums_in(r.if_contains("points"));
             return json::object{{"steps", nums_out(flow.steps(num("a0", 0), num("a1", 1)))},
                                 {"k", nums_out(flow.k)}, {"hmin", num_out(flow.hmin)},
@@ -524,6 +526,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         if (res.z_other) out["z_other"] = num_out(*res.z_other);
         if (res.moved) out["moved"] = num_out(*res.moved);
         if (res.out_of_plane) out["out_of_plane"] = num_out(*res.out_of_plane);
+        if (!res.note.empty()) out["note"] = res.note;
         if (res.motion) out["motion"] = nums_out(std::vector<double>(res.motion->begin(), res.motion->end()));
         return out;
     } catch (const std::exception& e) {
@@ -709,7 +712,7 @@ json::value server_one(const std::vector<std::pair<std::string, std::shared_ptr<
     };
     try {
         std::filesystem::create_directories(plan.cache_dir);      // (ServerMixin.start_server makes it)
-        QueryServerOptions qo = plan.options();
+        QueryServerOptions qo = plan.opts;
         const std::string log = text("log");
         if (!log.empty()) qo.log_path = log;
         QueryServer s(qo);
@@ -871,7 +874,7 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
         }
         later.join();
         const json::value* why = v.as_object().if_contains("error");
-        return json::object{{"cancelled", why && *why == "cancelled"}, {"error", why ? *why : json::value(nullptr)}};
+        return json::object{{"cancelled", v.as_object().contains("cancelled")}, {"error", why ? *why : json::value(nullptr)}};
     }
     try {
         if (r.contains("cost")) {        // what the map takes now, the copy drawn before it, its copy read ahead ('warm')
@@ -1053,6 +1056,8 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
         return res;
     } catch (const ex::Smooth3DRefused& e) {
         return json::object{{"refused", e.what()}};
+    } catch (const Cancelled& e) {
+        return json::object{{"cancelled", true}, {"error", e.what()}};
     } catch (const std::exception& e) {
         return json::object{{"error", e.what()}};
     }
@@ -1321,7 +1326,7 @@ int keep_tessellation_tool(int argc, char** argv) {
     try {
         std::filesystem::create_directories(plan.cache_dir);
         const auto t0 = std::chrono::steady_clock::now();
-        QueryServer s(plan.options());
+        QueryServer s(plan.opts);
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::cout << "  " << ex::loaded_text(s) << std::endl;
         s.close();

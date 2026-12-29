@@ -3,6 +3,7 @@
 #include <cmath>
 #include <string>
 
+#include "constants.h"
 #include "expansion.h"
 
 namespace lamina {
@@ -18,8 +19,8 @@ struct TwinPreset {
 inline constexpr TwinPreset kTwinPresets[] = {{"TNG300", 205.0, 2695896, 624}, {"TNG100", 75.0, 5463, 456},
                                               {"TNG50", 35.0, 8458657, 540}, {"Gpc", 680.0, 680910, 624}};
 
-// the twins' cosmology unless told otherwise, TNG's (Planck 2015), and the redshift that they start at
-inline constexpr double kTwinOmegaM = 0.3089, kTwinSigma8 = 0.8159, kTwinStart = 127.;
+// the twins' cosmology unless told otherwise, TNG's, and the redshift that they start at
+inline constexpr double kTwinOmegaM = kTngOmegaM, kTwinSigma8 = kTngSigma8, kTwinStart = 127.;
 
 // The start of a twin with another matter density or sigma_8: where its matter has grown as far as the usual twin's has at
 // z = 127. From z = 127 whatever the cosmology, the particles would be moved more or less at the start and in the first

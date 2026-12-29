@@ -47,13 +47,12 @@
 #include "../analysis/proc.h"
 #include "../analysis/runlog.h"
 #include "../env_knobs.h"
+#include "text.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
 
 namespace {
-
-QString qs(const std::string& s) { return QString::fromStdString(s); }
 
 QFont mono() {
     QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);

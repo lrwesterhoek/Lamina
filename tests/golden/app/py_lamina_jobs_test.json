@@ -14,7 +14,6 @@
   "error: The output prefix must be one word, without /   (32x)",
   "hint: Tick the snapshots to run   (47x)",
   "error: Tick at least one field   (6x)",
-  "warning: Device: ignored (this build has no GPU)   (7x)",
   "warning: Samples: ignored (Exact uses no samples)   (6x)",
   "error: TNG300-3-Dark is not in the data folder: get it on the Data tab   (30x)",
   "warning: Memory budget 24 GB is over the 6.0 GB of this computer   (8x)",
@@ -90,11 +89,8 @@
   "Velocity derivatives: exact face integrals   (15x)",
   "Memory budget: 64 GB   (25x)",
   "Merge order: completion order   (20x)",
-  "Device: GPU   (12x)",
-  "Device: CPU   (8x)",
   "Partitions: 8   (25x)",
   "Tessellations at once: 1   (40x)",
-  "Device: CPU + GPU   (11x)",
   "Velocity derivatives: stream average   (11x)",
   "Precision: double   (16x)",
   "Parallel tessellation: on   (20x)"
@@ -112,7 +108,6 @@
   "nsub: PS-DTFE only   (11x)",
   "face_gradient: PS-DTFE only   (6x)",
   "ordered_merge: PS-DTFE only   (12x)",
-  "gpu: this build has no GPU   (23x)",
   "ordered_merge: not for slice stacks   (2x)",
   "nsub: Exact uses no samples   (10x)",
   "parallel_triangulation: this build has no TBB   (12x)",
@@ -148,8 +143,7 @@
   "error: Grid 5000³: choose 8 to 4096   (6x)",
   "warning: Precision: ignored (slice stacks are single precision)   (2x)",
   "info: Snapshot 099: complete, only its column copy is left   (1x)",
-  "error: Not enough disk: ~7,502 GB needed, 2,000 GB free   (2x)",
-  "warning: Device: ignored (this build has no GPU)   (2x)"
+  "error: Not enough disk: ~7,502 GB needed, 2,000 GB free   (2x)"
  ],
  "slice stacks: steps": [
   "TNG300-3-Dark: slice stack, snapshot 017   (135x)",
@@ -192,15 +186,12 @@
   "Partitions: 3   (8x)",
   "Tessellations at once: 4   (10x)",
   "Parallel tessellation: on   (8x)",
-  "Device: CPU + GPU   (2x)",
   "Memory budget: 1 GB   (8x)",
   "Velocity derivatives: exact face integrals   (7x)",
   "Samples: 2   (11x)",
   "Merge order: completion order   (2x)",
-  "Device: GPU   (6x)",
   "Velocity derivatives: stream average   (7x)",
-  "Precision: double   (5x)",
-  "Device: CPU   (3x)"
+  "Precision: double   (5x)"
  ],
  "slice stacks: slice stack": [
   "≈ 275 GB per snapshot   ·   0 snapshots   (20x)",
@@ -220,7 +211,6 @@
  ],
  "slice stacks: Advanced settings not taken": [
   "parallel_triangulation: not for slice stacks   (8x)",
-  "gpu: this build has no GPU   (8x)",
   "face_gradient: not for slice stacks   (14x)",
   "nsub: not for slice stacks   (11x)",
   "ordered_merge: not for slice stacks   (2x)",

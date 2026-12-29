@@ -9,9 +9,11 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 BIN="${TMP}/treepm_force_check"
+MADE=()     # the flags of ./lamina's objects: with others make would compile all of them again
+while IFS= read -r v; do MADE+=( "$v" ); done < <(cat o_lamina/.flags_* 2>/dev/null)
 build() {
     make -s -f Makefile -f tests/treepm_force_check.mk TREEPM_CHECK_BIN="$BIN" "$1" \
-        ${ARCH_FLAGS+ARCH_FLAGS="$ARCH_FLAGS"} -j"${JOBS:-2}" || { echo "FAIL: $(basename "$1") does not build"; exit 1; }
+        ${MADE[@]+"${MADE[@]}"} -j"${JOBS:-2}" || { echo "FAIL: $(basename "$1") does not build"; exit 1; }
 }
 build "$BIN"
 if [ $# -gt 0 ]; then "$BIN" "$@"; exit; fi

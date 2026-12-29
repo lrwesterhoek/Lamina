@@ -14,6 +14,7 @@
 
 #include "../engine_note.h"
 #include "../posix_compat.h"
+#include "json_get.h"
 #include "util.h"
 
 namespace fs = std::filesystem;
@@ -98,15 +99,6 @@ std::vector<Similar> similar(const std::vector<Timing>& runs, const Timing& want
     return out;
 }
 
-std::string text_of(const json::object& o, const char* key) {
-    const json::value* v = o.if_contains(key);
-    return v && v->is_string() ? std::string(v->as_string()) : "";
-}
-double number_of(const json::object& o, const char* key) {
-    const json::value* v = o.if_contains(key);
-    return v && v->is_number() ? v->to_number<double>() : 0;
-}
-
 }  // namespace
 
 void Summary::read(const std::string& line) {
@@ -172,10 +164,10 @@ std::vector<Timing> recorded() {
         if (bad || !v.is_object()) continue;       // (a line cut short, or a later version's)
         const auto& o = v.get_object();
         Timing t;
-        t.kind = text_of(o, "kind"), t.like = text_of(o, "like"), t.what = text_of(o, "what");
-        t.engine = text_of(o, "engine"), t.machine = text_of(o, "machine");
-        t.particles = number_of(o, "particles"), t.cells = number_of(o, "cells");
-        t.seconds = number_of(o, "seconds"), t.peak_gb = number_of(o, "peak_gb"), t.when = number_of(o, "when");
+        t.kind = jget::str(o, "kind"), t.like = jget::str(o, "like"), t.what = jget::str(o, "what");
+        t.engine = jget::str(o, "engine"), t.machine = jget::str(o, "machine");
+        t.particles = jget::num(o, "particles"), t.cells = jget::num(o, "cells");
+        t.seconds = jget::num(o, "seconds"), t.peak_gb = jget::num(o, "peak_gb"), t.when = jget::num(o, "when");
         if (const json::value* f = o.if_contains("fields"); f && f->is_array())
             for (const auto& x : f->get_array())
                 if (x.is_string()) t.fields.emplace_back(x.get_string());
@@ -246,8 +238,8 @@ Timing simulation(const std::string& how, double particles, double mesh, double 
     return t;
 }
 
-std::string stack_route(bool exact, bool one_sweep, bool gpu, const std::string& run_mode) {
-    return std::string(!exact ? "points" : one_sweep ? "one sweep" : gpu ? "runs of slices, GPU" : "runs of slices") + ", " + run_mode;
+std::string stack_route(bool exact, bool one_sweep, const std::string& run_mode) {
+    return std::string(!exact ? "points" : one_sweep ? "one sweep" : "runs of slices") + ", " + run_mode;
 }
 
 std::string duration(double sec) {

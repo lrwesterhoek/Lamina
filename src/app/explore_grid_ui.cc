@@ -51,6 +51,7 @@
 #include "explore_zoom_ui.h"
 #include "quiet_work.h"
 #include "vector_arrows.h"
+#include "text.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
@@ -60,15 +61,6 @@ namespace ct = lamina::explore::contours;
 namespace json = boost::json;
 
 namespace {
-QString qs(const std::string& s) { return QString::fromStdString(s); }
-std::string ss(const QString& s) { return s.toStdString(); }
-template <class... A>
-std::string fmt(const char* f, A... a) {
-    char b[512];
-    std::snprintf(b, sizeof b, f, a...);
-    return b;
-}
-
 const std::pair<int, int> kLayouts[] = {{1, 2}, {2, 1}, {2, 2}, {1, 3}, {3, 1}, {2, 3}, {3, 2}, {3, 3}};
 const char* const kCols[] = {"Simulation", "Redshift", "Type", "Field", "Component"};
 enum { C_SIM, C_SNAP, C_TYPE, C_FLD, C_CMP };
@@ -233,6 +225,10 @@ public:
     double room() {                                  // what it holds at most (bytes)
         std::lock_guard<std::mutex> l(m_);
         return most();
+    }
+    int64_t held() {
+        std::lock_guard<std::mutex> l(m_);
+        return total_;
     }
     int64_t clear() {
         std::lock_guard<std::mutex> l(m_);
@@ -574,6 +570,7 @@ static std::pair<double, double> as_drawn(std::pair<double, double> r, bool symm
 }
 
 void cap_grid_memo(bool on) { g_grid_memo.cap(on); }
+int64_t grid_memo_held() { return g_grid_memo.held(); }
 int64_t drop_grid_memo() { return g_grid_memo.clear(); }
 
 std::vector<double> GridSavePanel::values() const { return plane ? turned(*plane, n0, n1, false) : std::vector<double>{}; }

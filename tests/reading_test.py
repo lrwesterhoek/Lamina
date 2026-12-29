@@ -143,7 +143,7 @@ def main():
             shutil.rmtree(file) if os.path.isdir(file) else os.unlink(file)
         p = subprocess.run([binary(name), *map(str, options[:1]), os.path.join(TMP, tag), "--input-format", "105", "--mpc-unit", "1", "--periodic", "--exact",
                             "--grid", "20", "--field", "density_a", "velocity_a", *map(str, options[1:])], capture_output=True, text=True,
-                           env={**os.environ, "LAMINA_GPU": "0", "LAMINA_DEPOSIT_THREADS": "1", **{a: str(b) for a, b in env.items()}})
+                           env={**os.environ, "LAMINA_DEPOSIT_THREADS": "1", **{a: str(b) for a, b in env.items()}})
         files = {}
         for file in sorted(glob.glob(os.path.join(TMP, tag + ".a_*"))):
             with open(file, "rb") as f:

@@ -36,6 +36,9 @@
   "adaptive True, plan_key, nu 128, keep_tess False, plan",
   "adaptive True, plan_key, nu 128, plan",
   "  error: Settings changed: run Check memory again",
+  "adaptive True, plan_key, nu 128, advanced {'gpu': False}, plan",
+  "adaptive True, plan_key, nu 128, advanced {'gpu': True}, plan",
+  "  error: Settings changed: run Check memory again",
   "adaptive True, plan_key, nu 128, plan, plan_nu",
   "  error: Settings changed: run Check memory again",
   "adaptive True, plan_key, nu 128, plan, grid 256",
@@ -75,7 +78,6 @@
   "warning: Samples: ignored (Exact uses no samples)   (2x)",
   "error: Pixels per side: 16 to 65536   (16x)",
   "warning: Replaces the slice of flatsim, TNG50-3-Dark: all their snapshots run again   (2x)",
-  "warning: Device: ignored (this build has no GPU)   (7x)",
   "error: Position: a number in Mpc   (9x)",
   "warning: Memory budget 24 GB is over the 6.0 GB of this computer   (2x)",
   "error: Cusps need caustics: choose them under Caustics   (5x)",
@@ -114,15 +116,12 @@
  "pipeline: Advanced settings": [
   "Precision: double   (16x)",
   "Parallel tessellation: on   (27x)",
-  "Device: CPU + GPU   (14x)",
   "Merge order: completion order   (21x)",
-  "Device: CPU   (11x)",
   "Samples: 1   (16x)",
   "Memory budget: 24 GB   (16x)",
   "Tessellations at once: 2   (10x)",
   "Velocity derivatives: exact face integrals   (20x)",
   "Partitions: 2   (18x)",
-  "Device: GPU   (7x)",
   "Velocity derivatives: stream average   (18x)"
  ]
 }

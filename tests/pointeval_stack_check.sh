@@ -148,8 +148,12 @@ agrep "E7 the log says how many counts went to the overflow file" "above 1 .exac
 sweep Vw --nu 64 --slices 32 --window-runs --max-slices 2
 for f in speed accuracy; do sweep "Vf_${f}" --nu 64 --slices 32 --favor "${f}"; done
 check_ok "E7 '--favor' of an older script is accepted and changes nothing" \
-    "$(for f in speed accuracy; do has "${TMP}/Vf_${f}.log" "Device: the CPU" && has "${TMP}/Vf_${f}.log" "${SW} 32 slices" \
-         && cmp -s "${TMP}/V/density.f32" "${TMP}/Vf_${f}/density.f32" || exit 0; done; echo 1)"
+    "$(for f in speed accuracy; do has "${TMP}/Vf_${f}.log" "${SW} 32 slices" \
+         && cmp -s "${TMP}/V/density.f32" "${TMP}/Vf_${f}/density.f32" || { echo 0; exit; }; done; echo 1)"
+sweep Vg --nu 64 --slices 32 --gpu-split share --gpu-share 0.4
+check_ok "E7 '--gpu-split' and '--gpu-share' of an older script: one line says that the stack is made on the CPU, the same bytes" \
+    "$([ "$(grep -axcF "the GPU deposit was removed: this runs on the CPU" "${TMP}/Vg.log")" = 1 ] && has "${TMP}/Vg.log" "${SW} 32 slices" \
+         && cmp -s "${TMP}/V/density.f32" "${TMP}/Vg/density.f32" && echo 1 || echo 0)"
 sweep Vm LAMINA_MEM_BUDGET_GB=0.01 --nu 64 --slices 32
 sweep Vq LAMINA_MEM_BUDGET_GB=0.001 --nu 64 --slices 32 --max-slices 1
 why="it would take"   # (the sweep is of the single-precision programs: the double ones always leave the stack to the window runs)

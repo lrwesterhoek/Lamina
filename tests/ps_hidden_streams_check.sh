@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # PS-DTFE '.hidden_streams' bit 1 is exact: a cell it leaves clear, with '.streams' == 1, is single-stream at every point.
-#   X dense exact point evaluation   Y the exact deposit   Z same flag serial vs --partition 2 2 2 and CPU vs GPU
+#   X dense exact point evaluation   Y the exact deposit   Z same flag serial vs --partition 2 2 2
 # Usage: tests/ps_hidden_streams_check.sh [--no-build]   (needs numpy and h5py)
 
 set -euo pipefail
@@ -25,8 +25,6 @@ echo "============================================================"
 
 build_target "${1:-}" PS-DTFE o_ps
 [ -x "${BIN}" ] || { echo "FAIL: ${BIN} not built"; exit 1; }
-GPU=0
-grep -q "METAL=1" o_ps/.build_mode 2>/dev/null && GPU=1
 
 echo ">> generating the pancake, the crossed waves and ${K}^3 points per cell ..."
 "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP_PAN}" --n "${N}" --box "${BOX}" \
@@ -59,14 +57,10 @@ run() {  # $1 = output root, $2 = snapshot, rest = options (files first: --parti
 
 for geo in pan crw; do
     snap="${SNAP_PAN}"; [ "$geo" = crw ] && snap="${SNAP_CRW}"
-    echo ">> ${geo}: sampled deposit, nSub 1 and 3 (CPU, serial)"
+    echo ">> ${geo}: sampled deposit, nSub 1 and 3 (serial)"
     run "${TMP}/pux_${geo}" "${snap}" --field density density_a --subsamples 3
     echo ">> ${geo}: the same, --partition 2 2 2"
     run "${TMP}/pux_${geo}_par" "${snap}" --field density density_a --subsamples 3 --partition 2 2 2
-    if [ "${GPU}" = 1 ]; then
-        echo ">> ${geo}: the same on the GPU"
-        run "${TMP}/pux_${geo}_gpu" "${snap}" --field density density_a --subsamples 3 --gpu
-    fi
     echo ">> ${geo}: exact deposit"
     run "${TMP}/pux_${geo}_ex" "${snap}" --field density --exact
     echo ">> ${geo}: dense exact point evaluation"
@@ -74,11 +68,11 @@ for geo in pan crw; do
 done
 
 echo ">> checking ..."
-"${PY}" - "${TMP}" "${GRID}" "${K}" "${GPU}" <<'PY'
+"${PY}" - "${TMP}" "${GRID}" "${K}" <<'PY'
 import sys
 import numpy as np
 import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
-tmp, grid, k, gpu = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == "1"
+tmp, grid, k = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 ncell = grid ** 3
 fails = []
 
@@ -132,15 +126,6 @@ for geo, title in (("pan", "pancake"), ("crw", "crossed waves")):
             check(f"Z serial == --partition 2 2 2 on {ext} (to float rounding)", d < 1e-5, f"max |diff| = {d:.1e}")
         else:
             check(f"Z serial == --partition 2 2 2 on {ext}", np.array_equal(a, b))
-        if gpu and _os.environ.get("LAMINA_TEST_PRECISION") == "double" and ext in (".streams", ".a_streams"):
-            # double build: the GPU gets float copies of the double tetrahedra (ps_double_check D5), so a sample
-            # on a face may count differently; both flag grids stay exact
-            g = load(f"{base}_gpu", ext)
-            fr = float(np.mean(a != g)); d = float(np.abs(a.astype(np.float64) - g).max())
-            check(f"Z CPU ~ GPU on {ext} (double build: float kernel geometry)", fr <= 1e-4,
-                  f"{fr:.1e} of cells differ, max |diff| = {d:.1e}")
-        elif gpu:
-            check(f"Z CPU == GPU on {ext}", np.array_equal(a, load(f"{base}_gpu", ext)))
 
 print("-" * 60)
 if fails:

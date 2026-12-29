@@ -25,7 +25,7 @@ TMP = Path(setup("lamina_manifest_", paths=("python",), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 PS = REPO / ("PS-DTFE-double" if os.environ.get("LAMINA_TEST_PRECISION") == "double" else "PS-DTFE")
 
-from dtfelib import io as IO  # noqa: E402
+from dtfelib import records as IO  # noqa: E402
 
 SNAPDIR = TMP / "snapdir_099"
 ROOT = SNAPDIR / "ps_output"
@@ -196,16 +196,16 @@ def t_run_record():
 
 
 def t_run_record_variables():
-    """What the arguments do not say: LAMINA_FACE_GRADIENT and a field that the run left out (LAMINA_GPU=1 with
-    '--exact-extras-cpu-only') make a record stale for a command that would make them; one of before the variables were kept
+    """What the arguments do not say: LAMINA_FACE_GRADIENT and a field that the run left out
+    (LAMINA_EXACT_AVERAGE=0 with '--exact-extras-cpu-only') make a record stale for a command that would make them; one of before the variables were kept
     holds while nothing differs."""
     snap = SNAPDIR / "combined_099.hdf5"
     root = SNAPDIR / "ps_vars"
     if not snap.is_file():
         build()
-    cmd = [str(PS), str(snap), str(root), "--grid", "16", "--input-format", "105", "--mpc-unit", "1", "--periodic", "--field",
-           "density_a", "velocity_a", "divergence_a", "velocityRho_a", "momentum_a", "--exact-extras-cpu-only"]
-    clean = {k: v for k, v in os.environ.items() if k not in ("LAMINA_FACE_GRADIENT", "LAMINA_GPU", "LAMINA_VERBOSE")}
+    cmd = [str(PS), str(snap), str(root), "--grid", "16", "--input-format", "105", "--mpc-unit", "1", "--periodic",
+           "--exact-extras-cpu-only", "--field", "density_a", "velocity_a", "velocityRho_a", "momentum_a", "divergence_a"]
+    clean = {k: v for k, v in os.environ.items() if k not in ("LAMINA_FACE_GRADIENT", "LAMINA_EXACT_AVERAGE", "LAMINA_VERBOSE")}
 
     def make(**env):
         with open(f"{root}.runlog", "w") as log:
@@ -227,7 +227,7 @@ def t_run_record_variables():
     for before in (False, True):                    # the record as it is written, then without the gradient's route (the log has it)
         if before:
             old_form()
-        assert [holds(), holds(LAMINA_FACE_GRADIENT="1"), holds(LAMINA_GPU="1")] == [""] * 3, before
+        assert [holds(), holds(LAMINA_FACE_GRADIENT="1")] == [""] * 2, before
         assert "velocity gradient" in holds(LAMINA_FACE_GRADIENT="0"), before
     Path(f"{root}.runlog").unlink()                 # nothing says which way it came: the record holds
     assert holds() == ""
@@ -239,9 +239,10 @@ def t_run_record_variables():
     assert holds(LAMINA_FACE_GRADIENT="0") == "" and "velocity gradient" in holds()
     for f in SNAPDIR.glob("ps_vars.*"):
         f.unlink()
-    make(LAMINA_GPU="1")                            # (a build without a GPU path leaves them out too)
+    cmd.remove("divergence_a")                      # (no field whose route could differ too)
+    make(LAMINA_EXACT_AVERAGE="0")
     assert not Path(f"{root}.a_velRho").exists() and not Path(f"{root}.a_momentum").exists()
-    assert holds(LAMINA_GPU="1") == "" and "left out 'ps_vars.a_velRho'" in holds(), holds()
+    assert holds(LAMINA_EXACT_AVERAGE="0") == "" and "left out 'ps_vars.a_velRho'" in holds(), holds()
 
 
 def main():

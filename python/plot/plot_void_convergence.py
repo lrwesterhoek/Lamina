@@ -391,7 +391,8 @@ def main(argv=None):
     out_dir = (args.out or FIGURE_ROOT / args.sim / settings.smoothing_tag()).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     cross = load_crossbox(args)
-    lines, arrays, written = [f"{args.sim} ({name}), sigma {sigma:.6g} Mpc = {config.SMOOTHING_SIGMA_CELLS:g} cells, "
+    lines, arrays, written = [f"{args.sim} ({name}), sigma {sigma:.6g} Mpc = {config.SMOOTHING_SIGMA_CELLS:g} cells "
+                              f"of a {config.FIELD_RESOLUTION}³ grid, "
                               f"factors {args.factors}, match within {args.match_sigma:g} sigma"], {}, []
     for z in args.z:
         snap = snap_near(ladder, ztab, z)

@@ -341,8 +341,7 @@ def main():
     print("=" * 60)
 
     if not args.no_build and not DOUBLE:
-        # rebuild in the current GPU mode (o_ps/.build_mode records METAL=1;
-        # a plain 'make PS-DTFE' would wipe o_ps and silently strip the GPU support)
+        # rebuild in the current mode (o_ps/.build_mode)
         try:
             mode = open(os.path.join(ROOT, "o_ps", ".build_mode")).read().strip()
         except OSError:

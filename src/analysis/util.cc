@@ -16,6 +16,7 @@
 #include "../file_stamp.h"
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -605,6 +606,24 @@ double physical_memory_bytes() {
     return all > 0 ? all : 16 * gb::kMemory;
 }
 
+int blocks_that_fit(const GridPlan& p, double room, int most) {
+    for (int k = 1; k <= most && p.n % k == 0; k *= 2)
+        if (p.per_cell * std::pow(double(p.n / k), p.dim) + p.beside <= room) return k;
+    return 0;
+}
+
+int blocks_or_refuse(const GridPlan& p, double room, int most, const std::string& instead) {
+    if (const int k = blocks_that_fit(p, room, most)) return k;
+    throw std::runtime_error(p.what + " " + gb::memory(p.per_cell * std::pow(double(p.n), p.dim) + p.beside) + " of memory for a " +
+                             std::to_string(p.n) + (p.dim == 3 ? "^3" : "^2") + " grid, " + gb::memory(std::max(0.0, room)) +
+                             " is available" + (instead.empty() ? "" : " (" + instead + ")"));
+}
+
+double free_memory_room() {
+    const double free = available_memory_bytes();
+    return free > 0 ? free : std::numeric_limits<double>::infinity();
+}
+
 int usable_threads() { return machine_limits::usable_cpus(int(std::max(1u, std::thread::hardware_concurrency()))); }
 
 double disk_free_bytes(const std::string& path) {
@@ -708,6 +727,11 @@ bool ends_with(const std::string& s, const std::string& tail) {
 }
 
 bool starts_with(const std::string& s, const std::string& head) { return s.rfind(head, 0) == 0; }
+std::string joined(const std::vector<std::string>& v, const std::string& between) {
+    std::string out;
+    for (size_t k = 0; k < v.size(); k++) out += (k ? between : "") + v[k];
+    return out;
+}
 
 }  // namespace lamina
 
@@ -735,6 +759,40 @@ std::string py_path(const std::string& p) {
 #endif
     if (lead.empty()) return out.empty() ? "." : out;
     return lead + out;
+}
+
+int64_t snap_number(const std::string& s) {
+    if (s.empty() || !std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; })) return -1;
+    return std::stoll(s);
+}
+std::string name_of(const std::string& p) {
+    const std::string whole = py_path(p), name = whole.substr(whole.rfind('/') + 1);     // (npos + 1: 0)
+    return name == "." ? "" : name;
+}
+bool is_file(const fs::path& p) {
+    std::error_code ec;
+    return fs::is_regular_file(p, ec);
+}
+bool is_dir(const fs::path& p) {
+    std::error_code ec;
+    return fs::is_directory(p, ec);
+}
+bool is_program(const std::string& p) {
+#ifdef _WIN32
+    if (is_file(p + ".exe")) return true;
+#endif
+    return is_file(p);
+}
+std::vector<std::string> list_dir(const std::string& folder) {
+    std::vector<std::string> out;
+    DIR* dir = ::opendir(folder.c_str());
+    if (!dir) return out;
+    while (const dirent* e = ::readdir(dir)) {
+        const std::string n = e->d_name;
+        if (n != "." && n != "..") out.push_back(n);
+    }
+    ::closedir(dir);
+    return out;
 }
 
 namespace {

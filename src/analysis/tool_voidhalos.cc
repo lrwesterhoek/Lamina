@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -20,8 +19,10 @@
 
 #include "cli.h"
 #include "grid_input.h"
+#include "halo_env.h"
 #include "halocat.h"
 #include "npstats.h"
+#include "sample_stats.h"
 #include "table_io.h"
 #include "tools.h"
 #include "util.h"
@@ -32,77 +33,9 @@ namespace lamina {
 
 namespace {
 
-namespace fs = std::filesystem;
-
 void say(const std::string& s) { std::cerr << s << std::endl; }
 
 constexpr double kPi = 3.14159265358979323846;
-
-int64_t snap_number(const std::string& s) {
-    if (s.empty() || !std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; })) return -1;
-    return std::stoll(s);
-}
-
-// periodic minimum-image offset
-inline double mi(double d, double box) { return d - box * std::nearbyint(d / box); }
-
-// The points of a periodic cubic box binned into nc^3 cells, for the points within a radius of a centre.
-class CellList {
-public:
-    CellList(const std::vector<std::array<double, 3>>& p, const std::vector<size_t>& use, double box, int64_t nc)
-        : p_(p), box_(box), nc_(std::max<int64_t>(1, nc)), cs_(box / double(std::max<int64_t>(1, nc))) {
-        const size_t ncell = size_t(nc_ * nc_ * nc_);
-        start_.assign(ncell + 1, 0);
-        std::vector<size_t> cell(use.size());
-        for (size_t q = 0; q < use.size(); q++) {
-            cell[q] = cell_of(p_[use[q]]);
-            start_[cell[q] + 1]++;
-        }
-        for (size_t c = 0; c < ncell; c++) start_[c + 1] += start_[c];
-        items_.resize(use.size());
-        std::vector<size_t> fill(start_.begin(), start_.end() - 1);
-        for (size_t q = 0; q < use.size(); q++) items_[fill[cell[q]]++] = use[q];
-    }
-    // f(point index, distance) for every point within r of c (minimum image)
-    template <class F>
-    void within(const std::array<double, 3>& c, double r, F&& f) const {
-        const int64_t span = int64_t(std::ceil(r / cs_));
-        const double r2 = r * r;
-        auto visit = [&](size_t cellidx) {
-            for (size_t t = start_[cellidx]; t < start_[cellidx + 1]; t++) {
-                const size_t i = items_[t];
-                const double dx = mi(p_[i][0] - c[0], box_), dy = mi(p_[i][1] - c[1], box_), dz = mi(p_[i][2] - c[2], box_);
-                const double d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < r2) f(i, std::sqrt(d2));
-            }
-        };
-        if (2 * span + 1 >= nc_) {
-            for (size_t cellidx = 0; cellidx + 1 < start_.size(); cellidx++) visit(cellidx);
-            return;
-        }
-        int64_t c0[3];
-        for (int a = 0; a < 3; a++) c0[a] = int64_t(std::floor(c[size_t(a)] / cs_));
-        for (int64_t i = -span; i <= span; i++)
-            for (int64_t j = -span; j <= span; j++)
-                for (int64_t k = -span; k <= span; k++) {
-                    const int64_t a = wrap(c0[0] + i), b = wrap(c0[1] + j), d = wrap(c0[2] + k);
-                    visit(size_t((a * nc_ + b) * nc_ + d));
-                }
-    }
-
-private:
-    int64_t wrap(int64_t i) const { return ((i % nc_) + nc_) % nc_; }
-    size_t cell_of(const std::array<double, 3>& x) const {
-        int64_t c[3];
-        for (int a = 0; a < 3; a++) c[a] = std::clamp<int64_t>(int64_t(std::floor(x[size_t(a)] / cs_)), 0, nc_ - 1);
-        return size_t((c[0] * nc_ + c[1]) * nc_ + c[2]);
-    }
-    const std::vector<std::array<double, 3>>& p_;
-    double box_;
-    int64_t nc_;
-    double cs_;
-    std::vector<size_t> start_, items_;
-};
 
 // The stacked profiles of one set of voids (repeats allowed, as a bootstrap draws them).
 struct StackValues {
@@ -159,26 +92,11 @@ StackValues stack_of(const Shells& s, const std::vector<size_t>& voids) {
     return o;
 }
 
-// 16/84% of the finite values (NaN when fewer than two)
-std::array<double, 2> band(std::vector<double> v) {
-    v.erase(std::remove_if(v.begin(), v.end(), [](double x) { return !std::isfinite(x); }), v.end());
-    if (v.size() < 2) return {NAN, NAN};
-    const std::vector<double> q = np_percentiles(v, {16.0, 84.0});
-    return {q[0], q[1]};
-}
-
-bool increasing(const std::vector<double>& v, size_t at_least) {
-    if (v.size() < at_least) return false;
-    for (size_t i = 0; i + 1 < v.size(); i++)
-        if (!(v[i + 1] > v[i])) return false;
-    return true;
-}
-
 }  // namespace
 
 int run_void_halos(int argc, char** argv) {
     std::string path, out, estimator, sample = "resolved", radius = "r_v", definition = "crossing", hmf_radius = "crossing";
-    double box_mpc = 0, x_max = 3.0, hmf_x = 0.5, fit_x = -1.0, bias_min_delta = 0.1;
+    double box_mpc = 0, x_max = 3.0, hmf_x = 0.5, fit_x = 0, bias_min_delta = 0.1;
     int x_bins = 30, n_boot = 200, min_count = 5, threads = 0, randoms = 10, hmf_per_dex = 5;
     int64_t min_particles = 100;
     uint64_t seed = 0;
@@ -195,35 +113,38 @@ int run_void_halos(int argc, char** argv) {
         "Options");
     opts.add_options()
         ("help,h", "this help")
-        ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("halo-source", po::value(&hr.source), "auto (default), catalogue (the group catalogue) or trees (the merger trees)")
-        ("halos", po::value(&hr.kind), "groups (default: FoF groups), centrals (each group's central subhalo) or subhalos (all)")
-        ("mass", po::value(&hr.mass), "m200c (default for groups), m200m, fof or subhalo (default for centrals and subhalos)")
-        ("min-particles", po::value(&min_particles), "the least particles a halo has (default 100)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the mass bins in Msun, the last open (default: 1, "
-                                                             "10, 100 x --min-particles)")
-        ("trees-dir", po::value(&hr.trees_dir), "the merger-tree folder (default: the simulation's)")
-        ("x-max", po::value(&x_max), "the outermost shell radius in units of R (default 3)")
-        ("x-bins", po::value(&x_bins), "shells between 0 and --x-max (default 30)")
-        ("census", po::value(&census)->multitoken(), "radii in R of the per-void census (default 0.5 1 2)")
-        ("randoms", po::value(&randoms), "random spheres per void for the census (default 10; 0: none)")
-        ("massive", po::value(&massive)->multitoken(), "halo masses in Msun whose nearest halo each void records (default 1e13 "
-                                                       "1e14)")
-        ("hmf-x", po::value(&hmf_x), "the mass function counts halos within this many --hmf-radius (default 0.5)")
-        ("hmf-radius", po::value(&hmf_radius), "crossing (default: R_v), delta08 (where the mean density inside is 0.2), ridge "
-                                               "or r_eff")
-        ("hmf-per-dex", po::value(&hmf_per_dex), "mass-function bins per decade (default 5)")
-        ("fit-x", po::value(&fit_x), "the linear bias fit takes the shells up to this many R (default: --x-max)")
-        ("bias-min-delta", po::value(&bias_min_delta), "the per-shell bias where |delta_m| is at least this (default 0.1)")
-        ("sample", po::value(&sample), "resolved (default) or deep (also below the deep-void threshold)")
-        ("radius", po::value(&radius), "the shells' and bins' radius: r_v (default) or r_eff")
-        ("definition", po::value(&definition), "which R_v: crossing (default), delta08 or ridge")
+        ("out,o", with_default(out), "the table to write (HDF5)")
+        ("halo-source", choice_of(hr.source, {"auto", "catalogue", "trees"}),
+         "auto (default), catalogue (the group catalogue) or trees (the merger trees)")
+        ("halos", choice_of(hr.kind, {"groups", "centrals", "subhalos"}),
+         "groups (default: FoF groups), centrals (each group's central subhalo) or subhalos (all)")
+        ("mass", choice_of(hr.mass, {"m200c", "m200m", "fof", "subhalo"}),
+         "m200c (default for groups), m200m, fof or subhalo (default for centrals and subhalos)")
+        ("min-particles", with_default(min_particles), "the least particles a halo has (default 100)")
+        ("mass-edges", with_default(mass_edges), "lower edges of the mass bins in Msun, the last open (default: 1, 10, 100 x "
+                                                 "--min-particles)")
+        ("trees-dir", with_default(hr.trees_dir), "the merger-tree folder (default: the simulation's)")
+        ("x-max", with_default(x_max), "the outermost shell radius in units of R (default 3)")
+        ("x-bins", with_default(x_bins), "shells between 0 and --x-max (default 30)")
+        ("census", with_default(census), "radii in R of the per-void census (default 0.5 1 2)")
+        ("randoms", with_default(randoms), "random spheres per void for the census (default 10; 0: none)")
+        ("massive", with_default(massive), "halo masses in Msun whose nearest halo each void records (default 1e13 1e14)")
+        ("hmf-x", with_default(hmf_x), "the mass function counts halos within this many --hmf-radius (default 0.5)")
+        ("hmf-radius", choice_of(hmf_radius, {"delta08", "crossing", "ridge", "r_eff"}),
+         "crossing (default: R_v), delta08 (where the mean density inside is 0.2), ridge or r_eff")
+        ("hmf-per-dex", with_default(hmf_per_dex), "mass-function bins per decade (default 5)")
+        ("fit-x", with_default(fit_x), "the linear bias fit takes the shells up to this many R (default: --x-max)")
+        ("bias-min-delta", with_default(bias_min_delta), "the per-shell bias where |delta_m| is at least this (default 0.1)")
+        ("sample", choice_of(sample, {"resolved", "deep"}), "resolved (default) or deep (also below the deep-void threshold)")
+        ("radius", choice_of(radius, {"r_v", "r_eff"}), "the shells' and bins' radius: r_v (default) or r_eff")
+        ("definition", choice_of(definition, {"crossing", "delta08", "ridge"}),
+         "which R_v: crossing (default), delta08 or ridge")
         ("keep-overlaps", po::bool_switch(&keep_overlaps), "every void of the sample, not only the distinct ones")
-        ("edges", po::value(&edges)->multitoken(), "void-size bin edges in Mpc (default: a few smoothing lengths)")
-        ("n-boot", po::value(&n_boot), "bootstrap resamples over the voids (default 200)")
-        ("seed", po::value(&seed), "the random seed of the bootstrap and the random spheres (default 0)")
-        ("min-count", po::value(&min_count), "voids a size bin needs to be stacked (default 5)")
-        ("threads", po::value(&threads), "threads (default: all cores)");
+        ("edges", with_default(edges), "void-size bin edges in Mpc (default: a few smoothing lengths)")
+        ("n-boot", with_default(n_boot), "bootstrap resamples over the voids (default 200)")
+        ("seed", with_default(seed), "the random seed of the bootstrap and the random spheres (default 0)")
+        ("min-count", with_default(min_count), "voids a size bin needs to be stacked (default 5)")
+        ("threads", with_default(threads), "threads (default: all cores)");
     add_catalogue_options(opts, o, ov, estimator, box_mpc);
     po::options_description hidden;
     hidden.add_options()("path", po::value(&path));
@@ -243,16 +164,10 @@ int run_void_halos(int argc, char** argv) {
     };
     if (path.empty() || out.empty()) return refuse("give the output and -o <table.h5> ('lamina void-halos --help')");
     if (const std::string p = halo_request_problem(hr); !p.empty()) return refuse(p);
-    if (sample != "resolved" && sample != "deep") return refuse("--sample must be resolved or deep");
-    if (radius != "r_v" && radius != "r_eff") return refuse("--radius must be r_v or r_eff");
-    if (definition != "crossing" && definition != "delta08" && definition != "ridge")
-        return refuse("--definition must be crossing, delta08 or ridge");
     if (o.smooth_mpc > 0 && o.smooth_cells > 0) return refuse("give --smooth-mpc or --smooth-cells, not both");
     if (!(x_max > 0) || x_bins < 1) return refuse("--x-max must be positive and --x-bins at least 1");
     if (!increasing(census, 1) || !(census[0] > 0)) return refuse("--census takes increasing positive radii");
     if (!(hmf_x > 0) || hmf_per_dex < 1) return refuse("--hmf-x must be positive and --hmf-per-dex at least 1");
-    if (hmf_radius != "delta08" && hmf_radius != "crossing" && hmf_radius != "ridge" && hmf_radius != "r_eff")
-        return refuse("--hmf-radius must be delta08, crossing, ridge or r_eff");
     if (min_particles < 1 || randoms < 0 || n_boot < 1 || min_count < 1)
         return refuse("--min-particles, --n-boot and --min-count must be at least 1, --randoms at least 0");
     if (!mass_edges.empty() && (!increasing(mass_edges, 1) || !(mass_edges[0] > 0)))
@@ -273,21 +188,13 @@ int run_void_halos(int argc, char** argv) {
             say("lamina void-halos: " + in.root + ": the halos need a periodic 3D box of grids");
             return 1;
         }
-        const fs::path snapdir = fs::path(in.root).parent_path();
-        std::string snap_s = in.snap;
-        if (snap_s.empty() && snapdir.filename().generic_string().rfind("snapdir_", 0) == 0) snap_s = snapdir.filename().generic_string().substr(8);
-        const int64_t snap = snap_number(snap_s);
-        if (snap < 0) {
-            say("lamina void-halos: " + in.root + ": no snapshot number (a snapdir_NNN folder of a simulation)");
-            return 1;
-        }
-        const fs::path sim_root = snapdir.parent_path();
+        const SnapshotOf so = snapshot_of(in);
         // the halos
         HaloSet hs;
         try {
-            hs = read_halos(sim_root, snap, hr);
+            hs = read_halos(so.sim_root, so.snap, hr);
         } catch (const std::exception& e) {
-            say(std::string("lamina void-halos: snapshot ") + snap_s + ": " + e.what());
+            say("lamina void-halos: snapshot " + so.snap_s + ": " + e.what());
             return 1;
         }
         const double box = in.full_box_mpc;
@@ -304,24 +211,20 @@ int run_void_halos(int argc, char** argv) {
                 say("lamina void-halos: no particle mass to set the mass bins from; give --mass-edges");
                 return 1;
             }
-            for (double f : {1.0, 10.0, 100.0}) mass_edges.push_back(f * double(min_particles) * mp);
+            mass_edges = mass_decades(min_particles, mp);
         }
         const size_t nmb = mass_edges.size(), NM = nmb + 1;      // the last row: every kept halo
-        auto mass_bin = [&](double m) -> int64_t {
-            if (!(m >= mass_edges[0])) return -1;
-            return int64_t(std::upper_bound(mass_edges.begin(), mass_edges.end(), m) - mass_edges.begin()) - 1;
-        };
         std::vector<int64_t> mbin(hs.size(), -1);
         std::vector<int64_t> n_box(NM, 0);
         for (size_t i : kept) {
-            mbin[i] = mass_bin(hs.mass_msun[i]);
+            mbin[i] = open_bin(mass_edges, hs.mass_msun[i]);
             if (mbin[i] >= 0) n_box[size_t(mbin[i])]++;
             n_box[nmb]++;
         }
         const double v_box = box * box * box;
         std::vector<double> nbar(NM);
         for (size_t m = 0; m < NM; m++) nbar[m] = double(n_box[m]) / v_box;
-        say("lamina void-halos: snapshot " + snap_s + ": " + std::to_string(kept.size()) + " of " +
+        say("lamina void-halos: snapshot " + so.snap_s + ": " + std::to_string(kept.size()) + " of " +
             std::to_string(hs.size()) + " " + hs.kind + " (" + hs.source + ") with at least " +
             std::to_string(min_particles) + " particles (" + fmt_g(double(min_particles) * mp, 3) + " Msun)");
 
@@ -335,49 +238,26 @@ int run_void_halos(int argc, char** argv) {
             return 1;
         }
         const VoidCatalogue& cat = cr.cat;
-        const size_t ncat = cat.size();
-        const int64_t n_cat = cat.frame.n;
-        std::vector<uint8_t> sel(ncat);
-        for (size_t i = 0; i < ncat; i++) sel[i] = cat.well_resolved[i] && (sample != "deep" || cat.deep[i]);
-        const std::vector<double> r_v_all = r_v_mpc_of(cat, radius == "r_v" ? definition : "crossing");
-        const std::vector<double> r_eff_all = r_eff_mpc_of(cat);
-        const std::vector<double>& r_all = radius == "r_v" ? r_v_all : r_eff_all;
-        int64_t n_sample = 0, n_with = 0;
-        for (size_t i = 0; i < ncat; i++) {
-            n_sample += sel[i];
-            sel[i] = sel[i] && std::isfinite(r_all[i]) && r_all[i] > 0;
-            n_with += sel[i];
-        }
-        if (!keep_overlaps) sel = distinct_mask(cat, sel);
         const double x_out = std::max({x_max, census.back(), hmf_x});
-        std::vector<size_t> rows;
-        int64_t n_overlapping = 0, n_wrap = 0;
-        {
-            int64_t n_sel = 0;
-            for (size_t i = 0; i < ncat; i++)
-                if (sel[i]) {
-                    n_sel++;
-                    if (x_out * r_all[i] > 0.5 * box) n_wrap++;
-                    else rows.push_back(i);
-                }
-            n_overlapping = n_with - n_sel;
-        }
+        const VoidSpheres vs = void_spheres(cat, box, sample, radius, definition, keep_overlaps, x_out);
+        const std::vector<size_t>& rows = vs.rows;
+        const std::vector<std::array<double, 3>>& centre = vs.centre;
+        const std::vector<double>& R = vs.r;
         const size_t nv = rows.size();
         if (nv == 0) {
-            say("lamina void-halos: no void of the sample is left (" + std::to_string(n_sample) + " in the sample, " +
-                std::to_string(n_wrap) + " larger than the box allows at " + fmt_g(x_out) + " R)");
+            say("lamina void-halos: no void of the sample is left (" + std::to_string(vs.n_sample) + " in the sample, " +
+                std::to_string(vs.n_wrap) + " larger than the box allows at " + fmt_g(x_out) + " R)");
             return 1;
         }
-        std::vector<std::array<double, 3>> centre(nv);
-        std::vector<double> R(nv), RH(nv);              // RH: the mass function's radius (NaN: the void has none)
-        const std::vector<double> rh_all = hmf_radius == "r_eff" ? r_eff_all : r_v_mpc_of(cat, hmf_radius);
+        // the same voids by the mass function's radius (NaN: the void has none, or one too large for the box)
+        VoidSpheres hmf_spheres = vs;
+        std::vector<double>& RH = hmf_spheres.r;
+        const std::vector<double> r_v_all = r_v_mpc_of(cat, radius == "r_v" ? definition : "crossing"), r_eff_all = r_eff_mpc_of(cat),
+                                  rh_all = hmf_radius == "r_eff" ? r_eff_all : r_v_mpc_of(cat, hmf_radius);
         int64_t n_hmf_radius = 0;
         for (size_t t = 0; t < nv; t++) {
-            const Cell& c = cat.coords[rows[t]];
-            for (int a = 0; a < 3; a++) centre[t][size_t(a)] = (double(c[size_t(a)]) + 0.5) / double(n_cat) * box;
-            R[t] = r_all[rows[t]];
             const double rh = rh_all[rows[t]];
-            RH[t] = std::isfinite(rh) && rh > 0 && hmf_x * rh <= 0.5 * box ? rh : NAN;
+            RH[t] = std::isfinite(rh) && hmf_x * rh <= 0.5 * box ? rh : NAN;
             n_hmf_radius += std::isfinite(RH[t]);
         }
 
@@ -400,7 +280,7 @@ int run_void_halos(int argc, char** argv) {
         std::vector<double> census_expected(nv * ncx * NM, 0.0), max_mass(nv, NAN), max_mass_x(nv, NAN);
         std::vector<int64_t> max_mass_id(nv, -1);
         const int64_t nc = std::clamp<int64_t>(int64_t(std::cbrt(double(std::max<size_t>(kept.size(), 1)) / 2.0)), 1, 256);
-        const CellList cl(hs.pos_mpc, kept, box, nc);
+        const HaloCellList cl(hs.pos_mpc, kept, box, nc);
         const double x_q = std::max(x_max, census.back());
 #pragma omp parallel for schedule(dynamic, 4)
         for (size_t v = 0; v < nv; v++) {
@@ -463,47 +343,22 @@ int run_void_halos(int argc, char** argv) {
             for (size_t v = 0; v < nv; v++) {
                 double best = INFINITY;
                 for (size_t i : big) {
-                    const double dx = mi(hs.pos_mpc[i][0] - centre[v][0], box), dy = mi(hs.pos_mpc[i][1] - centre[v][1], box),
-                                 dz = mi(hs.pos_mpc[i][2] - centre[v][2], box);
+                    const double dx = min_image(hs.pos_mpc[i][0] - centre[v][0], box), dy = min_image(hs.pos_mpc[i][1] - centre[v][1], box),
+                                 dz = min_image(hs.pos_mpc[i][2] - centre[v][2], box);
                     best = std::min(best, std::sqrt(dx * dx + dy * dy + dz * dz));
                 }
                 if (std::isfinite(best)) nearest_massive[v * nthr + t] = best / R[v];
             }
         }
-        // each kept halo's nearest void in units of its radius
-        std::vector<int64_t> halo_void(kept.size(), -1);
-        std::vector<double> halo_x(kept.size(), NAN);
-#pragma omp parallel for schedule(static)
-        for (size_t q = 0; q < kept.size(); q++) {
-            const auto& p = hs.pos_mpc[kept[q]];
-            double best = INFINITY;
-            int64_t at = -1;
-            for (size_t v = 0; v < nv; v++) {
-                const double dx = mi(p[0] - centre[v][0], box), dy = mi(p[1] - centre[v][1], box), dz = mi(p[2] - centre[v][2], box);
-                const double x = std::sqrt(dx * dx + dy * dy + dz * dz) / R[v];
-                if (x < best) {
-                    best = x;
-                    at = int64_t(v);
-                }
-            }
-            if (at >= 0) {
-                halo_void[q] = int64_t(rows[size_t(at)]);
-                halo_x[q] = best;
-            }
-        }
-        // and in units of the mass function's radius (the voids without one left out)
-        std::vector<double> halo_xh(kept.size(), NAN);
-#pragma omp parallel for schedule(static)
-        for (size_t q = 0; q < kept.size(); q++) {
-            const auto& p = hs.pos_mpc[kept[q]];
-            double best = INFINITY;
-            for (size_t v = 0; v < nv; v++) {
-                if (!std::isfinite(RH[v])) continue;
-                const double dx = mi(p[0] - centre[v][0], box), dy = mi(p[1] - centre[v][1], box), dz = mi(p[2] - centre[v][2], box);
-                best = std::min(best, std::sqrt(dx * dx + dy * dy + dz * dz) / RH[v]);
-            }
-            if (std::isfinite(best)) halo_xh[q] = best;
-        }
+        // each kept halo's nearest void in units of its radius, and in units of the mass function's (the voids without one left out)
+        std::vector<std::array<double, 3>> kept_pos;
+        for (size_t i : kept) kept_pos.push_back(hs.pos_mpc[i]);
+        std::vector<int64_t> halo_void, nearest;
+        std::vector<double> halo_x, halo_xh;
+        nearest_voids(vs, kept_pos, box, halo_void, halo_x);
+        for (int64_t& v : halo_void)
+            if (v >= 0) v = int64_t(rows[size_t(v)]);
+        nearest_voids(hmf_spheres, kept_pos, box, nearest, halo_xh);
 
         clock.mark("halos in shells");
         // the matter in the same shells, and the voids' union within --hmf-x R, from the density grid
@@ -642,32 +497,16 @@ int run_void_halos(int argc, char** argv) {
             const std::vector<size_t>& mem = members[b];
             if (int64_t(mem.size()) < min_count) continue;
             const StackValues full = stack_of(s, mem);
-            const int64_t n = int64_t(mem.size());
-            std::vector<int64_t> draws;
-            rng.below(n, int64_t(n_boot) * n, draws);
-            std::vector<StackValues> boots(static_cast<size_t>(n_boot));
-#pragma omp parallel for schedule(dynamic, 1)
-            for (int q = 0; q < n_boot; q++) {
-                std::vector<size_t> pick(static_cast<size_t>(n));
-                for (int64_t k = 0; k < n; k++) pick[size_t(k)] = mem[size_t(draws[size_t(int64_t(q) * n + k)])];
-                boots[size_t(q)] = stack_of(s, pick);
-            }
-            auto put = [&](std::vector<double>& dst, size_t at, double value, auto get) {
-                std::vector<double> v(static_cast<size_t>(n_boot));
-                for (int q = 0; q < n_boot; q++) v[size_t(q)] = get(boots[size_t(q)]);
-                const auto bnd = band(v);
-                dst[at * 3] = value;
-                dst[at * 3 + 1] = bnd[0];
-                dst[at * 3 + 2] = bnd[1];
-            };
+            const std::vector<StackValues> boots = bootstrap(mem, n_boot, rng, [&](const std::vector<size_t>& pick) { return stack_of(s, pick); });
+            auto put = [&](std::vector<double>& to, size_t at, auto get) { put_with_band(&to[at * 3], full, boots, get); };
             for (size_t j = 0; j < nx; j++) {
-                put(st_matter, b * nx + j, full.matter[j], [&](const StackValues& sv) { return sv.matter[j]; });
+                put(st_matter, b * nx + j, [&](const StackValues& sv) { return sv.matter[j]; });
                 for (size_t m = 0; m < NM; m++) {
-                    put(st_halo, (b * NM + m) * nx + j, full.halo[m * nx + j], [&](const StackValues& sv) { return sv.halo[m * nx + j]; });
-                    put(st_bias, (b * NM + m) * nx + j, full.bias[m * nx + j], [&](const StackValues& sv) { return sv.bias[m * nx + j]; });
+                    put(st_halo, (b * NM + m) * nx + j, [&](const StackValues& sv) { return sv.halo[m * nx + j]; });
+                    put(st_bias, (b * NM + m) * nx + j, [&](const StackValues& sv) { return sv.bias[m * nx + j]; });
                 }
             }
-            for (size_t m = 0; m < NM; m++) put(st_fit, b * NM + m, full.fit[m], [&](const StackValues& sv) { return sv.fit[m]; });
+            for (size_t m = 0; m < NM; m++) put(st_fit, b * NM + m, [&](const StackValues& sv) { return sv.fit[m]; });
         }
 
         clock.mark("stacks");
@@ -686,8 +525,8 @@ int run_void_halos(int argc, char** argv) {
         tw.attr("redshift", in.redshift);
         tw.attr("method", in.method);
         tw.attr("prefix", in.prefix);
-        tw.attr("snap", snap);
-        tw.attr("sim", in.sim.empty() ? sim_root.filename().generic_string() : in.sim);
+        tw.attr("snap", so.snap);
+        tw.attr("sim", in.sim.empty() ? so.sim_root.filename().generic_string() : in.sim);
         tw.attr("halo_source", hs.source);
         tw.attr("halo_origin", hs.origin);
         tw.attr("halos", hs.kind);
@@ -698,10 +537,10 @@ int run_void_halos(int argc, char** argv) {
         tw.attr("n_halos_read", int64_t(hs.size()));
         tw.attr("n_halos", int64_t(kept.size()));
         tw.attr("groups_without_central", hs.n_groups_without_central);
-        tw.attr("n_sample", n_sample);
-        tw.attr("n_no_radius", n_sample - n_with);
-        tw.attr("n_overlapping", n_overlapping);
-        tw.attr("n_wrap", n_wrap);
+        tw.attr("n_sample", vs.n_sample);
+        tw.attr("n_no_radius", vs.n_no_radius);
+        tw.attr("n_overlapping", vs.n_overlapping);
+        tw.attr("n_wrap", vs.n_wrap);
         tw.attr("n_voids", int64_t(nv));
         tw.attr("x_max", x_max);
         tw.attr("fit_x", fit_x);
@@ -811,8 +650,8 @@ int run_void_halos(int argc, char** argv) {
         int64_t in_hmf = 0;
         for (int64_t c : hmf_void) in_hmf += c;
         say("lamina void-halos: " + std::to_string(nv) + " " + (keep_overlaps ? "" : "distinct ") + sample + " voids (" +
-            std::to_string(n_sample - n_with) + " without that radius, " + std::to_string(n_overlapping) +
-            " overlapping a deeper one, " + std::to_string(n_wrap) + " too large for the box at " + fmt_g(x_out) +
+            std::to_string(vs.n_no_radius) + " without that radius, " + std::to_string(vs.n_overlapping) +
+            " overlapping a deeper one, " + std::to_string(vs.n_wrap) + " too large for the box at " + fmt_g(x_out) +
             " R); " + std::to_string(in_hmf) + " halos within " + fmt_g(hmf_x) + " R_" + hmf_radius + " of a void (" +
             fmt_g(100.0 * union_volume / v_box, 3) + "% of the volume) -> " + out);
         return 0;

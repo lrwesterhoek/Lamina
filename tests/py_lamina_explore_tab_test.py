@@ -1347,6 +1347,43 @@ def t_critical():
             f"{len(c['points'])} at the map's sigma {ms['smooth_mpc']:.3g}")
 
 
+def t_overlay_look():
+    """The overlays' colours, dashes and markers are one table: the field's own extrema are of the same amber on the screen and in a
+    figure, and a figure's description carries the table to the script, which draws with nothing else."""
+    from PIL import Image
+    src, out = void_run(), TMP / "look"
+    out.mkdir(exist_ok=True)
+    root = out / "ps_output"
+    for end in (".a_den", ".gui.json"):
+        shutil.copy(f"{src}{end}", f"{root}{end}")
+    x = np.indices((32,) * 3) * (2 * np.pi / 32)
+    (200 * np.sin(x[0]) * np.sin(x[1] + 1) * np.sin(2 * x[2])).astype(np.float32).tofile(f"{root}.a_velDiv")
+    on = {"field": "divergence", "voids": True, "void_sigma": 3.2}
+    for i in (8, 24):
+        (out / str(i)).mkdir()
+    each = [s for i in (8, 24) for s in ({"set": {**on, "index": i}, "dump": True}, {"grab": str(out / f"{i}.png")}, {"save_bundle": {"dir": str(out / str(i))}})]
+    steps({"tab": 5}, {"select": str(root)}, *each, dirs=(CUSTOM, out))
+    figures = {i: json.loads((out / str(i) / "figure.json").read_text()) for i in (8, 24)}
+    i, f = next((i, f) for i, f in figures.items() if any(own for *_, own in f["panels"][0]["overlay"]["voids"]["points"]))
+    style = f["style"]
+    assert style["amber"] == [1.0, 0.75, 0.2] and (style["dash"], style["dots"]) == ([4, 3], [1, 2]) and [k for k, _ in style["critical"]] == list("ox^+"), style
+
+    def amber(path, rgb=(255, 191, 51)):
+        return int((np.abs(np.asarray(Image.open(path).convert("RGB")).astype(int) - rgb).max(-1) <= 2).sum())
+    screen = amber(out / f"{i}.png")
+    assert screen > 3 and not amber(out / f"{i}.png", (255, 196, 0)), (screen, amber(out / f"{i}.png", (255, 196, 0)))
+    folder, drawn = out / str(i), {}
+    p = subprocess.run([str(APP), "--draw-figure", str(folder), str(out / "app.png")], capture_output=True, text=True, timeout=300)
+    assert p.returncode == 0, p.stderr[-800:]
+    for name, colour in (("as it is", style["amber"]), ("green", [0.0, 1.0, 0.0])):
+        (folder / "figure.json").write_text(json.dumps({**f, "style": {**style, "amber": colour}}))
+        p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_explore_figure.py"), str(folder), str(out / f"{name}.png")], capture_output=True, text=True, timeout=300)
+        assert p.returncode == 0, p.stderr[-800:]
+        drawn[name] = amber(out / f"{name}.png"), amber(out / f"{name}.png", (0, 255, 0))
+    assert amber(out / "app.png") > 3 and drawn["as it is"][0] > 3 and not drawn["as it is"][1] and not drawn["green"][0] and drawn["green"][1] > 3, (amber(out / "app.png"), drawn)
+    return f"{screen} amber pixels on the screen, {amber(out / 'app.png')} in the app's figure, {drawn['as it is'][0]} in the script's"
+
+
 def t_critical_grids():
     """A divergence map's critical points are those of the derivative it shows (the mean field's grid, none before it is
     written; the stored stream average), the potential's those of its own grid; the curvature is in the map's unit."""
@@ -1605,6 +1642,8 @@ def t_flow():
     words.say("flow lines: the snapshot they start from, then each kind's note and its key", [
         *f0["from"], *(f"{name}: {x['note']}" + (f" (key: {x['key_label']})" if x["key_label"] else "") for name, x in
                        zip(("streamlines", "by speed", "path lines", "streaklines"), (f0, f1, f2, f4)))])
+    guess = "no Omega0 in the snapshot's header: Planck 2015's"            # what the times of the moving kinds are made with
+    assert guess in f2["note"] and guess in f4["note"] and "Planck" not in f0["note"] + f1["note"], [f["note"] for f in (f0, f1, f2, f4)]
     assert "distance" in f2["key_label"], f2["key_label"]
     alphas = sorted({round(g[0], 3) for g in f2["groups"]})
     assert alphas and set(alphas) <= {0.28, 0.44, 0.6, 0.76, 0.92}, alphas   # a path line fades in to its later end
@@ -1899,7 +1938,8 @@ def t_flow_particles():
     assert "error" not in want and want["lines"], want.get("error")
     assert not f2["busy"] and f2["lines"], f2["note"]
     same_lines(f2["lines"], want["lines"])
-    assert numbers(f2["note"]) == [2, round(want["moved"], 1), round(want["out_of_plane"], 1)], (f2["note"], want["moved"], want["out_of_plane"])
+    note = f2["note"].removesuffix(" · " + want["note"])                 # (whose cosmology it is, where the snapshots have none)
+    assert numbers(note) == [2, round(want["moved"], 1), round(want["out_of_plane"], 1)], (f2["note"], want["moved"], want["out_of_plane"])
     words.say("particle paths: no particles, none in the earlier snapshot, drawn", [f0["note"], f1["note"], f2["note"], f2["key_label"]])
     assert f2["from_enabled"], f2
     alphas = sorted({round(g[0], 3) for g in f2["groups"]})
@@ -2703,13 +2743,54 @@ def t_job_memory():
            f"after), a download nothing, pressure warn {warn['freed']} B / critical {crit['freed']} B, maps equal"
 
 
+def t_ahead_after_short():
+    """The maps made ahead after a job during which the memory ran short: as many slices ahead as before it at once (a
+    window halved while nothing was held in it had shrunk to nothing, and grew back a slice at a time)."""
+    on = [{"set": {"field": "density", "axis": 0, "index": k}, "dump": True} for k in (3, 4)]
+    d = steps({"tab": 5}, on[0], {"memory": "job:grids"}, {"memory": "warn"}, {"memory": "job_end"}, on[1])
+    before, after = (x["hires"]["ahead"] for x in d if "map" in x)
+    assert after["reach"] == before["reach"] > 1 and after["budget"] == before["budget"], (before, after)
+    return f"{after['reach']} slices a side, before and after"
+
+
+def t_kept_limit():
+    """Explore's caches together: over 60% of the memory (a pretended one) the quickest to make again go, down to it, and
+    the others stay; where the memory free falls under a tenth they let go of what the map shown does not need, under
+    4% of all of it. The map stays right."""
+    st = ({"tab": 5}, {"set": {"field": "density", "axis": 0, "index": 3, "voids": True, "flow_mode": "stream"}},
+          {"quiet": 20000}, {"sleep": 500}, {"memory": {}})
+
+    def after(gb, event):
+        # (macOS says itself when the memory is short, and the app waits for that: its event is sent here)
+        said = [{"memory": event}] if event and sys.platform == "darwin" else []
+        d = steps(*st, {"memory": gb}, *said, {"sleep": 3500}, {"memory": {}}, {"set": {"index": 5}, "dump": True},
+                  env={"LAMINA_NO_KEPT_RANGES": "1"})
+        before, _, then = (x["kept"] for x in d if set(x) == {"kept"})
+        np.testing.assert_array_equal(plane_of(d[-1]["map"]), G[(4, "ps_output", "a_den")][5].astype(float).ravel())
+        return before, then
+    whole, low = after({"free_gb": 0.5}, "warn")                             # (of the 6 GB that plain_env gives)
+    quick, slow = ("maps ahead", "maps", "colour ranges"), ("flow lines", "grids", "voids")
+    assert all(whole[k] > 0 for k in quick + slow), whole
+    assert low["maps"] == low["colour ranges"] == low["flow lines"] == 0 and low["maps ahead"] < whole["maps ahead"], (whole, low)
+    # (small grids; the voids shown stay, those found ahead go and may be back by now)
+    assert low["grids"] > 0 and 0 < low["voids"] <= whole["voids"], (whole, low)
+    _, none = after({"free_gb": 0.2}, "critical")
+    assert not any(none[k] for k in quick + ("flow lines", "grids")) and 0 < none["voids"] <= whole["voids"], (whole, none)
+    most = sum(whole.values()) - whole["maps ahead"] - whole["maps"] / 2
+    held, then = after({"ram_gb": most / 0.6 / 2**30}, None)
+    assert sum(held.values()) > most * 1.05 and sum(then.values()) <= most, (most, held, then)
+    assert then["maps"] == 0 and all(then[k] >= held[k] for k in slow), (most, held, then)       # (a search ahead goes on)
+    return f"{sum(held.values()) / 1e6:.2f} MB kept, {sum(then.values()) / 1e6:.2f} MB under a limit of {most / 1e6:.2f} MB; " \
+           f"{sum(low.values()) / 1e6:.2f} MB with 8% of the memory free, {sum(none.values()) / 1e6:.2f} MB with 3%"
+
+
 def t_preload_after_job():
     """After a job Explore loads the output's grids ahead again (round 8; the Mac found it never did: the grids were
     marked loaded for good while the job's start had let go of them): the same grids kept after the job's end as before
     its start, with no map asked for in between."""
     st = ({"tab": 5}, {"set": {"field": "density", "axis": 2, "index": 3}}, {"sleep": 2500}, {"memory": "job:data"},
           {"memory": "job:grids"}, {"memory": "job_end"}, {"sleep": 2500}, {"memory": "job:data"})
-    env = {"LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_GPU_SUMS": "never"}
+    env = {"LAMINA_CUBE_EAGER_BYTES": "10000"}
     mem = [x for x in steps(*st, env=env) if "cube_room" in x]
     before, start, end, after = mem
     assert before["cube_room"] < before["cube_budget"], before        # (grids loaded ahead before the job)
@@ -3003,9 +3084,7 @@ def t_ahead():
     st = ({"tab": 5}, {"set": {"field": "density", "axis": 2, "index": 3}}, {"sleep": 2500}, {"dump": True},
           {"set": {"index": 4}, "dump": True}, {"sleep": 600}, {"set": {"index": 5}, "dump": True},
           {"set": {"field": "divergence"}, "dump": True}, {"set": {"field": "velocity"}, "dump": True})
-    # (the CPU's passes in both: a GPU's float32 sums differ from them at rounding level, and whether a pass goes to
-    # the GPU depends on timing; py_lamina_gpu_sums_test checks those)
-    env = {"LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_GPU_SUMS": "never"}
+    env = {"LAMINA_CUBE_EAGER_BYTES": "10000"}
     on = [x for x in steps(*st, env=env) if "map" in x]
     off = [x for x in steps(*st, env={**env, "LAMINA_NO_PRELOAD": "1", "LAMINA_NO_GRID_AHEAD": "1",
                                        "LAMINA_NO_RANGE_AHEAD": "1"}) if "map" in x]
@@ -3087,9 +3166,8 @@ def t_next_maps():
     st = [{"tab": 5}, {"set": {"field": "density", "axis": 2, "index": 3}}, {"quiet": 20000}]
     for m in moves:
         st += [{"set": m, "dump": True}, {"quiet": 20000}]
-    env = {"LAMINA_GPU_SUMS": "never"}
-    got, a = grabbed(st, env, "next")
-    want, b = grabbed(st, {**env, **AFRESH, "LAMINA_NO_QUIET_WORK": "1", "LAMINA_NO_KEPT_MAPS": "1", "LAMINA_NO_GRID_AHEAD": "1",
+    got, a = grabbed(st, {}, "next")
+    want, b = grabbed(st, {**AFRESH, "LAMINA_NO_QUIET_WORK": "1", "LAMINA_NO_KEPT_MAPS": "1", "LAMINA_NO_GRID_AHEAD": "1",
                            "LAMINA_NO_RANGE_AHEAD": "1", "LAMINA_NO_PRELOAD": "1"}, "on_demand")
     assert len(got) == len(want) == len(moves), (len(got), len(want))
     for m, g, w in zip(moves, got, want):
@@ -3118,6 +3196,33 @@ def t_next_maps():
     th.join()
     np.testing.assert_allclose(plane_of(seen), (old * 3 + 1).astype(np.float32).reshape(N, N, N)[3].ravel(), rtol=1e-6)
     return f"{len(moves)} maps and {len(a)} pictures equal; {ready} of them ready before they were asked for; a grid written again is read again"
+
+
+def t_compared_keys():
+    """Every setting of a map counts in the keys its neighbours made ahead are kept under: those of a comparison are other
+    maps than those of the map alone."""
+    d = steps({"tab": 5}, {"set": {"field": "density", "axis": 2, "index": 3}}, {"quiet": 20000}, {"set": {"compare": COARSE}},
+              {"quiet": 20000})
+    before, both = (x["quiet_made"] for x in d if "quiet_made" in x)
+    alone, compared = ({k for k in keys if re.match(r"map:(?!range\||copy\|)", k)} for keys in (before, both[len(before):]))
+    assert alone and compared, (alone, compared)
+    assert not alone & compared, sorted(alone & compared)
+    return f"{len(alone)} maps ahead of the map alone, {len(compared)} of the comparison, no key of both"
+
+
+def t_kept_shared():
+    """The maps kept of one plane, a contour set for each part of it shown, hold that plane and its picture once."""
+    n, folder = 1024, TMP / "kept_shared"
+    grid(folder / "wide.a_den", n, dim=2, rng=np.random.default_rng(5))
+    (folder / "wide.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 10, 0, 10], "dim": 2, "redshift": 0.5}))
+    views = [{"zoom_view": z, "dump": True} for z in (2.0, 1.5, 1.5, 1.5, 1.5, 1.5)]
+    d = steps({"tab": 5}, {"select": str(folder / "wide")}, {"set": {"contours": True, "detail": 3}, "dump": True}, *views,
+              dirs=(folder,), env={"LAMINA_NO_QUIET_WORK": "1"})
+    kept = [x["kept_maps"] for x in d if "kept_maps" in x]
+    maps, held = kept[-1]["maps"] - kept[0]["maps"], kept[-1]["bytes"] - kept[0]["bytes"]
+    assert maps >= 4, kept
+    assert held / maps < 4 * n * n, kept               # (a plane of doubles and its picture: 11 bytes a cell)
+    return f"{maps} more maps of a {n} x {n} plane take {held / maps / 1e6:.1f} MB each, the plane {8 * n * n / 1e6:.1f} MB"
 
 
 AFRESH = {"LAMINA_NO_RECOLOUR": "1", "LAMINA_NO_MAP_AGAIN": "1", "LAMINA_NO_GRID_MEMO": "1", "LAMINA_NO_STROKE_THREAD": "1"}
@@ -3204,7 +3309,7 @@ def t_grid_kept():
              {"detail": 6}, {"grid_range_field": True}, {"smooth": 0.0}, {"view": "nested"}, {"cmap": "viridis"},
              {"view": "grid"}, {"grid_toggle": False}, {"grid_toggle": True}]
     st += [{"set": m, "dump": True} for m in moves] + [{"window": [1180, 900]}, {"key": "Right", "dump": True}]
-    quiet = {"LAMINA_NO_PRELOAD": "1", "LAMINA_NO_GRID_AHEAD": "1", "LAMINA_GPU_SUMS": "never"}
+    quiet = {"LAMINA_NO_PRELOAD": "1", "LAMINA_NO_GRID_AHEAD": "1"}
     got, a = grabbed(st, quiet, "grid_kept")
     want, b = grabbed(st, {**quiet, **AFRESH, "LAMINA_NO_QUICK_LINES": "1"}, "grid_afresh")
     assert len(got) == len(want) == len(moves) + 2, (len(got), len(want))
@@ -3267,6 +3372,7 @@ words.check("critical points: lamina critical's points drawn as explore_critical
             "filters, the kinds' buttons, the readout names the point under the mouse", t_critical, windows=None)
 check("critical points of the grid the map shows: the mean field or stream average of a divergence, the potential's own; "
       "the curvature in the map's unit", t_critical_grids)
+check("the overlays' colours and markers: the same on the screen, in the app's figures and in the script's", t_overlay_look)
 words.check("a voids or critical points search asks for the memory it takes, not for a kept result", t_overlay_memory, windows=None)
 words.check("a search for voids or critical points: the time of the last ones like it, asked first when long", t_search_times, windows=None)
 check("a failed search ahead is not started again until ticked", t_overlay_ahead)
@@ -3303,9 +3409,13 @@ words.check("Open Output: any grid file or a folder, 'Opened files', remembered 
 words.check("the map's whole grid loaded in the background (mapped), a z-plane waiting for it, a component cube", t_full_load, windows=None)
 words.check("a z-plane of a grid not in memory previewed from its coarse copy, then the full plane", t_grid_preview, windows=None)
 check("a job's start lets go of Explore's caches and caps them; memory pressure trims them", t_job_memory)
+check("as many maps are made ahead after a job short of memory as before it", t_ahead_after_short)
+check("the caches together: a limit of the memory, the quickest to make again go first; low memory lets go of them", t_kept_limit)
 check("whole-cube colour ranges kept between sessions, found again for a rewritten grid", t_kept_ranges)
 check("preload, slices and colour ranges ahead: the same maps and ranges as without", t_ahead)
 check("the maps one click away made while the view rests, those seen before kept: the same maps as on demand", t_next_maps)
+check("the maps made ahead of a comparison are kept apart from those of the map alone", t_compared_keys)
+check("the maps kept of one plane hold it once", t_kept_shared)
 check("new colours, clip, scale or lines: the planes made ahead are drawn again, the same as made afresh", t_recoloured_ahead)
 check("the figure grid remakes only what a change touches, the same pictures as made afresh", t_grid_kept)
 check("lines, arrows, voids and critical points painted off the window's thread: the same pictures", t_layers)
