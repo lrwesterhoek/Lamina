@@ -223,6 +223,8 @@ int64_t snap_number(const std::string& s);
 // What is there, links followed (false too where the look fails).
 bool is_file(const std::filesystem::path& p);
 bool is_dir(const std::filesystem::path& p);
+// The settings file of the DMO run in a folder: dmo.json, or twin.json, its name in runs made before 2027.
+std::filesystem::path dmo_settings(const std::filesystem::path& folder);
 // A program's file: is_file, and on Windows a program named as on Unix ('DTFE') is its .exe.
 bool is_program(const std::string& p);
 // The names in a folder in the order the file system lists them (os.scandir), without '.' and '..'; none where it cannot be read.

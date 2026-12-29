@@ -40,7 +40,7 @@ const char* kUsage =
     "            runs that died and left a progress file under the data folder or a --dir, and the free memory\n\n"
     "  list      every output Explore shows, by kind of simulation, box, particles, redshift and grid size:\n"
     "            every simulation under the data folder, wherever in it its grids are, and the runs in each --dir\n"
-    "  grids     the density grids of a twin's, zoom's or box's snapshots, with the PS-DTFE options its marker file\n"
+    "  grids     the density grids of a DMO run's, zoom's or box's snapshots, with the PS-DTFE options its marker file\n"
     "            gives, into RUN/snapdir_NNN, where Explore and the tools look; snapshots that have them are skipped,\n"
     "            grids of an earlier snapshot in its place made again; it stops where the grids there have another size,\n"
     "            window or cells than asked for (--force: made again, --name: a second set).\n"

@@ -605,7 +605,7 @@ def t_queue_by_itself(tmp):
     assert "Queue paused" in (tmp / "noted.txt").read_text() and "could not start" in (tmp / "noted.txt").read_text()
     assert go("paused, two jobs added and removed", [pause, {"add": ok[0]}, {"add": ok[1]}, remove, remove, {"add": ok[2]}]) == \
         [[], [W], [W, W], [W], [], [W]]
-    elsewhere = tmp / "beside" / "lamina"                # a copy of bash as 'lamina twin <folder>'
+    elsewhere = tmp / "beside" / "lamina"                # a copy of bash as 'lamina dmo <folder>'
     elsewhere.parent.mkdir(exist_ok=True)
     shutil.copy(shutil.which("bash"), elsewhere)
     if sys.platform == "darwin":
@@ -613,7 +613,7 @@ def t_queue_by_itself(tmp):
     pgrep = tmp / "beside bin" / "pgrep"                 # (which finds this one alone)
     pgrep.parent.mkdir(exist_ok=True)
     grids = {"kind": "grids", "spec": {"data_root": str(root), "sim": "TNG50-4-Dark", "snapshots": [4], "grid": 16}, "title": "", "state": W}
-    for name, what, *more in (("a twin made in a terminal", "twin", str(tmp / "a twin")),
+    for name, what, *more in (("a DMO run made in a terminal", "dmo", str(tmp / "a DMO run")),
                               ("a batch of grids in a terminal", "run", "ps", "-s", "TNG50-4-Dark", "50", "67")):
         (elsewhere.parent / what).write_text("sleep 6\n")
         other = subprocess.Popen([str(elsewhere), what, *more], cwd=elsewhere.parent)

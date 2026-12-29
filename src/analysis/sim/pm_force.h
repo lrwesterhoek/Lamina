@@ -1,4 +1,4 @@
-// The particle-mesh force of a lattice twin (twin_pm.cc) on one mesh, slab by slab: F = -grad lap^-1 delta of the
+// The particle-mesh force of a DMO run (dmo_pm.cc) on one mesh, slab by slab: F = -grad lap^-1 delta of the
 // cloud-in-cell density, put on the particles' momenta as it is made.
 //
 // One in-place mesh holds everything, and each force takes one deposit and 12 passes of one-dimensional transforms (4 whole

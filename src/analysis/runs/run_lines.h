@@ -1,4 +1,4 @@
-// What 'lamina stack', 'twin', 'zoom' and 'box-set' say while they run: a short line on the screen; its full form in the
+// What 'lamina stack', 'dmo', 'zoom' and 'box-set' say while they run: a short line on the screen; its full form in the
 // run's own log file, and on the screen with --verbose (LAMINA_VERBOSE=2 or 3).
 #pragma once
 #include <algorithm>

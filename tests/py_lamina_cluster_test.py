@@ -1,10 +1,10 @@
-"""Lamina in a batch job (src/machine_limits.h, src/analysis/base/batch_job.h, lamina resources, lamina twin on Slurm),
+"""Lamina in a batch job (src/machine_limits.h, src/analysis/base/batch_job.h, lamina resources, lamina dmo on Slurm),
 with faked cgroup trees, a faked Slurm environment and stand-in srun / squeue / Gadget-4 programs.
   * limits: a cgroup v2 job (memory.max, cpu.max), a cgroup v1 job (memory and cpu,cpuacct controllers), Slurm's
     SLURM_CPUS_ON_NODE / SLURM_MEM_PER_NODE / SLURM_MEM_PER_CPU: the CPUs and memory Lamina takes are the smallest;
     OpenMP's thread count follows them unless OMP_NUM_THREADS is set; the free memory is the limit less the use.
   * Slurm: nodes, tasks and the time left (LAMINA_JOB_SECONDS_LEFT, SLURM_JOB_END_TIME, squeue's '%L' formats).
-  * lamina twin in a job: Gadget-4 started with srun and the job's tasks, the memory planned from the job's nodes
+  * lamina dmo in a job: Gadget-4 started with srun and the job's tasks, the memory planned from the job's nodes
     (or --memory-gb), listener ranks in Config.sh above 64 ranks a node on several nodes, TimeLimitCPU set from the
     time left, exit 75 at the time limit, --continue (flag 1, same ranks, settings kept, numbered logs), --launcher.
 Usage:  python3 tests/py_lamina_cluster_test.py      (exit 0 = pass; needs ./lamina)"""
@@ -157,7 +157,7 @@ for left, want in (("1-02:03:04", 93784), ("2:03:04", 7384), ("45:10", 2710), ("
 r = resources({**NO_CG, "SLURM_JOB_ID": "9", "SLURM_JOB_END_TIME": str(int(time.time()) + 7200)})
 check("SLURM_JOB_END_TIME: about 2 h left", 7100 < r.get("seconds_left", 0) <= 7200, str(r))
 
-# ---- lamina twin in a Slurm job ----
+# ---- lamina dmo in a Slurm job ----
 write(bindir / "srun", "#!/bin/sh\necho \"srun $*\" >> \"$FAKE_LOG\"\n[ \"$1\" = -n ] && shift 2\nexec \"$@\"\n")
 write(bindir / "mpiexec", "#!/bin/sh\necho \"mpiexec $*\" >> \"$FAKE_LOG\"\nwhile [ \"$1\" != \"${1#-}\" ]; do shift; "
                           "case \"$1\" in [0-9]*|core) shift;; esac; done\nexec \"$@\"\n")
@@ -172,14 +172,14 @@ write(bindir / "Gadget4", "#!/bin/sh\necho \"Gadget4 $*\" >> \"$FAKE_LOG\"\ngrep
 for f in ("srun", "mpiexec", "Gadget4"):
     (bindir / f).chmod(0o755)
 LOG = TMP / "fake.log"
-SHM_PREFIX = f"/lamina_t{os.getpid()}."   # Open MPI's shared-memory names, counted by lamina twin (test stand-ins)
+SHM_PREFIX = f"/lamina_t{os.getpid()}."   # Open MPI's shared-memory names, counted by lamina dmo (test stand-ins)
 job_env = {**NO_CG, "PATH": f"{bindir}:{BASE.get('PATH', '')}", "FAKE_LOG": str(LOG), "SLURM_JOB_ID": "77",
            "SLURM_CPUS_ON_NODE": "4", "SLURM_MEM_PER_NODE": "4096", "SLURM_JOB_NUM_NODES": "1",
            "SLURM_NTASKS": "6", "LAMINA_JOB_SECONDS_LEFT": "36000", "LAMINA_OMPI_SHM_PREFIX": SHM_PREFIX}
 
 
-def twin(folder, *args, env=None):
-    return run(["twin", str(folder), "--sim", "custom", "--box", "50", "--seed", "1", "--particles", "16",
+def dmo(folder, *args, env=None):
+    return run(["dmo", str(folder), "--sim", "custom", "--box", "50", "--seed", "1", "--particles", "16",
                 "--gadget4", str(bindir / "Gadget4"), *args], {**job_env, **(env or {})})
 
 
@@ -189,25 +189,25 @@ def fake_log():
     return t
 
 
-tw = TMP / "twin"
+tw = TMP / "dmo"
 write(tw / "ics/ics.hdf5", "stand-in: --reuse-ics keeps it\n")
-rc, out = twin(tw, "--reuse-ics", env={"FAKE_G4_STOP": "1"})
+rc, out = dmo(tw, "--reuse-ics", env={"FAKE_G4_STOP": "1"})
 fl = fake_log()
-check("twin in a job: Gadget-4 started with 'srun -n 6' (the job's tasks)", "srun -n 6 " in fl and "Gadget4 " in fl,
+check("DMO run in a job: Gadget-4 started with 'srun -n 6' (the job's tasks)", "srun -n 6 " in fl and "Gadget4 " in fl,
       fl + out[-600:])
-check("twin in a job: TimeLimitCPU = (36000 - 1200) / 0.85 (stops 20 min before the end)", "TimeLimitCPU 40941\n" in fl,
+check("DMO run in a job: TimeLimitCPU = (36000 - 1200) / 0.85 (stops 20 min before the end)", "TimeLimitCPU 40941\n" in fl,
       fl)
-check("twin in a job: exit 75 when Gadget-4 stopped at the time limit, with the --continue hint",
+check("DMO run in a job: exit 75 when Gadget-4 stopped at the time limit, with the --continue hint",
       rc == 75 and "--continue" in out, out[-400:])
-check("twin in a job: the ranks recorded for the restart", (tw / "gadget4/ranks").read_text().strip() == "6")
-sh = (tw / "run_twin.sh").read_text()
-check("run_twin.sh: srun -n 6 and how to continue (flag 1)", "srun -n 6 " in sh and "gadget4/param.txt 1\n" in sh, sh)
-check("twin in a job: memory planned from the job ('of this job's 4 GB')", "of this job's 4 GB" in out, out)
+check("DMO run in a job: the ranks recorded for the restart", (tw / "gadget4/ranks").read_text().strip() == "6")
+sh = (tw / "run_dmo.sh").read_text()
+check("run_dmo.sh: srun -n 6 and how to continue (flag 1)", "srun -n 6 " in sh and "gadget4/param.txt 1\n" in sh, sh)
+check("DMO run in a job: memory planned from the job ('of this job's 4 GB')", "of this job's 4 GB" in out, out)
 check("Open MPI's shared-memory names free: Gadget-4 with OMPI_MCA_shmem=posix", "shmem=posix\n" in fl, fl)
 param_before = (tw / "gadget4/param.txt").read_text()
 cfg_before = (tw / "gadget4/Config.sh").read_text()
 
-rc, out = twin(tw, "--continue", "--pm-factor", "2", env={"LAMINA_JOB_SECONDS_LEFT": "100000"})
+rc, out = dmo(tw, "--continue", "--pm-factor", "2", env={"LAMINA_JOB_SECONDS_LEFT": "100000"})
 fl = fake_log()
 check("--continue: Gadget-4 with restart flag 1 and the same 6 ranks, exit 0 when it finishes",
       rc == 0 and "srun -n 6 " in fl and "param.txt 1\n" in fl, fl + out[-600:])
@@ -217,63 +217,63 @@ check("--continue: Config.sh kept (no new PMGRID), its own log", (tw / "gadget4/
 pb = [l for l in param_before.splitlines() if not l.startswith("TimeLimitCPU")]
 pa = [l for l in (tw / "gadget4/param.txt").read_text().splitlines() if not l.startswith("TimeLimitCPU")]
 check("--continue: param.txt kept but for TimeLimitCPU", pa == pb)
-rc, out = twin(tw, "--continue")
+rc, out = dmo(tw, "--continue")
 check("--continue again: run-continue-2.log", rc == 0 and (tw / "gadget4/run-continue-2.log").exists(), out[-300:])
 fake_log()
-rc, out = twin(tw, "--continue", "--ranks", "8")
+rc, out = dmo(tw, "--continue", "--ranks", "8")
 check("--continue refuses another rank count", rc == 1 and "same number" in out, out[-300:])
-rc, out = twin(TMP / "fresh", "--continue")
+rc, out = dmo(TMP / "fresh", "--continue")
 check("--continue refuses a folder without restart files", rc == 1 and "no restart files" in out, out[-300:])
-rc, out = twin(TMP / "pmc", "--continue", "--code", "pm")
+rc, out = dmo(TMP / "pmc", "--continue", "--code", "pm")
 check("--continue is for Gadget-4", rc == 1, out[-300:])
 
 # outside a job: mpirun, TimeLimitCPU 1e9
-rc, out = run(["twin", str(TMP / "local"), "--sim", "custom", "--box", "50", "--seed", "1", "--particles", "16",
+rc, out = run(["dmo", str(TMP / "local"), "--sim", "custom", "--box", "50", "--seed", "1", "--particles", "16",
                "--ranks", "3", "--write-only"], {**NO_CG, "PATH": f"{bindir}:{BASE.get('PATH', '')}"})
-sh = (TMP / "local/run_twin.sh").read_text() if rc == 0 else out
+sh = (TMP / "local/run_dmo.sh").read_text() if rc == 0 else out
 check("outside a job: mpirun -np 3, TimeLimitCPU 1e9", "mpirun -np 3 " in sh
       and "TimeLimitCPU 1e9\n" in (TMP / "local/gadget4/param.txt").read_text(), sh)
 
 # several nodes: memory of all nodes, listener ranks above 64 a node
 many = {"SLURM_NTASKS": "256", "SLURM_JOB_NUM_NODES": "2", "SLURM_CPUS_ON_NODE": "128"}
-rc, out = twin(TMP / "n2", "--write-only", env=many)
+rc, out = dmo(TMP / "n2", "--write-only", env=many)
 cfg = (TMP / "n2/gadget4/Config.sh").read_text() if rc == 0 else out
 check("2 nodes x 128 ranks: NUMBER_OF_MPI_LISTENERS_PER_NODE=2 (islands of 64)",
       "NUMBER_OF_MPI_LISTENERS_PER_NODE=2\n" in cfg and "256 MPI ranks on 2 nodes" in out, cfg + out[-500:])
 check("2 nodes: memory planned from both nodes (8 GB)", "of this job's nodes' 8 GB" in out, out[-500:])
-rc, out = twin(TMP / "n1", "--write-only", env={**many, "SLURM_NTASKS": "128", "SLURM_JOB_NUM_NODES": "1"})
+rc, out = dmo(TMP / "n1", "--write-only", env={**many, "SLURM_NTASKS": "128", "SLURM_JOB_NUM_NODES": "1"})
 cfg = (TMP / "n1/gadget4/Config.sh").read_text() if rc == 0 else out
 check("1 node x 128 ranks: no listener ranks (one shared-memory island)", rc == 0 and "LISTENERS" not in cfg, cfg)
-rc, out = twin(TMP / "n3", "--write-only", "--nodes", "3", "--ranks", "390", env={"SLURM_NTASKS": "390"})
+rc, out = dmo(TMP / "n3", "--write-only", "--nodes", "3", "--ranks", "390", env={"SLURM_NTASKS": "390"})
 cfg = (TMP / "n3/gadget4/Config.sh").read_text() if rc == 0 else out
 check("--nodes 3 --ranks 390: 130 a node -> 3 listeners", "NUMBER_OF_MPI_LISTENERS_PER_NODE=3\n" in cfg, cfg + out)
 check("more ranks than the job's CPUs: a warning", "Gadget-4 slows down a lot" in out, out[-500:])
 
-# --memory-gb: settings for a big twin written on a login node
-rc, out = run(["twin", str(TMP / "big"), "--sim", "TNG300", "--memory-gb", "500", "--ranks", "128", "--write-only"],
+# --memory-gb: settings for a big DMO run written on a login node
+rc, out = run(["dmo", str(TMP / "big"), "--sim", "TNG300", "--memory-gb", "500", "--ranks", "128", "--write-only"],
               {**NO_CG})
-js = json.loads((TMP / "big/twin.json").read_text()) if rc == 0 else {}
-check("--memory-gb 500: the 624^3 twin gets the 2x mesh (PMGRID 1248)", js.get("pm_mesh") == 1248
+js = json.loads((TMP / "big/dmo.json").read_text()) if rc == 0 else {}
+check("--memory-gb 500: the 624^3 DMO run gets the 2x mesh (PMGRID 1248)", js.get("pm_mesh") == 1248
       and "of the 500 GB" in out, out[-500:])
-rc, out = run(["twin", str(TMP / "small"), "--sim", "TNG300", "--memory-gb", "40", "--ranks", "8", "--write-only"],
+rc, out = run(["dmo", str(TMP / "small"), "--sim", "TNG300", "--memory-gb", "40", "--ranks", "8", "--write-only"],
               {**NO_CG})
-js = json.loads((TMP / "small/twin.json").read_text()) if rc == 0 else {}
+js = json.loads((TMP / "small/dmo.json").read_text()) if rc == 0 else {}
 check("--memory-gb 40: 1x mesh and the 'more than ... memory' warning", js.get("pm_mesh") == 624
       and "WARNING: more than the memory" in out, out[-500:])
 
 # --launcher
-rc, out = twin(TMP / "l1", "--write-only", "--launcher", "mpiexec --bind-to core")
-sh = (TMP / "l1/run_twin.sh").read_text() if rc == 0 else out
+rc, out = dmo(TMP / "l1", "--write-only", "--launcher", "mpiexec --bind-to core")
+sh = (TMP / "l1/run_dmo.sh").read_text() if rc == 0 else out
 check("--launcher 'mpiexec --bind-to core': '-n 6' added", "mpiexec --bind-to core -n 6 " in sh, sh)
-rc, out = twin(TMP / "l2", "--write-only", "--launcher", "srun --mpi=pmix -n {ranks} --cpu-bind=cores")
-sh = (TMP / "l2/run_twin.sh").read_text() if rc == 0 else out
+rc, out = dmo(TMP / "l2", "--write-only", "--launcher", "srun --mpi=pmix -n {ranks} --cpu-bind=cores")
+sh = (TMP / "l2/run_dmo.sh").read_text() if rc == 0 else out
 check("--launcher with {ranks}", "srun --mpi=pmix -n 6 --cpu-bind=cores " in sh, sh)
 write(TMP / "l3/ics/ics.hdf5", "stand-in\n")
-rc, out = twin(TMP / "l3", "--reuse-ics", "--launcher", "mpiexec --bind-to core")
+rc, out = dmo(TMP / "l3", "--reuse-ics", "--launcher", "mpiexec --bind-to core")
 fl = fake_log()
 check("--launcher runs through the given command", rc == 0 and "mpiexec --bind-to core -n 6 " in fl, fl + out[-300:])
-rc, out = twin(TMP / "l4", "--write-only", env={"PATH": "/usr/bin:/bin"})
-sh = (TMP / "l4/run_twin.sh").read_text() if rc == 0 else out
+rc, out = dmo(TMP / "l4", "--write-only", env={"PATH": "/usr/bin:/bin"})
+sh = (TMP / "l4/run_dmo.sh").read_text() if rc == 0 else out
 check("in a job without srun: mpirun", "mpirun -np 6 " in sh, sh)
 
 # Open MPI's 128 shared-memory names taken by stopped runs: mmap instead, a set OMPI_MCA_shmem kept, the failure explained
@@ -289,11 +289,11 @@ else:
         for name in taken:
             os.close(_posixshmem.shm_open(name, os.O_CREAT | os.O_RDWR, 0o600))
         write(TMP / "shm/ics/ics.hdf5", "stand-in\n")
-        rc, out = twin(TMP / "shm", "--reuse-ics")
+        rc, out = dmo(TMP / "shm", "--reuse-ics")
         fl = fake_log()
         check("125 of Open MPI's 128 shared-memory names taken: Gadget-4 with OMPI_MCA_shmem=mmap, and why",
               rc == 0 and "shmem=mmap\n" in fl and "only 3 of its 128 shared-memory names free" in out, fl + out[-600:])
-        rc, out = twin(TMP / "shm", "--reuse-ics", env={"OMPI_MCA_shmem": "sysv"})
+        rc, out = dmo(TMP / "shm", "--reuse-ics", env={"OMPI_MCA_shmem": "sysv"})
         fl = fake_log()
         check("a set OMPI_MCA_shmem is kept", rc == 0 and "shmem=sysv\n" in fl and "names free" not in out, fl + out)
     finally:
@@ -302,16 +302,16 @@ else:
                 _posixshmem.shm_unlink(name)
             except OSError:
                 pass
-rc, out = twin(TMP / "shm", "--reuse-ics", env={"FAKE_G4_SHM_FAIL": "1"})
+rc, out = dmo(TMP / "shm", "--reuse-ics", env={"FAKE_G4_SHM_FAIL": "1"})
 fake_log()
 check("Open MPI out of shared-memory names: the failure says to restart or use OMPI_MCA_shmem=mmap",
       rc == 1 and "restart it, or run with OMPI_MCA_shmem=mmap" in out, out[-500:])
 
-# ---- the job scripts: scripts/cluster/twin_gadget4.sbatch resubmits itself at the time limit ----
+# ---- the job scripts: scripts/cluster/dmo_gadget4.sbatch resubmits itself at the time limit ----
 fake_repo = TMP / "repo"
 (fake_repo / "scripts/cluster").mkdir(parents=True)
 (fake_repo / "lamina").symlink_to(LAMINA)
-for f in ("twin_gadget4.sbatch", "twin_pm.sbatch", "next_job.sh"):
+for f in ("dmo_gadget4.sbatch", "dmo_pm.sbatch", "next_job.sh"):
     (fake_repo / "scripts/cluster" / f).write_text((REPO / "scripts/cluster" / f).read_text())
 write(fake_repo / "scripts/cluster/env.sh", "export LAMINA_CLUSTER_ENV=test\n")   # (no modules here)
 write(fake_repo / "scripts/cluster/build.sh", f"#!/bin/sh\necho \"build $*\" >> \"$FAKE_LOG\"\n"
@@ -320,19 +320,19 @@ write(fake_repo / "scripts/cluster/build.sh", f"#!/bin/sh\necho \"build $*\" >> 
 tools = TMP / "tools"
 write(tools / "bin/monofonIC", "#!/bin/sh\nf=$(sed -n 's/^filename = //p' \"$1\")\necho stand-in > \"$f\"\n")
 (tools / "bin/monofonIC").chmod(0o755)
-write(bindir / "sbatch", "#!/bin/sh\necho \"sbatch $* | job=$LAMINA_TWIN_JOB slurm=${SLURM_JOB_ID:-none}\" >> \"$FAKE_LOG\"\n"
+write(bindir / "sbatch", "#!/bin/sh\necho \"sbatch $* | job=$LAMINA_DMO_JOB slurm=${SLURM_JOB_ID:-none}\" >> \"$FAKE_LOG\"\n"
                          "echo 78\n")
 (bindir / "sbatch").chmod(0o755)
 write(bindir / "squeue", "#!/bin/sh\ncase \"$*\" in *%l*) echo 2-00:00:00;; *) echo \"$FAKE_SQUEUE_LEFT\";; esac\n")
 sb_env = {**job_env, "LAMINA_REPO": str(fake_repo), "LAMINA_TOOLS": str(tools), "SLURM_JOB_PARTITION": "regular",
           "SLURM_NTASKS": "4", "SLURM_MEM_PER_NODE": "4096", "LAMINA_JOB_SECONDS_LEFT": "",
           "FAKE_SQUEUE_LEFT": "1-23:00:00", "FAKE_G4_STOP": "1"}
-sb_twin = TMP / "sbtwin"
+sb_dmo = TMP / "sbdmo"
 targs = ["--sim", "custom", "--box", "50", "--seed", "1", "--particles", "16"]
 
 
 def sbatch_job(env):
-    p = subprocess.run(["bash", str(fake_repo / "scripts/cluster/twin_gadget4.sbatch"), str(sb_twin), *targs],
+    p = subprocess.run(["bash", str(fake_repo / "scripts/cluster/dmo_gadget4.sbatch"), str(sb_dmo), *targs],
                        capture_output=True, text=True, env={**BASE, **env}, cwd=TMP)
     return p.returncode, p.stdout + p.stderr
 
@@ -340,24 +340,27 @@ def sbatch_job(env):
 rc, out = sbatch_job(sb_env)
 fl = fake_log()
 sub = next((l for l in fl.splitlines() if l.startswith("sbatch ")), "")
-check("twin_gadget4.sbatch, job 1: settings, Gadget-4 built for its Config.sh, monofonIC, srun -n 4",
-      f"build gadget4 {sb_twin}/gadget4/Config.sh" in fl and "srun -n 4 " in fl and (sb_twin / "ics/ics.hdf5").exists(),
+check("dmo_gadget4.sbatch, job 1: settings, Gadget-4 built for its Config.sh, monofonIC, srun -n 4",
+      f"build gadget4 {sb_dmo}/gadget4/Config.sh" in fl and "srun -n 4 " in fl and (sb_dmo / "ics/ics.hdf5").exists(),
       fl + out[-800:])
-check("twin_gadget4.sbatch, job 1: TimeLimitCPU from squeue's time left ((169200 - 3384) / 0.85)",
+check("dmo_gadget4.sbatch, job 1: TimeLimitCPU from squeue's time left ((169200 - 3384) / 0.85)",
       "TimeLimitCPU 195078\n" in fl, fl)
-check("twin_gadget4.sbatch: at the time limit (exit 75) the next job is submitted after this one, same partition, "
+check("dmo_gadget4.sbatch: at the time limit (exit 75) the next job is submitted after this one, same partition, "
       "tasks, memory and time limit, a clean Slurm environment",
       rc == 75 and "--dependency=afterany:77" in sub and "--partition=regular" in sub and "--ntasks=4" in sub
       and "--mem=4096M" in sub and "--time=2-00:00:00" in sub and "job=2 slurm=none" in sub
-      and f"{sb_twin} {' '.join(targs)}" in sub and "job 2 (78)" in out, sub + "\n" + out[-600:])
-rc, out = sbatch_job({**sb_env, "LAMINA_TWIN_JOB": "2", "FAKE_G4_STOP": "0"})
+      and f"{sb_dmo} {' '.join(targs)}" in sub and "job 2 (78)" in out, sub + "\n" + out[-600:])
+rc, out = sbatch_job({**sb_env, "LAMINA_DMO_JOB": "2", "FAKE_G4_STOP": "0"})
 fl = fake_log()
-check("twin_gadget4.sbatch, job 2: --continue (restart flag 1), no new job when Gadget-4 finishes",
+check("dmo_gadget4.sbatch, job 2: --continue (restart flag 1), no new job when Gadget-4 finishes",
       rc == 0 and "param.txt 1\n" in fl and "sbatch " not in fl, fl + out[-600:])
-rc, out = sbatch_job({**sb_env, "LAMINA_TWIN_JOB": "10"})
+rc, out = sbatch_job({**sb_env, "LAMINA_DMO_JOB": "10"})
 fl = fake_log()
-check("twin_gadget4.sbatch: LAMINA_TWIN_MAX_JOBS (10) ends the chain", rc == 75 and "sbatch " not in fl
+check("dmo_gadget4.sbatch: LAMINA_DMO_MAX_JOBS (10) ends the chain", rc == 75 and "sbatch " not in fl
       and "after 10 jobs" in out, out[-400:])
+rc, out = sbatch_job({**sb_env, "LAMINA_TWIN_JOB": "3", "LAMINA_TWIN_MAX_JOBS": "3"})
+check("... and so do their names before 2027 (LAMINA_TWIN_JOB, LAMINA_TWIN_MAX_JOBS)", rc == 75 and "sbatch " not in fake_log()
+      and "after 3 jobs" in out, out[-400:])
 try:
     import h5py
     import numpy as np
@@ -377,25 +380,25 @@ if h5py is not None:
                             .reshape(-1, 3).astype(np.float32))
         g["Velocities"] = np.zeros((4096, 3), np.float32)
         g["ParticleIDs"] = np.arange(4096, dtype=np.uint32)
-    p = subprocess.run(["bash", str(fake_repo / "scripts/cluster/twin_pm.sbatch"), str(TMP / "sbpm"), *targs,
+    p = subprocess.run(["bash", str(fake_repo / "scripts/cluster/dmo_pm.sbatch"), str(TMP / "sbpm"), *targs,
                         "--pm-steps", "4", "--redshifts", "0"], capture_output=True, text=True,
                        env={**BASE, **sb_env}, cwd=TMP)
-    check("twin_pm.sbatch: a --code pm twin to z = 0 (the ICs kept)", p.returncode == 0
+    check("dmo_pm.sbatch: a --code pm DMO run to z = 0 (the ICs kept)", p.returncode == 0
           and (TMP / "sbpm/output/snapshot_000.hdf5").exists() and "keeping" in p.stderr, (p.stdout + p.stderr)[-600:])
     # a job too short for the run (one step a job): the next one goes on from the restart file
     (TMP / "sbpm2/ics").mkdir(parents=True)
     (TMP / "sbpm2/ics/ics.hdf5").write_bytes((TMP / "sbpm/ics/ics.hdf5").read_bytes())
     fake_log()
-    cmd = ["bash", str(fake_repo / "scripts/cluster/twin_pm.sbatch"), str(TMP / "sbpm2"), *targs, "--pm-steps", "4",
+    cmd = ["bash", str(fake_repo / "scripts/cluster/dmo_pm.sbatch"), str(TMP / "sbpm2"), *targs, "--pm-steps", "4",
            "--redshifts", "0"]
     p = subprocess.run(cmd, capture_output=True, text=True, cwd=TMP,
                        env={**BASE, **sb_env, "LAMINA_JOB_SECONDS_LEFT": "300", "SLURM_CPUS_PER_TASK": "8"})
     sub = next((l for l in fake_log().splitlines() if l.startswith("sbatch ")), "")
-    check("twin_pm.sbatch at the time limit: exit 75, a restart file, the next job with the same CPUs", p.returncode == 75
+    check("dmo_pm.sbatch at the time limit: exit 75, a restart file, the next job with the same CPUs", p.returncode == 75
           and (TMP / "sbpm2/pm/restart.hdf5").exists() and "--dependency=afterany:77" in sub
           and "--cpus-per-task=8" in sub and "job=2 slurm=none" in sub, sub + "\n" + (p.stdout + p.stderr)[-600:])
-    p = subprocess.run(cmd, capture_output=True, text=True, cwd=TMP, env={**BASE, **sb_env, "LAMINA_TWIN_JOB": "2"})
-    check("twin_pm.sbatch, job 2: goes on after step 1 and finishes, no further job", p.returncode == 0
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=TMP, env={**BASE, **sb_env, "LAMINA_DMO_JOB": "2"})
+    check("dmo_pm.sbatch, job 2: goes on after step 1 and finishes, no further job", p.returncode == 0
           and "going on after step 1 of" in p.stderr and (TMP / "sbpm2/output/snapshot_000.hdf5").exists()
           and "sbatch " not in fake_log(), (p.stdout + p.stderr)[-600:])
     if PS.exists():
@@ -404,14 +407,14 @@ if h5py is not None:
         gargs = ["bash", str(fake_repo / "scripts/cluster/grids.sbatch"), str(TMP / "sbpm"), "-g", "16"]
         p = subprocess.run(gargs, capture_output=True, text=True, env={**BASE, **sb_env}, cwd=TMP)
         made = sorted(x.name for x in (TMP / "sbpm/snapdir_099").glob("ps_output.*"))
-        check("grids.sbatch: PS-DTFE on each snapshot with twin.json's curved-cell flags",
+        check("grids.sbatch: PS-DTFE on each snapshot with dmo.json's curved-cell flags",
               p.returncode == 0 and {"ps_output.a_den", "ps_output.gui.json"} <= set(made)
               and "--ps-elements quadratic" in p.stdout + p.stderr, (p.stdout + p.stderr)[-800:])
         p = subprocess.run(gargs, capture_output=True, text=True, env={**BASE, **sb_env}, cwd=TMP)
         check("grids.sbatch again: snapshots with grids skipped", p.returncode == 0 and "grids there, skipped" in p.stdout,
               p.stdout[-300:])
 else:
-    print("   SKIP  twin_pm.sbatch (needs h5py and numpy)")
+    print("   SKIP  dmo_pm.sbatch (needs h5py and numpy)")
 
 # ---- the Makefile with a cluster's modules: EBROOT<NAME> prefixes, an MPI-enabled HDF5 ----
 import shutil
@@ -452,7 +455,7 @@ else:
 # refusals
 for label, args in (("--nodes 0", ("--nodes", "0")), ("--nodes with --code pm", ("--code", "pm", "--nodes", "2")),
                     ("--memory-gb 0", ("--memory-gb", "0"))):
-    rc, out = twin(TMP / "r", "--write-only", *args)
+    rc, out = dmo(TMP / "r", "--write-only", *args)
     check(f"refused: {label}", rc != 0, out[-200:])
 
 sys.exit(summary())

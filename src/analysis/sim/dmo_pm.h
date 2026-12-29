@@ -1,4 +1,4 @@
-// lamina twin --code pm: a particle-mesh run of the twin's lattice ICs with FastPM's kick and drift factors
+// lamina dmo --code pm: a particle-mesh run from the lattice ICs with FastPM's kick and drift factors
 // (Feng et al. 2016, arXiv:1603.00476), which make the linear (Zel'dovich) growth exact at any step size, so tens of
 // steps from z = 127 to 0 replace Gadget-4's thousands. One cloud-in-cell mesh force (no short-range tree): halo
 // interiors are softer than a TreePM run's below a few mesh cells; the cosmic web and voids follow the same field.
@@ -16,7 +16,7 @@ namespace lamina {
 
 struct PmRun {
     std::filesystem::path ics;      // monofonIC's Gadget HDF5 ICs: a cubic lattice, IDs (i n + j) n + k (+ a constant)
-    std::filesystem::path start;    // empty: from the ICs; else a snapshot of this twin (lattice IDs) to continue from,
+    std::filesystem::path start;    // empty: from the ICs; else a snapshot of this run (lattice IDs) to continue from,
     double a_ics = 1. / 128.;       // ... whose run began at this scale factor (its steps are kept)
     std::filesystem::path outdir;   // writes snapshot_NNN.hdf5 (Gadget-4's layout: Mpc/h, velocities v / sqrt(a))
     bool compact = true;            // ... positions rounded to a thousandth of the particle spacing, velocities to 1/16
@@ -61,9 +61,9 @@ int pm_mesh_size(double factor, int particles);
 // momentum), 0.15 GB whatever the size. Where 12 bytes a particle more leave it within 65% of the memory, a run holds the
 // momenta twice while it writes an output or a restart file (run_pm).
 double pm_memory_gb(double n3, int mesh, int threads);
-// GB: monofonIC, which makes the initial conditions of a twin of n3 particles (its peak at 910^3 was 45 GB)
+// GB: monofonIC, which makes the initial conditions of a DMO run of n3 particles (its peak at 910^3 was 45 GB)
 double monofonic_memory_gb(double n3);
-// lamina twin's own mesh factor: 3 cells a particle spacing if they fit in 65% of the memory (with one thread's buffers:
+// lamina dmo's own mesh factor: 3 cells a particle spacing if they fit in 65% of the memory (with one thread's buffers:
 // the same mesh on any number of CPUs), else 2, else 1. (On a 64 GB Mac: 624^3 particles 3x and 910^3 2x, 33 and 43 GB.)
 // No memory known (0): everything fits.
 double pm_mesh_factor(int particles, double ram_gb);

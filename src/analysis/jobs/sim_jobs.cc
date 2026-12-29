@@ -13,8 +13,8 @@
 #include "../runs/run_layout.h"
 #include "../runs/runlog.h"
 #include "../sim/set_model.h"
-#include "../sim/twin_ics.h"
-#include "../runs/twin_presets.h"
+#include "../sim/dmo_ics.h"
+#include "../runs/dmo_presets.h"
 #include "../base/util.h"
 
 namespace lamina::simjobs {
@@ -39,6 +39,9 @@ std::optional<json::object> settings_file(const fs::path& p) {
     return v->as_object();
 }
 
+// what says that a folder holds a simulation of this kind: zoom.json, set.json, ... (dmo_settings)
+fs::path marker_file(const fs::path& folder, const std::string& kind) { return kind == "dmo" ? dmo_settings(folder) : folder / (kind + ".json"); }
+
 std::vector<double> numbers_in(const json::object& o, const char* key) {
     std::vector<double> out;
     if (const json::array* a = jget::arr(o, key))
@@ -46,7 +49,7 @@ std::vector<double> numbers_in(const json::object& o, const char* key) {
             if (x.is_number()) out.push_back(x.to_number<double>());
     return out;
 }
-constexpr double kStart = 127;                              // where lamina twin's runs start
+constexpr double kStart = 127;                              // where lamina dmo's runs start
 std::string short_number(double v) {
     return v == std::floor(v) && std::fabs(v) < 1e15 ? std::to_string(int64_t(v)) : py_float_repr(v);     // (nothing rounded)
 }
@@ -65,7 +68,7 @@ const char* code_name(const std::string& code) {
     return code == "tree" ? "the tree code" : code == "gadget4" ? "Gadget-4" : "the particle mesh";
 }
 
-// 'lamina twin <folder>' for the universe of its twin.json: the box, the seed, the particles, the cosmology; empty
+// 'lamina dmo <folder>' for the universe of its dmo.json: the box, the seed, the particles, the cosmology; empty
 // without one. More than kPlainArgv words: not a usual box with its own seed.
 constexpr size_t kPlainArgv = 7;
 std::vector<std::string> own_argv(const std::string& lamina, const std::string& folder, const std::optional<json::object>& o) {
@@ -73,15 +76,15 @@ std::vector<std::string> own_argv(const std::string& lamina, const std::string& 
     const std::string sim = jget::str(*o, "sim");
     const double n = jget::num(*o, "particles", 0), box = jget::num(*o, "box_mpc_h", 0), seed = jget::num(*o, "seed", 0);
     if (sim.empty() || !(n > 0)) return {};
-    std::vector<std::string> a = {lamina, "twin", folder, "--sim", sim, "--particles", short_number(n)};
+    std::vector<std::string> a = {lamina, "dmo", folder, "--sim", sim, "--particles", short_number(n)};
     if (sim == "custom") a.insert(a.end(), {"--box", short_number(box), "--seed", std::to_string(long(seed))});
-    else if (const TwinPreset* p = twin_preset(sim); p && seed > 0 && long(seed) != p->seed) a.insert(a.end(), {"--seed", std::to_string(long(seed))});
+    else if (const DmoPreset* p = dmo_preset(sim); p && seed > 0 && long(seed) != p->seed) a.insert(a.end(), {"--seed", std::to_string(long(seed))});
     if (const json::value* v = o->if_contains("inverted"); v && v->is_bool() && v->as_bool()) a.push_back("--invert");
     if (const json::value* v = o->if_contains("cosmology"); v && v->is_object()) {
         const json::object& c = v->as_object();
-        const double om = jget::num(c, "Omega_m", kTwinOmegaM), s8 = jget::num(c, "sigma_8", kTwinSigma8);
-        if (om != kTwinOmegaM) a.insert(a.end(), {"--omega-m", short_number(om)});
-        if (s8 != kTwinSigma8) a.insert(a.end(), {"--sigma-8", short_number(s8)});
+        const double om = jget::num(c, "Omega_m", kDmoOmegaM), s8 = jget::num(c, "sigma_8", kDmoSigma8);
+        if (om != kDmoOmegaM) a.insert(a.end(), {"--omega-m", short_number(om)});
+        if (s8 != kDmoSigma8) a.insert(a.end(), {"--sigma-8", short_number(s8)});
         const double w0 = jget::num(c, "w0", -1), wa = jget::num(c, "wa", 0);
         if (jget::num(c, "Omega_L", 1) == 0) a.push_back("--no-dark-energy");
         else if (w0 != -1 || wa != 0) a.insert(a.end(), {"--w0", short_number(w0), "--wa", short_number(wa)});
@@ -91,7 +94,7 @@ std::vector<std::string> own_argv(const std::string& lamina, const std::string& 
 
 // '... --continue': the options that the stopped run was made with (the program refuses others)
 std::vector<std::string> continue_argv(const std::string& lamina, const std::string& folder, const RunState& st) {
-    std::vector<std::string> a = own_argv(lamina, folder, settings_file(fs::path(folder) / "twin.json"));
+    std::vector<std::string> a = own_argv(lamina, folder, settings_file(dmo_settings(folder)));
     if (a.empty()) return a;
     a.insert(a.end(), {"--code", st.code});
     // (a restart file knows its own outputs; a run that goes on from its last snapshot is told the ones it was to write)
@@ -132,8 +135,8 @@ RunState run_state(const std::string& folder) {
     std::error_code ec;
     if (!fs::is_directory(root, ec)) return s;
     const std::string by = runs::running_in(root.string());
-    for (const char* kind : {"twin", "zoom"})
-        if (const auto o = settings_file(root / (std::string(kind) + ".json"))) {
+    for (const char* kind : {"dmo", "zoom"})
+        if (const auto o = settings_file(marker_file(root, kind))) {
             s.redshifts = numbers_in(*o, "redshifts");
             std::sort(s.redshifts.begin(), s.redshifts.end(), std::greater<double>());
             s.made_with = jget::str(*o, "code");
@@ -175,15 +178,15 @@ RunState run_state(const std::string& folder) {
 std::string folder_kind(const std::string& folder) {
     if (folder.empty()) return "";
     std::error_code ec;
-    for (const char* kind : {"set", "zoom", "quijote", "twin"})
-        if (fs::exists(fs::path(folder_path(folder)) / (std::string(kind) + ".json"), ec)) return kind;
+    for (const char* kind : {"set", "zoom", "quijote", "dmo"})
+        if (fs::exists(marker_file(folder_path(folder), kind), ec)) return kind;
     return "";
 }
 
-bool sim_kind(const std::string& kind) { return kind == "twin" || kind == "zoom" || kind == "quijote"; }
+bool sim_kind(const std::string& kind) { return kind == "dmo" || kind == "zoom" || kind == "quijote"; }
 
 std::shared_ptr<SimJob> from_dict(const std::string& kind, const json::object& d) {
-    if (kind == "twin") return std::make_shared<TwinSettings>(TwinSettings::from_dict(d));
+    if (kind == "dmo") return std::make_shared<DmoSettings>(DmoSettings::from_dict(d));
     if (kind == "zoom") return std::make_shared<ZoomSettings>(ZoomSettings::from_dict(d));
     if (kind == "quijote") return std::make_shared<QuijoteSettings>(QuijoteSettings::from_dict(d));
     throw std::invalid_argument("unknown job kind '" + kind + "'");
@@ -231,8 +234,8 @@ std::string redshift_arg(const std::string& text) {
     return z.empty() ? "0" : z;
 }
 
-// ---------------------------------------------------------------- twins, 1 Gpc boxes and box sets
-std::vector<std::string> TwinSettings::argv(const std::string& lamina) const {
+// ---------------------------------------------------------------- DMO runs, 1 Gpc boxes and box sets
+std::vector<std::string> DmoSettings::argv(const std::string& lamina) const {
     const std::string z = redshift_arg(redshifts);
     std::vector<std::string> a;
     if (const auto own = settings_waiting(); own) {                // (its settings are there: the ones this window does not show are kept)
@@ -257,7 +260,7 @@ std::vector<std::string> TwinSettings::argv(const std::string& lamina) const {
             }
         }
     } else {
-        a = {lamina, set() ? "box-set" : "twin", folder_path(folder)};
+        a = {lamina, set() ? "box-set" : "dmo", folder_path(folder)};
         if (set()) a.insert(a.end(), {"--boxes", std::to_string(boxes)});
         if (sim != "custom") a.insert(a.end(), {"--sim", sim});    // (a set of a size of its own keeps it in its settings)
         a.insert(a.end(), {"--particles", std::to_string(particles)});
@@ -276,9 +279,9 @@ std::vector<std::string> TwinSettings::argv(const std::string& lamina) const {
     return a;
 }
 
-std::string TwinSettings::pair_folder() const { return folder_path(folder) + "-no-dark-energy"; }
+std::string DmoSettings::pair_folder() const { return folder_path(folder) + "-no-dark-energy"; }
 
-std::vector<std::string> TwinSettings::pair_argv(const std::string& lamina) const {
+std::vector<std::string> DmoSettings::pair_argv(const std::string& lamina) const {
     std::vector<std::string> a = {lamina, "box-set", pair_folder(), "--pair", folder_path(folder), "--no-dark-energy", "--boxes",
                                   std::to_string(std::max(boxes, set_state(folder).boxes))};
     std::string left = keep;                                       // ("": its own choice, else as the first set has it)
@@ -288,9 +291,9 @@ std::vector<std::string> TwinSettings::pair_argv(const std::string& lamina) cons
     return a;
 }
 
-std::string TwinSettings::figures_folder() const { return paired() && set_state(pair_folder()).done ? pair_folder() : run_folder(); }
+std::string DmoSettings::figures_folder() const { return paired() && set_state(pair_folder()).done ? pair_folder() : run_folder(); }
 
-std::string TwinSettings::pair_problem() const {
+std::string DmoSettings::pair_problem() const {
     SetModel without;
     without.dark_energy = false;
     const std::string at = pair_folder(), kind = folder_kind(at);
@@ -320,36 +323,36 @@ std::string TwinSettings::pair_problem() const {
     return "";
 }
 
-void TwinSettings::add_gadget(std::vector<std::string>& a) const {
+void DmoSettings::add_gadget(std::vector<std::string>& a) const {
     if (!gadget.empty() && gadget != "Gadget4") a.insert(a.end(), {"--gadget4", runlog::expand_user(gadget)});
 }
 
-std::string TwinSettings::run_folder() const { return folder_path(folder); }
+std::string DmoSettings::run_folder() const { return folder_path(folder); }
 
-bool TwinSettings::goes_on() const {
+bool DmoSettings::goes_on() const {
     if (set() || ics_only) return false;
     const RunState st = run_state(folder);
-    return st.kind == "twin" && st.what == RunState::stopped && st.code == code;
+    return st.kind == "dmo" && st.what == RunState::stopped && st.code == code;
 }
 
-std::optional<json::object> TwinSettings::settings_waiting() const {
+std::optional<json::object> DmoSettings::settings_waiting() const {
     if (set()) return std::nullopt;
     const RunState st = run_state(folder);
-    if (st.kind != "twin" || st.what != RunState::none) return std::nullopt;
-    auto o = settings_file(fs::path(folder_path(folder)) / "twin.json");
+    if (st.kind != "dmo" || st.what != RunState::none) return std::nullopt;
+    auto o = settings_file(dmo_settings(folder_path(folder)));
     if (o && (jget::str(*o, "sim") != sim || jget::num(*o, "particles", 0) != particles)) return std::nullopt;
     return o;
 }
 
-bool TwinSettings::ics_made() const {
+bool DmoSettings::ics_made() const {
     const auto own = settings_waiting();
     if (!own) return false;
     const json::value* v = own->if_contains("compact_snapshots");
     const bool full = jget::str(*own, "code") == code && v && v->is_bool() && !v->as_bool();       // (as argv has it)
-    return !twin_ics::made_earlier(folder_path(folder), *own, twin_ics::form_for(code, full)).empty();
+    return !dmo_ics::made_earlier(folder_path(folder), *own, dmo_ics::form_for(code, full)).empty();
 }
 
-double TwinSettings::start() const {
+double DmoSettings::start() const {
     const auto own = settings_waiting();
     return own ? jget::num(*own, "zstart", kStart) : kStart;
 }
@@ -364,7 +367,7 @@ int begun(const std::string& folder) {
 }
 
 std::string own_words(const std::string& folder, const std::string& code) {
-    const auto o = settings_file(fs::path(folder_path(folder)) / "twin.json");
+    const auto o = settings_file(dmo_settings(folder_path(folder)));
     std::string out;
     auto add = [&](const std::string& w) { out += (out.empty() ? "" : ", ") + w; };
     // (what own_argv adds to the box's name and its particles)
@@ -382,18 +385,18 @@ std::string own_words(const std::string& folder, const std::string& code) {
     return out;
 }
 
-json::object TwinSettings::to_dict() const {
-    TwinSettings t = *this;
+json::object DmoSettings::to_dict() const {
+    DmoSettings t = *this;
     if (set()) t.code = "pm";
     t.no_dark_energy = paired();
     return jobs::saved_options(t);
 }
 
-TwinSettings TwinSettings::from_dict(const json::object& d) { return jobs::read_options<TwinSettings, jobs::Strict>(d); }
+DmoSettings DmoSettings::from_dict(const json::object& d) { return jobs::read_options<DmoSettings, jobs::Strict>(d); }
 
 namespace {
 // "TNG300", "1 Gpc", and "103 Mpc" for a size of its own
-std::string box_word(const TwinSettings& t) {
+std::string box_word(const DmoSettings& t) {
     if (t.sim != "custom") return t.sim == "Gpc" ? "1 Gpc" : t.sim;
     double mpc = t.box_mpc;
     if (!(mpc > 0))
@@ -402,19 +405,19 @@ std::string box_word(const TwinSettings& t) {
     std::snprintf(b, sizeof b, "%.4g Mpc", mpc);
     return mpc > 0 ? b : "its own size";
 }
-std::string set_boxes(const TwinSettings& t) { return "boxes of " + box_word(t) + (t.sim == "Gpc" || t.sim == "custom" ? "" : "'s size"); }
-std::string run_words(const TwinSettings& t) { return t.sim == "Gpc" ? "1 Gpc box" : t.sim == "custom" ? "Box of " + box_word(t) : "Twin of " + t.sim; }
+std::string set_boxes(const DmoSettings& t) { return "boxes of " + box_word(t) + (t.sim == "Gpc" || t.sim == "custom" ? "" : "'s size"); }
+std::string run_words(const DmoSettings& t) { return t.sim == "Gpc" ? "1 Gpc box" : t.sim == "custom" ? "Box of " + box_word(t) : "DMO of " + t.sim; }
 const std::string kCubed = "\xC2\xB3 particles";
 }  // namespace
 
-std::string TwinSettings::summary() const {
+std::string DmoSettings::summary() const {
     const std::string n = std::to_string(particles) + kCubed;
     if (set()) return "Box set: " + std::to_string(std::max(boxes, set_state(folder).boxes)) + " " + set_boxes(*this) + ", " + n + " each" +
                       (paired() ? ", with and without dark energy" : "");
     return run_words(*this) + ", " + n + (ics_only ? " (initial conditions only)" : "");
 }
 
-std::vector<jobs::Step> TwinSettings::steps() const {
+std::vector<jobs::Step> DmoSettings::steps() const {
     const std::string to = run_folder(), lamina = lamina_program();
     std::vector<std::string> a = argv(lamina);
     const bool on = goes_on();
@@ -427,7 +430,7 @@ std::vector<jobs::Step> TwinSettings::steps() const {
         }
     }
     std::vector<jobs::Step> s = {jobs::Step{set() ? "create the set's folder" : "create the run's folder", {"mkdir", "-p", to}, jobs::Env{}, "", ""},
-                                 jobs::Step{summary() + (on ? ", continued" : ""), a, jobs::Env{}, to + (set() ? "/set.runlog" : "/twin.runlog"), ""}};
+                                 jobs::Step{summary() + (on ? ", continued" : ""), a, jobs::Env{}, to + (set() ? "/set.runlog" : "/dmo.runlog"), ""}};
     if (paired()) {
         s[0].argv.push_back(pair_folder());
         if (keep.empty() && !to_do(*this).own) s[0].argv.erase(s[0].argv.begin() + 2), s.pop_back();       // (the first set is left as it is)
@@ -436,13 +439,13 @@ std::vector<jobs::Step> TwinSettings::steps() const {
     return s;
 }
 
-std::optional<TwinSettings> settings_in(const std::string& folder) {
+std::optional<DmoSettings> settings_in(const std::string& folder) {
     if (folder.empty()) return std::nullopt;
     const fs::path root = folder_path(folder);
-    const auto set = settings_file(root / "set.json"), run = set ? std::nullopt : settings_file(root / "twin.json");
+    const auto set = settings_file(root / "set.json"), run = set ? std::nullopt : settings_file(dmo_settings(root));
     const json::object* o = set ? &*set : run ? &*run : nullptr;
     if (!o || (set && jget::str(*o, "made_by") != "lamina box-set")) return std::nullopt;
-    TwinSettings t;
+    DmoSettings t;
     t.folder = folder;
     t.sim = jget::str(*o, "sim");
     t.particles = int(jget::num(*o, "particles", 0));
@@ -474,7 +477,7 @@ SetState set_state(const std::string& folder) {
     return s;
 }
 
-ToDo to_do(const TwinSettings& t) {
+ToDo to_do(const DmoSettings& t) {
     const SetState own = set_state(t.folder);
     const int wanted = std::max(t.boxes, own.boxes);
     return {wanted - own.done, t.paired() ? std::max(0, wanted - set_state(t.pair_folder()).done) : 0};
@@ -482,14 +485,14 @@ ToDo to_do(const TwinSettings& t) {
 
 int keep_level(const std::string& keep) { return keep == "tables" ? 0 : keep == "snapshots" ? 1 : keep == "grids" ? 2 : 3; }
 
-std::string TwinSettings::folder_problem() const {
+std::string DmoSettings::folder_problem() const {
     const std::string to = run_folder(), kind = folder_kind(to);
     const auto had = settings_in(to);
     if (!whole_path(to)) return kWholePath + folder;
     const RunState st = run_state(folder);
     if (st.what == RunState::running) return running_words(st);
     if (set()) {
-        if (kind == "twin" || kind == "zoom" || kind == "quijote") return "This folder holds another simulation: choose another folder";
+        if (kind == "dmo" || kind == "zoom" || kind == "quijote") return "This folder holds another simulation: choose another folder";
         if (paired()) {
             if (had && !had->universe.empty()) return "This set is in another universe already (" + had->universe + "): choose another folder";
             if (const std::string s = pair_problem(); !s.empty()) return s;
@@ -518,17 +521,17 @@ std::string TwinSettings::folder_problem() const {
         return st.wanted ? "This folder has " + std::to_string(st.there) + " of " + plural(st.wanted, "snapshot") + " of a run that cannot go on: choose another folder"
                          : "This folder has " + plural(st.there, "snapshot") + " of an unknown run: choose another folder";
     if (had && had->sim != "custom" && (had->sim == "Gpc") != (sim == "Gpc"))
-        return "This folder holds a " + (had->sim == "Gpc" ? "1 Gpc box" : "twin of " + had->sim) + ": choose that, or another folder";
+        return "This folder holds a " + (had->sim == "Gpc" ? "1 Gpc box" : "DMO of " + had->sim) + ": choose that, or another folder";
     if (st.what == RunState::stopped) {
         if (ics_only) return "This folder holds a stopped run: choose another folder";
         if (had && had->particles && (had->sim != sim || had->particles != particles))
             return "The stopped run in this folder is another (" + run_words(*had) + ", " + std::to_string(had->particles) + kCubed + "): choose the same, or another folder";
         if (st.code != code) return std::string("The stopped run in this folder uses ") + code_name(st.code) + ": choose that, or another folder";
-    } else if (had && st.kind == "twin" && !had->code.empty() && had->code != "pm" && had->code != "tree" && had->code != "gadget4") {
+    } else if (had && st.kind == "dmo" && !had->code.empty() && had->code != "pm" && had->code != "tree" && had->code != "gadget4") {
         return "This folder's settings are for " + std::string(had->code == "swift" ? "SWIFT" : had->code) + ": choose another folder";
     } else if (had && !settings_waiting()) {
         // (settings that this window can write again are no loss)
-        const auto o = settings_file(fs::path(to) / "twin.json");
+        const auto o = settings_file(dmo_settings(to));
         const double z0 = o ? jget::num(*o, "zstart", 127) : 127;
         const bool plain = own_argv("", "", o).size() <= kPlainArgv && z0 == 127 && (!o || (jget::num(*o, "lpt_order", 2) == 2 && jget::num(*o, "pm_steps", 80) == 80 &&
                                                                                              (!o->contains("transfer") || jget::str(*o, "transfer") == "CLASS")));
@@ -541,7 +544,7 @@ std::string TwinSettings::folder_problem() const {
     return "";
 }
 
-jobs::Problems TwinSettings::problems() const {
+jobs::Problems DmoSettings::problems() const {
     jobs::Problems out;
     auto error = [&](const std::string& s) { out.emplace_back("error", s); };
     if (run_folder().empty()) return {{"hint", "Choose the folder for the run"}};
@@ -565,8 +568,8 @@ jobs::Problems TwinSettings::problems() const {
 }
 
 // ---------------------------------------------------------------- a zoom on a cluster
-std::string zoom_folder_default(const std::string& twin, int halo, int refine) {
-    const std::string t = twin.substr(0, twin.find_last_not_of('/') + 1);
+std::string zoom_folder_default(const std::string& dmo, int halo, int refine) {
+    const std::string t = dmo.substr(0, dmo.find_last_not_of('/') + 1);
     return t + "-zoom-halo" + std::to_string(halo) + "-" + std::to_string(refine) + "x";
 }
 
@@ -578,7 +581,7 @@ std::vector<std::shared_ptr<runs::Run>> zoom_parents(const std::string& data_roo
         if (!box.is_directory(no) || box.path().filename().generic_string()[0] == '.') continue;
         for (const auto& e : fs::directory_iterator(box.path(), no)) {
             const fs::path d = e.path();
-            if (!fs::is_regular_file(d / "twin.json", no) || !fs::is_regular_file(d / "ics" / "ics.hdf5", no)) continue;
+            if (!fs::is_regular_file(dmo_settings(d), no) || !fs::is_regular_file(d / "ics" / "ics.hdf5", no)) continue;
             if (run_state(d.generic_string()).what != RunState::finished) continue;
             if (auto r = runs::read_run(d.generic_string())) out.push_back(std::move(r));
         }
@@ -587,21 +590,21 @@ std::vector<std::shared_ptr<runs::Run>> zoom_parents(const std::string& data_roo
     return out;
 }
 
-std::string cluster_snapshot(const std::string& twin) {
-    const auto snaps = run_snapshots(twin);
+std::string cluster_snapshot(const std::string& dmo) {
+    const auto snaps = run_snapshots(dmo);
     if (snaps.empty()) return "";
     size_t at = snaps.size() - 1;              // (a run can go past z = 0)
-    if (const auto z = run_state(twin).redshifts; z.size() == snaps.size())
+    if (const auto z = run_state(dmo).redshifts; z.size() == snaps.size())
         for (size_t i = 0; i < z.size(); i++)
             if (std::fabs(std::log(1 + z[i])) < std::fabs(std::log(1 + z[at]))) at = i;
     return snaps[at];
 }
 
-bool clusters_known(const std::string& twin) {
-    const std::string snap = cluster_snapshot(twin);
+bool clusters_known(const std::string& dmo) {
+    const std::string snap = cluster_snapshot(dmo);
     if (snap.empty()) return false;
     const std::string stem = fs::path(snap).stem().generic_string();
-    const auto o = settings_file(fs::path(folder_path(twin)) / ("clusters_" + stem.substr(stem.rfind('_') + 1) + ".json"));
+    const auto o = settings_file(fs::path(folder_path(dmo)) / ("clusters_" + stem.substr(stem.rfind('_') + 1) + ".json"));
     if (!o || jget::str(*o, "snapshot_stamp") != cache_file_stamp(snap)) return false;
     const json::value* l = o->if_contains("clusters");
     const double asked = jget::num(*o, "asked_for", 0);
@@ -609,7 +612,7 @@ bool clusters_known(const std::string& twin) {
 }
 
 std::vector<std::string> ZoomSettings::argv(const std::string& lamina) const {
-    std::vector<std::string> a = {lamina, "zoom", folder_path(twin), "--halo", std::to_string(halo), "--number", std::to_string(kZoomClusters),
+    std::vector<std::string> a = {lamina, "zoom", folder_path(dmo), "--halo", std::to_string(halo), "--number", std::to_string(kZoomClusters),
                                   "--refine", std::to_string(refine)};
     if (snapshot >= 0) a.insert(a.end(), {"--snapshot", std::to_string(snapshot)});
     const std::string z = redshift_arg(redshifts);
@@ -631,7 +634,7 @@ std::optional<ZoomSettings> zoom_in(const std::string& folder) {
     z.folder = folder;
     z.refine = int(jget::num(*o, "refine", 0));
     z.redshifts = join(numbers_in(*o, "redshifts"), ", ");
-    if (const json::value* p = o->if_contains("parent"); p && p->is_object()) z.twin = jget::str(p->as_object(), "folder");
+    if (const json::value* p = o->if_contains("parent"); p && p->is_object()) z.dmo = jget::str(p->as_object(), "folder");
     const json::value* t = o->if_contains("target");
     z.halo = t && t->is_object() ? int(jget::num(t->as_object(), "halo", 0)) : 0;       // (0: not chosen by its number)
     return z;
@@ -648,7 +651,7 @@ bool zoom_goes_on(const std::string& folder) {
 std::string ZoomSettings::summary() const {
     if (figures) return "Figures of " + name_of(folder_path(folder));
     if (zoom_goes_on(folder)) return name_of(folder_path(folder)) + ", continued";       // (whatever cluster the window has now)
-    return "Zoom on cluster " + std::to_string(halo) + " of " + name_of(folder_path(twin)) + ", " + std::to_string(refine) + "\xC3\x97 per axis";
+    return "Zoom on cluster " + std::to_string(halo) + " of " + name_of(folder_path(dmo)) + ", " + std::to_string(refine) + "\xC3\x97 per axis";
 }
 
 std::vector<jobs::Step> ZoomSettings::steps() const {
@@ -678,16 +681,16 @@ jobs::Problems ZoomSettings::problems() const {
     else if (zoom_goes_on(folder)) return out;
     else if (st.made_with == "gadget4") error("This folder holds a Gadget-4 zoom: choose another folder");
     else if (st.what == RunState::stopped) error("This folder has snapshots of a zoom that cannot go on: choose another folder");
-    const RunState parent = run_state(twin);
-    if (twin.empty()) out.emplace_back("hint", "Choose the simulation to zoom in on");
-    else if (parent.kind != "twin" || parent.what != RunState::finished)
-        error("This simulation is not finished" + (parent.kind == "twin" && parent.wanted ? " (" + std::to_string(parent.there) + " of " + plural(parent.wanted, "snapshot") + ")" : std::string()) +
-              ": " + twin);
+    const RunState parent = run_state(dmo);
+    if (dmo.empty()) out.emplace_back("hint", "Choose the simulation to zoom in on");
+    else if (parent.kind != "dmo" || parent.what != RunState::finished)
+        error("This simulation is not finished" + (parent.kind == "dmo" && parent.wanted ? " (" + std::to_string(parent.there) + " of " + plural(parent.wanted, "snapshot") + ")" : std::string()) +
+              ": " + dmo);
     else if (halo < 1) out.emplace_back("hint", "Find the clusters, then choose one in the table");
     else if (to.empty()) out.emplace_back("hint", "Choose the folder for the zoom");
     if (!out.empty()) return out;
     try {
-        const auto from = settings_file(fs::path(folder_path(twin)) / "twin.json");
+        const auto from = settings_file(dmo_settings(folder_path(dmo)));
         redshift_list(redshift_arg(redshifts), from ? jget::num(*from, "zstart", kStart) : 0);
     } catch (const std::invalid_argument& e) {
         error(e.what());

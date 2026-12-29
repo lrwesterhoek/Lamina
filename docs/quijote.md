@@ -70,7 +70,7 @@ computer that runs that one runs these. Smooth over 6 Mpc (two particle spacings
 noise. The 1024^3 boxes (`fiducial_HR`, `latin_hypercube_HR`) hold eight times the particles: *Memory* in the app's window
 says before the download what one needs, *Check memory* afterwards.
 
-For [curved cells](tng.md#a-lattice-twin-for-curved-cells) give PS-DTFE the snapshot, `--ps-elements quadratic
+For [curved cells](tng.md#a-dmo-run-for-curved-cells) give PS-DTFE the snapshot, `--ps-elements quadratic
 --ps-lattice-ids` and the `--ps-lattice-tiles` the set-up printed.
 
 PS-DTFE and DTFE also read Quijote's files as they were downloaded:

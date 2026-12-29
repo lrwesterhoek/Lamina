@@ -7,7 +7,7 @@
 //   lamina-app --run-queue FILE.json                 run a saved queue in the run panel, then print its texts (tests)
 //   lamina-app --dump-tabs FILE.json                 load jobs into the job tabs, then print every tab's widgets (tests)
 //   lamina-app --explore-steps FILE.json             drive the Explore tab step by step, print its state (tests)
-//   lamina-app --dump-twin FILE.json                 fill the New simulation (or Zoom) window, print its widgets and job (tests)
+//   lamina-app --dump-dmo FILE.json                  fill the New simulation (or Zoom) window, print its job (tests)
 //   lamina-app --dump-quijote FILE.json              the same of the Quijote box window (tests)
 #include <cerrno>
 #include <clocale>
@@ -53,7 +53,7 @@ struct Options : lamina::app::WindowOptions {
     bool dump_runs = false, dump_voids = false;
     bool dump_running = false;
     std::string screenshot;
-    std::string run_steps, run_queue, dump_tabs, dump_setup, dump_twin, dump_quijote, explore_steps, volume_check;
+    std::string run_steps, run_queue, dump_tabs, dump_setup, dump_dmo, dump_quijote, explore_steps, volume_check;
     std::string stroke_check;
     std::string make_icon, iconset;
     std::string draw_figure, draw_figure_out;
@@ -79,11 +79,11 @@ const char* kTestUsage =
     "                            {jobs: {spec, pipeline, plots, data, custom}, tabs: [0..3], folders: {scratch,\n"
     "                            tessellation, figures}}\n"
     "--dump-setup FILE.json      the steps of the first start; {first: false}: the Settings window\n"
-    "--dump-twin FILE.json       the New simulation window and its jobs: {data_root, make: twin | gpc | set, sim, boxes,\n"
+    "--dump-dmo FILE.json        the New simulation window and its jobs: {data_root, make: dmo | gpc | set, sim, boxes,\n"
     "                            keep, grid, code, particles, redshifts, folder, check, monofonic, gadget, ics_only,\n"
     "                            later: [{...}, ...] (more of these in turn, and look, ended, data_root, files, click, wait),\n"
     "                            type: {field: keys}, busy, going, queue, run, use, custom, grab: FILE.png};\n"
-    "                            with zoom ({data_root, twin, find, row, refine, redshifts, folder, estimate, queue, run, use,\n"
+    "                            with zoom ({data_root, dmo, find, row, refine, redshifts, folder, estimate, queue, run, use,\n"
     "                            grab}) the Zoom window\n"
     "--dump-quijote FILE.json    the Quijote box window: {data_root, set, run_no, into, snapdir_00X, delete_source, queue,\n"
     "                            run, use, grab}\n"
@@ -136,8 +136,8 @@ bool parse(int argc, char** argv, Options& o) {
             if (!value(o.dump_setup)) return false;
         } else if (a == "--dump-quijote") {
             if (!value(o.dump_quijote)) return false;
-        } else if (a == "--dump-twin") {
-            if (!value(o.dump_twin)) return false;
+        } else if (a == "--dump-dmo") {
+            if (!value(o.dump_dmo)) return false;
         } else if (a == "--explore-steps") {
             if (!value(o.explore_steps)) return false;
         } else if (a == "--run-queue") {
@@ -299,7 +299,7 @@ int run_app(int argc, char** argv) {
     }
     if (!o.draw_figure.empty()) return draw_figure(o.draw_figure, o.draw_figure_out);
     const bool test = !o.run_steps.empty() || !o.run_queue.empty() || !o.dump_tabs.empty() || o.dump_runs ||
-                      o.dump_running || !o.screenshot.empty() || !o.dump_setup.empty() || !o.dump_twin.empty() || !o.dump_quijote.empty() ||
+                      o.dump_running || !o.screenshot.empty() || !o.dump_setup.empty() || !o.dump_dmo.empty() || !o.dump_quijote.empty() ||
                       !o.explore_steps.empty();
     // (these windows read what they ask for before they go on)
     lamina::app::Looks::at_once = test && o.explore_steps.empty();
@@ -308,7 +308,7 @@ int run_app(int argc, char** argv) {
     if (!o.explore_steps.empty()) return drive::explore_steps(w, o.explore_steps);
     if (!o.dump_tabs.empty()) return drive::dump_tabs(w, o.dump_tabs);
     if (!o.dump_setup.empty()) return drive::dump_setup(o.dump_setup);
-    if (!o.dump_twin.empty()) return drive::dump_twin(w, o.dump_twin);
+    if (!o.dump_dmo.empty()) return drive::dump_dmo(w, o.dump_dmo);
     if (!o.dump_quijote.empty()) return drive::dump_quijote(w, o.dump_quijote);
     if (!o.run_steps.empty()) return drive::run_steps(w, o.run_steps);
     if (!o.run_queue.empty()) return drive::run_queue(w, o.run_queue);

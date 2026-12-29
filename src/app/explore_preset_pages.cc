@@ -14,7 +14,7 @@
 #include "../analysis/explore/explore_slice.h"
 #include "../analysis/explore/explore_view.h"
 #include "../analysis/explore/grid_reads.h"
-#include "../analysis/explore/twin_match.h"
+#include "../analysis/explore/growth_match.h"
 #include "../analysis/base/util.h"
 #include "explore_grid_ui.h"
 #include "explore_outputs.h"
@@ -29,8 +29,8 @@ namespace json = boost::json;
 namespace ex = lamina::explore;
 
 namespace {
-constexpr const char *kWeb = "web_definitions", *kTwins = "equal_growth";
-constexpr double kRatioSmoothing = 0.25;              // Mpc: twins' densities before their ratio (or a cell, if that is more)
+constexpr const char *kWeb = "web_definitions", *kEqualGrowthPage = "equal_growth";
+constexpr double kRatioSmoothing = 0.25;              // Mpc: the two densities before their ratio (or a cell, if that is more)
 constexpr int kSharePlanes = 64;                      // a void share is from this many planes at most: to 0.2% (4 GB of a 4096^3 grid)
 
 struct Left : std::runtime_error {                    // ended before it was done: nothing to remember
@@ -68,7 +68,7 @@ struct MapPresets::PageFinds {
         if (!worker.any([&](const Job& j) { return j.key == job.key; })) worker.next(std::move(job));
     }
     std::map<std::string, std::optional<double>> shares;      // by file as it is now
-    std::map<std::string, ex::GrowthTwin> twins;      // by root, among the outputs listed then
+    std::map<std::string, ex::GrowthMatch> matches;      // by root, among the outputs listed then
     std::string listed;
     Worker<Job, Done> worker;
 };
@@ -91,23 +91,23 @@ std::string MapPresets::void_share(const ex::OutputSet& o, const std::string& fi
     return "";
 }
 
-const ex::GrowthTwin* MapPresets::growth_twin() {
+const ex::GrowthMatch* MapPresets::growth_match() {
     std::string listed;
     std::vector<std::shared_ptr<const ex::OutputSet>> all;
     for (const auto& [_, o] : c_.outputs_->list()) all.push_back(o), listed += o->root + "|" + (o->redshift ? std::to_string(*o->redshift) : "") + "\n";
-    if (std::exchange(finds_->listed, listed) != listed) finds_->twins.clear();
-    if (const auto at = finds_->twins.find(c_.current_->root); at != finds_->twins.end()) return &at->second;
-    finds_->ask({"twins|" + c_.current_->root + "\n" + listed, [this, out = c_.current_, all, listed](const std::atomic<bool>& stop) -> PageFinds::Done {
-        std::map<std::string, ex::GrowthTwin> found;
+    if (std::exchange(finds_->listed, listed) != listed) finds_->matches.clear();
+    if (const auto at = finds_->matches.find(c_.current_->root); at != finds_->matches.end()) return &at->second;
+    finds_->ask({"matches|" + c_.current_->root + "\n" + listed, [this, out = c_.current_, all, listed](const std::atomic<bool>& stop) -> PageFinds::Done {
+        std::map<std::string, ex::GrowthMatch> found;
         try {
-            found = ex::growth_twins(out, all, {"density", "streams"}, stop);
-        } catch (const std::exception&) {             // (a file that has gone: no twin, rather than looking for ever)
-            found[out->root].why = "needs a twin at equal growth";
+            found = ex::growth_matches(out, all, {"density", "streams"}, stop);
+        } catch (const std::exception&) {             // (a file that has gone: no match, rather than looking for ever)
+            found[out->root].why = "needs another cosmology at equal growth";
         }
         return [this, found = std::move(found), listed] {
             if (finds_->listed != listed) return;
-            for (const auto& [root, t] : found) finds_->twins[root] = t;
-            if (preset_on_ && preset_on_->id == kTwins && preset_on_->waiting) preset_output(true);
+            for (const auto& [root, t] : found) finds_->matches[root] = t;
+            if (preset_on_ && preset_on_->id == kEqualGrowthPage && preset_on_->waiting) preset_output(true);
             else list_presets();
         };
     }});
@@ -167,23 +167,23 @@ void MapPresets::add_page_presets(std::vector<ViewPreset>& to) {
     web.leave = [this] { c_.grid_->undress(); };
     to.push_back(std::move(web));
 
-    // ---- twins at equal growth: the output, its twin and the difference, in density and in the number of streams
-    ViewPreset twins;
-    twins.id = kTwins, twins.name = "Twins at equal growth", twins.menu = "grid", twins.view = Picture::grid;
-    twins.why = [this]() -> std::string {
+    // ---- cosmologies at equal growth: the output, its match and the difference, in density and in streams
+    ViewPreset matches;
+    matches.id = kEqualGrowthPage, matches.name = "Cosmologies at equal growth", matches.menu = "grid", matches.view = Picture::grid;
+    matches.why = [this]() -> std::string {
         if (c_.current_->dim != 3) return "needs a 3D output";
         if (!c_.current_->has("density")) return "needs the density";
         if (!c_.current_->has("streams")) return "needs PS-DTFE's streams";
-        const auto* t = growth_twin();
-        if (!t) return preset_on_ && preset_on_->id == kTwins ? "" : "looking for a twin";        // (place waits for it)
+        const auto* t = growth_match();
+        if (!t) return preset_on_ && preset_on_->id == kEqualGrowthPage ? "" : "looking for another cosmology";        // (place waits for it)
         return t->why;
     };
-    twins.settings = [] {
+    matches.settings = [] {
         return json::object{{"field", "density"}, {"~cmap", "magma"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.5},
                             {"grid_layout", "2x3"}, {"~grid_merge", true}};
     };
-    twins.place = [this, row]() -> ViewPreset::Placed {
-        const auto* t = growth_twin();
+    matches.place = [this, row]() -> ViewPreset::Placed {
+        const auto* t = growth_match();
         if (!t || !t->out) {
             c_.grid_->dress = {};
             return {t ? t->why : "", !t};
@@ -191,7 +191,7 @@ void MapPresets::add_page_presets(std::vector<ViewPreset>& to) {
         c_.grid_->dress = [off = 100 * std::fabs(t->off)](GridRequest& q) {
             if (q.zoom || q.cols != 3 || q.panels.size() != 6) return;
             q.title = "Linear growth equal within " + fmt_g(std::max(0.1, off), 2) + "%" + (q.position_text.empty() ? "" : " · " + q.position_text);
-            q.stem = "twins-at-equal-growth", q.after_first = true;
+            q.stem = "equal-growth", q.after_first = true;
             for (size_t r = 0; r < 6; r += 3) {
                 auto &a = q.panels[r], &b = q.panels[r + 1], &d = q.panels[r + 2];
                 if (!a || !b || d) continue;
@@ -205,7 +205,7 @@ void MapPresets::add_page_presets(std::vector<ViewPreset>& to) {
                 d->versus = a->out, d->log = false, d->voids.reset(), d->fixed.reset();
                 if (streams) d->cmap = ex::folded_cmap(one, other), d->title = "Folded in";
                 else {
-                    // (matter a cell off its twin's place is no difference in density)
+                    // (matter a cell off its place in the other run is no difference in density)
                     d->least_mpc = std::max(kRatioSmoothing, a->out->length()[0] / double(std::min(a->out->n, b->out->n)));
                     d->cmap = "RdBu_r", d->fixed = {-std::log10(2.0), std::log10(2.0)};
                     d->title = other + " / " + one + "\n" + ex::field_label_base(a->field);
@@ -217,8 +217,8 @@ void MapPresets::add_page_presets(std::vector<ViewPreset>& to) {
         c_.grid_->refresh();
         return "";
     };
-    twins.leave = [this] { c_.grid_->undress(); };
-    to.push_back(std::move(twins));
+    matches.leave = [this] { c_.grid_->undress(); };
+    to.push_back(std::move(matches));
 }
 
 }  // namespace lamina::app

@@ -26,7 +26,7 @@
 
 namespace machine_limits {
 
-// what bounds the CPUs and the memory, for logs ('lamina resources', the twin's plan)
+// what bounds the CPUs and the memory, for logs ('lamina resources', the run's plan)
 struct Limits {
     int hardware = 0;           // the caller's count (hardware_concurrency)
     int affinity = 0;           // CPUs in this process's affinity mask (0: unknown)

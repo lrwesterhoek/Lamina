@@ -27,12 +27,12 @@ CLASSES = {"grids": ("jobs.h", ["JobSpec", "RunSpec"]), "pipeline": ("jobs.h", [
            "custom": ("jobs.h", ["JobSpec", "CustomSpec"]), "data": ("jobs.h", ["DataSpec"]), "plots": ("jobs.h", ["PlotSpec"]),
            "voids": ("jobqueue.h", ["VoidsJob"]), "columns": ("jobqueue.h", ["ColumnsJob"]),
            "meanfield": ("jobqueue.h", ["MeanFieldJob"]), "copies": ("jobqueue.h", ["CopiesJob"]),
-           "tables": ("jobqueue.h", ["TablesJob"]), "twin": ("sim_jobs.h", ["TwinSettings"]),
+           "tables": ("jobqueue.h", ["TablesJob"]), "dmo": ("sim_jobs.h", ["DmoSettings"]),
            "zoom": ("sim_jobs.h", ["ZoomSettings"]), "quijote": ("sim_jobs.h", ["QuijoteSettings"])}
 REPORTED = ("grids", "pipeline", "custom", "data", "plots")          # 'lamina job KIND' says these' settings
 NOT_SAVED = {"custom": {"mean_field_grids": "always made", "tng_fields": "a simulation's only"},
              "plots": {"coming": "the jobs queued before it, now"},
-             "twin": {"box_mpc": "from the run's folder", "universe": "from the run's folder"},
+             "dmo": {"box_mpc": "from the run's folder", "universe": "from the run's folder"},
              "quijote": {"snaps": "what Globus is to download: the job sets up every snapshot that is there"}}
 NOT_IN_PRESET = {"data_root", "sim", "snapshots", "output_prefix", "output_dir", "output_name",                  # which run, its name
                  "input_file", "input_type", "dim", "mpc_unit", "periodic", "box", "lagrangian", "lagrangian_file",  # its file
@@ -46,8 +46,8 @@ VALUES = {"quality": ("fast", "smooth"), "estimator": ("dtfe", "ps"), "stack_met
           "plan": ({"A": {"004": 512}}, {"A": {"004": 1024}}), "options": ({"fields": {"a": 1}}, {"fields": {"a": 2}}),
           "extra": ("potential", "momentum"), "tng": ("gas_density", "tng_potential"), "tables": ("tree", "tree skeleton")}
 OF_KIND = {("grids", "output"): ("stack", "grids"), ("pipeline", "output_prefix"): ("one", "two"), ("grids", "output_prefix"): ("one", "two"),
-           ("twin", "code"): ("tree", "gadget4"), ("twin", "no_dark_energy"): (True, False)}
-WITH = {("twin", "no_dark_energy"): {"boxes": 2}}      # saved only as true of a set of boxes
+           ("dmo", "code"): ("tree", "gadget4"), ("dmo", "no_dark_energy"): (True, False)}
+WITH = {("dmo", "no_dark_energy"): {"boxes": 2}}      # saved only as true of a set of boxes
 
 
 def members(header, name):

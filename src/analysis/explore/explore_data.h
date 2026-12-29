@@ -219,7 +219,7 @@ double simulation_box(const OutputSet& o);
 
 std::optional<json::object> sidecar(const std::string& root);               // '<root>.gui.json'
 // The cosmology of a snapshot as the tools find it (theory::find_cosmology), from what is remembered of its file; 'beside'
-// is where its run's twin.json or zoom.json is looked for when the file is gone
+// is where its run's dmo.json or zoom.json is looked for when the file is gone
 theory::FoundCosmo cosmology(const std::string& snapshot, const std::string& beside);
 theory::FoundCosmo cosmology(const OutputSet& o);
 std::string cosmology_note(const theory::FoundCosmo& f);      // what a view says where Planck 2015's had to be taken ('': nowhere)

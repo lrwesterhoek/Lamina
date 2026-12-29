@@ -15,18 +15,18 @@ namespace lamina::explore {
 
 inline constexpr double kEqualGrowth = 0.02;          // growth this close is equal
 
-struct GrowthTwin {
+struct GrowthMatch {
     std::shared_ptr<const OutputSet> out;             // null: none, and why, in a few words
     double off = 0;                                   // its growth over the other's, less 1
     std::string why;
 };
 
-// The twins, by root, of all the outputs of o's run. A twin has the same box, particles, program and initial conditions in
-// another cosmology, a grid that can be compared and all of 'fields'. Reads twin.json files, headers and some rows of the
-// initial conditions ('stop' ends it).
-std::map<std::string, GrowthTwin> growth_twins(const std::shared_ptr<const OutputSet>& o,
-                                               const std::vector<std::shared_ptr<const OutputSet>>& all,
-                                               const std::vector<std::string>& fields, const std::atomic<bool>& stop);
+// The matches, by root, of all the outputs of o's run: outputs of another run with the same box, particles, program and
+// initial conditions in another cosmology, with a grid that can be compared and all of 'fields'. Reads dmo.json files,
+// headers and some rows of the initial conditions ('stop' ends it).
+std::map<std::string, GrowthMatch> growth_matches(const std::shared_ptr<const OutputSet>& o,
+                                                  const std::vector<std::shared_ptr<const OutputSet>>& all,
+                                                  const std::vector<std::string>& fields, const std::atomic<bool>& stop);
 
 // Whether two files of initial conditions have the same particles in the same places: 64 of them, compared by their IDs
 // (rows in another order: looked for in part of the second file); nullopt: it cannot tell. 'box' in Mpc

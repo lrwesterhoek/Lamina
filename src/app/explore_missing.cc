@@ -72,7 +72,7 @@ void MissingPresets::found(const std::vector<std::vector<needs::Missing>>& all) 
         for (size_t k = 0; k < grey_.size() && k < all.size(); k++) {
             const Grey& g = grey_[k];
             const auto& lacks = all[k];
-            // (not where the preset stays grey with all of them made: no twin, a window, one that cannot be made)
+            // (not where the preset stays grey with all of them made: no match, a window, one that cannot be made)
             std::vector<std::string> fields;
             bool some = false, others = false;
             for (const auto& m : lacks) {

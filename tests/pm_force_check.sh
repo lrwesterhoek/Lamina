@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The particle-mesh force of 'lamina twin --code pm' and its transforms (src/analysis/{sim/pm_force,base/batch_fft}.cc) against FFTW in
-# double precision (tests/pm_force_check.cpp): for this CPU as Lamina is built, and for a plain one (4 lines at a time).
+# The particle-mesh force of 'lamina dmo --code pm' and its transforms (src/analysis/{sim/pm_force,base/batch_fft}.cc)
+# against FFTW in double precision (tests/pm_force_check.cpp): for this CPU as Lamina is built, and for a plain one (4
+# lines at a time).
 # Usage: tests/pm_force_check.sh [--no-build]   (the flag is accepted for the battery; this always compiles)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,4 +30,4 @@ for arch in "$native" ""; do
     "$TMP/check" || fails=$((fails+1))
 done
 if [ "$fails" -gt 0 ]; then echo "RESULT: FAIL ($fails)"; exit 1; fi
-echo "RESULT: PASS  (the twin's particle-mesh force and its transforms match double-precision FFTW, on any number of threads)"
+echo "RESULT: PASS  (a DMO run's particle-mesh force and its transforms match double-precision FFTW, on any number of threads)"

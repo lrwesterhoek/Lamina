@@ -1,15 +1,15 @@
 """The figure grid's pages (src/app/explore_preset_pages.cc, the difference panels of explore_grid_planes.cc, src/analysis/
-explore/twin_match.cc) and the names of the cosmic web's classes, on small runs made here:
+explore/growth_match.cc) and the names of the cosmic web's classes, on small runs made here:
   * a map of the fold or the NEXUS+ class: four named colours, the class under the mouse by its name, in a saved figure;
   * Cosmic web definitions: the density and the classes there are, on the map's slice; each title's void share is numpy's;
     one key; 'none' puts the panels back; another field ends it; remembered; why an output cannot have it;
   * a page that was on is on in a new session;
   * either page chosen again after another layout: dressed again; its density in its own colours;
   * counts of streams have the map preset's colours and numbers;
-  * Twins at equal growth: the twin is the output of the run from the same initial conditions with as much linear growth
-    (integrated here); the ratio of the densities and what has folded in only one of the two are numpy's, also on grids of
-    two sizes; one range for the two densities; its values under the mouse; a run from other initial conditions, or of
-    unequal growth, is no twin.
+  * Cosmologies at equal growth: the output beside it is that of the run from the same initial conditions with as
+    much linear growth (integrated here); the ratio of the densities and what has folded in only one of the two are
+    numpy's, also on grids of two sizes; one range for the two densities; its values under the mouse; a run from other
+    initial conditions, or an output of unequal growth, is not taken.
 Usage:  python3 tests/py_lamina_explore_pages_test.py      (exit 0 = pass; needs ./lamina-app)"""
 import json
 import os
@@ -97,7 +97,7 @@ def output(run, snap, z, ol, rng, names, n=N, prefix="ps_output"):
 def run(name, ol, seed=7, ics=1, **places):
     d = DATA / name
     particles(d / "ics" / "ics.hdf5", 63.0, ol, seed=ics, **places)
-    (d / "twin.json").write_text(json.dumps({"made_by": "lamina twin", "box_mpc_h": SIDE, "seed": seed, "particles": NP, "zstart": 63, "inverted": False,
+    (d / "dmo.json").write_text(json.dumps({"made_by": "lamina dmo", "box_mpc_h": SIDE, "seed": seed, "particles": NP, "zstart": 63, "inverted": False,
                                              "code": "pm", "cosmology": {"Omega_m": OM, "Omega_L": ol, "h": H, "sigma_8": 0.8159}, "redshifts": [0.0]}))
 
 
@@ -111,9 +111,9 @@ def build():
     order = rng.permutation(NP ** 3)
     run("Pair-Dark", OL)
     run("Pair-NoDE", 0.0, order=order)           # (the same particles, written in another order)
-    run("Seed-NoDE", 0.0, ics=2)                 # (its twin.json says the same; its particles start elsewhere)
+    run("Seed-NoDE", 0.0, ics=2)                 # (its dmo.json says the same; its particles start elsewhere)
     roots = {"now": output("Pair-Dark", 1, 0.0, OL, rng, ALL), "early": output("Pair-Dark", 0, 1.0, OL, rng, ("density", "streams", "caustic_class")),
-             "twin": output("Pair-NoDE", 1, Z_EQUAL, 0.0, rng, ("density", "streams")), "far": output("Pair-NoDE", 0, Z_FAR, 0.0, rng, ("density", "streams")),
+             "dmo": output("Pair-NoDE", 1, Z_EQUAL, 0.0, rng, ("density", "streams")), "far": output("Pair-NoDE", 0, Z_FAR, 0.0, rng, ("density", "streams")),
              "curved": output("Pair-Dark", 1, 0.0, OL, rng, ("density", "streams", "fold_class", "nexus_class"), prefix="ps_curved"),
              "seed": output("Seed-NoDE", 0, Z_EQUAL + 0.0001, 0.0, rng, ("density", "streams")),
              "bare": output("Pair-Dark", 1, 0.0, OL, rng, ("density",), prefix="ps_bare")}
@@ -258,7 +258,7 @@ def t_web_state():
 
 
 def t_new_session():
-    """A page that was on is on in a new session, which shows its output before the others are listed: a twin is among those."""
+    """A page that was on is on in a new session, which shows its output before the others are listed: the other run is among those."""
     for page in ("equal_growth", "web_definitions"):
         *_, was, st = steps({"select": R["now"]}, {"set": {"field": "density", "grid_preset": page}, "dump": True}, {"state": 1})
         first, now, again = steps({"restore": st["state"], "dump": True}, {"set": {"grid_toggle": True}, "dump": True}, {"state": 1}, tab=())
@@ -303,18 +303,18 @@ def t_stream_bars():
     assert [(p["lo"], p["hi"]) for p in (m[0], f[3], f[4])] == [(0, 12)] * 3, [(p["lo"], p["hi"]) for p in (m[0], f[3], f[4])]
 
 
-# ------------------------------------------------------------------------------------------------- the twins
-def t_twins():
-    """Twins at equal growth: which output it finds, and the two difference panels."""
+# ------------------------------------------------------------------------------------------------- equal growth
+def t_dmos():
+    """Cosmologies at equal growth: which output it finds, and the two difference panels."""
     from scipy.ndimage import gaussian_filter
-    out = TMP / "twins"
+    out = TMP / "dmos"
     x = steps({"select": R["now"]}, {"set": {"axis": 0, "index": 5, "grid_preset": "equal_growth"}, "dump": True}, to(out),
               {"save_info": True}, {"hover": [2 * 264 + 100, 60], "dump": True}, {"hover": [2 * 264 + 100, 264 + 60], "dump": True})
     on, ratio_at, fold_at = dumps(x)
     assert on["presets"]["on"] == "equal_growth", on["presets"]["grid"]
     p = on["grid"]["panels"]
-    assert [q["root"] for q in p] == [R["now"], R["twin"], R["twin"]] * 2 and [q.get("versus") for q in p] == [None, None, R["now"]] * 2, p
-    a, b = G[R["now"]], G[R["twin"]]
+    assert [q["root"] for q in p] == [R["now"], R["dmo"], R["dmo"]] * 2 and [q.get("versus") for q in p] == [None, None, R["now"]] * 2, p
+    a, b = G[R["now"]], G[R["dmo"]]
     f, v = bundle(out)
     smooth = [gaussian_filter(g["density"][5].astype(float), 1.0, mode="wrap") for g in (a, b)]        # (a cell is more than 0.25 Mpc)
     ratio = np.log10(smooth[1] / smooth[0])
@@ -330,9 +330,9 @@ def t_twins():
     assert (p[0]["lo"], p[0]["hi"]) == (p[1]["lo"], p[1]["hi"]) and (p[3]["lo"], p[3]["hi"]) == (p[4]["lo"], p[4]["hi"]) == (0, 12), p[:2]
     bars = [(q["quantity"], q["bar_label_merged"]) for q in f["panels"]]
     assert bars[2][1] == "log₁₀ density ρ/ρ̄\nPair-NoDE / Pair-Dark" and len({q for q, _ in bars}) == 4 and f["title"].startswith("Linear growth equal within 0.1% · x = "), (bars, f["title"])
-    drawn(out, "twins")
+    drawn(out, "dmos")
     stem = next(e["stem"] for e in x if "stem" in e)
-    assert "twins-at-equal-growth" in stem and "Pair-Dark" in stem, stem
+    assert "equal-growth" in stem and "Pair-Dark" in stem, stem
     # under the mouse
     tile, gap = on["grid"]["size"][2:]
     assert gap == 0 and tile == 264, (tile, gap)
@@ -344,24 +344,24 @@ def t_twins():
     return f"z = 0 and z = {Z_EQUAL:.4f}, growth {100 * d:+.3f}%"
 
 
-def t_no_twin():
+def t_no_dmo():
     """The menu says why there is none: unequal growth, no run from the same start; and a page on follows to an output with one."""
-    x = steps({"select": R["early"], "dump": True}, {"select": R["seed"], "dump": True}, {"select": R["twin"], "dump": True},
+    x = steps({"select": R["early"], "dump": True}, {"select": R["seed"], "dump": True}, {"select": R["dmo"], "dump": True},
               {"set": {"grid_preset": "equal_growth"}, "dump": True}, {"select": R["now"], "dump": True}, {"select": R["early"], "dump": True},
               {"select": R["bare"], "dump": True})
-    early, seed, _, twin, now, gone, bare = dumps(x)
+    early, seed, _, dmo, now, gone, bare = dumps(x)
     say = lambda e: next(t for i, t, _ in e["presets"]["grid"] if i == "equal_growth")  # noqa: E731
-    assert say(early) == "Twins at equal growth (the nearest twin's growth is 6% off)", say(early)
-    assert say(seed) == "Twins at equal growth (needs a twin at equal growth)", say(seed)
-    assert say(bare) == "Twins at equal growth (needs PS-DTFE's streams)", say(bare)
-    assert [q["root"] for q in twin["grid"]["panels"][:2]] == [R["twin"], R["now"]], twin["grid"]["panels"][:2]
-    assert now["presets"]["on"] == "equal_growth" and [q["root"] for q in now["grid"]["panels"][:2]] == [R["now"], R["twin"]], now["grid"]["panels"][:2]
+    assert say(early) == "Cosmologies at equal growth (the nearest output's growth is 6% off)", say(early)
+    assert say(seed) == "Cosmologies at equal growth (needs another cosmology at equal growth)", say(seed)
+    assert say(bare) == "Cosmologies at equal growth (needs PS-DTFE's streams)", say(bare)
+    assert [q["root"] for q in dmo["grid"]["panels"][:2]] == [R["dmo"], R["now"]], dmo["grid"]["panels"][:2]
+    assert now["presets"]["on"] == "equal_growth" and [q["root"] for q in now["grid"]["panels"][:2]] == [R["now"], R["dmo"]], now["grid"]["panels"][:2]
     assert gone["presets"]["on"] is None, gone["presets"]["on"]
 
 
-def t_twin_comes():
-    """A twin written while the app is open: the menu has the page once the outputs are looked for again."""
-    aside, there = TMP / "aside", Path(R["twin"])
+def t_dmo_comes():
+    """The other run written while the app is open: the menu has the page once the outputs are looked for again."""
+    aside, there = TMP / "aside", Path(R["dmo"])
     aside.mkdir()
     files = [(aside / f.name, f) for f in sorted(there.parent.glob(there.name + ".*"))]
     for a, f in files:
@@ -374,14 +374,14 @@ def t_twin_comes():
             a.replace(f)
     before, after, on = dumps(x)
     say = lambda e: next(q[1:] for q in e["presets"]["grid"] if q[0] == "equal_growth")  # noqa: E731
-    assert say(before)[0] != "Twins at equal growth" and not say(before)[1], say(before)
+    assert say(before)[0] != "Cosmologies at equal growth" and not say(before)[1], say(before)
     assert after["output"] == R["now"] and after["outputs"] == before["outputs"] + 1, (after["output"], before["outputs"], after["outputs"])
-    assert say(after) == ["Twins at equal growth", True], say(after)
-    assert [q["root"] for q in on["grid"]["panels"][:2]] == [R["now"], R["twin"]], on["grid"]["panels"][:2]
+    assert say(after) == ["Cosmologies at equal growth", True], say(after)
+    assert [q["root"] for q in on["grid"]["panels"][:2]] == [R["now"], R["dmo"]], on["grid"]["panels"][:2]
 
 
 def t_sizes():
-    """A twin on a grid of twice the cells: compared on the coarser one's, each the mean of eight; smoothed more than the ratio's by
+    """The other run on a grid of twice the cells: compared on the coarser one's, each the mean of eight; smoothed more than the ratio's by
     hand: that, and no word of it in the label."""
     from scipy.ndimage import gaussian_filter
     out = TMP / "sizes"
@@ -403,6 +403,6 @@ def t_sizes():
 
 
 if __name__ == "__main__":
-    for t in (t_names, t_web, t_web_state, t_new_session, t_again, t_stream_bars, t_twins, t_no_twin, t_twin_comes, t_sizes):
-        (answers.check if t in (t_names, t_web, t_twins) else check)(t.__name__, t)
+    for t in (t_names, t_web, t_web_state, t_new_session, t_again, t_stream_bars, t_dmos, t_no_dmo, t_dmo_comes, t_sizes):
+        (answers.check if t in (t_names, t_web, t_dmos) else check)(t.__name__, t)
     raise SystemExit(summary())

@@ -340,10 +340,10 @@ ZoomParent read_zoom_parent(const fs::path& ics) {
     const int64_t np = int64_t(h5::shape_of(dx).rows());
     p.n = std::llround(std::cbrt(double(np)));
     if (p.n * p.n * p.n != np)
-        throw std::runtime_error(ics.string() + ": " + std::to_string(np) + " particles, not a cubic lattice's (the parent is a lamina twin)");
+        throw std::runtime_error(ics.string() + ": " + std::to_string(np) + " particles, not a cubic lattice's (the parent is a run of 'lamina dmo')");
     for (int t = 2; t < 6; ++t)
         if (h5::exists(f, "PartType" + std::to_string(t) + "/ParticleIDs"))
-            throw std::runtime_error(ics.string() + " holds several kinds of particles: a zoom starts from a plain twin");
+            throw std::runtime_error(ics.string() + " holds several kinds of particles: a zoom starts from a plain run");
     p.site_mass = kRhoCrit10 * p.omega_m * p.box * p.box * p.box / double(np);   // 1e10 Msun/h
     // the IDs and where the lattice lies: its particles' mean displacement is zero
     std::vector<uint64_t> id(kChunk);

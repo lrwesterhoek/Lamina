@@ -13,34 +13,34 @@ Every other run lies beside the TNG box it belongs to, in the same shape, so Exp
 | Run | Folder under the data folder |
 | --- | --- |
 | TNG | `TNG300/TNG300-3-Dark/snapdir_099/` |
-| A twin (`lamina twin`) | `TNG300/TNG300-twin-624/snapdir_099/` |
+| A dark-matter-only (DMO) run (`lamina dmo`) | `TNG300/TNG300-DMO-624/snapdir_099/` |
 | A 1 Gpc box | `Gpc/Gpc-910/snapdir_099/` |
-| A cluster zoom (`lamina zoom`) | `TNG300/TNG300-twin-624-zoom-halo1-4x/snapdir_099/` |
+| A cluster zoom (`lamina zoom`) | `TNG300/TNG300-DMO-624-zoom-halo1-4x/snapdir_099/` |
 | A box of a set (`lamina box-set`) | `TNG300/TNG300-box-set-624/box-1001/snapdir_099/` |
 | Quijote (`lamina quijote`) | `Quijote/Quijote-fiducial-0/snapdir_099/` |
 | Files of your own (the Grids tab) | `Own files/` (`Custom/` where only that is there) |
 
-The app offers these folders by default; `lamina twin` and `lamina box-set` take the folder you give them.
+The app offers these folders by default; `lamina dmo` and `lamina box-set` take the folder you give them.
 
 - `snapdir_NNN` has the number of TNG's snapshot at that redshift, so 099 is today in every run and 050 is z = 1. Outputs
   past today are 100, 101 and so on. A run whose output redshifts do not match TNG's one to one (within 3% in 1 + z) keeps
   its own numbers. The particles stay in the run's `output/snapshot_NNN.hdf5` with the run's own numbers.
 - Each output has `<prefix>.gui.json` beside it, which names its snapshot, box, redshift and cells. Lengths, gradients and
   the box are in Mpc, as in TNG's outputs.
-- `./lamina runs grids <run>` makes the grids of a twin's, zoom's or box's snapshots there, with the PS-DTFE options its
-  `twin.json` or `zoom.json` gives, and skips the snapshots that have them (`--snapshots N...`, `--name ps_output512`,
-  `--dry-run`; other options go to PS-DTFE). Grids of an earlier snapshot in its place (another redshift, size or date in
-  the `.gui.json`) are made again, and the void catalogues and mean-field grids made from them move to
-  `<prefix>.superseded/`. Where that cannot be told (a run copied with new dates, no `.gui.json`) they are kept and a line
-  says so. It stops when the grids there have another grid size, window or cells than asked for: `--force` makes them
-  again, `--name` keeps both. `./lamina runs place <snapshot>` prints the output name a script of your own should give to
-  PS-DTFE, and `--settings` writes the `.gui.json`.
+- `./lamina runs grids <run>` makes the grids of a DMO run's, zoom's or box's snapshots there, with the PS-DTFE options
+  its `dmo.json` or `zoom.json` gives, and skips the snapshots that have them (`--snapshots N...`, `--name
+  ps_output512`, `--dry-run`; other options go to PS-DTFE). Grids of an earlier snapshot in its place (another redshift,
+  size or date in the `.gui.json`) are made again, and the void catalogues and mean-field grids made from them move to
+  `<prefix>.superseded/`. Where that cannot be told (a run copied with new dates, no `.gui.json`) they are kept and a
+  line says so. It stops when the grids there have another grid size, window or cells than asked for: `--force` makes
+  them again, `--name` keeps both. `./lamina runs place <snapshot>` prints the output name a script of your own should
+  give to PS-DTFE, and `--settings` writes the `.gui.json`.
 - `./lamina runs list` lists the grids of every run by kind of simulation, box, particles, redshift and grid (`--json` for
   a script).
 
 ```bash
 ./lamina runs list --root /path/to/simulations
-./lamina runs grids /path/to/simulations/TNG300/TNG300-twin-624 -g 1024
+./lamina runs grids /path/to/simulations/TNG300/TNG300-DMO-624 -g 1024
 ```
 
 ## Download and merge
@@ -244,20 +244,20 @@ The pipeline adds its own knobs and hands the others on to `run_ps_dtfe.sh`:
 | `PTS_VEL_GRAD` | `1`: the velocity gradient at every point too | 1 |
 | `FORCE` | `1`: ignore the freshness checks, the pipeline's and the drivers' | 0 |
 
-## A lattice twin for curved cells
+## A DMO run for curved cells
 
-TNG starts from a glass, so its snapshots keep PS-DTFE's Delaunay cells. `./lamina twin <folder>` makes a dark-matter
-run of the same box that starts from a cubic lattice, which `--ps-elements quadratic` can read. monofonIC rebuilds
-TNG's initial perturbations from the box's GenIC seed (TNG300 2695896, TNG100 5463, TNG50 8458657; `--sim`), and
-Gadget-4 evolves them (or SWIFT, `--code swift`, or lamina's own codes: particle-mesh, `--code pm`, much faster with
-softer halo centres, [below](#fast-twins---code-pm); or tree and mesh, `--code tree`, halos resolved,
-[below](#halos-resolved---code-tree)). monofonIC, Gadget-4 and SWIFT are separate programs, found in PATH or given
-with `--monofonic`, `--gadget4` and `--swift`. Without them, the command still writes their settings
-(`ics/monofonic.conf`, `gadget4/param.txt`, `gadget4/outputs.txt` and the `gadget4/Config.sh` to build Gadget-4 with,
-or `swift/params.yml`), `run_twin.sh` and `twin.json`, and prints the run's memory and disk estimate.
+TNG starts from a glass, so its snapshots keep PS-DTFE's Delaunay cells. `./lamina dmo <folder>` makes a
+dark-matter-only (DMO) run of the same box from a cubic lattice, which `--ps-elements quadratic` can read. monofonIC
+rebuilds TNG's initial perturbations from the box's GenIC seed (TNG300 2695896, TNG100 5463, TNG50 8458657; `--sim`),
+and Gadget-4 evolves them (or SWIFT, `--code swift`, or lamina's own codes: particle-mesh, `--code pm`, much faster with
+softer halo centres, [below](#fast-dmo-runs---code-pm); or tree and mesh, `--code tree`, halos resolved,
+[below](#halos-resolved---code-tree)). monofonIC, Gadget-4 and SWIFT are separate programs, found in PATH or given with
+`--monofonic`, `--gadget4` and `--swift`. Without them, the command still writes their settings (`ics/monofonic.conf`,
+`gadget4/param.txt`, `gadget4/outputs.txt` and the `gadget4/Config.sh` to build Gadget-4 with, or `swift/params.yml`),
+`run_dmo.sh` and `dmo.json`, and prints the run's memory and disk estimate.
 
 ```
-./lamina twin /path/to/twin300 --sim TNG300 --redshifts-of /path/to/data/TNG300/TNG300-3-Dark --snaps 33,50,99 \
+./lamina dmo /path/to/dmo300 --sim TNG300 --redshifts-of /path/to/data/TNG300/TNG300-3-Dark --snaps 33,50,99 \
     --check /path/to/data/TNG300/TNG300-3-Dark/ics/combined_ics.hdf5
 ```
 
@@ -269,39 +269,41 @@ or `swift/params.yml`), `run_twin.sh` and `twin.json`, and prints the run's memo
   power than TNG at 5 to 16 fundamental modes). On TNG300 with 624^3 the field
   matched TNG300-3's initial conditions to a correlation of 1.000 on large scales and 0.99 up to 32 fundamental modes;
   seed + 1 gave about 0.
-- `--check` compares the twin's initial density with TNG's own IC file and stops (exit 1) when they do not match on
+- `--check` compares the run's initial density with TNG's own IC file and stops (exit 1) when they do not match on
   the largest scales. `--ics-only` stops after the initial conditions; a later run with the same
   settings starts from them, and with `--reuse-ics` from any that are there with the same matter density and start.
-- A folder that holds a twin's snapshots is refused, except with `--continue` (a run that stopped), with `--reuse-ics`
-  (the same twin once more, in the same cosmology; its snapshots are kept as `snapshot_NNN.hdf5.earlier` until the
-  new run is done) and with `--ics-only` (its own initial conditions again, for example for a zoom after they were
-  deleted; its settings and snapshots stay). So is a folder in which a twin, a zoom or a box set is running at that
-  moment, also one that `run_twin.sh` started: two programs would write the same files.
-- `gadget4/param.txt` and `swift/params.yml` name their files relative to the twin folder (Gadget-4 reads a value
+- A folder that holds a DMO run's snapshots is refused, except with `--continue` (a run that stopped), with
+  `--reuse-ics` (the same run once more, in the same cosmology; its snapshots are kept as `snapshot_NNN.hdf5.earlier`
+  until the new run is done) and with `--ics-only` (its own initial conditions again, for example for a zoom after they
+  were deleted; its settings and snapshots stay). So is a folder in which a DMO run, a zoom or a box set is running at
+  that moment, also one that `run_dmo.sh` started: two programs would write the same files.
+- `gadget4/param.txt` and `swift/params.yml` name their files relative to the run folder (Gadget-4 reads a value
   only up to its first space, so absolute paths broke in folders like `/Volumes/Samsung T7/...`): start the codes from
-  there, as `run_twin.sh` and `lamina twin` do. A stopped Gadget-4 run continues from its restart files (every 2 hours,
-  in `output/restartfiles`) with `lamina twin <folder> --continue` and the same options, or by hand with
-  `mpirun -np N Gadget4 gadget4/param.txt 1` from the twin folder (on macOS with `OMPI_MCA_shmem=posix`, below).
-- On a Slurm cluster (Snellius, Hábrók) `lamina twin` takes the job's tasks, CPUs and memory, starts Gadget-4 with
+  there, as `run_dmo.sh` and `lamina dmo` do. A stopped Gadget-4 run continues from its restart files (every 2 hours,
+  in `output/restartfiles`) with `lamina dmo <folder> --continue` and the same options, or by hand with
+  `mpirun -np N Gadget4 gadget4/param.txt 1` from the run folder (on macOS with `OMPI_MCA_shmem=posix`, below).
+- On a Slurm cluster (Snellius, Hábrók) `lamina dmo` takes the job's tasks, CPUs and memory, starts Gadget-4 with
   `srun`, and stops it with restart files before the job's time limit (exit 75) for the next job to `--continue`;
-  `scripts/cluster/twin_gadget4.sbatch` chains the jobs. See [cluster.md](cluster.md).
+  `scripts/cluster/dmo_gadget4.sbatch` chains the jobs. See [cluster.md](cluster.md).
 - The output redshifts come from `--redshifts` or from the snapshots in a TNG folder (`--redshifts-of`); `--snaps` names
   numbers instead, also ones the folder lacks (a redshift that no header there has is interpolated, and it says so).
   Gadget-4 writes each output at the nearest point of its largest-timestep grid, so a snapshot's redshift can be a
   little off the one asked for (a = 0.5 came out as 0.496): its Header/Time holds the real one. The
   `#OUTPUT_NON_SYNCHRONIZED_ALLOWED` line in `gadget4/Config.sh` gives the exact times (untested).
-- `./lamina runs grids <folder> -g 1024` then runs PS-DTFE on each snapshot with the options in `twin.json` (curved
-  cells: `--periodic --ps-elements quadratic --ps-lattice-ids`), into the twin's `snapdir_NNN/`
+- `./lamina runs grids <folder> -g 1024` then runs PS-DTFE on each snapshot with the options in `dmo.json` (curved
+  cells: `--periodic --ps-elements quadratic --ps-lattice-ids`), into the run's `snapdir_NNN/`
   ([where runs go](#where-runs-go)). monofonIC numbers the lattice in N-GenIC's order, so no `--ps-lattice-tiles` is needed.
-- The twin matches TNG's large-scale structure, not its halos one by one at small scales: TNG's halo catalogues and
+- Runs made before 2027 were called *twins*: their `twin.json` and `run_twin.sh` work as `dmo.json` and `run_dmo.sh` do,
+  and `lamina twin` as `lamina dmo`.
+- A DMO run matches TNG's large-scale structure, not its halos one by one at small scales: TNG's halo catalogues and
   merger trees do not carry over, and Gadget-4's own FoF/SUBFIND would have to make them.
 
 ### Speed settings
 
-The defaults are the fastest settings that keep the twin close to a high-accuracy run (`--accuracy high`), measured on
-64^3 and 128^3 twins at the TNG300 twin's spacing (0.33 Mpc/h). Distance is the rms relative difference of the PS-DTFE
-density (curved cells) smoothed over 1 Mpc/h at z = 0; two runs that differ only in rounding land 0.0012 to 0.0019
-apart. Times are relative to the high-accuracy run of the same twin on the same cores.
+The defaults are the fastest settings that keep the run close to a high-accuracy run (`--accuracy high`), measured on
+64^3 and 128^3 runs whose particles lie 0.33 Mpc/h apart, as in one of TNG300. Distance is the rms relative difference
+of the PS-DTFE density (curved cells) smoothed over 1 Mpc/h at z = 0; two runs that differ only in rounding land 0.0012
+to 0.0019 apart. Times are relative to the high-accuracy run of the same size on the same cores.
 
 | Option | Default |
 | --- | --- |
@@ -312,7 +314,7 @@ apart. Times are relative to the high-accuracy run of the same twin on the same 
 | `--softening` | 1/40 of the mean particle spacing (1/20 with `--accuracy loose`) |
 | `--ranks` | the performance cores on a Mac, else the hardware threads |
 
-| Twin | Settings | Time | Distance from `high` |
+| Run | Settings | Time | Distance from `high` |
 | --- | --- | --- | --- |
 | 128^3 | `high` (split, 2x mesh) | 1 | 0 |
 | 128^3 | defaults, 2x mesh | 0.27 | 0.0044 |
@@ -321,8 +323,8 @@ apart. Times are relative to the high-accuracy run of the same twin on the same 
 | 64^3 | defaults, 2x / 1.5x / 1x mesh | 0.24 / 0.25 / 0.28 | 0.0032 / 0.0029 / 0.0069 |
 | 64^3 | no split, 1x mesh, `standard`, RCUT 7 | 0.70 | 0.0042 |
 
-Looser Gadget-4 runs of the 128^3 twin, for a run that would take too long (the same distance from `high`; FoF halos of 20
-particles and more against `high`'s; the power at the smallest scales against `high`'s):
+Looser Gadget-4 settings, for a run that would take too long, measured with 128^3 particles (the same distance from
+`high`; FoF halos of 20 particles and more against `high`'s; the power at the smallest scales against `high`'s):
 
 | Settings | Time | Distance | FoF halos, ratio | Small-scale power |
 | --- | --- | --- | --- | --- |
@@ -336,35 +338,35 @@ particles and more against `high`'s; the power at the smallest scales against `h
 - `--zstart` is 127, as TNG. Later starts with 3LPT (`--zstart 49` picks it) are a little faster, but raise the
   multi-stream volume at z = 0 from 42.6% to 43.7% (z = 49) and 44.6% (z = 24) and the 20 to 40 particle FoF halos by 7%.
 - Memory: Gadget-4 holds 208 bytes a particle with its gravity tree, and a fixed part a rank; the mesh (about 12
-  bytes a cell) comes while the tree is freed. `auto` gives the 624^3 TNG300 twin the 1.5x mesh on a 64 GB Mac.
-  Gadget-4 must be rebuilt with the `gadget4/Config.sh` written for each mesh size. `lamina twin` warns when the open
+  bytes a cell) comes while the tree is freed. `auto` gives the 624^3 TNG300 DMO run the 1.5x mesh on a 64 GB Mac.
+  Gadget-4 must be rebuilt with the `gadget4/Config.sh` written for each mesh size. `lamina dmo` warns when the open
   programs leave less memory free than the run needs (quit them first: the run would swap for days).
 - On macOS, Open MPI keeps Gadget-4's memory pool (an MPI shared-memory window) in a file on the disk, so a large run
-  would write its working memory there; `lamina twin` and run_twin.sh set `OMPI_MCA_shmem=posix`, which keeps it in
+  would write its working memory there; `lamina dmo` and run_dmo.sh set `OMPI_MCA_shmem=posix`, which keeps it in
   RAM (Gadget-4 runs the same). That way has 128 names for its memory segments, and a run that is killed keeps its
-  names until the Mac restarts: once too few are free, `lamina twin` uses the disk file after all (when the disk has
+  names until the Mac restarts: once too few are free, `lamina dmo` uses the disk file after all (when the disk has
   room) and says so, and a restart frees them.
 - Disk: 32 bytes a particle for a snapshot, plus Gadget-4's restart files, written every 2 hours with the previous set
   kept as a backup: two sets of roughly the particles' memory.
 - SWIFT (`--code swift`, `swift/params.yml`) is slower on a Mac, and its density differs from Gadget-4's high-accuracy
-  run by 0.039 (0.017 with a 2x mesh). run_twin.sh adds the per-particle masses SWIFT's reader needs to the ICs
-  (`lamina twin --swift-ics FILE` does it by hand). Lamina reads SWIFT snapshots (box, scale factor and cosmology from
+  run by 0.039 (0.017 with a 2x mesh). run_dmo.sh adds the per-particle masses SWIFT's reader needs to the ICs
+  (`lamina dmo --swift-ics FILE` does it by hand). Lamina reads SWIFT snapshots (box, scale factor and cosmology from
   SWIFT's header, velocities converted to Gadget's convention), with the same PS-DTFE flags.
-- `--code pm` (below) is the fast way: Gadget-4 spends nearly all of a large twin's time in the tree force.
+- `--code pm` (below) is the fast way: Gadget-4 spends nearly all of a large DMO run's time in the tree force.
 
-### Fast twins: `--code pm`
+### Fast DMO runs: `--code pm`
 
-`--code pm` evolves the twin inside lamina with a particle-mesh code instead of Gadget-4: one mesh force a step,
+`--code pm` evolves the run inside lamina with a particle-mesh code instead of Gadget-4: one mesh force a step,
 80 steps from the start to the last output (`--pm-steps`), with FastPM's step factors (Feng et al. 2016), which keep
 the linear growth exact however few the steps. There is no tree, so forces below a few mesh cells are softened: halos
 come out less dense in their centres (the power at the smallest scales 23 to 63% low), while voids, walls, filaments
 and at z = 0 the multi-stream volume follow Gadget-4 closely. At high redshift, and counted at one spacing in both, it has
 more of that volume than the tree, nearer to what many more particles give ([running.md](running.md#the-multi-stream-volume)):
-compare it between twins of one solver. It needs no other program.
+compare it between runs of one solver. It needs no other program.
 
-Measured against Gadget-4's high-accuracy runs of the same 64^3 and 128^3 twins (the TNG300 twin's spacing, z = 0;
-density: PS-DTFE curved cells, rms relative difference smoothed over 1 Mpc/h; FoF halos of 20 particles and more;
-the time of the 128^3 twin as in the tables above, for pm an upper limit):
+Measured against Gadget-4's high-accuracy runs from the same initial conditions (64^3 and 128^3 particles, 0.33 Mpc/h
+apart, z = 0; density: PS-DTFE curved cells, rms relative difference smoothed over 1 Mpc/h; FoF halos of 20 particles
+and more; the time of the 128^3 run as in the tables above, for pm an upper limit):
 
 | Run | Density difference (64^3 / 128^3) | Multi-stream volume | FoF halos, ratio | Time |
 | --- | --- | --- | --- | --- |
@@ -381,13 +383,13 @@ the time of the 128^3 twin as in the tables above, for pm an upper limit):
 - A long run writes its state every 30 minutes (`--restart-minutes`; `pm/restart.hdf5`, 24 bytes a particle, twice that
   while one replaces the other) and removes it at the end. On a disk without room for two, the old one stays with a
   warning, and makes room for the new one only when the run stops at a time limit. After a power cut, a Ctrl-C or a
-  batch job's time limit, `lamina twin <folder> --code pm --continue` with the same `--sim` goes on from it with the
+  batch job's time limit, `lamina dmo <folder> --code pm --continue` with the same `--sim` goes on from it with the
   settings of the stopped run. A new run in that folder is refused while the file is there.
-- On a Mac `lamina twin` keeps the computer awake while it runs (a closed lid still puts it to sleep), and warns when it
+- On a Mac `lamina dmo` keeps the computer awake while it runs (a closed lid still puts it to sleep), and warns when it
   starts on the battery.
 - The mesh is a whole multiple of the particles per axis (`--pm-factor 1`, `2` or `3`; auto: 3x when it fits in 65%
   of the memory, else 2x, or 1x if that is too large as well): 1.5x or 2.5x meshes beat against the particle lattice
-  (the multi-stream volume of a 64^3 twin rose 5 to 7 points). The 2x mesh loses a quarter of the small halos.
+  (the multi-stream volume of a 64^3 run rose 5 to 7 points). The 2x mesh loses a quarter of the small halos.
 - The mesh moves by a new quasi-random fraction of a cell every step (`--pm-offset -1`; a number fixes it): with the
   lattice sites on mesh nodes, the cloud-in-cell weights of sites that have moved less than a cell weaken the force
   (a plane wave grew 3% too slowly in position, 6% in velocity); moving the mesh averages that out.
@@ -412,8 +414,8 @@ the time of the 128^3 twin as in the tables above, for pm an upper limit):
   dataset's `RoundedTo` holds the step), velocities to 1/16 km/s, and both compressed with HDF5's own shuffle and
   deflate filters, which every HDF5 reader opens. That takes 12 to 12.5 bytes a particle instead of 28. The initial
   conditions are compressed too, with positions to float32's own step at the box's size and velocities to 1/64 km/s
-  (not those `run_twin.sh` makes: it keeps monofonIC's file). `--full-snapshots` writes plain float32; a continued run
-  keeps to its twin's choice.
+  (not those `run_dmo.sh` makes: it keeps monofonIC's file). `--full-snapshots` writes plain float32; a continued run
+  keeps to its first choice.
 - Checks: a plane wave on a 32^3 lattice follows the Zel'dovich solution to z = 0 within 0.3% in its growth, and on to
   a = 5.
 
@@ -429,7 +431,7 @@ not public, so its clusters are not in it.
 | 910 | 5.3e10 Msun | 2x |
 
 ```
-./lamina twin /path/to/gpc910 --sim Gpc --particles 910 --redshifts 1,0
+./lamina dmo /path/to/gpc910 --sim Gpc --particles 910 --redshifts 1,0
 ```
 
 - The 910^3 box fits because no list of particles is ever held: the solver keeps 24 bytes a particle, and PS-DTFE reads
@@ -451,7 +453,7 @@ once a similar run has finished there. For comparison, on a Mac with an M1 Max a
 | its density, velocity and streams on 1024^3 (PS-DTFE, curved cells) | 48 GB | 33 min | 23 Dec 2026, b52dbc3 |
 | its voids | 22 GB | 3 min | 22 Dec 2026, e58878d |
 | one box of a set: 624^3 as TNG300 to z = 0, 80 steps, 3x mesh, 512^3 grid, two smoothing lengths | | 52 min | 23 Dec 2026, e58878d |
-| zoom on the heaviest cluster of the 624^3 TNG300 twin, 2x: 16.5 million particles, with the GPU | | 24 min | 23 Dec 2026, 1c132a4 |
+| zoom on the heaviest cluster of the 624^3 TNG300 DMO run, 2x: 16.5 million particles, with the GPU | | 24 min | 23 Dec 2026, 1c132a4 |
 | the same without the GPU | | 3 h | 23 Dec 2026, 1c132a4 |
 | PS-DTFE, TNG100-3-Dark, 1024^3, density, velocity and streams, Exact on the CPU | 20 GB | 5 min 11 s | 24 Dec 2026, f0d5815 |
 | the same of TNG300-3-Dark | 32 GB | 7 min 9 s | 24 Dec 2026, f0d5815 |
@@ -462,20 +464,20 @@ once a similar run has finished there. For comparison, on a Mac with an M1 Max a
 
 Output redshifts below 0 lie in the future: z = 1/a - 1, so -0.5 is a = 2 (11 billion years from now) and -0.8 is
 a = 5 (27 billion years). With `--continue`, `--code pm` goes on from the last snapshot in `output/` to the redshifts
-after it, with the steps of the run that made it, so a finished twin gets its future without starting over (a run that
+after it, with the steps of the run that made it, so a finished run gets its future without starting over (a run that
 was stopped goes on from its restart file instead, see `--restart-minutes`):
 
 ```
-./lamina twin /path/to/twin300 --sim TNG300 --code pm --continue --redshifts=-0.333333,-0.5,-0.666667
+./lamina dmo /path/to/dmo300 --sim TNG300 --code pm --continue --redshifts=-0.333333,-0.5,-0.666667
 ```
 
 - After z = 0 the steps are uniform in log a, as long as the last step before it (`--pm-steps` 80: 76 steps to a = 3).
-  The new snapshots take the next numbers, and `twin.json` lists the outputs of both runs.
+  The new snapshots take the next numbers, and `dmo.json` lists the outputs of both runs.
 - Growth stops: dark energy leaves the linear fluctuations 26% larger at a = 2, 33% at a = 3 and at most 40% ever.
 - Halos keep their physical size while the box grows, so in comoving units they shrink as 1/a, and the mesh does not:
   past a = 3 a halo falls below the mesh cells and dissolves slowly. Voids are far larger than the mesh.
 - Gadget-4 and SWIFT take redshifts below 0 too (`TimeMax`, `a_end`).
-- For the voids 80 steps to z = 0 are enough: a 128^3 TNG300-like twin gone on to a = 2, 3 and 5 at 80 and 320 steps has
+- For the voids 80 steps to z = 0 are enough: a 128^3 TNG300-like run gone on to a = 2, 3 and 5 at 80 and 320 steps has
   the same density to 0.03% at 1 Mpc/h, and 4x mesh cells instead of 3x change it by 0.1% (40 steps: 0.6%).
 
 #### Which voids survive: `lamina basins`
@@ -493,7 +495,8 @@ was stopped goes on from its restart file instead, see `--restart-minutes`):
   volume of the basin); the others merged into it. A void has collapsed (`crushed` in the table) when the density where its core went is no longer
   below the mean, or its core matter fills less volume than before.
 - The outputs are snapshot folders with a density grid of any size, and `combined_NNN.hdf5` beside it or the snapshot the
-  grid was made from. TNG's own snapshots work as well as a twin's: the particles are matched by ID, in any order in the files.
+  grid was made from. TNG's own snapshots work as well as a DMO run's: the particles are matched by ID, in any order in
+  the files.
 - `lamina fate` answers the same question for the void catalogue's spheres, which overlap at z = 0; the basins do not.
 - The table also has the age of the universe at each snapshot, the shares of the voids that merged or collapsed (all,
   and in bins of the void's size, of the density contrast around it at three smoothing lengths and of how much denser than
@@ -541,7 +544,7 @@ voids stand out from the particles' noise:
 
 ### Halos resolved: `--code tree`
 
-`--code tree` evolves the twin inside lamina too, with a tree and a mesh: the mesh gives the smooth part of gravity, an
+`--code tree` evolves the run inside lamina too, with a tree and a mesh: the mesh gives the smooth part of gravity, an
 octree the force between particles closer than 3 spacings, and each particle takes time steps of its own. Halos come
 out as Gadget-4 makes them, down to the softening, and it needs no program besides monofonIC. It is slower than
 `--code pm`, so it is for boxes up to about 300^3 particles, or a box whose clusters matter; `lamina zoom`
@@ -550,13 +553,12 @@ makes the tree's forces (`LAMINA_GPU=0`: the processor); they are as accurate as
 on the way leaves the rest of the run to the processor.
 
 ```bash
-./lamina twin /path/to/twin50 --sim TNG50 --particles 270 --redshifts 1,0.5,0 --code tree
+./lamina dmo /path/to/dmo50 --sim TNG50 --particles 270 --redshifts 1,0.5,0 --code tree
 ```
 
-Against Gadget-4's high-accuracy run of the same 64^3 twin at z = 0 (as in the table of
-[Fast twins](#fast-twins---code-pm); the power in the lowest quarter,
-the second quarter and the upper half of the wave numbers up to the lattice's Nyquist one; the time relative, in core hours,
-the tree's on other cores):
+Against Gadget-4's high-accuracy run from the same initial conditions, 64^3 particles, at z = 0 (as in the table of
+[Fast DMO runs](#fast-dmo-runs---code-pm); the power in the lowest quarter, the second quarter and the upper half of the
+wave numbers up to the lattice's Nyquist one; the time relative, in core hours, the tree's on other cores):
 
 | Run | Density difference | Multi-stream volume | FoF halos of 20 / 80 / 320 particles, ratio | Power, difference | Time |
 | --- | --- | --- | --- | --- | --- |
@@ -583,8 +585,8 @@ multi-stream volume is 40.75% (40.46%; the high-accuracy run: 40.56%).
 ### Many boxes: `lamina box-set`
 
 One box holds few of the largest voids. `lamina box-set` makes a set of boxes of one size with different seeds, takes
-each through the twin, PS-DTFE (curved cells) and the void finder, one after the other, and combines their voids, with
-errors from the scatter between the boxes:
+each through its DMO run, PS-DTFE (curved cells) and the void finder, one after the other, and combines their voids,
+with errors from the scatter between the boxes:
 
 ```
 ./lamina box-set /path/to/set --boxes 8 --plan          # the memory and the disk it needs
@@ -621,7 +623,7 @@ makes the boxes of `/path/to/set` once more without dark energy, and compares th
 seed start from the same field, so their difference is the universe's: the scatter between the pairs gives its error, far
 below the scatter between the boxes.
 
-- `--no-dark-energy`, `--w0`, `--wa`, `--omega-m` and `--sigma-8` are `lamina twin`'s ([below](#other-dark-energy---w0---wa---no-dark-energy));
+- `--no-dark-energy`, `--w0`, `--wa`, `--omega-m` and `--sigma-8` are `lamina dmo`'s ([below](#other-dark-energy---w0---wa---no-dark-energy));
   a set without a partner takes them too. The first set's own files are only read, and its tables are enough.
 - Size, particles, mesh, steps, grid and smoothing lengths come from the first set, and `--boxes` counts its boxes that
   are done unless given. Outputs are at the redshifts where the new universe has the first one's linear growth (no dark
@@ -634,20 +636,20 @@ below the scatter between the boxes.
 
 ### Other dark energy: `--w0`, `--wa`, `--no-dark-energy`
 
-A twin can start from the same initial conditions and expand differently: `--w0` and `--wa` set the dark energy's
+A DMO run can start from the same initial conditions and expand differently: `--w0` and `--wa` set the dark energy's
 equation of state, w(a) = w0 + wa (1 - a) (with `--code pm`, `tree` or `swift`), and `--no-dark-energy` leaves it out,
 with no curvature in its place (`--code pm` or `tree`): an Einstein-de Sitter universe with the same matter, whose H today is 37.6
 km/s/Mpc.
 
 ```bash
-./lamina twin /path/to/twin300-w07 --sim TNG300 --redshifts 1,0.5,0 --code pm --w0 -0.7
+./lamina dmo /path/to/dmo300-w07 --sim TNG300 --redshifts 1,0.5,0 --code pm --w0 -0.7
 ```
 
-- Omega_m, h, the box and the initial conditions stay the Lambda twin's (copy or link its `ics/ics.hdf5` and pass
-  `--reuse-ics`), so every void and halo has its counterpart, and the clustering today differs: `lamina twin` prints
+- Omega_m, h, the box and the initial conditions stay the Lambda run's (copy or link its `ics/ics.hdf5` and pass
+  `--reuse-ics`), so every void and halo has its counterpart, and the clustering today differs: `lamina dmo` prints
   the run's own sigma_8 (w0 = -0.7: 0.731; w0 = -1.3: 0.865; no dark energy: 1.040; w0 = -0.803, wa = -0.72, the fit
-  to DESI, CMB and supernova data of DES-Dovekie: 0.818) and writes it in `twin.json` (`sigma_8_run`).
-- With `--plan` or `--verbose` it prints for each output the redshift at which the Lambda twin has the same linear
+  to DESI, CMB and supernova data of DES-Dovekie: 0.818) and writes it in `dmo.json` (`sigma_8_run`).
+- With `--plan` or `--verbose` it prints for each output the redshift at which the Lambda run has the same linear
   growth: comparing there separates what dark energy does through sigma_8 from what it does beyond it.
 - Dark energy acts through the expansion rate and the growth factors only (it does not cluster itself), and radiation
   is left out as in the Lambda runs. `w0 + wa` stops at -0.4: above it dark energy would slow the growth before the start.
@@ -662,52 +664,52 @@ Voids also change with how much matter there is and how strongly it clusters. `-
 and h, Omega_b and n_s stay as they are.
 
 ```bash
-./lamina twin /path/to/twin300-om025 --sim TNG300 --redshifts 0 --code pm --omega-m 0.25
-./lamina twin /path/to/twin300-s104 --sim TNG300 --redshifts 0 --code pm --sigma-8 1.04033
+./lamina dmo /path/to/dmo300-om025 --sim TNG300 --redshifts 0 --code pm --omega-m 0.25
+./lamina dmo /path/to/dmo300-s104 --sim TNG300 --redshifts 0 --code pm --sigma-8 1.04033
 ```
 
 - The second has the sigma_8 that a run without dark energy reaches today: what still differs between those two is dark
   energy's own.
 - `--sigma-8` is today's, as a cosmological constant would have it. With `--w0`, `--wa` or `--no-dark-energy` beside it the
-  matter starts the same and ends at another one (`sigma_8_run` in `twin.json`).
-- The run starts where its matter has grown as far as the usual twin's has at z = 127 (Omega_m = 0.25: z = 133.5;
+  matter starts the same and ends at another one (`sigma_8_run` in `dmo.json`).
+- The run starts where its matter has grown as far as the usual run's has at z = 127 (Omega_m = 0.25: z = 133.5;
   sigma_8 = 0.9: z = 140.2), and with `--code pm` its first steps change over as far grown too. From z = 127 whatever the
   cosmology, the multi-stream volume at z = 0 came out up to 1.2% off, where leaving out dark energy changes it by 3.8% at
   equal growth. `--zstart` sets another start.
-- With `--plan` or `--verbose` it prints for each output the redshift at which the usual twin has the same sigma_8.
-- The initial conditions are its own: those of a twin with another matter density or start are refused.
-- `twin.json` and the snapshot headers carry the matter density and sigma_8, and every tool takes them from there.
+- With `--plan` or `--verbose` it prints for each output the redshift at which the usual run has the same sigma_8.
+- The initial conditions are its own: those of a DMO run with another matter density or start are refused.
+- `dmo.json` and the snapshot headers carry the matter density and sigma_8, and every tool takes them from there.
 
 ### A mirror universe: `--invert` and `lamina anti-halos`
 
-`--invert` makes the twin's mirror: the same random field with its sign flipped (monofonIC's `DoInversion`; Pontzen et
+`--invert` makes a DMO run's mirror: the same random field with its sign flipped (monofonIC's `DoInversion`; Pontzen et
 al. 2016), so every void starts as the overdensity that collapses into a cluster, and every cluster as a void. Give it
-the twin's own options and a folder of its own; `--check` then expects the opposite of TNG's field, and `--reuse-ics`
+the run's own options and a folder of its own; `--check` then expects the opposite of TNG's field, and `--reuse-ics`
 refuses initial conditions of the other sign.
 
 ```bash
-./lamina twin /path/to/twin300 --sim TNG300 --code pm --redshifts 9,3,1,0
-./lamina twin /path/to/mirror300 --sim TNG300 --code pm --redshifts 9,3,1,0 --invert
-./lamina anti-halos /path/to/twin300 /path/to/mirror300 -o anti_halos.h5 [--voids twin300/grids/z0.voids_gatenone.h5]
-python3 python/plot/plot_anti_halos.py --twin /path/to/twin300 --mirror /path/to/mirror300 --out figures
+./lamina dmo /path/to/dmo300 --sim TNG300 --code pm --redshifts 9,3,1,0
+./lamina dmo /path/to/mirror300 --sim TNG300 --code pm --redshifts 9,3,1,0 --invert
+./lamina anti-halos /path/to/dmo300 /path/to/mirror300 -o anti_halos.h5 [--voids dmo300/grids/z0.voids_gatenone.h5]
+python3 python/plot/plot_anti_halos.py --dmo /path/to/dmo300 --mirror /path/to/mirror300 --out figures
 ```
 
 - `anti-halos` finds the mirror's friends-of-friends halos (`--link 0.2`, `--min-particles 100`) and follows the same
-  particles (the same lattice sites) into the twin, where they fill a void: the anti-halo. Its volume is the part of the
-  box nearer to its particles than to any other, sampled at one random point in each cell of a grid (`--grid`, the
-  particles per axis). Swap the two folders to get the twin's clusters and the mirror's voids. The two are compared
-  at the last time that both have, so a twin that went on past z = 0 can stay as it is.
+  particles (the same lattice sites) into the DMO run, where they fill a void: the anti-halo. Its volume is the part of
+  the box nearer to its particles than to any other, sampled at one random point in each cell of a grid (`--grid`, the
+  particles per axis). Swap the two folders to get the run's clusters and the mirror's voids. The two are compared at
+  the last time that both have, so a DMO run that went on past z = 0 can stay as it is.
 - Shapes are the ellipsoids with the same second moments as the anti-halo's region, the halo's particles and the
   Lagrangian patch (the particles' lattice sites), for halos of `--shape-particles` (300) or more. `|cos|` between two
   axes has a median of 0.5 for unrelated directions.
-- From the twin's earliest snapshot (z >= 3) the tool fits the strain of each patch: the direction in which it first
-  expands most in the twin is the one in which the mirror first contracts most. In a 256^3 pair with TNG300's seed the
+- From the DMO run's earliest snapshot (z >= 3) the tool fits the strain of each patch: the direction in which it first
+  expands most there is the one in which the mirror first contracts most. In a 256^3 pair with TNG300's seed the
   void's long axis and the halo's short axis both follow it (median `|cos|` 0.83 to 0.94), so a void and the cluster of
   the same matter are elongated at right angles.
 - The other snapshots of the two folders at the same redshifts give the same particles' history (volume, axes, turning;
   `--no-history` skips it) and the correlation of the two density fields per wave number: -1 while the growth is linear.
   Two runs that do not anticorrelate at the largest scales are refused.
-- `--voids` (a catalogue of the twin's density grid: `lamina voids <grids> --box-mpc 302.63 --periodic`) finds the
+- `--voids` (a catalogue of the run's density grid: `lamina voids <grids> --box-mpc 302.63 --periodic`) finds the
   anti-halo that holds each void's minimum, beside the volume the anti-halos fill (random points), and the share of the
   anti-halos of each mass that hold a minimum and a catalogued void. It also gives the anti-halo that shares most with
   the sphere of R_v (Jaccard index, matched when each is the other's best and above `--min-jaccard 0.2`), beside the
@@ -723,43 +725,44 @@ python3 python/plot/plot_anti_halos.py --twin /path/to/twin300 --mirror /path/to
 
 ### Zoom simulations: `lamina zoom`
 
-A twin of a large box holds massive clusters but few particles in each. `lamina zoom` simulates one of them again with
-2, 4 or 8 times the particles per axis (8, 64 or 512 times the mass resolution) and leaves the rest of the box in
-particles that grow with the distance, so the cluster still feels its surroundings. It needs a finished twin with its
-initial conditions, and nothing else: the region, the initial conditions and the N-body run are built in.
+A DMO run of a large box holds massive clusters but few particles in each. `lamina zoom` simulates one of them again
+with 2, 4 or 8 times the particles per axis (8, 64 or 512 times the mass resolution) and leaves the rest of the box in
+particles that grow with the distance, so the cluster still feels its surroundings. It needs the finished run (the
+*parent*) with its initial conditions, and nothing else: the region, the initial conditions and the N-body run are built
+in.
 
 ```bash
-./lamina zoom /path/to/twin1gpc --list
-./lamina zoom /path/to/twin1gpc --halo 1 --write-only
-./lamina zoom /path/to/twin1gpc --halo 1 --redshifts 1,0.5,0
-./lamina zoom /path/to/twin1gpc-zoom-halo1-4x --report
+./lamina zoom /path/to/dmo1gpc --list
+./lamina zoom /path/to/dmo1gpc --halo 1 --write-only
+./lamina zoom /path/to/dmo1gpc --halo 1 --redshifts 1,0.5,0
+./lamina zoom /path/to/dmo1gpc-zoom-halo1-4x --report
 ```
 
-- `--list` finds the clusters of the twin's snapshot closest to z = 0 (`--snapshot N` for another): friends-of-friends
-  groups at 0.2 spacings, their centres and M200c. `--halo N` takes one of the list, `--mass M` the one closest to a
-  mass in Msun, and `--at x,y,z --radius R` any other place, a void or a filament.
+- `--list` finds the clusters in the parent run's snapshot closest to z = 0 (`--snapshot N` for another):
+  friends-of-friends groups at 0.2 spacings, their centres and M200c. `--halo N` takes one of the list, `--mass M` the
+  one closest to a mass in Msun, and `--at x,y,z --radius R` any other place, a void or a filament.
 - The region is the lattice sites of all particles that end within 5 R200c (`--trace`, or `--radius` in Mpc/h), with two
   sites around them. Around it come shells of particles 2, 4, ... times larger, each at least 6 of its own sides thick.
   `--write-only` says how many particles and how much memory that takes.
-- The initial conditions keep the twin's waves exactly (interpolated between its sites with the lattice's own waves) and
-  add the smaller ones the finer particles can hold, with the twin's linear power (`--zoom-seed` picks other ones). They
-  hold the finest particles as `PartType1`, larger ones as types 2 to 5, and each particle's lattice site
+- The initial conditions keep the parent's waves exactly (interpolated between its sites with the lattice's own waves)
+  and add the smaller ones the finer particles can hold, with the parent's linear power (`--zoom-seed` picks other
+  ones). They hold the finest particles as `PartType1`, larger ones as types 2 to 5, and each particle's lattice site
   (`LatticeCoordinates`).
 - The run is a tree and mesh solver: the mesh gives the smooth part of gravity and an octree the rest, with time steps for
   each particle (`--mesh`, and `--softening`, 1/60 of each particle's own spacing). It writes a restart file every
   `--restart-minutes` (30), and `--continue` goes on from it. `--code gadget4` writes Gadget-4's settings instead.
-- `--report` (also at the end of a run) sets the cluster beside the twin's: mass, radius, density profile and how close
-  larger particles come, in `cluster.json` too. Results hold inside the nearest larger particle. At another redshift
-  (`--snapshot N`) it follows the cluster's matter back, and compares with the twin's snapshot of that time if it has one.
-  `python3 python/plot/plot_zoom.py <zoom folder>` draws both profiles; `--map` adds a map of the cluster's density, the
-  mean along the line of sight through the window, which PS-DTFE makes on 2048 cells a side (`--cells`; its option
-  `--ps-map`, see [running.md](running.md)), and `--twin-map` the twin's own map of the same place (PS-DTFE on the whole
-  twin).
+- `--report` (also at the end of a run) sets the cluster beside the parent run's: mass, radius, density profile and how
+  close larger particles come, in `cluster.json` too. Results hold inside the nearest larger particle. At another
+  redshift (`--snapshot N`) it follows the cluster's matter back, and compares with the parent's snapshot of that time
+  if it has one. `python3 python/plot/plot_zoom.py <zoom folder>` draws both profiles; `--map` adds a map of the
+  cluster's density, the mean along the line of sight through the window, which PS-DTFE makes on 2048 cells a side
+  (`--cells`; its option `--ps-map`, see [running.md](running.md)), and `--parent-map` the parent's own map of the same
+  place (PS-DTFE on its whole box).
 - `PS-DTFE` and `DTFE` read all the particle types of such a snapshot by themselves, and PS-DTFE takes the lattice sites
   in it as its Lagrangian positions. `zoom.json` has the options for a window around the cluster (`ps_dtfe`), and
   `./lamina runs grids <zoom folder>` runs PS-DTFE in that window. Without `--out` the zoom's folder is made beside its
-  twin: `<twin>-zoom-halo1-4x`. Curved
-  cells (`--ps-elements quadratic`) and `--ps-lattice-ids` need one full lattice and refuse a zoom.
+  parent: `<parent>-zoom-halo1-4x`. Curved cells (`--ps-elements quadratic`) and `--ps-lattice-ids` need one full
+  lattice and refuse a zoom.
 - The tools that read a `snapdir_NNN` folder (`lamina run`, `plane`) take their unit of length and mean density from TNG's
   one-mass snapshots: give a zoom to `PS-DTFE`, `DTFE` or `lamina stack --combined FILE --mpc-unit 1` instead.
 
@@ -767,26 +770,26 @@ Measured on a 1.8e14 Msun cluster of a 42 Mpc/h box (64^3 particles, refined 2x)
 particles and the same small waves: M200c is 0.996 and M500c 1.011 times the whole box's, the mass within 0.2 to 5 Mpc/h of
 the centre agrees to 1.4%, and the centre lies 0.012 Mpc/h away. The nearest larger particle is at 5.3 R200c. The zoom
 has 0.44 million particles, the whole box 2.1 million, and takes a seventh of its time. The cluster of
-the 64^3 twin itself has 0.958 times the whole box's M200c.
+the 64^3 parent run itself has 0.958 times the whole box's M200c.
 
 A massive one: the heaviest cluster of a 200 Mpc/h box (128^3 particles of 4.8e11 Msun, `--code pm`), refined 4x, has 1.21
 million particles of 7.5e9 Msun in the region and 2.2 million larger ones:
 
 | Cluster at z = 0 | M200c [Msun] | M500c [Msun] | particles inside R200c |
 | --- | --- | --- | --- |
-| `--code pm` twin | 1.56e15 | 0.82e15 | 3225 |
-| the same twin with `--code tree` | 1.73e15 | 1.14e15 | 3580 |
+| the parent, `--code pm` | 1.56e15 | 0.82e15 | 3225 |
+| the parent with `--code tree` | 1.73e15 | 1.14e15 | 3580 |
 | `lamina zoom --refine 4` | 1.81e15 | 1.09e15 | 239,682 |
 
-R200c is 2.57 Mpc, the centre lies 0.22 Mpc from the twin's, and the nearest larger particle is at 4.1 R200c.
+R200c is 2.57 Mpc, the centre lies 0.22 Mpc from the parent's, and the nearest larger particle is at 4.1 R200c.
 
-On a Mac (M1 Max, 64 GB) the heaviest cluster of the 624^3 twin (205 Mpc/h), refined 2x, is 7 times faster with the GPU
+On a Mac (M1 Max, 64 GB) the heaviest cluster of a 624^3 run (205 Mpc/h), refined 2x, is 7 times faster with the GPU
 than without ([Measured runs](#measured-runs)): 11.6 million particles of 5.6e8 Msun in the region and 4.9 million
 larger ones, 10,400 substeps. The two runs' M200c (1.53e15 Msun, 2.7 million particles) agree to 0.1%, their M500c to
 0.2%.
 
-- Clusters come out lighter in a `--code pm` twin than in the zoom, whose centre is not softened by a mesh: the list is right
-  for choosing a cluster, and the zoom gives its mass.
+- Clusters come out lighter in a `--code pm` run than in the zoom, whose centre is not softened by a mesh: the list is
+  right for choosing a cluster, and the zoom gives its mass.
 - PS-DTFE triangulates the exact lattice of a zoom about 3 times slower than displaced particles; the tessellation cache
   keeps it for the next grid.
 

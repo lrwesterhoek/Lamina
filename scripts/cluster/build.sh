@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Build Lamina and the programs its twins use on a Slurm cluster (Snellius, Hábrók, ...), with the modules of
+# Build Lamina and the programs its runs use on a Slurm cluster (Snellius, Hábrók, ...), with the modules of
 # scripts/cluster/env.sh.
 #
 #   scripts/cluster/build.sh fetch               download monofonIC and Gadget-4's sources, and CLASS for monofonIC
 #                                                (on a login node: compute nodes often have no internet)
 #   scripts/cluster/build.sh lamina              ./DTFE, ./PS-DTFE and ./lamina in this checkout
 #   scripts/cluster/build.sh monofonic           monofonIC -> $LAMINA_TOOLS/bin/monofonIC
-#   scripts/cluster/build.sh gadget4 CONFIG.sh   Gadget-4 for one twin: the Config.sh 'lamina twin' wrote, the program
-#                                                beside it (<twin>/gadget4/Gadget4); skipped when it is newer
+#   scripts/cluster/build.sh gadget4 CONFIG.sh   Gadget-4 for one DMO run: the Config.sh 'lamina dmo' wrote, the program
+#                                                beside it (<run>/gadget4/Gadget4); skipped when it is newer
 #   scripts/cluster/build.sh all                 lamina and monofonic (fetching what is missing)
 #
 # The codes are compiled for the CPU they are built on (-march=native, monofonIC included): build on a compute node of
@@ -58,7 +58,7 @@ configure_monofonic() {
     local src="$TOOLS/src/monofonic" bld="$TOOLS/build/monofonic" offline=()
     # CMake downloads CLASS (the transfer function) while configuring: once there, later builds need no internet
     [ -d "$bld/_deps/class-src" ] && offline=(-DFETCHCONTENT_FULLY_DISCONNECTED=ON)
-    # no MPI (lamina twin starts it as one process with threads) and no PANPHASIA (TNG's twins use NGENIC; it would
+    # no MPI (lamina dmo starts it as one process with threads) and no PANPHASIA (TNG's DMO runs use NGENIC; it would
     # download more sources)
     cmake -S "$src" -B "$bld" -DCMAKE_BUILD_TYPE=Release -DENABLE_MPI=OFF -DENABLE_PANPHASIA=OFF ${offline[@]+"${offline[@]}"} \
           -DCMAKE_CXX_FLAGS="-DOMPI_SKIP_MPICXX -DMPICH_SKIP_MPICXX" >&2
@@ -78,7 +78,7 @@ build_monofonic() {
 
 build_gadget4() {   # build_gadget4 CONFIG.sh
     local config="${1:-}"
-    [ -f "$config" ] || die "gadget4: give the Config.sh that 'lamina twin' wrote (<twin>/gadget4/Config.sh)"
+    [ -f "$config" ] || die "gadget4: give the Config.sh that 'lamina dmo' wrote (<run>/gadget4/Config.sh)"
     config="$(cd "$(dirname "$config")" && pwd)/$(basename "$config")"
     local dir; dir="$(dirname "$config")"
     if [ -x "$dir/Gadget4" ] && [ "$dir/Gadget4" -nt "$config" ]; then

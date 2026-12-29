@@ -1,25 +1,25 @@
-"""lamina twin (src/analysis/tools/tool_twin.cc): the settings it writes for monofonIC and Gadget-4, its refusals, and its
+"""lamina dmo (src/analysis/tools/tool_dmo.cc): the settings it writes for monofonIC and Gadget-4, its refusals, and its
 seed check, without either program (they are separate installs).
   * settings: --write-only for TNG300 writes monofonic.conf (GridRes, BoxLength, the GenIC seed, the NGENIC generator,
-    the lattice load), Gadget-4's outputs.txt (ascending scale factors), param.txt and Config.sh, and twin.json with
+    the lattice load), Gadget-4's outputs.txt (ascending scale factors), param.txt and Config.sh, and dmo.json with
     the PS-DTFE flags; TNG100/TNG50 presets; --sim custom.
   * refusals: an odd particle count, an unknown --sim, --sim custom without --box/--seed.
-  * paths: param.txt / params.yml name files relative to the twin folder (Gadget-4 cuts a value at a space); a folder
+  * paths: param.txt / params.yml name files relative to the run folder (Gadget-4 cuts a value at a space); a folder
     with a space; the warning when open programs leave too little memory free (LAMINA_FREE_GB fakes it).
   * speed options: --pm-factor, --timesplit, --rcut, --accuracy (fast, high, loose) in Config.sh/param.txt; ztarget and the LPT order in
-    monofonic.conf; --code swift's params.yml/outputs.txt/run_twin.sh; --swift-ics on a mock IC file (twice);
+    monofonic.conf; --code swift's params.yml/outputs.txt/run_dmo.sh; --swift-ics on a mock IC file (twice);
     their refusals; a SWIFT snapshot's header (3-vector BoxSize) read by the Custom job's sidecar.
   * the future: output redshifts below 0 (Gadget-4's TimeMax, SWIFT's a_end); --code pm follows a plane wave past z = 0
     and --continue goes on from the last snapshot as one straight run does.
   * the 1 Gpc box (--sim Gpc: its own code, seeds, memory and disk at 910^3); compact snapshots against --full-snapshots.
-  * --invert (the mirror universe): DoInversion, twin.json, the seed check's sign, a folder of its own, ICs of the other
+  * --invert (the mirror universe): DoInversion, dmo.json, the seed check's sign, a folder of its own, ICs of the other
     sign refused.
   * --code pm: a plane wave against the Zel'dovich solution, the box edge, and a run stopped at a time limit after every
     step (restart files, --continue) against the same run in one go, also when that run had itself gone on from a
     snapshot; the battery warning (a stand-in pmset).
   * seed check: --check against a 'TNG' file whose particles carry the same displacement field (a glass, in its own
     units) passes; against an unrelated field it stops with exit 1.
-Usage:  python3 tests/py_lamina_twin_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy)"""
+Usage:  python3 tests/py_lamina_dmo_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy)"""
 import json
 import os
 import re
@@ -33,7 +33,7 @@ import sys
 from _harness import REPO, check_ok as check, setup, summary
 from _monofonic import stand_in
 
-TMP = Path(setup("lamina_twin_", paths=("tests",)))
+TMP = Path(setup("lamina_dmo_", paths=("tests",)))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 if not LAMINA.exists():
     print(f"SKIP: {LAMINA} not built")
@@ -46,10 +46,10 @@ except ImportError as e:
     sys.exit(0)
 
 
-def twin(folder, *args, env=None, cwd=None):
+def dmo(folder, *args, env=None, cwd=None):
     # (outside any batch job, as on a laptop: inside one the run would start with srun; see py_lamina_cluster_test.py)
     base = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
-    p = subprocess.run([str(LAMINA), "twin", str(folder), *args], capture_output=True, text=True, cwd=cwd,
+    p = subprocess.run([str(LAMINA), "dmo", str(folder), *args], capture_output=True, text=True, cwd=cwd,
                        env={**base, **(env or {})})
     return p.returncode, p.stdout + p.stderr
 
@@ -65,7 +65,7 @@ def conf(path):
 
 
 # ---- settings ----
-rc, log = twin(TMP / "t300", "--sim", "TNG300", "--redshifts", "3,0,1", "--write-only")
+rc, log = dmo(TMP / "t300", "--sim", "TNG300", "--redshifts", "3,0,1", "--write-only")
 check("TNG300 --write-only exits 0", rc == 0, log[-400:])
 mc = conf(TMP / "t300/ics/monofonic.conf")
 check("monofonIC: 624^3 in 205 Mpc/h, seed 2695896, NGENIC, lattice load",
@@ -90,61 +90,61 @@ def g4_values(text):
 
 
 pv = g4_values(par)
-check("Gadget-4 param: paths relative to the twin folder (Gadget-4 keeps a value only up to its first space)",
+check("Gadget-4 param: paths relative to the run folder (Gadget-4 keeps a value only up to its first space)",
       pv.get("InitCondFile") == ("ics/ics", 2) and pv.get("OutputDir") == ("output", 2)
       and pv.get("OutputListFilename") == ("gadget4/outputs.txt", 2), str(pv)[:400])
 cfg = (TMP / "t300/gadget4/Config.sh").read_text()
-js = json.loads((TMP / "t300/twin.json").read_text())
+js = json.loads((TMP / "t300/dmo.json").read_text())
 check("Gadget-4 Config.sh: periodic TreePM, the time split, RCUT 4.5, an even PM mesh of 1, 1.5 or 2 x 624 (auto: "
-      "what fits in memory), recorded in twin.json",
+      "what fits in memory), recorded in dmo.json",
       "PERIODIC" in cfg and "TREEPM_NOTIMESPLIT" not in cfg and "RCUT=4.5" in cfg
       and f"PMGRID={js.get('pm_mesh')}\n" in cfg and js.get("pm_mesh") in (624, 936, 1248)
       and js.get("timesplit") == "on" and js.get("rcut") == 4.5, cfg + str(js))
 check("Gadget-4 param: the fast tolerances by default", "ErrTolForceAcc 0.01\n" in par and "MaxSizeTimestep 0.04\n" in par,
       par)
-check("twin.json: PS-DTFE flags with --ps-lattice-ids and --mpc-unit 1",
+check("dmo.json: PS-DTFE flags with --ps-lattice-ids and --mpc-unit 1",
       "--ps-lattice-ids" in js.get("ps_dtfe", "") and "--mpc-unit 1" in js.get("ps_dtfe", ""), str(js)[:300])
-sh300 = (TMP / "t300/run_twin.sh").read_text() if (TMP / "t300/run_twin.sh").exists() else ""
-check("run_twin.sh written; on macOS it keeps Gadget-4's memory pool in RAM (OMPI_MCA_shmem=posix), elsewhere not",
+sh300 = (TMP / "t300/run_dmo.sh").read_text() if (TMP / "t300/run_dmo.sh").exists() else ""
+check("run_dmo.sh written; on macOS it keeps Gadget-4's memory pool in RAM (OMPI_MCA_shmem=posix), elsewhere not",
       "mpirun -np" in sh300 and (("OMPI_MCA_shmem" in sh300) == (sys.platform == "darwin")), sh300)
 for sim, n, seed in (("TNG100", "456", "5463"), ("TNG50", "540", "8458657")):
-    rc, log = twin(TMP / sim, "--sim", sim, "--write-only")
+    rc, log = dmo(TMP / sim, "--sim", sim, "--write-only")
     mc = conf(TMP / sim / "ics/monofonic.conf")
     check(f"{sim} preset: {n}^3, seed {seed}", rc == 0 and mc.get("GridRes") == n and mc.get("seed") == seed, str(mc))
-rc, log = twin(TMP / "gpc", "--sim", "Gpc", "--particles", "910", "--redshifts", "1,0", "--memory-gb", "64", "--threads", "8",
+rc, log = dmo(TMP / "gpc", "--sim", "Gpc", "--particles", "910", "--redshifts", "1,0", "--memory-gb", "64", "--threads", "8",
                "--write-only")
 mc = conf(TMP / "gpc/ics/monofonic.conf")
-js = json.loads((TMP / "gpc/twin.json").read_text()) if rc == 0 else {}
+js = json.loads((TMP / "gpc/dmo.json").read_text()) if rc == 0 else {}
 check("Gpc: a box of 680 Mpc/h with a seed of its own, by --code pm; 910^3 in 64 GB: a 2x mesh, 42.1 GB for its "
       "initial conditions and 9.4 GB a snapshot", rc == 0 and mc.get("GridRes") == "910" and mc.get("seed") == "680910"
       and float(mc.get("BoxLength", 0)) == 680 and js.get("code") == "pm" and js.get("pm_mesh") == 1820
       and "memory: 42.1 GB of the 64 GB" in log and "9.42 GB a snapshot" in log and "WARNING: more than" not in log, log[-600:])
 # (its initial conditions take more than its run on a 2x mesh, and less than one on a 3x mesh)
 plan = ("--sim", "Gpc", "--particles", "910", "--threads", "8", "--plan")
-rc, log = twin(TMP / "gpc4", *plan, "--memory-gb", "45")
+rc, log = dmo(TMP / "gpc4", *plan, "--memory-gb", "45")
 check("the memory of the initial conditions counts, and is warned of", rc == 0 and "memory: 42.1 GB of the 45 GB" in log
       and "WARNING: more than the memory: lower --particles" in log and "--pm-factor" not in log.split("WARNING")[1], log[-600:])
-rc, log = twin(TMP / "gpc4", *plan, "--memory-gb", "51", "--pm-factor", "3")
-rc2, log2 = twin(TMP / "gpc4", *plan, "--memory-gb", "51", "--pm-factor", "3", "--ics-only")
-rc3, log3 = twin(TMP / "gpc4", "--sim", "Gpc", "--particles", "9000", "--plan")
+rc, log = dmo(TMP / "gpc4", *plan, "--memory-gb", "51", "--pm-factor", "3")
+rc2, log2 = dmo(TMP / "gpc4", *plan, "--memory-gb", "51", "--pm-factor", "3", "--ics-only")
+rc3, log3 = dmo(TMP / "gpc4", "--sim", "Gpc", "--particles", "9000", "--plan")
 check("a disk without room for it is said", rc3 == 0 and " GB free on that disk: fewer --redshifts or another folder" in log3, log3[-600:])
 check("--ics-only: the memory is that of the initial conditions, not of a run that does not come", rc == rc2 == 0
       and "lower --particles or --pm-factor" in log and "memory: 42.1 GB of the 51 GB; disk: 30.5 GB in all\n" in log2 and "WARNING: more than" not in log2,
       log[-600:] + log2[-600:])
-said = [twin(TMP / "mesh", "--sim", "TNG300", "--code", code, "--plan", *more, env={"LAMINA_RAM_GB": ram, "LAMINA_FREE_GB": free, "LAMINA_FREE_DISK_GB": "2000", "LAMINA_GPU": "0"})[1]
+said = [dmo(TMP / "mesh", "--sim", "TNG300", "--code", code, "--plan", *more, env={"LAMINA_RAM_GB": ram, "LAMINA_FREE_GB": free, "LAMINA_FREE_DISK_GB": "2000", "LAMINA_GPU": "0"})[1]
         for code, ram, free, *more in (("pm", "64", "60", "--w0", "-0.9"), ("tree", "64", "60"), ("pm", "18", "10"), ("pm", "18", "17", "--ics-only"))]
 check("--plan: memory, disk, the force mesh, the dark energy; a mesh of one cell a particle spacing and too little free memory are warned of",
       re.search(r"  memory: .*; disk: .*\n  force mesh: 1872\^3 \(3 cells per particle spacing\)\n  dark energy: ", said[0]) and "  force mesh: 1248^3 (2 cells" in said[1]
       and said[2].endswith("  force mesh: 624^3 (1 cell per particle spacing)\n  WARNING: only 10 GB of memory is free now: quit other programs first\n"
                            "  WARNING: coarse forces: lower --particles\n")
       and "WARNING" not in said[0] + said[1] + said[3] and "force mesh" not in said[3], "".join(said))
-rc, log = twin(TMP / "gpc2", "--sim", "Gpc", "--seed", "7", "--code", "gadget4", "--write-only")
+rc, log = dmo(TMP / "gpc2", "--sim", "Gpc", "--seed", "7", "--code", "gadget4", "--write-only")
 mc = conf(TMP / "gpc2/ics/monofonic.conf")
 check("Gpc: 624^3 unless given, --seed another realisation, --code another code", rc == 0 and mc.get("GridRes") == "624"
       and mc.get("seed") == "7" and (TMP / "gpc2/gadget4/param.txt").exists(), log[-300:])
-rc, log = twin(TMP / "gpc3", "--sim", "TNG300", "--seed", "7", "--write-only")
+rc, log = dmo(TMP / "gpc3", "--sim", "TNG300", "--seed", "7", "--write-only")
 check("refused: --seed with a TNG box", rc != 0 and "--sim custom" in log, log[-300:])
-rc, log = twin(TMP / "cust", "--sim", "custom", "--box", "50", "--seed", "12345", "--particles", "64", "--write-only")
+rc, log = dmo(TMP / "cust", "--sim", "custom", "--box", "50", "--seed", "12345", "--particles", "64", "--write-only")
 mc = conf(TMP / "cust/ics/monofonic.conf")
 check("--sim custom: box, seed, particles", rc == 0 and mc.get("GridRes") == "64" and mc.get("seed") == "12345"
       and float(mc.get("BoxLength", 0)) == 50, log[-300:])
@@ -152,12 +152,12 @@ check("--sim custom: box, seed, particles", rc == 0 and mc.get("GridRes") == "64
 # ---- refusals ----
 for label, args in (("odd particle count", ("--particles", "625")), ("unknown --sim", ("--sim", "TNG999")),
                     ("custom without --box/--seed", ("--sim", "custom"))):
-    rc, log = twin(TMP / "bad", *args, "--write-only")
+    rc, log = dmo(TMP / "bad", *args, "--write-only")
     check(f"refused: {label}", rc != 0, log[-200:])
 
 # ---- speed options: mesh, time split, force cut, tolerances, start, SWIFT ----
 small = ("--sim", "custom", "--box", "21", "--seed", "1", "--particles", "64", "--write-only")
-rc, log = twin(TMP / "g_on", *small, "--pm-factor", "2", "--timesplit", "on", "--rcut", "4.5", "--accuracy", "fast")
+rc, log = dmo(TMP / "g_on", *small, "--pm-factor", "2", "--timesplit", "on", "--rcut", "4.5", "--accuracy", "fast")
 cfg = (TMP / "g_on/gadget4/Config.sh").read_text()
 par = {l.split()[0]: l.split()[1] for l in (TMP / "g_on/gadget4/param.txt").read_text().splitlines()
                   if len(l.split()) >= 2 and not l.startswith("%")}
@@ -168,7 +168,7 @@ check("--timesplit on: no ActivePartFracForPMinsteadOfEwald (Gadget-4 refuses it
 check("--accuracy fast: ErrTolForceAcc 0.01, ErrTolIntAccuracy 0.035, MaxSizeTimestep 0.04",
       float(par.get("ErrTolForceAcc", 0)) == 0.01 and float(par.get("ErrTolIntAccuracy", 0)) == 0.035
       and float(par.get("MaxSizeTimestep", 0)) == 0.04, str(par))
-rc, log = twin(TMP / "g_off", *small, "--timesplit", "off", "--accuracy", "high", "--rcut", "0", "--pm-factor", "1")
+rc, log = dmo(TMP / "g_off", *small, "--timesplit", "off", "--accuracy", "high", "--rcut", "0", "--pm-factor", "1")
 cfg = (TMP / "g_off/gadget4/Config.sh").read_text()
 par = (TMP / "g_off/gadget4/param.txt").read_text()
 check("--timesplit off --rcut 0 --pm-factor 1: TREEPM_NOTIMESPLIT + ActivePartFracForPMinsteadOfEwald; no RCUT line; "
@@ -177,33 +177,33 @@ check("--timesplit off --rcut 0 --pm-factor 1: TREEPM_NOTIMESPLIT + ActivePartFr
       and "PMGRID=64" in cfg, cfg)
 check("--accuracy high: ErrTolForceAcc 0.001", "ErrTolForceAcc 0.001\n" in par, par[:400])
 mc = conf(TMP / "g_off/ics/monofonic.conf")
-rc, log = twin(TMP / "loose", *small, "--accuracy", "loose")
+rc, log = dmo(TMP / "loose", *small, "--accuracy", "loose")
 par = (TMP / "loose/gadget4/param.txt").read_text() if rc == 0 else log
 check("--accuracy loose: ErrTolForceAcc 0.02, ErrTolIntAccuracy 0.07, MaxSizeTimestep 0.08, softening 1/20 spacing",
       "ErrTolForceAcc 0.02\n" in par and "ErrTolIntAccuracy 0.07\n" in par and "MaxSizeTimestep 0.08\n" in par
-      and json.loads((TMP / "loose/twin.json").read_text()).get("softening") == 0.05, par[:400])
-rc, log = twin(TMP / "loose2", *small, "--accuracy", "loose", "--softening", "0.025")
+      and json.loads((TMP / "loose/dmo.json").read_text()).get("softening") == 0.05, par[:400])
+rc, log = dmo(TMP / "loose2", *small, "--accuracy", "loose", "--softening", "0.025")
 check("--accuracy loose keeps a --softening given", rc == 0
-      and json.loads((TMP / "loose2/twin.json").read_text()).get("softening") == 0.025, log[-300:])
-rc, log = twin(TMP / "loose3", *small, "--accuracy", "loose", "--code", "swift")
+      and json.loads((TMP / "loose2/dmo.json").read_text()).get("softening") == 0.025, log[-300:])
+rc, log = dmo(TMP / "loose3", *small, "--accuracy", "loose", "--code", "swift")
 check("--accuracy loose is refused with SWIFT", rc != 0 and "Gadget-4" in log, log[-200:])
 check("monofonIC: ztarget = 0 (CLASS + Gadget HDF5 output stops without it); LPT 2 from z = 127",
       mc.get("ztarget") == "0" and mc.get("LPTorder") == "2", str(mc))
-rc, log = twin(TMP / "with space" / "tw", *small)
-pv = g4_values((TMP / "with space/tw/gadget4/param.txt").read_text()) if rc == 0 else {}
-sh = (TMP / "with space/tw/run_twin.sh").read_text() if rc == 0 else ""
-check("a twin folder with a space: every Gadget-4 value is one word; run_twin.sh changes into the quoted folder",
-      rc == 0 and pv and all(n == 2 for _, n in pv.values()) and f"cd '{TMP / 'with space/tw'}'" in sh,
+rc, log = dmo(TMP / "with space" / "run", *small)
+pv = g4_values((TMP / "with space/run/gadget4/param.txt").read_text()) if rc == 0 else {}
+sh = (TMP / "with space/run/run_dmo.sh").read_text() if rc == 0 else ""
+check("a run folder with a space: every Gadget-4 value is one word; run_dmo.sh changes into the quoted folder",
+      rc == 0 and pv and all(n == 2 for _, n in pv.values()) and f"cd '{TMP / 'with space/run'}'" in sh,
       log[-300:] + str(pv)[:300] + sh[:300])
-rc, log = twin(TMP / "lowfree", *small, env={"LAMINA_FREE_GB": "0.1"})
-rc2, log2 = twin(TMP / "highfree", *small, env={"LAMINA_FREE_GB": "100"})
+rc, log = dmo(TMP / "lowfree", *small, env={"LAMINA_FREE_GB": "0.1"})
+rc2, log2 = dmo(TMP / "highfree", *small, env={"LAMINA_FREE_GB": "100"})
 check("a warning when open programs leave less memory free than the run needs, none when enough is free",
       rc == 0 and "only 0.1 GB of memory is free now" in log and rc2 == 0 and "is free now" not in log2, log[-300:] + log2[-200:])
-rc, log = twin(TMP / "z49", *small, "--zstart", "49")
+rc, log = dmo(TMP / "z49", *small, "--zstart", "49")
 mc = conf(TMP / "z49/ics/monofonic.conf")
 check("--zstart 49: LPT 3 by default", rc == 0 and float(mc.get("zstart", 0)) == 49 and mc.get("LPTorder") == "3",
       str(mc))
-rc, log = twin(TMP / "sw", *small, "--code", "swift", "--pm-factor", "1.5", "--accuracy", "fast", "--redshifts", "1,0")
+rc, log = dmo(TMP / "sw", *small, "--code", "swift", "--pm-factor", "1.5", "--accuracy", "fast", "--redshifts", "1,0")
 y = (TMP / "sw/swift/params.yml").read_text() if (TMP / "sw/swift/params.yml").exists() else ""
 check("--code swift: params.yml with the mesh (1.5 x 64 = 96), epsilon_fmm 0.003, eta 0.035, a_begin 1/128",
       rc == 0 and "mesh_side_length: 96" in y and "epsilon_fmm: 0.003" in y and "eta: 0.035" in y
@@ -214,10 +214,10 @@ check("--code swift: snapshots in Mpc/h to <folder>/output (paths relative to <f
       and "UnitLength_in_cgs: 4.555" in y, y)
 zl = [l for l in (TMP / "sw/swift/outputs.txt").read_text().splitlines() if l and not l.startswith("#")]
 check("--code swift: outputs.txt lists z = 1, 0", [float(z) for z in zl] == [1.0, 0.0], str(zl))
-sh = (TMP / "sw/run_twin.sh").read_text()
-js = json.loads((TMP / "sw/twin.json").read_text())
-check("--code swift: run_twin.sh adds the SWIFT fields, then runs swift; twin.json says swift, mesh 96",
-      "twin --swift-ics ics/ics.hdf5" in sh and "--cosmology --self-gravity" in sh and js.get("code") == "swift"
+sh = (TMP / "sw/run_dmo.sh").read_text()
+js = json.loads((TMP / "sw/dmo.json").read_text())
+check("--code swift: run_dmo.sh adds the SWIFT fields, then runs swift; dmo.json says swift, mesh 96",
+      "dmo --swift-ics ics/ics.hdf5" in sh and "--cosmology --self-gravity" in sh and js.get("code") == "swift"
       and js.get("pm_mesh") == 96, sh + str(js))
 
 ics = TMP / "mock_ics.hdf5"
@@ -227,7 +227,7 @@ with h5py.File(ics, "w") as f:
     h.attrs["NumPart_Total"] = np.array([0, 1000, 0, 0, 0, 0], dtype=np.uint32)
     f.create_dataset("PartType1/Coordinates", data=np.zeros((1000, 3), np.float32))
 for attempt in (1, 2):
-    p = subprocess.run([str(LAMINA), "twin", "--swift-ics", str(ics)], capture_output=True, text=True)
+    p = subprocess.run([str(LAMINA), "dmo", "--swift-ics", str(ics)], capture_output=True, text=True)
     with h5py.File(ics, "r") as f:
         ok = ("Masses" in f["PartType1"] and f["PartType1/Masses"].shape == (1000,)
               and np.all(f["PartType1/Masses"][:] == np.float32(0.25))
@@ -241,7 +241,7 @@ for label, args in (("--code other", ("--code", "arepo")), ("--pm-factor 8", ("-
                     ("--timesplit maybe", ("--timesplit", "maybe")),
                     ("--timesplit with SWIFT", ("--code", "swift", "--timesplit", "on")),
                     ("--ranks with SWIFT", ("--code", "swift", "--ranks", "4"))):
-    rc, log = twin(TMP / "bad2", *small, *args)
+    rc, log = dmo(TMP / "bad2", *small, *args)
     check(f"refused: {label}", rc != 0, log[-200:])
 
 # ---- a SWIFT snapshot through the app's header lookups ----
@@ -271,22 +271,22 @@ for i, what in enumerate(("", ", with sides that differ by a rounding too")):
           side.get("box_mpc") == [0.0, 21.0] * 3 and side.get("redshift") == 0.0, p.stderr[-300:] + str(side)[:300])
 
 # ---- --code pm: settings, refusals, and a plane wave that must follow the Zel'dovich solution ----
-rc, log = twin(TMP / "pm", *small, "--code", "pm", "--redshifts", "1,0")
-js = json.loads((TMP / "pm/twin.json").read_text()) if rc == 0 else {}
-sh = (TMP / "pm/run_twin.sh").read_text() if rc == 0 else ""
-check("--code pm: a whole-number mesh (3 x 64 here), 80 steps, run_twin.sh runs lamina twin again on the folder",
+rc, log = dmo(TMP / "pm", *small, "--code", "pm", "--redshifts", "1,0")
+js = json.loads((TMP / "pm/dmo.json").read_text()) if rc == 0 else {}
+sh = (TMP / "pm/run_dmo.sh").read_text() if rc == 0 else ""
+check("--code pm: a whole-number mesh (3 x 64 here), 80 steps, run_dmo.sh runs lamina dmo again on the folder",
       rc == 0 and js.get("code") == "pm" and js.get("pm_mesh") == 192 and js.get("pm_steps") == 80
-      and " twin . " in sh and "--reuse-ics" in sh and "--write-only" not in sh, log[-300:] + sh[-300:])
+      and " dmo . " in sh and "--reuse-ics" in sh and "--write-only" not in sh, log[-300:] + sh[-300:])
 for args, why in ((("--pm-factor", "1.5"), "a mesh of 1.5 x"), (("--timesplit", "on"), "--timesplit"),
                   (("--accuracy", "fast"), "--accuracy"), (("--pm-steps", "1"), "1 step")):
-    rc, log = twin(TMP / "pm_bad", *small, "--code", "pm", *args)
+    rc, log = dmo(TMP / "pm_bad", *small, "--code", "pm", *args)
     check(f"--code pm refuses {why}", rc != 0, log[-200:])
-rc, log = twin(TMP / "pm_bad2", *small, "--pm-steps", "20")
+rc, log = dmo(TMP / "pm_bad2", *small, "--pm-steps", "20")
 check("--pm-steps without --code pm is refused", rc != 0, log[-200:])
 
 
 def growth(a, om=0.3089, ol=0.6911):
-    """D(a) (D ~ a early) and g_p = a^3 E dD/da of flat LCDM, as twin_pm.cc (the integral in u = a^2.5)"""
+    """D(a) (D ~ a early) and g_p = a^3 E dD/da of flat LCDM, as dmo_pm.cc (the integral in u = a^2.5)"""
     def e(x):
         return np.sqrt(om / x**3 + ol)
     u = np.linspace(0., a**2.5, 200001)
@@ -322,7 +322,7 @@ for tag, extra in (("pmw", ()), ("pmw0", ("--pm-offset", "0"))):
         g["Coordinates"] = np.mod(q + s0, L).astype(np.float32)
         g["Velocities"] = (100 * a0**-1.5 * g0 / d0 * s0).astype(np.float32)   # w = v / sqrt(a) = 100 p / a^1.5
         g["ParticleIDs"] = np.arange(n**3, dtype=np.uint32)
-    rc, log = twin(TMP / tag, "--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49",
+    rc, log = dmo(TMP / tag, "--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49",
                    "--redshifts", "0", "--code", "pm", "--reuse-ics", *extra)
     snap = TMP / tag / "output/snapshot_000.hdf5"
     if rc != 0 or not snap.exists():
@@ -361,8 +361,8 @@ ics_own = (TMP / "pmw/ics/ics.hdf5").read_bytes()
 (TMP / "pmfull/ics/ics.hdf5").write_bytes(ics_own)
 wave = ("--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49", "--redshifts", "0", "--code",
         "pm", "--threads", "1")
-one = twin(TMP / "pmw", *wave, "--reuse-ics")
-full = twin(TMP / "pmfull", *wave, "--reuse-ics", "--full-snapshots")
+one = dmo(TMP / "pmw", *wave, "--reuse-ics")
+full = dmo(TMP / "pmfull", *wave, "--reuse-ics", "--full-snapshots")
 if one[0] == full[0] == 0:
     a_file, b_file = (TMP / t / "output/snapshot_000.hdf5" for t in ("pmw", "pmfull"))
     with h5py.File(a_file) as fa, h5py.File(b_file) as fb:
@@ -382,16 +382,16 @@ if one[0] == full[0] == 0:
 else:
     check("--code pm: the compact and the full run", False, one[1][-300:] + full[1][-300:])
 wave = ("--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49", "--redshifts", "0", "--code", "pm", "--plan")
-said = [twin(TMP / "timed", *wave, *a)[1] for a in ((), ("--pm-steps", "40"))]
+said = [dmo(TMP / "timed", *wave, *a)[1] for a in ((), ("--pm-steps", "40"))]
 check("--plan says the time of the runs like it, and none where no such run was", "  time: about " in said[0] and "time:" not in said[1], said[0][-400:] + said[1][-400:])
 check("--reuse-ics leaves the ICs as they are", (TMP / "pmw/ics/ics.hdf5").read_bytes() == ics_own)
 
-# from the seed, with a stand-in for monofonIC: its ICs made compact in their place, and run_twin.sh by hand
+# from the seed, with a stand-in for monofonIC: its ICs made compact in their place, and run_dmo.sh by hand
 if sys.platform != "win32":
     seed = ("--sim", "custom", "--box", "70", "--seed", "3", "--particles", "24", "--redshifts", "0", "--code", "pm", "--pm-steps",
-            "5", "--monofonic", "./" + stand_in(TMP / "monofonIC").name)   # (from TMP, not from the twin's folder)
-    one = twin("icc", *seed, "--ics-only", cwd=TMP)
-    full = twin(TMP / "icf", *seed, "--ics-only", "--full-snapshots", cwd=TMP)
+            "5", "--monofonic", "./" + stand_in(TMP / "monofonIC").name)   # (from TMP, not from the run's folder)
+    one = dmo("icc", *seed, "--ics-only", cwd=TMP)
+    full = dmo(TMP / "icf", *seed, "--ics-only", "--full-snapshots", cwd=TMP)
     if one[0] == full[0] == 0:
         with h5py.File(TMP / "icc/ics/ics.hdf5") as fa, h5py.File(TMP / "icf/ics/ics.hdf5") as fb:
             ga, gb = fa["PartType1"], fb["PartType1"]
@@ -419,29 +419,29 @@ if sys.platform != "win32":
 
     def but(*other):
         return (*(w for o, v in zip(seed[::2], seed[1::2]) if o not in other for w in (o, v)), *other)
-    fresh, stamp = twin("fresh", *seed, cwd=TMP), made.stat().st_mtime_ns
-    rc, log = twin("icc", *seed, "--ics-only", cwd=TMP)
+    fresh, stamp = dmo("fresh", *seed, cwd=TMP), made.stat().st_mtime_ns
+    rc, log = dmo("icc", *seed, "--ics-only", cwd=TMP)
     check("--ics-only once more has nothing to do", rc == 0 and earlier in log and "running" not in log and "memory:" not in log and made.stat().st_mtime_ns == stamp, log[-400:])
-    plans = {" ".join(a): earlier in twin("icc", *but(*a), "--plan", cwd=TMP)[1] for a in (
+    plans = {" ".join(a): earlier in dmo("icc", *but(*a), "--plan", cwd=TMP)[1] for a in (
         (), ("--pm-steps", "9"), ("--redshifts", "1"), ("--w0", "-0.8"), ("--pm-factor", "1"), ("--particles", "22"), ("--seed", "4"), ("--box", "71"), ("--zstart", "100"),
         ("--lpt", "1"), ("--transfer", "eisenstein"), ("--invert",), ("--code", "tree"), ("--full-snapshots",))}
     check("  they serve other steps, outputs, dark energy or force mesh, and no other field or form", list(plans.values()) == 5 * [True] + 9 * [False], str(plans))
-    rc, log = twin("icc", *but("--monofonic", "/nowhere/monofonIC"), cwd=TMP)
+    rc, log = dmo("icc", *but("--monofonic", "/nowhere/monofonIC"), cwd=TMP)
     same = same_particles("icc/output/snapshot_000.hdf5", "fresh/output/snapshot_000.hdf5")
     check("  a run starts from them without monofonIC, and ends as one that made its own", rc == fresh[0] == 0 and earlier in log and same and made.stat().st_mtime_ns == stamp, log[-400:])
     # as monofonIC writes them they serve every code; --code pm makes them compact first
     plain = [a if a != "pm" else "tree" for a in seed if a not in ("--pm-steps", "5")]
-    twin("plain", *plain, "--ics-only", cwd=TMP)
-    served = [earlier in twin("plain", *a, "--plan", cwd=TMP)[1] for a in (plain, (*seed, "--full-snapshots"), seed)]
-    rc, log = twin("plain", *seed, "--ics-only", cwd=TMP)
+    dmo("plain", *plain, "--ics-only", cwd=TMP)
+    served = [earlier in dmo("plain", *a, "--plan", cwd=TMP)[1] for a in (plain, (*seed, "--full-snapshots"), seed)]
+    rc, log = dmo("plain", *seed, "--ics-only", cwd=TMP)
     check("  those of another code too", served == 3 * [True] and rc == 0 and earlier in log and same_particles("plain/ics/ics.hdf5", "icc/ics/ics.hdf5"), str(served) + log[-300:])
     # not when the file is another one since, nor after a monofonIC that failed
     os.utime(made, (1, 1))
-    changed = twin("icc", *seed, "--plan", cwd=TMP)[1]
+    changed = dmo("icc", *seed, "--plan", cwd=TMP)[1]
     (TMP / "fails").write_text(f"#!/bin/sh\n'{TMP / 'monofonIC'}' \"$@\"\nexit 1\n")
     (TMP / "fails").chmod(0o755)
-    failed = twin("fails here", *but("--monofonic", str(TMP / "fails")), "--ics-only", cwd=TMP)[0]
-    after = twin("fails here", *seed, "--plan", cwd=TMP)[1]
+    failed = dmo("fails here", *but("--monofonic", str(TMP / "fails")), "--ics-only", cwd=TMP)[0]
+    after = dmo("fails here", *seed, "--plan", cwd=TMP)[1]
     check("  a file changed since, or left by a monofonIC that failed, is made again", earlier not in changed + after and failed != 0 and (TMP / "fails here/ics/ics.hdf5").exists(), changed + after)
     # what the run takes: neither monofonIC's memory nor the disk of initial conditions
     big = TMP / "big/ics"
@@ -453,7 +453,7 @@ if sys.platform != "win32":
     says = []
     for d in (TMP / "nothing", big.parent):
         (big / "made.json").write_text(json.dumps(m))
-        says.append(twin(d, "--sim", "TNG300", "--code", "pm", "--plan", env={"LAMINA_RAM_GB": "24", "LAMINA_FREE_GB": "20"})[1])
+        says.append(dmo(d, "--sim", "TNG300", "--code", "pm", "--plan", env={"LAMINA_RAM_GB": "24", "LAMINA_FREE_GB": "20"})[1])
     took = [[float(re.search(k + r": ([\d.]+) GB", w)[1]) for k in ("memory", "disk")] for w in says]
     check("  --plan leaves out what making them takes", earlier in says[1] and took[1][0] < took[0][0] and took[1][1] < took[0][1], "".join(says))
     # its redshifts from another run's folder; twice, as the first time writes the script anew
@@ -462,37 +462,37 @@ if sys.platform != "win32":
         (TMP / d).mkdir(parents=True)
         with h5py.File(TMP / d / f"combined_{d[-3:]}.hdf5", "w") as f:
             f.create_group("Header").attrs.update({"Redshift": z, "Time": 1 / (1 + z)})
-    rc, log = twin("script", *(a for a in seed if a not in ("--redshifts", "0")), "--redshifts-of", "sims/X", "--write-only", cwd=TMP)
+    rc, log = dmo("script", *(a for a in seed if a not in ("--redshifts", "0")), "--redshifts-of", "sims/X", "--write-only", cwd=TMP)
     again = []
     for _ in range(2):
         shutil.rmtree(TMP / "script/output", ignore_errors=True)
-        again.append(subprocess.run(["bash", str(TMP / "script/run_twin.sh")], capture_output=True, text=True, cwd="/",
+        again.append(subprocess.run(["bash", str(TMP / "script/run_dmo.sh")], capture_output=True, text=True, cwd="/",
                                     env={k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}))
-    check("run_twin.sh runs a particle-mesh twin through and ends well, twice, with relative paths given", rc == 0
+    check("run_dmo.sh runs a particle-mesh DMO run through and ends well, twice, with relative paths given", rc == 0
           and [p.returncode for p in again] == [0, 0] and (TMP / "script/output/snapshot_001.hdf5").exists(), log[-300:] + str(again)[-600:])
     # (a group catalogue is no snapshot, but its header has the redshift; a number the folder lacks only where it is asked for)
     (TMP / "sims/X/groups_050").mkdir()
     with h5py.File(TMP / "sims/X/groups_050/fof_subhalo_tab_050.0.hdf5", "w") as f:
         f.create_group("Header").attrs.update({"Redshift": 0.5, "Time": 1 / 1.5, "BoxSize": 1.0, "HubbleParam": 0.7})
-    says = [twin("of", "--sim", "TNG300", "--code", "pm", "--redshifts-of", TMP / "sims/X", "--plan", *more)[1]
+    says = [dmo("of", "--sim", "TNG300", "--code", "pm", "--redshifts-of", TMP / "sims/X", "--plan", *more)[1]
             for more in ((), ("--snaps", "4,40,50,99"), ("--snaps", "4,99"))]
     check("--redshifts-of takes the snapshots in the folder; --snaps others too, and says which are interpolated",
           ["2 outputs from z = 1 to 0" in s for s in says] == [True, False, True] and "4 outputs from z = 1 to 0" in says[1]
           and [bool(re.search("interpolated: snapshot 40$", s, re.M)) for s in says] == [False, True, False], "".join(s[-600:] for s in says))
     # from an AppImage: this lamina is gone once the app closes, so the script takes another one, or says so at once
     image = {"APPIMAGE": "/x/Lamina.AppImage", "APPDIR": str(LAMINA.resolve().parent)}
-    rc, log = twin(TMP / "image", *seed, "--write-only", env=image, cwd=TMP)
+    rc, log = dmo(TMP / "image", *seed, "--write-only", env=image, cwd=TMP)
     said = {}
     for key, env in (("none", {}), ("wrong", {"LAMINA": "./no-such"}), ("own", {"LAMINA": "./" + LAMINA.name})):
-        p = subprocess.run(["bash", str(TMP / "image/run_twin.sh")], capture_output=True, text=True, cwd=LAMINA.parent,
+        p = subprocess.run(["bash", str(TMP / "image/run_dmo.sh")], capture_output=True, text=True, cwd=LAMINA.parent,
                            env={**{k: v for k, v in os.environ.items() if not k.startswith("SLURM_") and k != "LAMINA"}, **env})
         said[key] = (p.returncode, p.stderr[-200:], (TMP / "image/ics/ics.hdf5").exists())
-    check("run_twin.sh written from an AppImage: runs with LAMINA=<program>, without it stops before anything is made", rc == 0
+    check("run_dmo.sh written from an AppImage: runs with LAMINA=<program>, without it stops before anything is made", rc == 0
           and said["none"][0] != 0 and "set LAMINA" in said["none"][1] and not said["none"][2] and said["wrong"][0] != 0 and "is no program" in said["wrong"][1]
           and not said["wrong"][2] and said["own"][0] == 0 and (TMP / "image/output/snapshot_000.hdf5").exists(), str(said) + log[-300:])
     (TMP / "other image").mkdir()
-    rc, log = twin(TMP / "terminal", *seed, "--write-only", env={**image, "APPDIR": str(TMP / "other image")}, cwd=TMP)
-    check("... but not when only the terminal is an AppImage", rc == 0 and str(LAMINA.resolve()) in (TMP / "terminal/run_twin.sh").read_text(), log[-300:])
+    rc, log = dmo(TMP / "terminal", *seed, "--write-only", env={**image, "APPDIR": str(TMP / "other image")}, cwd=TMP)
+    check("... but not when only the terminal is an AppImage", rc == 0 and str(LAMINA.resolve()) in (TMP / "terminal/run_dmo.sh").read_text(), log[-300:])
 
 # the future: outputs below z = 0 (a > 1). The same plane wave to a = 2 and 5 in one run, and again with a stop at z = 0
 # and --continue: the steps, the mesh offsets and the snapshot numbers go on as in the straight run
@@ -510,10 +510,10 @@ pmf = ("--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n),
 for tag in ("pmf", "pmc"):
     (TMP / tag / "ics").mkdir(parents=True, exist_ok=True)
     (TMP / tag / "ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
-rc, log = twin(TMP / "pmf", *pmf, "--redshifts", "0,-0.5,-0.8", "--reuse-ics", "--pm-steps", "40", "--full-snapshots")
-rc1, log1 = twin(TMP / "pmc", *pmf, "--redshifts", "0", "--reuse-ics", "--pm-steps", "40", "--full-snapshots")
-js0 = json.loads((TMP / "pmc/twin.json").read_text())
-rc2, log2 = twin(TMP / "pmc", *pmf, "--redshifts=0,-0.5,-0.8", "--continue")
+rc, log = dmo(TMP / "pmf", *pmf, "--redshifts", "0,-0.5,-0.8", "--reuse-ics", "--pm-steps", "40", "--full-snapshots")
+rc1, log1 = dmo(TMP / "pmc", *pmf, "--redshifts", "0", "--reuse-ics", "--pm-steps", "40", "--full-snapshots")
+js0 = json.loads((TMP / "pmc/dmo.json").read_text())
+rc2, log2 = dmo(TMP / "pmc", *pmf, "--redshifts=0,-0.5,-0.8", "--continue")
 check("--code pm: runs past z = 0, straight and continued from the z = 0 snapshot", rc == 0 and rc1 == 0 and rc2 == 0,
       log[-300:] + log1[-300:] + log2[-300:])
 if rc == rc1 == rc2 == 0:
@@ -532,78 +532,97 @@ if rc == rc1 == rc2 == 0:
         check(f"--continue: snapshot_{i:03d} as the straight run's (x off by {np.abs(dx).max():.2g} Mpc/h, v by "
               f"{np.abs(wc - w).max() / np.abs(w).max():.1e})",
               ac == a1 and np.abs(dx).max() < 5e-5 and np.abs(wc - w).max() < 1e-3 * np.abs(w).max())
-    js1 = json.loads((TMP / "pmc/twin.json").read_text())
+    js1 = json.loads((TMP / "pmc/dmo.json").read_text())
     with h5py.File(TMP / "pmc/output/snapshot_001.hdf5") as f:
-        check("--continue: full snapshots after full ones (from twin.json)", f["PartType1/Coordinates"].compression is None
+        check("--continue: full snapshots after full ones (from dmo.json)", f["PartType1/Coordinates"].compression is None
               and js1.get("compact_snapshots") is False, str(js1))
-    check("--continue: the twin's own steps (40, from twin.json), its snapshot_000 kept, twin.json lists every output",
+    check("--continue: the run's own steps (40, from dmo.json), its snapshot_000 kept, dmo.json lists every output",
           "of 40" not in log2 and js1["pm_steps"] == 40 and np.allclose(js1["redshifts"], [0, -0.5, -0.8])
           and {k: v for k, v in js1.items() if k != "redshifts"} == {k: v for k, v in js0.items() if k != "redshifts"}
           and len(list((TMP / "pmc/output").glob("snapshot_*.hdf5"))) == 3, str(js1))
-rc, log = twin(TMP / "pmc", *pmf, "--redshifts=0,-0.5", "--continue")
+rc, log = dmo(TMP / "pmc", *pmf, "--redshifts=0,-0.5", "--continue")
 check("--continue with no output after the last snapshot is refused", rc != 0 and "no output redshift after" in log, log[-300:])
+# a run made before 2027: twin.json and 'lamina twin'
+shutil.copytree(TMP / "pmc", TMP / "old")
+(TMP / "old/dmo.json").rename(TMP / "old/twin.json")
+rc, log = dmo(TMP / "old", *pmf, "--redshifts=0", "--write-only")
+check("a finished run with a twin.json is refused as one with a dmo.json", rc != 0 and "holds a DMO run's snapshots already" in log, log[-300:])
+p = subprocess.run([str(LAMINA), "twin", str(TMP / "old"), *pmf, "--redshifts=-0.85", "--continue"], capture_output=True, text=True)
+js = json.loads((TMP / "old/twin.json").read_text())
+check("'lamina twin --continue' goes on with it, by the steps in its twin.json, which lists the new output too",
+      p.returncode == 0 and js["pm_steps"] == 40 and np.allclose(js["redshifts"], [0, -0.5, -0.8, -0.85]) and not (TMP / "old/dmo.json").exists()
+      and len(list((TMP / "old/output").glob("snapshot_*.hdf5"))) == 4, (p.stdout + p.stderr)[-300:] + str(js))
 shutil.copytree(TMP / "pmc", TMP / "again")
 # a finished run: its snapshots are not written over, its own initial conditions can be made again (--ics-only), and
 # only the same ones
-rc, log = twin(TMP / "again", *pmf, "--redshifts=0")
-check("a new run in the folder of a finished one is refused", rc != 0 and "holds a twin's snapshots already" in log and "--reuse-ics" in log, log[-300:])
-before = {f: (TMP / "again" / f).read_bytes() for f in ("twin.json", "output/snapshot_000.hdf5")}
+rc, log = dmo(TMP / "again", *pmf, "--redshifts=0")
+check("a new run in the folder of a finished one is refused", rc != 0 and "holds a DMO run's snapshots already" in log and "--reuse-ics" in log, log[-300:])
+before = {f: (TMP / "again" / f).read_bytes() for f in ("dmo.json", "output/snapshot_000.hdf5")}
 if sys.platform != "win32":
     mono = ("--monofonic", str(stand_in(TMP / "monofonIC")))
     (TMP / "again/ics/ics.hdf5").unlink()
-    rc, log = twin(TMP / "again", *pmf, "--redshifts=0", "--ics-only", *mono)
+    rc, log = dmo(TMP / "again", *pmf, "--redshifts=0", "--ics-only", *mono)
     check("--ics-only on a finished run: its initial conditions made again, settings and snapshots left as they are",
           rc == 0 and (TMP / "again/ics/ics.hdf5").exists() and all((TMP / "again" / f).read_bytes() == b for f, b in before.items()), log[-300:])
-    rc, log = twin(TMP / "again", *(a if a != "1" else "2" for a in pmf), "--ics-only", *mono)
-    check("--ics-only on a finished run with another seed is refused", rc != 0 and "a run of another twin" in log
-          and (TMP / "again/twin.json").read_bytes() == before["twin.json"], log[-300:])
-    rc, log = twin(TMP / "again", *pmf, "--redshifts=0", "--ics-only", "--reuse-ics", *mono)
-    check("... and with --reuse-ics (for a --check): the settings stay too", rc == 0 and (TMP / "again/twin.json").read_bytes() == before["twin.json"], log[-300:])
+    rc, log = dmo(TMP / "again", *(a if a != "1" else "2" for a in pmf), "--ics-only", *mono)
+    check("--ics-only on a finished run with another seed is refused", rc != 0 and "holds another DMO run" in log
+          and (TMP / "again/dmo.json").read_bytes() == before["dmo.json"], log[-300:])
+    rc, log = dmo(TMP / "again", *pmf, "--redshifts=0", "--ics-only", "--reuse-ics", *mono)
+    check("... and with --reuse-ics (for a --check): the settings stay too", rc == 0 and (TMP / "again/dmo.json").read_bytes() == before["dmo.json"], log[-300:])
+    # a run made before 2027 has a run_twin.sh: that is its script, also of a run made once more
+    shutil.copytree(TMP / "again", TMP / "older")
+    (TMP / "older/dmo.json").rename(TMP / "older/twin.json")
+    (TMP / "older/run_dmo.sh").rename(TMP / "older/run_twin.sh")
+    rc, log = dmo(TMP / "older", *pmf, "--redshifts=0", "--ics-only", *mono)
+    check("--ics-only on a run made before 2027: its settings stay", rc == 0 and (TMP / "older/twin.json").read_bytes() == before["dmo.json"], log[-300:])
+    rc, log = dmo(TMP / "older", *pmf, "--redshifts=0", "--reuse-ics", "--pm-steps", "10")
+    check("--reuse-ics on it: its own files say what it is now", rc == 0 and json.loads((TMP / "older/twin.json").read_text())["pm_steps"] == 10
+          and "'--pm-steps' '10'" in (TMP / "older/run_twin.sh").read_text() and not any((TMP / "older" / f).exists() for f in ("dmo.json", "run_dmo.sh")), log[-300:])
     # a run that stopped before its first snapshot has settings of its own too; and the file of --check is where the user is
     shutil.copytree(TMP / "again", TMP / "begun", ignore=shutil.ignore_patterns("snapshot_*"))
     (TMP / "begun/pm/restart.hdf5").write_bytes(b"")
-    rc, log = twin(TMP / "begun", *pmf, "--ics-only", "--reuse-ics", "--check", os.path.relpath(TMP / "again/ics/ics.hdf5"), "--check-grid", "16")
-    check("--ics-only on a run that stopped, with a relative --check: its settings stay", rc == 0 and (TMP / "begun/twin.json").read_bytes() == before["twin.json"], log[-300:])
-# --reuse-ics over a finished run: the same twin only, and its snapshots are out of the way of a run that is cut off
+    rc, log = dmo(TMP / "begun", *pmf, "--ics-only", "--reuse-ics", "--check", os.path.relpath(TMP / "again/ics/ics.hdf5"), "--check-grid", "16")
+    check("--ics-only on a run that stopped, with a relative --check: its settings stay", rc == 0 and (TMP / "begun/dmo.json").read_bytes() == before["dmo.json"], log[-300:])
+# --reuse-ics over a finished run: the same run only, and its snapshots are out of the way of a run that is cut off
 had = {f.name: f.read_bytes() for f in (TMP / "again/output").glob("snapshot_*.hdf5")}
-rc, log = twin(TMP / "again", *(a if a != "1" else "1000001" for a in pmf), "--redshifts=0", "--reuse-ics")
-check("--reuse-ics with another seed over a finished run is refused", rc != 0 and "a run of another twin" in log, log[-300:])
-rc, log = twin(TMP / "again", *pmf, "--redshifts=0", "--reuse-ics", "--pm-steps", "10", "--restart-minutes", "0.000001", env={"LAMINA_JOB_SECONDS_LEFT": "300"})
+rc, log = dmo(TMP / "again", *(a if a != "1" else "1000001" for a in pmf), "--redshifts=0", "--reuse-ics")
+check("--reuse-ics with another seed over a finished run is refused", rc != 0 and "holds another DMO run" in log, log[-300:])
+rc, log = dmo(TMP / "again", *pmf, "--redshifts=0", "--reuse-ics", "--pm-steps", "10", "--restart-minutes", "0.000001", env={"LAMINA_JOB_SECONDS_LEFT": "300"})
 check("--reuse-ics over a finished run that is cut off: the earlier snapshots are kept under another name", rc == 75 and len(had) == 3
       and {f.name: f.read_bytes() for f in (TMP / "again/output").iterdir()} == {k + ".earlier": v for k, v in had.items()}, log[-300:])
-rc, log = twin(TMP / "again", *pmf, "--continue")
+rc, log = dmo(TMP / "again", *pmf, "--continue")
 check("... and go once the new run is done", rc == 0 and [f.name for f in (TMP / "again/output").iterdir()] == ["snapshot_000.hdf5"], log[-300:])
-# a redshift of more than six digits: --continue knows the snapshot it has, also from a twin.json that rounds it
+# a redshift of more than six digits: --continue knows the snapshot it has, also from a dmo.json that rounds it
 long_z = "10.9756433,0"
-rc, log = twin(TMP / "again", *pmf, "--redshifts", long_z, "--reuse-ics", "--pm-steps", "10")
-check("twin.json keeps the redshifts as they were given", rc == 0 and json.loads((TMP / "again/twin.json").read_text())["redshifts"] == [10.9756433, 0], log[-300:])
+rc, log = dmo(TMP / "again", *pmf, "--redshifts", long_z, "--reuse-ics", "--pm-steps", "10")
+check("dmo.json keeps the redshifts as they were given", rc == 0 and json.loads((TMP / "again/dmo.json").read_text())["redshifts"] == [10.9756433, 0], log[-300:])
 for given in (long_z, "10.9756,0"):
     for f in (TMP / "again/output").glob("snapshot_00[1-9].hdf5"):
         f.unlink()
-    rc, log = twin(TMP / "again", *pmf, f"--redshifts={given}", "--continue")
+    rc, log = dmo(TMP / "again", *pmf, f"--redshifts={given}", "--continue")
     check(f"--continue after a snapshot at z = 10.9756433, asked for {given}: only the one after it",
-          rc == 0 and len(list((TMP / "again/output").glob("snapshot_*.hdf5"))) == 2 and len(json.loads((TMP / "again/twin.json").read_text())["redshifts"]) == 2, log[-300:])
+          rc == 0 and len(list((TMP / "again/output").glob("snapshot_*.hdf5"))) == 2 and len(json.loads((TMP / "again/dmo.json").read_text())["redshifts"]) == 2, log[-300:])
 # one program at a time in a folder: a second one is refused while the first goes on
-going = subprocess.Popen([str(LAMINA), "twin", str(TMP / "again"), *pmf, "--reuse-ics", "--pm-steps", "4000", "--restart-minutes", "0.001"],
+going = subprocess.Popen([str(LAMINA), "dmo", str(TMP / "again"), *pmf, "--reuse-ics", "--pm-steps", "4000", "--restart-minutes", "0.001"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 for _ in range(600):
     if (TMP / "again/pm/restart.hdf5").exists() or going.poll() is not None:
         break
     time.sleep(0.05)
 for args in (("--continue",), ("--reuse-ics",), ("--write-only",), ("--plan",)):
-    rc, log = twin(TMP / "again", *pmf, *args)
-    check(f"{args[0]} in the folder of a run that is going: refused", rc != 0 and "is running in" in log and (sys.platform == "win32" or f"lamina twin, process {going.pid}" in log), log[-300:])
+    rc, log = dmo(TMP / "again", *pmf, *args)
+    check(f"{args[0]} in the folder of a run that is going: refused", rc != 0 and "is running in" in log and (sys.platform == "win32" or f"lamina dmo, process {going.pid}" in log), log[-300:])
 going.kill()
 going.wait()
-rc, log = twin(TMP / "again", *pmf, "--reuse-ics")
+rc, log = dmo(TMP / "again", *pmf, "--reuse-ics")
 check("a run that was killed leaves its folder free (and its restart file)", rc != 0 and "--continue goes on" in log, log[-300:])
-# dark energy of more digits than a twin.json has: the stopped run goes on with its own
+# dark energy of more digits than a dmo.json has: the stopped run goes on with its own
 (TMP / "digits/ics").mkdir(parents=True)
 shutil.copy(TMP / "again/ics/ics.hdf5", TMP / "digits/ics/ics.hdf5")
-rc, log = twin(TMP / "digits", *pmf, "--w0=-0.83333333333", "--reuse-ics", "--pm-steps", "8", "--restart-minutes", "0.000001", env={"LAMINA_JOB_SECONDS_LEFT": "300"})
-rc2, log2 = twin(TMP / "digits", *pmf, "--w0=-0.833333", "--continue")
+rc, log = dmo(TMP / "digits", *pmf, "--w0=-0.83333333333", "--reuse-ics", "--pm-steps", "8", "--restart-minutes", "0.000001", env={"LAMINA_JOB_SECONDS_LEFT": "300"})
+rc2, log2 = dmo(TMP / "digits", *pmf, "--w0=-0.833333", "--continue")
 check("--continue with w0 = -0.833333 of a run with -0.83333333333", rc == 75 and rc2 == 0 and (TMP / "digits/output/snapshot_000.hdf5").exists(), log[-300:] + log2[-300:])
-# run_twin.sh starts Gadget-4 itself: its folder is held as long as that goes
+# run_dmo.sh starts Gadget-4 itself: its folder is held as long as that goes
 if sys.platform != "win32":
     for name, does in (("mpirun", 'shift 2; exec "$@"'), ("Gadget4", 'echo "$@" >> started; exec sleep 60')):
         (TMP / "stand-in").mkdir(exist_ok=True)
@@ -611,29 +630,29 @@ if sys.platform != "win32":
         (TMP / "stand-in" / name).chmod(0o755)
     held = [*small[:-1], "--code", "gadget4", "--ranks", "2", "--monofonic", str(TMP / "monofonIC"), "--gadget4", str(TMP / "stand-in/Gadget4")]
     path = {"PATH": f"{TMP / 'stand-in'}:{os.environ['PATH']}"}
-    rc, log = twin(TMP / "held", *held, "--write-only", env=path)
-    going = subprocess.Popen(["bash", str(TMP / "held/run_twin.sh")], env={**os.environ, **path}, start_new_session=True)
+    rc, log = dmo(TMP / "held", *held, "--write-only", env=path)
+    going = subprocess.Popen(["bash", str(TMP / "held/run_dmo.sh")], env={**os.environ, **path}, start_new_session=True)
     for _ in range(600):
         if (TMP / "held/started").exists() or going.poll() is not None:
             break
         time.sleep(0.05)
-    rc2, log2 = twin(TMP / "held", *held, "--reuse-ics", env=path)
-    again = subprocess.run(["bash", str(TMP / "held/run_twin.sh")], env={**os.environ, **path}, capture_output=True, text=True, timeout=60)
-    check("run_twin.sh of a Gadget-4 twin: no second run while Gadget-4 goes, from lamina or the script", rc == 0 and rc2 != 0 and "(run_twin.sh, process" in log2
+    rc2, log2 = dmo(TMP / "held", *held, "--reuse-ics", env=path)
+    again = subprocess.run(["bash", str(TMP / "held/run_dmo.sh")], env={**os.environ, **path}, capture_output=True, text=True, timeout=60)
+    check("run_dmo.sh of a Gadget-4 DMO run: no second run while Gadget-4 goes, from lamina or the script", rc == 0 and rc2 != 0 and "(run_dmo.sh, process" in log2
           and again.returncode != 0 and (TMP / "held/started").read_text() == "gadget4/param.txt\n", log[-300:] + log2[-300:])
     os.killpg(going.pid, 9)
     going.wait()
-    rc, log = twin(TMP / "held", *held, "--plan", env=path)
+    rc, log = dmo(TMP / "held", *held, "--plan", env=path)
     check("... and free again when it has ended", rc == 0, log[-300:])
-rc, log = twin(TMP / "pmc", *(a if a != str(n) else "16" for a in pmf), "--redshifts=-0.9", "--continue")
-check("--continue with another particle count is refused", rc != 0 and "not of this twin" in log, log[-300:])
-rc, log = twin(TMP / "pmz", *small, "--code", "pm", "--redshifts", "0,-1")
+rc, log = dmo(TMP / "pmc", *(a if a != str(n) else "16" for a in pmf), "--redshifts=-0.9", "--continue")
+check("--continue with another particle count is refused", rc != 0 and "not of this run" in log, log[-300:])
+rc, log = dmo(TMP / "pmz", *small, "--code", "pm", "--redshifts", "0,-1")
 check("--redshifts -1 (an infinite scale factor) is refused", rc != 0, log[-300:])
-rc, log = twin(TMP / "pmz", *small, "--code", "pm", "--redshifts", "")
+rc, log = dmo(TMP / "pmz", *small, "--code", "pm", "--redshifts", "")
 check("--redshifts without a redshift is refused", rc > 0 and "--redshifts takes one or more" in log, f"exit {rc}: {log[-300:]}")
-rc, log = twin(TMP / "g4f", *small, "--redshifts", "0,-0.5")
+rc, log = dmo(TMP / "g4f", *small, "--redshifts", "0,-0.5")
 par = (TMP / "g4f/gadget4/param.txt").read_text() if rc == 0 else ""
-rc2, log2 = twin(TMP / "swf", *small, "--redshifts", "0,-0.5", "--code", "swift")
+rc2, log2 = dmo(TMP / "swf", *small, "--redshifts", "0,-0.5", "--code", "swift")
 yml = (TMP / "swf/swift/params.yml").read_text() if rc2 == 0 else ""
 check("--redshifts 0,-0.5: Gadget-4's TimeMax and SWIFT's a_end are 2",
       "\nTimeMax 2\n" in par and "\n  a_end: 2\n" in yml, log[-300:] + log2[-300:])
@@ -645,7 +664,7 @@ pmc = ("--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n),
 for tag in ("pmr1", "pmr"):
     (TMP / tag / "ics").mkdir(parents=True, exist_ok=True)
     (TMP / tag / "ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
-rc1, log1 = twin(TMP / "pmr1", *pmc, "--reuse-ics", "--restart-minutes", "0.000001")
+rc1, log1 = dmo(TMP / "pmr1", *pmc, "--reuse-ics", "--restart-minutes", "0.000001")
 check("--code pm --restart-minutes: a restart file after every step here, none left when the run is done",
       rc1 == 0 and log1.count("restart file after step") >= 10 and not (TMP / "pmr1/pm/restart.hdf5").exists(), log1[-500:])
 
@@ -662,7 +681,7 @@ for tag, env in (("pmroom", {"LAMINA_FREE_GB": "8"}), ("pmtight", {"LAMINA_FREE_
                  ("pmbare", {"LAMINA_FREE_GB": "8"})):
     (TMP / tag / "ics").mkdir(parents=True, exist_ok=True)
     (TMP / tag / "ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
-    rc, log = twin(TMP / tag, *(full if tag != "pmbare" else [a for a in full if a not in ("--restart-minutes", "0.000001")]),
+    rc, log = dmo(TMP / tag, *(full if tag != "pmbare" else [a for a in full if a not in ("--restart-minutes", "0.000001")]),
                    *(("--memory-gb", "0.05") if tag == "pmplan" else ()), env=env)
     found = re.search(r"(\d+) steps in .*\((\d+) forces", log)
     steps[tag] = tuple(map(int, found.groups())) if rc == 0 and found else log[-400:]
@@ -673,10 +692,10 @@ check(f"--code pm: a restart file after each of {m} steps takes no force of its 
 check("... and the snapshots are the same to the bit, as those of a run without restart files",
       all(contents("pmroom", i) == contents(tag, i) for tag in ("pmtight", "pmplan", "pmbare") for i in range(3)))
 short = {"LAMINA_JOB_SECONDS_LEFT": "300"}
-rc, log = twin(TMP / "pmr", *pmc, "--reuse-ics", env=short)
+rc, log = dmo(TMP / "pmr", *pmc, "--reuse-ics", env=short)
 check("--code pm at a time limit: exit 75, a restart file, how to go on", rc == 75 and "--continue" in log
       and (TMP / "pmr/pm/restart.hdf5").exists() and "restart file after step 1 " in log, log[-500:])
-settings = (TMP / "pmr/twin.json").read_text()
+settings = (TMP / "pmr/dmo.json").read_text()
 for args, why, word in ((("--reuse-ics",), "a new run over a stopped one", "--continue goes on"),
                         (("--continue", "--pm-steps", "14"), "--continue with other steps", "--pm-steps 12"),
                         (("--continue", "--pm-factor", "2"), "--continue with another mesh", "--pm-factor 3"),
@@ -686,14 +705,14 @@ for args, why, word in ((("--reuse-ics",), "a new run over a stopped one", "--co
     for o in ("--pm-steps", "--redshifts", "--seed"):
         if o in args:
             del base[base.index(o):base.index(o) + 2]
-    rc, log = twin(TMP / "pmr", *base, *args)
+    rc, log = dmo(TMP / "pmr", *base, *args)
     check(f"refused: {why}", rc == 1 and word in log, log[-300:])
 # (the tree run's restart file: the same)
 (TMP / "trr/ics").mkdir(parents=True, exist_ok=True)
 (TMP / "trr/ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
 tree = [a if a != "pm" else "tree" for a in pmc[:pmc.index("--pm-steps")]]
-rc, log = twin(TMP / "trr", *tree, "--redshifts", "40,30", "--reuse-ics", "--restart-minutes", "0.000001", env=short)
-rc2, log2 = twin(TMP / "trr", *[a if a != "1" else "777" for a in tree], "--redshifts", "40,30", "--continue", env=short)
+rc, log = dmo(TMP / "trr", *tree, "--redshifts", "40,30", "--reuse-ics", "--restart-minutes", "0.000001", env=short)
+rc2, log2 = dmo(TMP / "trr", *[a if a != "1" else "777" for a in tree], "--redshifts", "40,30", "--continue", env=short)
 check("refused: --continue of a tree run with another seed", rc == 75 and (TMP / "trr/tree/restart.hdf5").exists() and rc2 == 1
       and "other settings: --seed 1 " in log2, log[-300:] + log2[-300:])
 # a disk with room for one restart file (a small library tells how much is free): the old one goes first where the run stops,
@@ -717,16 +736,16 @@ int statvfs(const char* path, struct statvfs* s) {
         file = TMP / tag / code / "restart.hdf5"
         was, need = file.read_bytes(), 1.01 * each * n**3 + 1e6
         disk = {**short, "LD_PRELOAD": str(TMP / "disk.so"), "RESTART": str(file)}
-        rc, log = twin(TMP / tag, *args, "--continue", env={**disk, "ROOM": str(len(was) + 8192)})
+        rc, log = dmo(TMP / tag, *args, "--continue", env={**disk, "ROOM": str(len(was) + 8192)})
         kept = file.read_bytes() == was
-        rc2, log2 = twin(TMP / tag, *args, "--continue", env={**disk, "ROOM": str(int(need + len(was) / 2))})
+        rc2, log2 = dmo(TMP / tag, *args, "--continue", env={**disk, "ROOM": str(int(need + len(was) / 2))})
         check(f"--code {code}: no room for a second restart file at the stop: the old one makes room; for none at all: it stays",
               rc == 1 and "no room for the restart file" in log and "gone" not in log and kept and rc2 == 75 and "no room" not in log2
               and file.read_bytes() != was and not list(file.parent.glob("*.part")), f"{rc} {kept} {log[-300:]} {rc2} {log2[-300:]}")
 jobs = 1
 rc = 75
 while rc == 75 and jobs < 30:   # (--continue takes the steps and outputs from the restart file)
-    rc, log = twin(TMP / "pmr", *pmc[:pmc.index("--pm-steps")], "--continue", env=short)
+    rc, log = dmo(TMP / "pmr", *pmc[:pmc.index("--pm-steps")], "--continue", env=short)
     jobs += 1
 off = []
 if rc == 0 and rc1 == 0:
@@ -741,11 +760,11 @@ if rc == 0 and rc1 == 0:
 check(f"--code pm: a chain of {jobs} jobs gives the snapshots of a run in one go (x within "
       f"{max([o[0] for o in off] or [9]):.1e} Mpc/h, v within {max([o[1] for o in off] or [9]):.1e})",
       jobs > 8 and len(off) == 3 and all(o[0] < 5e-5 and o[1] < 1e-3 and o[2] and o[3] for o in off), log[-500:])
-check("--code pm: the finished chain leaves no restart file; twin.json as first written",
-      not (TMP / "pmr/pm/restart.hdf5").exists() and (TMP / "pmr/twin.json").read_text() == settings)
-rc, log = twin(TMP / "pmr", *pmc, "--continue")
+check("--code pm: the finished chain leaves no restart file; dmo.json as first written",
+      not (TMP / "pmr/pm/restart.hdf5").exists() and (TMP / "pmr/dmo.json").read_text() == settings)
+rc, log = dmo(TMP / "pmr", *pmc, "--continue")
 check("refused: --continue of a finished run", rc == 1 and "no output redshift after the last snapshot" in log, log[-300:])
-rc, log = twin(TMP / "pmr0", *pmc, "--continue")
+rc, log = dmo(TMP / "pmr0", *pmc, "--continue")
 check("refused: --continue with nothing to go on from", rc == 1 and "no restart file, and no snapshot" in log, log[-300:])
 # the same when the stopped run had gone on from a snapshot: past z = 0 in a chain of jobs, against the straight run pmf
 if (TMP / "pmc/output/snapshot_000.hdf5").exists():
@@ -753,10 +772,10 @@ if (TMP / "pmc/output/snapshot_000.hdf5").exists():
     (TMP / "pmd/ics").mkdir(parents=True, exist_ok=True)
     (TMP / "pmd/ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
     (TMP / "pmd/output/snapshot_000.hdf5").write_bytes((TMP / "pmc/output/snapshot_000.hdf5").read_bytes())
-    (TMP / "pmd/twin.json").write_text((TMP / "pmc/twin.json").read_text())
+    (TMP / "pmd/dmo.json").write_text((TMP / "pmc/dmo.json").read_text())
     rc, jobs = 75, 0
     while rc == 75 and jobs < 120:
-        rc, log = twin(TMP / "pmd", *pmf, "--redshifts=0,-0.5,-0.8", "--continue", env=short)
+        rc, log = dmo(TMP / "pmd", *pmf, "--redshifts=0,-0.5,-0.8", "--continue", env=short)
         jobs += 1
     off = []
     for i in (1, 2):
@@ -775,7 +794,7 @@ if (TMP / "pmc/output/snapshot_000.hdf5").exists():
 for src, want in (("Battery Power", True), ("AC Power", False)):
     (TMP / "bin/pmset").write_text(f"#!/bin/sh\necho \"Now drawing from '{src}'\"\n")
     (TMP / "bin/pmset").chmod(0o755)
-    rc, log = twin(TMP / "pmr", *pmc, "--reuse-ics", env={"PATH": os.pathsep.join([str(TMP / "bin"), os.environ.get("PATH", "")])})
+    rc, log = dmo(TMP / "pmr", *pmc, "--reuse-ics", env={"PATH": os.pathsep.join([str(TMP / "bin"), os.environ.get("PATH", "")])})
     check(f"a run on '{src}': {'a' if want else 'no'} warning about the charger", rc == 0
           and ("runs on its battery" in log) == want, log[:500])
 
@@ -792,7 +811,7 @@ with h5py.File(TMP / "pme/ics/ics.hdf5", "w") as f:
     g["Coordinates"] = np.mod(q + (L / n - 1e-6), L)                       # float64
     g["Velocities"] = np.zeros((n**3, 3), np.float32)
     g["ParticleIDs"] = np.arange(n**3, dtype=np.uint32)
-rc, log = twin(TMP / "pme", "--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49",
+rc, log = dmo(TMP / "pme", "--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49",
                "--redshifts", "0", "--code", "pm", "--pm-steps", "2", "--reuse-ics")
 snap = TMP / "pme/output/snapshot_000.hdf5"
 if rc == 0 and snap.exists():
@@ -839,14 +858,14 @@ glass = (np.stack(np.meshgrid(*[np.arange(m)] * 3, indexing="ij"), -1).reshape(-
          + rng.uniform(-0.3, 0.3, (m ** 3, 3))) * box / m
 for tag in ("same", "other"):
     (TMP / tag / "ics").mkdir(parents=True)
-    write(TMP / tag / "ics/ics.hdf5", displaced(lat, psi), box)                      # the twin's ICs (Mpc/h)
+    write(TMP / tag / "ics/ics.hdf5", displaced(lat, psi), box)                      # the run's ICs (Mpc/h)
 write(TMP / "tng_same.hdf5", displaced(glass, psi) * 1000 / 0.6774, box * 1000 / 0.6774)   # h-free kpc
 write(TMP / "tng_other.hdf5", displaced(glass, field(99)) * 1000 / 0.6774, box * 1000 / 0.6774)
 common = ("--sim", "custom", "--box", str(box), "--seed", "1", "--particles", str(n), "--reuse-ics", "--ics-only",
           "--check-grid", "32")
-rc, log = twin(TMP / "same", *common, "--check", str(TMP / "tng_same.hdf5"))
+rc, log = dmo(TMP / "same", *common, "--check", str(TMP / "tng_same.hdf5"))
 check("seed check: the same field passes (exit 0)", rc == 0, log[-400:])
-rc, log = twin(TMP / "other", *common, "--check", str(TMP / "tng_other.hdf5"))
+rc, log = dmo(TMP / "other", *common, "--check", str(TMP / "tng_other.hdf5"))
 check("seed check: another field stops (exit 1)", rc == 1, log[-400:])
 
 # ---- the mirror universe (--invert) ----
@@ -856,33 +875,33 @@ soft = 0.1 * psi                 # (small displacements, as real ICs': the densi
 write(TMP / "mirror/ics/ics.hdf5", displaced(lat, -soft), box)
 write(TMP / "mirror_bad/ics/ics.hdf5", displaced(lat, soft), box)
 write(TMP / "tng_soft.hdf5", displaced(np.stack(np.meshgrid(*[np.arange(m)] * 3, indexing="ij"), -1).reshape(-1, 3) * box / m, soft), box)
-rc, log = twin(TMP / "mirror", *common, "--invert", "--check", str(TMP / "tng_soft.hdf5"))
+rc, log = dmo(TMP / "mirror", *common, "--invert", "--check", str(TMP / "tng_soft.hdf5"))
 mc = conf(TMP / "mirror/ics/monofonic.conf")
-js = json.loads((TMP / "mirror/twin.json").read_text())
-check("--invert: monofonIC's DoInversion on, twin.json says inverted, and the seed check passes for the field with "
+js = json.loads((TMP / "mirror/dmo.json").read_text())
+check("--invert: monofonIC's DoInversion on, dmo.json says inverted, and the seed check passes for the field with "
       "its sign flipped", rc == 0 and mc.get("DoInversion") == "yes" and js.get("inverted") is True, log[-400:] + str(mc))
-rc, log = twin(TMP / "mirror_bad", *common, "--invert", "--check", str(TMP / "tng_soft.hdf5"))
+rc, log = dmo(TMP / "mirror_bad", *common, "--invert", "--check", str(TMP / "tng_soft.hdf5"))
 check("--invert: the seed check stops for a field that is not flipped (exit 1)", rc == 1, log[-400:])
-js = json.loads((TMP / "same/twin.json").read_text())
-check("without --invert: DoInversion off, twin.json says not inverted",
+js = json.loads((TMP / "same/dmo.json").read_text())
+check("without --invert: DoInversion off, dmo.json says not inverted",
       conf(TMP / "same/ics/monofonic.conf").get("DoInversion") == "no" and js.get("inverted") is False, str(js))
-before = (TMP / "same/twin.json").read_bytes()
-rc, log = twin(TMP / "same", *common, "--invert")
-rc2, log2 = twin(TMP / "mirror", *common)
-check("a twin and its mirror are refused in one folder, which stays as it was",
+before = (TMP / "same/dmo.json").read_bytes()
+rc, log = dmo(TMP / "same", *common, "--invert")
+rc2, log2 = dmo(TMP / "mirror", *common)
+check("a DMO run and its mirror are refused in one folder, which stays as it was",
       rc == 1 and rc2 == 1 and "folder of its own" in log and "folder of its own" in log2
-      and (TMP / "same/twin.json").read_bytes() == before, log[-300:] + log2[-300:])
+      and (TMP / "same/dmo.json").read_bytes() == before, log[-300:] + log2[-300:])
 for tag, flag in (("said_no", 0), ("said_yes", 1)):      # monofonIC writes its DoInversion into the IC file
     (TMP / tag / "ics").mkdir(parents=True)
     write(TMP / tag / "ics/ics.hdf5", displaced(lat, psi), box)
     with h5py.File(TMP / tag / "ics/ics.hdf5", "a") as f:
         f.create_group("ICs_parameters").attrs["Mode inversion"] = flag
-rc, log = twin(TMP / "said_no", *common, "--invert")
-rc2, log2 = twin(TMP / "said_yes", *common)
+rc, log = dmo(TMP / "said_no", *common, "--invert")
+rc2, log2 = dmo(TMP / "said_yes", *common)
 check("--reuse-ics refuses ICs made with the other sign (monofonIC's record in the file)",
       rc == 1 and rc2 == 1 and "uninverted" in log and "--invert" in log2, log[-300:] + log2[-300:])
-rc, log = twin(TMP / "said_yes2", *small, "--code", "pm", "--invert")
-check("--invert: run_twin.sh carries it to the particle-mesh run",
-      rc == 0 and "'--invert'" in (TMP / "said_yes2/run_twin.sh").read_text(), log[-300:])
+rc, log = dmo(TMP / "said_yes2", *small, "--code", "pm", "--invert")
+check("--invert: run_dmo.sh carries it to the particle-mesh run",
+      rc == 0 and "'--invert'" in (TMP / "said_yes2/run_dmo.sh").read_text(), log[-300:])
 
 sys.exit(summary())

@@ -1,10 +1,10 @@
 # Running on a Slurm cluster
 
 Lamina's programs run on a Linux cluster as they do on a desktop: `./PS-DTFE`, `./DTFE` and `./lamina` take the CPUs
-and memory a batch job gives them, and `lamina twin` runs Gadget-4 across the job's MPI tasks. This page covers the
-setup (with EESSI, which Snellius and Hábrók both offer), the job scripts in `scripts/cluster/`, and what changes inside
-a job. The app is not needed there: build and run from a shell, and copy the grids back (or export a job from the app,
-[below](#jobs-from-the-app)).
+and memory a batch job gives them, and `lamina dmo`, which makes dark-matter-only (DMO) runs, starts Gadget-4 on the
+job's MPI tasks. This page covers the setup (with EESSI, which Snellius and Hábrók both offer), the job scripts in
+`scripts/cluster/`, and what changes inside a job. The app is not needed there: build and run from a shell, and copy the
+grids back (or export a job from the app, [below](#jobs-from-the-app)).
 
 ## Clusters
 
@@ -39,32 +39,32 @@ sbatch -p regular scripts/cluster/build.sbatch # builds ./DTFE ./PS-DTFE ./lamin
   a node of the partition you will run on: `build.sbatch` does. `LAMINA_ARCH_FLAGS=-march=x86-64-v3` builds Lamina's
   programs for any recent x86 CPU instead.
 - `LAMINA_TOOLS` (default `~/lamina-tools`) holds monofonIC and Gadget-4's sources and `bin/monofonIC`. Gadget-4 is
-  built per twin (its mesh size is a compile option), by the twin job.
+  built per run (its mesh size is a compile option), by the run's job.
 - `./lamina resources` prints what a job gives: CPUs, memory, MPI tasks, nodes and time left, and where each comes from.
 
-## Twins
+## DMO runs
 
 ```bash
-sbatch -p regular scripts/cluster/twin_gadget4.sbatch /scratch/$USER/twin624 --sim TNG300 \
+sbatch -p regular scripts/cluster/dmo_gadget4.sbatch /scratch/$USER/dmo624 --sim TNG300 \
     --redshifts-of /scratch/$USER/TNG300/TNG300-3-Dark --snaps 0,4,17,25,33,40,50,67,99
-sbatch -p regular scripts/cluster/twin_pm.sbatch /scratch/$USER/twin624-pm --sim TNG300 --redshifts 0
+sbatch -p regular scripts/cluster/dmo_pm.sbatch /scratch/$USER/dmo624-pm --sim TNG300 --redshifts 0
 ```
 
-- `twin_gadget4.sbatch` writes the twin's settings, builds Gadget-4 for its `gadget4/Config.sh`
+- `dmo_gadget4.sbatch` writes the run's settings, builds Gadget-4 for its `gadget4/Config.sh`
   (`scripts/cluster/build.sh gadget4 <Config.sh>`, the program beside it), makes the initial conditions and runs
   Gadget-4 with `srun` on the job's tasks. Shortly before the time limit Gadget-4 stops with restart files,
-  `lamina twin` exits 75 and the script submits the next job (same partition, nodes, tasks, memory and time), which
-  goes on with `lamina twin ... --continue`. `LAMINA_TWIN_MAX_JOBS` (default 10) ends the chain. Edit the `#SBATCH`
+  `lamina dmo` exits 75 and the script submits the next job (same partition, nodes, tasks, memory and time), which
+  goes on with `lamina dmo ... --continue`. `LAMINA_DMO_MAX_JOBS` (default 10) ends the chain. Edit the `#SBATCH`
   lines for your cluster: the template asks for one node, 128 tasks, 300 GB and 5 days.
-- `twin_pm.sbatch` runs the fast particle-mesh twin (`--code pm`, [tng.md](tng.md#fast-twins---code-pm)): one task with
-  many threads. A run that does not finish in the job's time stops
-  with a restart file (exit 75) and the next job goes on from it, as with Gadget-4.
-- `scripts/cluster/grids.sbatch <twin> -g 1024 ...` runs PS-DTFE on each of the twin's snapshots with the flags in
-  `twin.json` (curved cells), into `<twin>/snapdir_NNN/` where Explore finds them
+- `dmo_pm.sbatch` makes the fast particle-mesh run (`--code pm`, [tng.md](tng.md#fast-dmo-runs---code-pm)): one task
+  with many threads. A run that does not finish in the job's time stops with a restart file (exit 75) and the next job
+  goes on from it, as with Gadget-4.
+- `scripts/cluster/grids.sbatch <run> -g 1024 ...` runs PS-DTFE on each of the run's snapshots with the flags in
+  `dmo.json` (curved cells), into `<run>/snapdir_NNN/` where Explore finds them
   ([tng.md](tng.md#where-runs-go)), and skips snapshots that have them (`./lamina runs grids`); with other options
   than those grids were made with it stops.
 
-What `lamina twin` does in a Slurm job:
+What `lamina dmo` does in a Slurm job:
 
 - Gadget-4 gets the job's MPI tasks (`SLURM_NTASKS`, or `--ranks`) and starts with `srun` (`--launcher auto`; `mpirun`
   outside a job or without srun; `--launcher "srun --mpi=pmix"` or any command, with `{ranks}` where the count goes,
@@ -104,7 +104,7 @@ nothing is known; what you change is remembered per kind of job.
 
 - *Illegal instruction*: the programs were built on another CPU than the one running them. Rebuild with
   `build.sbatch` on the run's partition, or with `LAMINA_ARCH_FLAGS=-march=x86-64-v3`.
-- *srun: PMI / PMIx errors* when Gadget-4 starts: pass `--launcher "srun --mpi=pmix"` (or `mpirun`) to `lamina twin`.
+- *srun: PMI / PMIx errors* when Gadget-4 starts: pass `--launcher "srun --mpi=pmix"` (or `mpirun`) to `lamina dmo`.
 - *Gadget-4: shared memory islands with more than 64 ranks*: the run spans more nodes than the settings were written
   for; write them again with the right `--nodes` and rebuild Gadget-4.
 - *Gadget-4 restarts with another rank count*: `--continue` refuses it (restart files are per rank); give the job the

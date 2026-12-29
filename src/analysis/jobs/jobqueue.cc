@@ -27,7 +27,7 @@ namespace {
 bool run_kind(const std::string& kind) { return kind == "grids" || kind == "pipeline" || kind == "custom"; }    // (they have Advanced settings)
 }  // namespace
 
-bool heavy_kind(const std::string& kind) { return run_kind(kind) || kind == "twin" || kind == "zoom"; }
+bool heavy_kind(const std::string& kind) { return run_kind(kind) || kind == "dmo" || kind == "zoom"; }
 
 Built Built::of(const std::string& kind, const json::object& spec) {
     Built b;
@@ -355,8 +355,10 @@ QueuedJob QueuedJob::from_dict(const json::object& d) {
     QueuedJob j;
     if (!d.contains("kind") || !d.contains("spec")) throw std::invalid_argument("a queue entry needs kind and spec");
     j.kind = str_field(d, "kind", "");
+    if (j.kind == "twin") j.kind = "dmo";          // (as versions before 2027 wrote it, and a zoom's parent below)
     j.spec = d.at("spec");
     j.title = str_field(d, "title", "");
+    if (j.title.rfind("Twin of ", 0) == 0) j.title.replace(0, 4, "DMO");
     if (const size_t k = j.title.find(", Fast"); k != std::string::npos) j.title.replace(k, 6, ", Sampled");   // (as older versions wrote it)
     if (const size_t k = j.title.find(" · show only"); k != std::string::npos) j.title.replace(k + 4, 9, "dry run");
     j.state = str_field(d, "state", "waiting");
@@ -369,6 +371,7 @@ QueuedJob QueuedJob::from_dict(const json::object& d) {
         for (const auto& kv : raw)
             for (const auto& f : fields)
                 if (kv.key() == f) kept[kv.key()] = kv.value();
+        if (const json::value* parent = raw.if_contains("twin"); parent && j.kind == "zoom" && !kept.contains("dmo")) kept["dmo"] = *parent;
         if (const json::value* adv = kept.if_contains("advanced")) {
             const json::value* gpu = adv->is_object() ? adv->as_object().if_contains("gpu") : nullptr;
             if (gpu && *gpu != json::value(false) && j.state == "waiting" && j.note.empty())

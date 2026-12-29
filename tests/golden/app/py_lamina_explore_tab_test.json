@@ -322,7 +322,7 @@
   "        - Void through time  = void_through_time",
   "        - One void, six fields  = one_void_six_fields",
   "        - Cosmic web definitions (needs the fold and NEXUS+ classes)  = web_definitions",
-  "        - Twins at equal growth (needs a twin at equal growth)  = equal_growth",
+  "        - Cosmologies at equal growth (needs another cosmology at equal growth)  = equal_growth",
   "      button Missing…  (hidden)",
   "        tip: Files that grey presets need",
   "    row Layout",
@@ -553,7 +553,7 @@
  ],
  "run panel: Runs": [
   "field",
-  "  hint: Filter, e.g. twin 1024 curved",
+  "  hint: Filter, e.g. DMO 1024 curved",
   "table Simulation | Box (Mpc) | Particles | Redshift | Snapshot | Output | Grid | Status | Method | Finished | Time | Memory | Size | Voids",
   "lines",
   "button Open log  (grey)",

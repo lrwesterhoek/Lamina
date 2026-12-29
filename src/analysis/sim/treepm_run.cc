@@ -19,7 +19,7 @@
 #include "../base/h5util.h"
 #include "../grids/spectral.h"
 #include "treepm_gpu_tree.h"
-#include "twin_files.h"
+#include "dmo_files.h"
 #include "../base/util.h"
 #include "../../gb_units.h"
 
@@ -285,7 +285,7 @@ struct Run {
         {
             h5::Id of = h5::create_file(tmp.string());
             h5::Id hdr = h5::create_group(of, "Header");
-            write_twin_header(hdr, ic.header, a, om, ol, r.de, r.sigma8, r.double_coords);
+            write_dmo_header(hdr, ic.header, a, om, ol, r.de, r.sigma8, r.double_coords);
             if (h5::exists(ic.file, "Zoom")) h5::copy_object(ic.file, "Zoom", of, "Zoom");
             for (const TypeBlock& b : ic.blocks) write_type(of, b, place, a);
             on_disk(of, tmp);

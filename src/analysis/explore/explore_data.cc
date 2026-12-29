@@ -870,7 +870,7 @@ std::optional<std::string> OutputSet::snapshot_file() const {
         }
         const auto files = combined_files(dir);
         if (!files.empty()) return files[0];
-    }                                            // (a twin's or zoom's particles are in its output/ folder)
+    }                                            // (a DMO run's or zoom's particles are in its output/ folder)
     if (auto s = sidecar())
         if (const json::value* f = s->if_contains("input_file"); f && truthy(f) && f->is_string())
             return std::string(f->as_string());

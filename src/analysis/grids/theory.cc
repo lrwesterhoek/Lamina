@@ -115,7 +115,7 @@ std::optional<double> stored(const h5::Id& file, const char* name) { return file
 
 std::optional<RunCosmology> run_cosmology(const std::string& path) {
     const std::string folder = runs::marked_folder(path);
-    for (const char* marker : {"zoom.json", "twin.json"}) {
+    for (const char* marker : {"zoom.json", "dmo.json", "twin.json"}) {
         const auto file = folder.empty() ? std::nullopt : read_json_file(folder + "/" + marker);
         const json::value* v = file && file->is_object() ? file->as_object().if_contains("cosmology") : nullptr;
         if (!v || !v->is_object() || !v->as_object().contains("Omega_m")) continue;
@@ -192,7 +192,7 @@ Cosmo snapshot_cosmology(const std::string& path, std::string* source) {
     return f.c;
 }
 
-Cosmo twin_cosmology(const std::string& file, const std::string& ics) {
+Cosmo dmo_cosmology(const std::string& file, const std::string& ics) {
     const h5::Id snapshot = opened(file), start = opened(ics);
     const FoundCosmo f = find_cosmology([&](const char* name) {
         const auto v = stored(snapshot, name);
@@ -271,7 +271,7 @@ std::vector<double> geomspace(double lo, double hi, int num) {
 }
 
 double growth(double z, const Cosmo& c) {
-    if (!c.lambda())   // (a twin's: no curvature beside the dark energy)
+    if (!c.lambda())   // (a DMO run's: no curvature beside the dark energy)
         return growth_d(1.0 / (1.0 + z), c.omega_m, c.omega_l, c.de) / growth_d(1.0, c.omega_m, c.omega_l, c.de);
     return growth_raw(1.0 / (1.0 + z), c) / growth_raw(1.0, c);
 }

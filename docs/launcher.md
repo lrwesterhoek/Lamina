@@ -63,8 +63,8 @@ or not, and for PS-DTFE the initial positions, in the snapshot or in another fil
 limits the grid to a part of the box. [running.md](running.md) describes the file formats and all options.
 
 - **Curved cells** follow the dark matter sheet between its particles with curved elements. They need *Exact* and a
-  periodic box of n³ particles that started on a cubic lattice. TNG's own runs started from a glass; a twin of a TNG
-  box, a 1 Gpc box, a box set and a Quijote box started from a lattice.
+  periodic box of n³ particles that started on a cubic lattice. TNG's own runs started from a glass. Lamina's
+  dark-matter-only (DMO) runs of a TNG box, its 1 Gpc boxes and box sets, and the Quijote boxes started from a lattice.
 - **Halo release** saves time inside halos: a tetrahedron denser than this many times the mean goes whole into the
   cell of its centre. The mass stays exact.
 - **Alpha shape** is for a box that is not periodic. It leaves out the flat tetrahedra at the edge of the particles:
@@ -193,9 +193,9 @@ The presets fill the grid with one page:
   class* counts the axes along which the matter there has collapsed, the *fold class* those along which it has crossed other
   matter, and the *NEXUS+ class* goes by the shape of the density, so by its smoothing lengths and thresholds
   ([more](running.md#node-filament-wall-or-void-from-the-density-nexus)). Each title gives the share of the box that is void.
-- **Twins at equal growth**: the output beside one from the same initial conditions with another cosmology, at the redshift
-  where the matter has had as much linear growth. The third column shows the ratio of the smoothed densities, and what has
-  folded (two streams or more) in one of the two only.
+- **Cosmologies at equal growth**: the output beside one from the same initial conditions with another cosmology, at
+  the redshift where the matter has had as much linear growth. The third column shows the ratio of the smoothed
+  densities, and what has folded (two streams or more) in one of the two only.
 
 The first two show the void chosen on the map, else a large one. Their axes give the distance from its centre in comoving
 Mpc. The circle has the δ = −0.8 radius; a void not yet that empty has none.
@@ -263,7 +263,7 @@ on one in *Folds in voids*, *Flow out of voids* and *Flow into clusters*:
   theory. The bright edge is folding now.
 - **Fate of voids**: the deep part of every void at this redshift, coloured by what it is at the *Later* one: lives on
   (blue), merged with a larger void (amber) or collapsed (red); of very many voids the largest. It needs a later snapshot of
-  the same run with a density grid, and the particles of both. At z = 0 that is a future one, which a twin can be
+  the same run with a density grid, and the particles of both. At z = 0 that is a future one, which a DMO run can be
   [run on to](tng.md#past-today-and-continuing-a-run).
 - **Voids inside a void**: a large void with the smaller ones inside it that stand out from the particles' noise. A
   ball marks the lowest point of each wall between them, darker the denser that is next to the void's centre. Shown is the
@@ -315,9 +315,9 @@ says otherwise.
 The *Simulations* menu has three windows. *Needs* gives the memory and the disk space before you run. *Run* goes on with
 one that stopped.
 
-- *New simulation…*: a *Twin of a TNG box* (the same box from its own seed, started on a lattice), a *1 Gpc box*, or a
-  *Box set* of many boxes with different seeds, *Also without dark energy* if wanted. *Particle mesh* is the faster
-  code; *Tree* resolves the halos.
+- *New simulation…*: a *DMO of a TNG box* (the same box in dark matter only, from its own seed, started on a lattice), a
+  *1 Gpc box*, or a *Box set* of many boxes with different seeds, *Also without dark energy* if wanted. *Particle mesh*
+  is the faster code; *Tree* resolves the halos.
 - *Zoom in on a cluster…*: *Find clusters* in a finished simulation, choose one, and run it again with more particles.
 - *Quijote box…*: choose a set, a box and its snapshots, and download them with *Open on Globus*. *Memory* says what
   PS-DTFE needs for such a box. *Run* then sets them up as a simulation. See [quijote.md](quijote.md).

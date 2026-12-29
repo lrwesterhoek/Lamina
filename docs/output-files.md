@@ -271,12 +271,13 @@ stacked shell profile around them, and the planes through the maxima it draws.
 divergence against the contrast, the linear regime's Pearson coefficient and residual spread, linear theory's slope,
 the scatter sample (seeded per snapshot) and the middle planes of the contrast, the divergence and the residual.
 The linear theory in the `lamina` tables (veldiv, spectrum, profiles, environment, population) and in Explore (flow
-lines, caustic skeleton, the cluster and void presets) takes Omega_m, Omega_Lambda, Omega_b, h and the dark energy's w0 and wa
-from the merged snapshot beside the grids, else the snapshot they were made from: `Omega0`, `OmegaLambda`, `OmegaBaryon`,
-`HubbleParam`, `DarkEnergyW0`, `DarkEnergyWa` in its header, Gadget-4's in `/Parameters`, SWIFT's in `/Cosmology`. What the snapshot lacks
-comes from the run's `twin.json` or `zoom.json`, else it is Planck 2015's, with a line in the terminal and a note in Explore.
-The table records them (`omega_m`, `omega_lambda`, `hubble_h`) and where they came from (`cosmology` = header, twin.json,
-zoom.json, planck2015, or header+ one of the last three; header: the snapshot itself).
+lines, caustic skeleton, the cluster and void presets) takes Omega_m, Omega_Lambda, Omega_b, h and the dark energy's w0
+and wa from the merged snapshot beside the grids, else the snapshot they were made from: `Omega0`, `OmegaLambda`,
+`OmegaBaryon`, `HubbleParam`, `DarkEnergyW0`, `DarkEnergyWa` in its header, Gadget-4's in `/Parameters`, SWIFT's in
+`/Cosmology`. What the snapshot lacks comes from the run's `dmo.json` or `zoom.json`, else it is Planck 2015's, with a
+line in the terminal and a note in Explore. The table records them (`omega_m`, `omega_lambda`, `hubble_h`) and where
+they came from (`cosmology` = header, dmo.json (twin.json for a run made before 2027), zoom.json, planck2015, or
+header+ one of the last three; header: the snapshot itself).
 `plot_pk_compare` draws `./lamina spectrum`: P(k) with the cell window divided out (`P`; `P_raw` as measured),
 linear theory and Halofit (Takahashi et al. 2012), each also averaged over the modes of every bin.
 `plot_shear_triaxial` draws `./lamina shear`: the three middle slices' maps and the statistics over every cell of
@@ -350,7 +351,7 @@ positions of all particles in memory. Every table of the fates goes through all 
 | File | Holds |
 | --- | --- |
 | `set.json` | The set's settings, seeds and `--keep` |
-| `box-<seed>/` | A twin folder (`twin.json`, `output/`, and `ics/`, `snapdir_NNN/ps_output.*` with `--keep`), and `logs/` with every step's log |
+| `box-<seed>/` | A dark-matter-only (DMO) run's folder (`dmo.json`, `output/`, and `ics/`, `snapdir_NNN/ps_output.*` with `--keep`), and `logs/` with every step's log |
 | `box-<seed>/tables/zZ_sS_population.h5`, `..._profiles.h5`, `..._multistream.h5`, `..._voids.h5` | The box's void size functions, stacked profiles, multi-stream volume (`lamina multistream`'s) and catalogue at redshift Z, smoothed over S Mpc |
 | `combined/zZ_sS.h5` | The set together, such as `z0.00_s5.91.h5` |
 | `pairs/zZ_with_zY_sS.h5` | With `--pair`: what changes from the other set's output at redshift Y to this one's at Z |

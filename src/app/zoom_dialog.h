@@ -1,7 +1,8 @@
-// The Zoom in on a cluster window: 'lamina zoom' made from a form, on a finished twin or 1 Gpc box (twin_dialog.h). It lists the
-// box's clusters ('lamina zoom <run> --list --json', in the background; at once when they have been searched before), says what a
-// zoom on the chosen one needs ('--write-only', which traces its matter back) and hands a finished zoom to the Grids tab,
-// set for the density around the cluster. Opened from the Simulations menu, the Data tab and the New simulation window.
+// The Zoom in on a cluster window: 'lamina zoom' made from a form, on a finished DMO run or 1 Gpc box (dmo_dialog.h).
+// It lists the box's clusters ('lamina zoom <run> --list --json', in the background; at once when they have been
+// searched before), says what a zoom on the chosen one needs ('--write-only', which traces its matter back) and hands a
+// finished zoom to the Grids tab, set for the density around the cluster. Opened from the Simulations menu, the Data
+// tab and the New simulation window.
 #pragma once
 #include <functional>
 #include <memory>
@@ -16,12 +17,12 @@ namespace lamina::app {
 
 class ZoomDialog : public SimWindow {
 public:
-    ZoomDialog(QWidget* parent, const std::string& data_root, const std::string& twin = "");
+    ZoomDialog(QWidget* parent, const std::string& data_root, const std::string& dmo = "");
     ~ZoomDialog() override;
 
     std::function<void(const std::string&)> use_zoom;      // a finished zoom's folder, to the Grids tab
     std::function<void(bool)> searching;           // a cluster search starts / has ended (it needs memory)
-    void choose_twin(const std::string& folder);
+    void choose_dmo(const std::string& folder);
     simjobs::ZoomSettings settings() const;
     void find_clusters();                          // in the background; the table when it is done
     void estimate();
@@ -35,17 +36,17 @@ private:
     Found found(const simjobs::SimJob& job) const override;
     void update_rows() override;
     bool refused() const override { return refused_; }
-    void fill_twins(const std::string& keep);
-    void twin_changed();
+    void fill_dmos(const std::string& keep);
+    void dmo_changed();
     void default_folder();
     void show_clusters(const std::string& text);
     void end_search();
     void drop_estimate();                          // of another cluster, refinement, redshift or folder
-    std::string twin() const;
+    std::string dmo() const;
     std::string snapshot_now() const;              // the file its clusters are in, with its stamp
 
     std::string data_root_;
-    QComboBox *twin_, *refine_;
+    QComboBox *dmo_, *refine_;
     QLineEdit *folder_, *redshifts_;
     QTableWidget* table_;
     QLabel *table_note_;

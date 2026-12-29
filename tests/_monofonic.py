@@ -1,4 +1,4 @@
-"""A stand-in for monofonIC, for the suites that run 'lamina twin' and 'lamina box-set' from the seed: it reads the same
+"""A stand-in for monofonIC, for the suites that run 'lamina dmo' and 'lamina box-set' from the seed: it reads the same
 settings file and writes the same Gadget HDF5 initial conditions, a Gaussian field of the seed in the Zel'dovich
 approximation (P(k) ~ k^-2.4 with a cut, a linear rms of about 2 today; no transfer function, none of TNG's phases)."""
 import sys

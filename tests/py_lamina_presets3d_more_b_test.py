@@ -477,11 +477,11 @@ def t_app_alike():
     assert a["later"] == {"all": names, "at": 0} and b["later"]["at"] == 1 and a["built"] == b["built"], (a, b)
 
 
-def t_app_twin():
-    """A twin's folders: the snapshots apart from the grids and numbered in their own way, some of them after today. Which
+def t_app_dmo():
+    """A DMO run's folders: the snapshots apart from the grids and numbered in their own way, some of them after today. Which
     snapshot is missing is said."""
-    data = TMP / "twins"
-    run, (first, later, last) = data / "Flat-twin", [data / "Flat-twin" / f"snapdir_{s}" / "ps_output" for s in ("099", "100", "101")]
+    data = TMP / "dmos"
+    run, (first, later, last) = data / "Flat-dmo", [data / "Flat-dmo" / f"snapdir_{s}" / "ps_output" for s in ("099", "100", "101")]
     import h5py
     (run / "output").mkdir(parents=True)
     z = [0.0, -1 / 3, -2 / 3]                    # (a = 1, 1.5 and 3)
@@ -568,6 +568,6 @@ def row_of(p):
 
 
 if __name__ == "__main__":
-    for t in (t_fates, t_inside, t_missing, t_gpu, t_app_fates, t_app_alike, t_app_twin, t_app_inside, t_app_no_table):
+    for t in (t_fates, t_inside, t_missing, t_gpu, t_app_fates, t_app_alike, t_app_dmo, t_app_inside, t_app_no_table):
         check(t.__name__, t)
     sys.exit(summary())

@@ -2,7 +2,7 @@
 // combined. One box of TNG300's size holds a few hundred large voids; ten of them hold ten times as many, and their
 // scatter is the real error of a single box (cosmic variance), which no error bar measured inside one box shows.
 //
-// For every seed: 'lamina twin --code pm' (initial conditions, particles), PS-DTFE's curved cells for each output,
+// For every seed: 'lamina dmo --code pm' (initial conditions, particles), PS-DTFE's curved cells for each output,
 // 'lamina population', 'lamina profiles' and 'lamina multistream' at each smoothing; then the large files go, as far as --keep
 // says, and the next box starts. So the disk holds one box's grids at a time, however many boxes the set has. A set that was
 // stopped goes on where it was; asked for more boxes, it adds them.
@@ -12,7 +12,7 @@
 // the universe's, with an error from the scatter between the pairs.
 //
 // <folder>/set.json                     the set's settings (the same for every box) and its seeds
-// <folder>/box-<seed>/                  one box: the twin's folder (twin.json, ics/, output/), grids/<snapshot>/, logs/
+// <folder>/box-<seed>/                  one box: the run's folder (dmo.json, ics/, output/), grids/<snapshot>/, logs/
 // <folder>/box-<seed>/tables/           z0.00_s5.91_population.h5, _profiles.h5, _multistream.h5 and _voids.h5 (the catalogue)
 // <folder>/combined/z0.00_s5.91.h5      all boxes together: the void size function and the stacked profiles, their mean
 //                                       over the boxes and its error from the scatter between them
@@ -45,8 +45,8 @@
 #include "../base/table_io.h"
 #include "../grids/theory.h"
 #include "tools.h"
-#include "../sim/twin_pm.h"
-#include "../runs/twin_presets.h"
+#include "../sim/dmo_pm.h"
+#include "../runs/dmo_presets.h"
 #include "../base/util.h"
 #include "../voids/void_source.h"
 #include "../voids/void_stats.h"
@@ -60,7 +60,7 @@ namespace po = boost::program_options;
 const RunLines say;
 
 constexpr double kSmoothMpc = 5.91;         // 10 cells of a 512^3 grid of TNG300, the void work's usual smoothing
-constexpr int kExitTimeLimit = 75;          // lamina twin stopped at a batch job's time limit, with a restart file
+constexpr int kExitTimeLimit = 75;          // lamina dmo stopped at a batch job's time limit, with a restart file
 const std::vector<std::string> kKeep = {"tables", "snapshots", "grids", "all"};
 
 std::vector<double> parse_list(const std::string& s, const char* what) {
@@ -195,7 +195,7 @@ int count_snapshots(const fs::path& output) {
 struct Programs {
     std::string lamina, ps, monofonic;
     int threads = 0, pm_factor = 0;
-    double restart_minutes = -1.;      // (below 0: lamina twin's own)
+    double restart_minutes = -1.;      // (below 0: lamina dmo's own)
 };
 
 // PS-DTFE and a combined table of many boxes need more open files than macOS allows a program by default (256)
@@ -228,9 +228,9 @@ public:
         return {table(zi, sigma, "population").string(), table(zi, sigma, "profiles").string(), table(zi, sigma, "voids").string(), fs::exists(streams, ec) ? streams.string() : ""};
     }
 
-    // The mesh cells per axis of the box's own run (twin.json), 0: none yet
+    // The mesh cells per axis of the box's own run (dmo.json), 0: none yet
     int mesh() const {
-        const auto t = read_json_file((dir_ / "twin.json").string());
+        const auto t = read_json_file(dmo_settings(dir_).string());
         const json::value* v = t && t->is_object() ? t->as_object().if_contains("pm_mesh") : nullptr;
         return v && v->is_number() ? v->to_number<int>() : 0;
     }
@@ -239,7 +239,7 @@ public:
     // set's own and then removed.
     void check(int mesh_of_set) const {
         std::error_code ec;
-        const fs::path file = dir_ / "twin.json";
+        const fs::path file = dmo_settings(dir_);
         auto refuse = [&](const std::string& why = "") {
             return std::runtime_error(dir_.string() + " holds " + (why.empty() ? "other files" : "another box (" + why + ")") + ": move it away, or choose another folder");
         };
@@ -312,14 +312,14 @@ public:
         return b / 1e9;
     }
 
-    // 'lamina twin' as it makes this box
-    std::vector<std::string> twin(const Programs& p) const {
+    // 'lamina dmo' as it makes this box
+    std::vector<std::string> dmo(const Programs& p) const {
         std::string z;
         for (double v : s_.redshifts) z += (z.empty() ? "" : ",") + fmt_g(v, 9);
-        std::vector<std::string> a = {p.lamina, "twin", dir_.string(), "--sim", "custom", "--box", fmt_g(s_.box, 9), "--particles",
+        std::vector<std::string> a = {p.lamina, "dmo", dir_.string(), "--sim", "custom", "--box", fmt_g(s_.box, 9), "--particles",
                                       std::to_string(s_.particles), "--seed", std::to_string(seed_), "--code", "pm",
                                       "--pm-steps", std::to_string(s_.pm_steps), "--redshifts=" + z};
-        for (const std::string& o : s_.model.twin_options()) a.push_back(o);
+        for (const std::string& o : s_.model.dmo_options()) a.push_back(o);
         if (p.pm_factor) a.insert(a.end(), {"--pm-factor", std::to_string(p.pm_factor)});
         if (!p.monofonic.empty()) a.insert(a.end(), {"--monofonic", p.monofonic});
         if (p.restart_minutes >= 0.) a.insert(a.end(), {"--restart-minutes", fmt_g(p.restart_minutes, 9)});
@@ -418,9 +418,9 @@ private:
         const bool ran = had >= int(s_.redshifts.size()) && !stopped;
         if (ran && (!(s_.streams_mpc > 0) || (fs::exists(dir_ / "ics" / "ics.hdf5") && fs::exists(ics_mark())))) return;
         auto go = [&](const char* how) {
-            std::vector<std::string> a = twin(p);
+            std::vector<std::string> a = dmo(p);
             a.push_back(how);
-            run(a, dir_ / "logs" / "twin.log", "lamina twin (seed " + std::to_string(seed_) + ")");
+            run(a, dir_ / "logs" / "dmo.log", "lamina dmo (seed " + std::to_string(seed_) + ")");
         };
         // the initial conditions apart, with a mark once they are whole: a file monofonIC was stopped in looks the same
         auto start = [&] {
@@ -432,7 +432,7 @@ private:
         if (!stopped && !had && !fs::exists(ics_mark())) start();
         go(stopped || had ? "--continue" : "--reuse-ics");
         if (!fs::exists(snapshot(s_.redshifts.size() - 1)))
-            throw std::runtime_error("lamina twin left no " + snapshot(s_.redshifts.size() - 1).string());
+            throw std::runtime_error("lamina dmo left no " + snapshot(s_.redshifts.size() - 1).string());
     }
 
     void measure(const Programs& p, size_t i, const std::string& keep) {
@@ -847,12 +847,12 @@ po::options_description options_of(Options& o) {
         ("min-free-gb", po::value(&o.min_free), "stop before a box that would leave less than this free (default 20)")
         ("pair", po::value(&o.pair), "another set's folder: the same boxes in this set's universe, and the two compared")
         ("match", po::value(&o.match), "with --pair, the outputs at the partner's growth (default), its redshifts, or both: growth, redshift or both")
-        ("no-dark-energy", po::bool_switch(&o.no_dark_energy), "matter alone (as the next four: lamina twin's)")
+        ("no-dark-energy", po::bool_switch(&o.no_dark_energy), "matter alone (as the next four: lamina dmo's)")
         ("w0", po::value(&o.model.de.w0), "dark energy's w(a) = w0 + wa (1 - a) (default -1)")
         ("wa", po::value(&o.model.de.wa), "(default 0)")
         ("omega-m", po::value(&o.model.omega_m), "Omega_m today, in a flat universe (default 0.3089)")
         ("sigma-8", po::value(&o.model.sigma_8), "sigma_8 today, as with a cosmological constant (default 0.8159)")
-        ("pm-steps", po::value(&o.pm_steps), "lamina twin's --pm-steps (default 80)")
+        ("pm-steps", po::value(&o.pm_steps), "lamina dmo's --pm-steps (default 80)")
         ("pm-factor", po::value(&o.pm_factor), "mesh cells per particle spacing: 1 to 4 (default: by the memory)")
         ("restart-minutes", po::value(&o.restart_minutes), "minutes between a run's restart files; 0: none")
         ("monofonic", po::value(&o.monofonic), "the monofonIC program (default 'monofonIC' in PATH)")
@@ -1014,7 +1014,7 @@ Setup settings_of(const Options& o, Set& set) {
     const bool had = !is_new || partner;         // settings are there: the set's, or its partner's
     if (!had) w.sim = o.given("box") ? "custom" : o.sim;
     else if (o.given("sim") && !o.given("box")) w.sim = o.sim;
-    const TwinPreset* p = twin_preset(w.sim);
+    const DmoPreset* p = dmo_preset(w.sim);
     if (o.given("box")) w.sim = "custom", w.box = o.box;
     else if (p) w.box = p->box;
     else if (!had) throw std::runtime_error("unknown --sim '" + o.sim + "' (TNG300, TNG100, TNG50 or Gpc; else --box and --particles)");
@@ -1045,7 +1045,7 @@ Setup settings_of(const Options& o, Set& set) {
     if (!had || o.given("pm-steps")) w.pm_steps = o.pm_steps;
     if (!had || o.given("pm-factor")) w.pm_factor = o.pm_factor;
     if (!had || o.no_velocity) w.velocity = !o.no_velocity;
-    w.box = std::stod(fmt_g(w.box, 6));   // (the digits lamina twin writes for monofonIC, and so the snapshots')
+    w.box = std::stod(fmt_g(w.box, 6));   // (the digits lamina dmo writes for monofonIC, and so the snapshots')
     if (!(w.box > 0)) throw std::runtime_error("--box takes a size in Mpc/h");
     if (o.given("multistream")) w.streams_mpc = o.streams_mpc;
     else if (is_new && !(w.streams_mpc > 0) && w.particles > 24)      // (3 distances in fewer are over an eighth of the box)
@@ -1076,7 +1076,7 @@ std::vector<long> seeds_of(const Options& o, const Set& set) {
     return want;
 }
 
-// the mesh: the first box's, which lamina twin chose for the memory it had
+// the mesh: the first box's, which lamina dmo chose for the memory it had
 void choose_mesh(Set& set) {
     set.mesh = set.s.pm_factor * set.s.particles;
     for (long v : set.seeds)
@@ -1089,19 +1089,19 @@ void choose_mesh(Set& set) {
                        std::to_string(with) + "^3 mesh, not " + std::to_string(set.mesh) + "^3");
 }
 
-// what lamina twin says to this universe, before anything is written
-void ask_twin(const Set& set) {
+// what lamina dmo says to this universe, before anything is written
+void ask_dmo(const Set& set) {
     Programs p;
     p.lamina = self_exe_path(), p.pm_factor = set.mesh / set.s.particles;
     ChildSpec spec;
-    spec.argv = set.box(set.seeds.front()).twin(p);
+    spec.argv = set.box(set.seeds.front()).dmo(p);
     spec.argv.push_back("--plan");
     spec.pipe_stdout = spec.stderr_to_stdout = true;
     Child c(spec);
     std::string line, last;
     while (c.read_line(line)) last = line;
     while (!last.empty() && last.back() == '\n') last.pop_back();
-    if (c.wait() != 0) throw std::runtime_error(last.rfind("lamina twin: ", 0) == 0 ? last.substr(13) : last);
+    if (c.wait() != 0) throw std::runtime_error(last.rfind("lamina dmo: ", 0) == 0 ? last.substr(12) : last);
 }
 
 // the disk: what every box leaves, and what the largest moment of one box adds (the initial conditions as monofonIC writes
@@ -1288,7 +1288,7 @@ void run_set(const Options& o) {
         if (set.with_voids().empty()) throw std::runtime_error("no box of the set is done yet");
         return set.combine_all();
     }
-    if (set.is_new && !set.s.model.usual()) ask_twin(set);
+    if (set.is_new && !set.s.model.usual()) ask_dmo(set);
     Needs needs = needs_of(o, set);
     say_plan(o, set, needs);
     if (!o.plan) make_boxes(o, set, needs, fresh);

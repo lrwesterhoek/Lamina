@@ -99,9 +99,9 @@ def seen():
     app("tabs", "--root", root, "--explore-steps", given("tabs", {"steps": st}))
     app("settings", "--dump-setup", given("settings", {"first": False, "data_root": root, "pages": [0, 1, 2], "grab": str(OUT / "Settings")}))
     app("first", "--dump-setup", given("first", {"data_root": root, "pages": [0, 1, 2, 3], "grab": str(OUT / "First start")}))
-    for make in ("twin", "gpc", "set"):
-        app(make, "--dump-twin", given(make, {"data_root": root, "make": make, **shot(f"New simulation, {make}")}))
-    app("zoom", "--dump-twin", given("zoom", {"zoom": {"data_root": root, **shot("Zoom in on a cluster")}}))
+    for make in ("dmo", "gpc", "set"):
+        app(make, "--dump-dmo", given(make, {"data_root": root, "make": make, **shot(f"New simulation, {make}")}))
+    app("zoom", "--dump-dmo", given("zoom", {"zoom": {"data_root": root, **shot("Zoom in on a cluster")}}))
     app("quijote", "--dump-quijote", given("quijote", {"data_root": root, **shot("Quijote box")}))
     app("export", "--dump-tabs", given("export", {"jobs": {"spec": {"data_root": root, "sim": "TNG50-3-Dark", "snapshots": [99]}},
                                                   "export": {"tab": 1, "settings": str(TMP / "export.ini"), **shot("Export commands")}}))

@@ -41,7 +41,7 @@ void forget_processes();          // drop the cached classification
 void processes_polled(double seconds);
 // What a binary with this parent and command line is: 'run', 'server', 'report' or 'own'.
 std::string process_kind(int64_t ppid, const std::string& args, int64_t me);
-// Of a lamina command line that works for long: its command ('twin') and what follows it; ('', '') for any other.
+// Of a lamina command line that works for long: its command ('dmo') and what follows it; ('', '') for any other.
 std::pair<std::string, std::string> tool_command(const std::string& args);
 
 // What a DTFE / PS-DTFE command line says about its run ('' / nullopt where it does not say). sim = the folder

@@ -3,7 +3,7 @@
 // read no headers themselves. One HDF5 table: 'snaps' (int64) and 'redshift' (float64), in order;
 // 'header_snaps' / 'header_redshift': each snapdir_NNN's own header redshift (its first *.hdf5 by name: config's
 // verify_snapshot_redshifts), and attr 'box_mpc': the h-free box of the newest combined_*.hdf5, without any that of the
-// newest grids with settings beside them (own_file_meta: a twin's); NaN without either.
+// newest grids with settings beside them (own_file_meta: a DMO run's); NaN without either.
 #include <algorithm>
 #include <cmath>
 #include <filesystem>

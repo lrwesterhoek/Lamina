@@ -1,4 +1,4 @@
-// Zoom initial conditions: a region of a lattice twin's box refined to 2, 4 or 8 times its particles per axis, the rest
+// Zoom initial conditions: a region of a DMO run's box refined to 2, 4 or 8 times its particles per axis, the rest
 // of the box in ever larger particles with the distance from it (Katz & White 1993; Tormen, Bouchet & White 1997).
 //
 // The parent's displacement holds every wave up to its lattice's Nyquist frequency. In the region it is evaluated at the

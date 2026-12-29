@@ -75,7 +75,7 @@
 #include "runs_tab.h"
 #include "setup_dialog.h"
 #include "sim_window.h"
-#include "twin_dialog.h"
+#include "dmo_dialog.h"
 #include "widgets.h"
 #include "zoom_dialog.h"
 
@@ -188,7 +188,7 @@ MainWindow::MainWindow(const WindowOptions& o, bool test) : opts_(o) {
             if (const int i = pages->indexOf(page); i >= 0) pages->setCurrentIndex(i);
     };
     tabs_->open_settings = [this](int page, const std::string& row) { open_settings(page, row); };
-    tabs_->run_twin = [this] { run_twin(); };
+    tabs_->run_dmo = [this] { run_dmo(); };
     tabs_->run_zoom = [this] { run_zoom(); };
     tabs_->run_quijote = [this] { run_quijote(); };
     build_menus();
@@ -261,7 +261,7 @@ int64_t MainWindow::job_memory(bool start, const std::string& kind) {
     if (kind == "data") return 0;
     capped_ = true;
     const bool heavy = kind == "grids" || kind == "custom" || kind == "pipeline" || kind == "voids" || kind == "tables" ||
-                       kind == "meanfield" || kind == "twin" || kind == "zoom";          // (~17 GB at 1024^3: no void or critical-point search beside it)
+                       kind == "meanfield" || kind == "dmo" || kind == "zoom";          // (~17 GB at 1024^3: no void or critical-point search beside it)
     return explore_->caches()->job_started(heavy);
 }
 
@@ -344,7 +344,7 @@ void MainWindow::build_menus() {
 
     // the simulations made here (sim_window.h)
     QMenu* sims = menuBar()->addMenu("Simulations");
-    item(sims, "New simulation\u2026", "", [this] { run_twin(); });
+    item(sims, "New simulation\u2026", "", [this] { run_dmo(); });
     item(sims, "Zoom in on a cluster\u2026", "", [this] { run_zoom(); });
     item(sims, "Quijote box\u2026", "", [this] { run_quijote(); });
 
@@ -513,36 +513,36 @@ void MainWindow::apply_settings(const SetupDialog& dlg) {
         lamina::app::set_folders(now.folders, settings_);
         panel_->set_notify(now.notify);
         if (settings_) settings_->setValue("monofonic", QString::fromStdString(now.monofonic));
-        if (twin_window_) twin_window_->set_programs(now.monofonic.empty() ? "monofonIC" : now.monofonic, "");
+        if (dmo_window_) dmo_window_->set_programs(now.monofonic.empty() ? "monofonIC" : now.monofonic, "");
     }
     if (dlg.data_root() != tabs_->data_root_text()) tabs_->set_data_root(dlg.data_root());
     tabs_->refresh();                 // (a program built, a key saved)
     if (dlg.run_demo) start_demo();
 }
 
-void MainWindow::run_twin(const std::string& what) {
-    if (!twin_window_) {
-        auto* w = twin_window_ = new TwinDialog(this, tabs_->data_root_text());
+void MainWindow::run_dmo(const std::string& what) {
+    if (!dmo_window_) {
+        auto* w = dmo_window_ = new DmoDialog(this, tabs_->data_root_text());
         connect_window(w);
-        w->use_snapshot = [this](const std::string& snap, const std::string& out) { show_tab([&] { tabs_->use_twin_snapshot(snap, out); }); };
-        w->open_zoom = [this](const std::string& twin) { run_zoom(twin); };
+        w->use_snapshot = [this](const std::string& snap, const std::string& out) { show_tab([&] { tabs_->use_dmo_snapshot(snap, out); }); };
+        w->open_zoom = [this](const std::string& dmo) { run_zoom(dmo); };
         w->open_plots = [this](const std::string& set) { show_tab([&] { tabs_->use_box_set(set); }); };
         if (settings_) w->set_programs(settings_->value("monofonic").toString().toStdString(), settings_->value("gadget4").toString().toStdString());
     }
-    if (!what.empty()) twin_window_->choose(what);
-    open_window(twin_window_);
+    if (!what.empty()) dmo_window_->choose(what);
+    open_window(dmo_window_);
 }
 
-void MainWindow::run_zoom(const std::string& twin) {
+void MainWindow::run_zoom(const std::string& dmo) {
     if (!zoom_window_) {
-        auto* w = zoom_window_ = new ZoomDialog(this, tabs_->data_root_text(), twin);
+        auto* w = zoom_window_ = new ZoomDialog(this, tabs_->data_root_text(), dmo);
         connect_window(w);
         w->use_zoom = [this](const std::string& folder) { show_tab([&] { tabs_->use_zoom(folder); }); };
         w->searching = [this](bool on) {
             if (!panel_->running()) job_memory(on, "zoom");
         };
     }
-    zoom_window_->choose_twin(twin);
+    zoom_window_->choose_dmo(dmo);
     open_window(zoom_window_);
 }
 
@@ -589,15 +589,15 @@ void MainWindow::show_run_panel() {
 }
 
 void MainWindow::keep_programs(const lamina::jobqueue::Built& b) {
-    if (!settings_ || b.kind() != "twin") return;
-    const auto t = lamina::simjobs::TwinSettings::from_dict(b.to_dict());
+    if (!settings_ || b.kind() != "dmo") return;
+    const auto t = lamina::simjobs::DmoSettings::from_dict(b.to_dict());
     settings_->setValue("monofonic", QString::fromStdString(t.monofonic));
     settings_->setValue("gadget4", QString::fromStdString(t.gadget));
 }
 
 std::vector<lamina::app::SimWindow*> MainWindow::windows() const {
     std::vector<lamina::app::SimWindow*> out;
-    for (lamina::app::SimWindow* w : std::initializer_list<lamina::app::SimWindow*>{twin_window_, zoom_window_, quijote_window_})
+    for (lamina::app::SimWindow* w : std::initializer_list<lamina::app::SimWindow*>{dmo_window_, zoom_window_, quijote_window_})
         if (w) out.push_back(w);
     return out;
 }
@@ -693,22 +693,22 @@ MainWindow::Offer MainWindow::offer_of(const json::object& spec, const std::stri
             return Offer{"<b>" + name + " is set up</b> in " + QString::fromStdString(q.data_root).toHtmlEscaped() + ", which is no longer the data folder", Steps{}};
         return Offer{"<b>" + name + " is set up</b>", Steps{{"Use on the Grids tab", [this, sim = q.sim()] { tabs_->use_simulation(sim); }}}};
     }
-    const auto* twin = kind == "twin" ? static_cast<const sj::TwinSettings*>(job.get()) : nullptr;
-    if (twin && twin->set())
+    const auto* dmo = kind == "dmo" ? static_cast<const sj::DmoSettings*>(job.get()) : nullptr;
+    if (dmo && dmo->set())
         return Offer{"<b>" + name + " is done</b>",
-                                 Steps{{"Open on the Plots tab", [this, set = twin->figures_folder()] { tabs_->use_box_set(set); }}}};
+                                 Steps{{"Open on the Plots tab", [this, set = dmo->figures_folder()] { tabs_->use_box_set(set); }}}};
     const auto snaps = sj::run_snapshots(folder);
-    if (snaps.empty() || (twin && twin->ics_only)) return {};
+    if (snaps.empty() || (dmo && dmo->ics_only)) return {};
     Steps steps;
-    if (twin) {
+    if (dmo) {
         const std::string last = snaps.back();
-        steps = {{"Use on the Grids tab", [this, last] { tabs_->use_twin_snapshot(last, lamina::runs::grids_folder_of(last)); }},
+        steps = {{"Use on the Grids tab", [this, last] { tabs_->use_dmo_snapshot(last, lamina::runs::grids_folder_of(last)); }},
                  {"Zoom in on a cluster…", [this, folder] { run_zoom(folder); }}};
     } else {
         steps = {{"Use on the Grids tab", [this, folder] { tabs_->use_zoom(folder); }}};
     }
     return {"<b>" + name + " is done</b>: " + QString::number(snaps.size()) + (snaps.size() == 1 ? " snapshot" : " snapshots") +
-                          (twin ? "" : ", its figures in the Figures tab"),
+                          (dmo ? "" : ", its figures in the Figures tab"),
             steps};
 }
 

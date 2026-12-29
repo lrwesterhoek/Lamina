@@ -160,6 +160,10 @@ def t_options():
             if want else got is None, (value, image, got)
     for key, length in (("fields", "1.5"), ("voidpop", "3")):       # the maps' smoothing, the voids'
         assert after(job([key], smooth_maps_mpc=1.5, smooth_mpc=3)[0], "--smooth-mpc")[:1] == [length], key
+    folder, plane = str(ROOT / "TNG300"), str(ROOT / "a plane.bin")          # (an option's name before 2027)
+    for given, want in (({"twin": folder}, folder), ({"twin": folder, "dmo": plane}, plane)):
+        g = lamina_job([{**base, "sets": ["antihalos"], "options": {"antihalos": {**given, "mirror": folder}}}])[0]
+        assert after(g["steps"][0]["argv"], "--dmo")[:1] == [want] and "twin" not in json.dumps(g["dict"]["options"]), g
     here = {"crossbox": {"sims": SIM}}
     fine = job(["voidpop"], smooth=2.0)[1]                  # (what is said of any job on this root)
     assert job(["crossbox", "voidpop"], here, smooth=2.0)[1] == fine and not _job_reports.blocked(fine), fine
@@ -170,7 +174,8 @@ def t_options():
     assert "merger trees" in said[0] and "particles" not in said[0] and "particles" in said[1] and "merger trees" not in said[1], said
 
 
-check("the satellites' host radius, the panels with and without the sheet, the maps', the voids' and the boxes' own smoothing, the trees asked for",
+check("the satellites' host radius, the panels with and without the sheet, the maps', the voids' and the boxes' own smoothing, the trees asked for, "
+      "an option's old name",
       t_options)
 
 

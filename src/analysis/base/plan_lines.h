@@ -1,5 +1,6 @@
-// The lines of 'lamina twin', 'lamina box-set' and 'lamina zoom' that say what a run takes: one form and one order in all
-// three (memory, disk, time, force mesh, then the rest, then the warnings), which the app's windows show (app/sim_window.cc).
+// The lines of 'lamina dmo', 'lamina box-set' and 'lamina zoom' that say what a run takes: one form and one order in
+// all three (memory, disk, time, force mesh, then the rest, then the warnings), which the app's windows show
+// (app/sim_window.cc).
 #pragma once
 #include <string>
 

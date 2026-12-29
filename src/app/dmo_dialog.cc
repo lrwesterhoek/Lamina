@@ -1,5 +1,5 @@
-// The New simulation window (twin_dialog.h).
-#include "twin_dialog.h"
+// The New simulation window (dmo_dialog.h).
+#include "dmo_dialog.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +18,7 @@
 #include "../analysis/jobs/jobs.h"
 #include "../analysis/runs/run_layout.h"
 #include "../analysis/runs/runlog.h"
-#include "../analysis/runs/twin_presets.h"
+#include "../analysis/runs/dmo_presets.h"
 #include "../analysis/base/util.h"
 #include "widgets.h"
 
@@ -26,21 +26,24 @@ namespace lamina::app {
 
 namespace fs = std::filesystem;
 using simjobs::RunState;
-using simjobs::TwinSettings;
+using simjobs::DmoSettings;
 
 namespace {
 constexpr int kSetGrids[] = {256, 512, 1024};
 std::string trimmed(const QLineEdit* e) { return e->text().trimmed().toStdString(); }
 
 int particles_default(const std::string& sim) {
-    const lamina::TwinPreset* p = lamina::twin_preset(sim);
+    const lamina::DmoPreset* p = lamina::dmo_preset(sim);
     return p ? p->particles : 624;
 }
 
-// beside the box it is a twin of: <data root>/TNG300/TNG300-twin-624, Gpc/Gpc-910, a set TNG300/TNG300-box-set-624
+// beside the box it is a run of: <data root>/TNG300/TNG300-DMO-624, Gpc/Gpc-910, a set TNG300/TNG300-box-set-624
 std::string folder_for(const std::string& data_root, const std::string& make, const std::string& sim, int particles) {
-    const char* what = make == "set" ? "-box-set-" : sim == "Gpc" ? "-" : "-twin-";
-    return runs::new_run_folder(data_root, sim, sim + what + std::to_string(particles));
+    const char* what = make == "set" ? "-box-set-" : sim == "Gpc" ? "-" : "-DMO-";
+    const std::string n = std::to_string(particles), folder = runs::new_run_folder(data_root, sim, sim + what + n);
+    if (make != "dmo" || sim == "Gpc" || is_dir(folder)) return folder;
+    const std::string old = runs::new_run_folder(data_root, sim, sim + "-twin-" + n);      // (made before 2027)
+    return is_dir(old) ? old : folder;
 }
 
 // the -3-Dark run's initial conditions, where they are on the disk
@@ -50,8 +53,8 @@ std::string tng_ics(const std::string& data_root, const std::string& sim) {
 }
 }  // namespace
 
-TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : SimWindow(parent, "New simulation"), data_root_(data_root) {
-    make_ = new ChoiceRadios({{"twin", "Twin of a TNG box", "TNG's own seed, with particles started on a regular grid"},
+DmoDialog::DmoDialog(QWidget* parent, const std::string& data_root) : SimWindow(parent, "New simulation"), data_root_(data_root) {
+    make_ = new ChoiceRadios({{"dmo", "DMO of a TNG box", "Dark matter only, from TNG's own seed, with particles started on a regular grid"},
                               {"gpc", "1 Gpc box", ""},
                               {"set", "Box set", "Boxes of one size, each with its own seed, for error bars"}});
     make_->setObjectName("make");
@@ -215,16 +218,16 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : SimWindo
     make_changed();
 }
 
-std::string TwinDialog::make() const { return make_->value(); }
-std::string TwinDialog::sim() const { return make() == "gpc" ? "Gpc" : ss(sim_->currentData().toString()); }
+std::string DmoDialog::make() const { return make_->value(); }
+std::string DmoDialog::sim() const { return make() == "gpc" ? "Gpc" : ss(sim_->currentData().toString()); }
 
 // the boxes to choose from: TNG's, and for a set the 1 Gpc size too
-void TwinDialog::fill_boxes() {
+void DmoDialog::fill_boxes() {
     const std::string was = own_.sim;
     const bool fill = filling_;
     filling_ = true;
     sim_->clear();
-    for (const auto& p : lamina::kTwinPresets)
+    for (const auto& p : lamina::kDmoPresets)
         if (const std::string name = p.name; make() == "set" || name != "Gpc")
             sim_->addItem(qs((name == "Gpc" ? "1 Gpc" : name) + ", " + std::to_string(std::lround(p.box / lamina::kTngH)) + " Mpc"), QString(p.name));
     sim_->setCurrentIndex(std::max(0, sim_->findData(qs(was))));
@@ -232,7 +235,7 @@ void TwinDialog::fill_boxes() {
     filling_ = fill;
 }
 
-void TwinDialog::show_box(const std::string& sim, double mpc) {
+void DmoDialog::show_box(const std::string& sim, double mpc) {
     const int extra = sim_->findData(QString("custom"));
     if (sim != "custom") {
         if (extra >= 0) sim_->removeItem(extra);
@@ -244,33 +247,33 @@ void TwinDialog::show_box(const std::string& sim, double mpc) {
     if (const int i = sim_->findData(qs(sim)); i >= 0) sim_->setCurrentIndex(i);
 }
 
-void TwinDialog::show_grid(int cells) {
+void DmoDialog::show_grid(int cells) {
     if (const int i = grid_->count() - 1; i >= int(std::size(kSetGrids)) && grid_->itemData(i).toInt() != cells) grid_->removeItem(i);
     if (grid_->findData(cells) < 0) grid_->addItem(QString::number(cells) + "³", cells);
     grid_->setCurrentIndex(grid_->findData(cells));
 }
 
-void TwinDialog::show_code(const std::string& code) {
+void DmoDialog::show_code(const std::string& code) {
     const int extra = code_->findData(QString("gadget4"));
     if (code == "gadget4" && extra < 0) code_->addItem("Gadget-4", QString("gadget4"));
     else if (code != "gadget4" && extra >= 0) code_->removeItem(extra);
     if (const int i = code_->findData(qs(code)); i >= 0) code_->setCurrentIndex(i);
 }
 
-void TwinDialog::choose(const std::string& what) {
-    if (what == "twin" || what == "gpc" || what == "set") return make_->set_value(what);
+void DmoDialog::choose(const std::string& what) {
+    if (what == "dmo" || what == "gpc" || what == "set") return make_->set_value(what);
     const bool gpc = what == "Gpc";
-    if (make() != "set") make_->set_value(gpc ? "gpc" : "twin");
+    if (make() != "set") make_->set_value(gpc ? "gpc" : "dmo");
     if (const int i = sim_->findData(qs(what)); i >= 0) sim_->setCurrentIndex(i);
 }
 
-void TwinDialog::set_programs(const std::string& monofonic, const std::string& gadget) {
+void DmoDialog::set_programs(const std::string& monofonic, const std::string& gadget) {
     monofonic_missing_ = gadget_missing_ = false;
     if (!monofonic.empty()) monofonic_->setText(qs(monofonic));
     if (!gadget.empty()) gadget_->setText(qs(gadget));
 }
 
-void TwinDialog::set_data_root(const std::string& root) {
+void DmoDialog::set_data_root(const std::string& root) {
     if (root == data_root_) return;
     data_root_ = root;
     guess_check();
@@ -278,14 +281,14 @@ void TwinDialog::set_data_root(const std::string& root) {
     changed();
 }
 
-void TwinDialog::make_changed() {
+void DmoDialog::make_changed() {
     fill_boxes();
     box_changed();
     if (folder_edited_) folder_changed(), changed();         // (a set's settings, now that sets are what this is about)
     fit(true);
 }
 
-void TwinDialog::box_changed() {
+void DmoDialog::box_changed() {
     filling_ = true;
     if (make() != "gpc" && sim() != "custom") own_.sim = sim();
     particles_->setValue(own_.particles = particles_default(sim()));
@@ -296,8 +299,8 @@ void TwinDialog::box_changed() {
 }
 
 // (the last guess goes with its box: the initial conditions of another one never match)
-void TwinDialog::guess_check() {
-    const std::string ics = make() == "twin" ? tng_ics(data_root_, sim()) : "";
+void DmoDialog::guess_check() {
+    const std::string ics = make() == "dmo" ? tng_ics(data_root_, sim()) : "";
     const bool fill = filling_;
     filling_ = true;
     if (check_->text().isEmpty() || trimmed(check_) == check_guess_) check_->setText(qs(ics));
@@ -305,7 +308,7 @@ void TwinDialog::guess_check() {
     filling_ = fill;
 }
 
-void TwinDialog::defaults() {
+void DmoDialog::defaults() {
     if (!own_.grid && kind_ != "set") {
         filling_ = true;
         show_grid(lamina::set_grid(particles_->value()));
@@ -316,10 +319,10 @@ void TwinDialog::defaults() {
     folder_changed();
 }
 
-void TwinDialog::folder_changed() {
+void DmoDialog::folder_changed() {
     kind_ = simjobs::folder_kind(trimmed(folder_));
     const auto had = simjobs::settings_in(trimmed(folder_));
-    // (only what this choice can show: a set is not a twin, nor is a 1 Gpc box one of TNG)
+    // (only what this choice can show: a set is not a DMO run, nor is a 1 Gpc box one of TNG)
     const bool here = had && had->particles && had->set() == (make() == "set") && (had->set() || (had->sim == "Gpc") == (make() == "gpc"));
     auto pick = [](QComboBox* c, const std::string& v) {
         if (const int i = c->findData(qs(v)); i >= 0) c->setCurrentIndex(i);
@@ -339,18 +342,18 @@ void TwinDialog::folder_changed() {
     if (sim() != was) guess_check();
 }
 
-void TwinDialog::showEvent(QShowEvent* e) {
+void DmoDialog::showEvent(QShowEvent* e) {
     monofonic_missing_ = gadget_missing_ = false;
     SimWindow::showEvent(e);
 }
 
-void TwinDialog::look_again() {
+void DmoDialog::look_again() {
     asked_.clear();                            // (the free memory and disk are other ones now)
     if (simjobs::folder_kind(trimmed(folder_)) != kind_) folder_changed();
 }
 
-TwinSettings TwinDialog::settings() const {
-    TwinSettings t;
+DmoSettings DmoDialog::settings() const {
+    DmoSettings t;
     t.sim = sim();
     t.particles = particles_->value();
     t.boxes = make() == "set" ? boxes_->value() : 1;
@@ -361,7 +364,7 @@ TwinSettings TwinDialog::settings() const {
     t.keep = ss(keep_->currentData().toString());
     if (t.set())                       // (a set that is there keeps to its own choice: said only when it is to change)
         if (const auto had = simjobs::settings_in(t.folder); had && had->set() && had->keep == t.keep) t.keep.clear();
-    t.check = make() == "twin" ? trimmed(check_) : "";
+    t.check = make() == "dmo" ? trimmed(check_) : "";
     t.monofonic = trimmed(monofonic_);
     t.gadget = trimmed(gadget_);
     t.ics_only = !t.set() && ics_only_->isChecked();
@@ -376,12 +379,12 @@ TwinSettings TwinDialog::settings() const {
     return t;
 }
 
-void TwinDialog::before_job() {
+void DmoDialog::before_job() {
     for (QSpinBox* s : {particles_, boxes_}) s->interpretText();
 }
 
-SimWindow::Found TwinDialog::found(const simjobs::SimJob& job) const {
-    const auto& t = static_cast<const TwinSettings&>(job);
+SimWindow::Found DmoDialog::found(const simjobs::SimJob& job) const {
+    const auto& t = static_cast<const DmoSettings&>(job);
     if (t.set()) {
         const simjobs::SetState st = simjobs::set_state(t.folder);
         if (!st.boxes || !t.folder_problem().empty()) return {};
@@ -417,7 +420,7 @@ SimWindow::Found TwinDialog::found(const simjobs::SimJob& job) const {
                           (cut == 1 ? "finished box" : QString::number(cut) + " finished boxes");
         return {text, all, false, more || less, {plots_}};
     }
-    if (const std::string kind = simjobs::folder_kind(t.folder); kind != "twin") return {};
+    if (const std::string kind = simjobs::folder_kind(t.folder); kind != "dmo") return {};
     const RunState st = simjobs::run_state(t.folder);
     if (st.what == RunState::finished) {
         QString z;
@@ -441,8 +444,8 @@ SimWindow::Found TwinDialog::found(const simjobs::SimJob& job) const {
     return {};
 }
 
-void TwinDialog::update_rows() {
-    const TwinSettings t = settings();
+void DmoDialog::update_rows() {
+    const DmoSettings t = settings();
     const std::string m = make();
     const RunState::What what = t.set() ? RunState::none : simjobs::run_state(t.folder).what;
     const Found f = found(t);
@@ -452,7 +455,7 @@ void TwinDialog::update_rows() {
     form_->setRowVisible(rows_.grid, m == "set");
     form_->setRowVisible(rows_.keep, m == "set");
     form_->setRowVisible(rows_.code, m != "set");
-    form_->setRowVisible(rows_.check, m == "twin");
+    form_->setRowVisible(rows_.check, m == "dmo");
     // (a program's row shows while the program is missing, and stays until the window opens again)
     auto program_row = [this](int row, const std::string& program, bool needed, bool& missing) {
         missing = missing || (needed && !simjobs::program_found(program));
@@ -474,9 +477,9 @@ void TwinDialog::update_rows() {
     else ask_soon_->stop(), asked_.clear(), refused_ = false;
 }
 
-// 'lamina twin ... --plan' in the background: the memory and the disk that this run takes
-void TwinDialog::ask_needs() {
-    const TwinSettings t = settings();
+// 'lamina dmo ... --plan' in the background: the memory and the disk that this run takes
+void DmoDialog::ask_needs() {
+    const DmoSettings t = settings();
     // (of a set and the one without dark energy: the boxes still to be made in both)
     const simjobs::ToDo left = t.paired() ? simjobs::to_do(t) : simjobs::ToDo{};
     const bool second = t.paired() && !left.own;
@@ -498,7 +501,7 @@ void TwinDialog::ask_needs() {
     });
 }
 
-void TwinDialog::wait() {
+void DmoDialog::wait() {
     if (ask_soon_->isActive()) ask_soon_->stop(), ask_needs();
     ask_->wait();
 }

@@ -153,8 +153,8 @@ public:
     std::function<void(const std::string&)> status_message;
     std::function<void()> on_save;                     // the jobs changed: keep them
     std::function<void(int, const std::string&)> open_settings;    // the Settings window at a page, at a folder's row ('' none)
-    std::function<void()> run_twin;                    // the Data tab's New simulation... (twin_dialog.cc)
-    void use_twin_snapshot(const std::string& snapshot, const std::string& output_dir);   // ... its snapshots here
+    std::function<void()> run_dmo;                     // the Data tab's New simulation... (dmo_dialog.cc)
+    void use_dmo_snapshot(const std::string& snapshot, const std::string& output_dir);   // ... its snapshots here
     void show_figure_set(const std::string& key);      // that set's options on the Plots tab
     // ... a zoom's last snapshot, around its cluster (zoom_dialog.cc); done: whether it has one
     void use_zoom(const std::string& folder, const std::function<void(bool)>& done = {});
@@ -212,7 +212,7 @@ private:
     void load_run_settings(const runlog::RunRecord& rec, const std::optional<json::object>& side);
     std::optional<std::pair<std::string, json::object>> settings_of_run(const runlog::RunRecord& rec, const std::optional<json::object>& side,
                                                                         const jobs::RunSpec& on, std::string& why) const;
-    void use_twin_snapshot(const std::string& snapshot, const std::string& output_dir, const std::string& ics, double unit);
+    void use_dmo_snapshot(const std::string& snapshot, const std::string& output_dir, const std::string& ics, double unit);
     // ---- building (job_tabs_build.cc)
     QWidget* build_data_panel();
     QWidget* build_data_tab();

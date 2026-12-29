@@ -41,25 +41,25 @@ std::string text_of(const char* f, double v) {
 }
 }  // namespace
 
-ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std::string& twin)
+ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std::string& dmo)
     : SimWindow(parent, "Zoom in on a cluster"), data_root_(data_root) {
     QFormLayout* f = add_form();
-    twin_ = new QComboBox;
-    twin_->setObjectName("twin");
-    twin_->setPlaceholderText("no finished simulation in the data folder");
-    twin_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    connect(twin_, &QComboBox::currentIndexChanged, this, [this](int) {
-        if (!filling_) twin_changed();
+    dmo_ = new QComboBox;
+    dmo_->setObjectName("dmo");
+    dmo_->setPlaceholderText("no finished simulation in the data folder");
+    dmo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    connect(dmo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (!filling_) dmo_changed();
     });
     auto* other = new QToolButton;
     other->setText("…");
     other->setToolTip("Another finished run's folder");
     connect(other, &QToolButton::clicked, this, [this](bool) {
-        const QString d = QFileDialog::getExistingDirectory(this, "A finished run's folder", twin_->currentData().toString());
-        if (!d.isEmpty()) choose_twin(ss(d));
+        const QString d = QFileDialog::getExistingDirectory(this, "A finished run's folder", dmo_->currentData().toString());
+        if (!d.isEmpty()) choose_dmo(ss(d));
     });
     auto* tr = beside();
-    tr->addWidget(twin_, 1);
+    tr->addWidget(dmo_, 1);
     tr->addWidget(other);
     f->addRow("Simulation", tr);
 
@@ -140,8 +140,8 @@ ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std:
     });
     add_footer({use_, draw_}, {use_, draw_});
     resize(760, 200);
-    fill_twins(twin);
-    twin_changed();
+    fill_dmos(dmo);
+    dmo_changed();
 }
 
 ZoomDialog::~ZoomDialog() { searching = nullptr; }      // (the app quits: nobody wants to hear of it)
@@ -158,56 +158,56 @@ void ZoomDialog::drop_estimate() {
     needs_->say("");
 }
 
-std::string ZoomDialog::twin() const { return ss(twin_->currentData().toString()); }
+std::string ZoomDialog::dmo() const { return ss(dmo_->currentData().toString()); }
 
 std::string ZoomDialog::snapshot_now() const {
-    const std::string file = simjobs::cluster_snapshot(twin());
+    const std::string file = simjobs::cluster_snapshot(dmo());
     return file.empty() ? "" : file + " " + cache_file_stamp(file);
 }
 
 // the finished runs of the data folder, and 'keep' wherever it is
-void ZoomDialog::fill_twins(const std::string& keep) {
+void ZoomDialog::fill_dmos(const std::string& keep) {
     filling_ = true;
-    twin_->clear();
+    dmo_->clear();
     auto add = [&](const std::string& folder, const runs::Run* r) {
         const std::string size = r ? r->size_text() : "";
-        twin_->addItem(qs(name_of(folder) + (size.empty() ? "" : "  (" + size + ")")), qs(folder));
-        twin_->setItemData(twin_->count() - 1, qs(folder), Qt::ToolTipRole);
+        dmo_->addItem(qs(name_of(folder) + (size.empty() ? "" : "  (" + size + ")")), qs(folder));
+        dmo_->setItemData(dmo_->count() - 1, qs(folder), Qt::ToolTipRole);
     };
     for (const auto& r : simjobs::zoom_parents(data_root_)) add(r->folder, r.get());
-    if (!keep.empty() && twin_->findData(qs(keep)) < 0) add(keep, runs::read_run(keep).get());
-    twin_->setCurrentIndex(keep.empty() ? (twin_->count() ? 0 : -1) : twin_->findData(qs(keep)));
+    if (!keep.empty() && dmo_->findData(qs(keep)) < 0) add(keep, runs::read_run(keep).get());
+    dmo_->setCurrentIndex(keep.empty() ? (dmo_->count() ? 0 : -1) : dmo_->findData(qs(keep)));
     filling_ = false;
 }
 
-void ZoomDialog::choose_twin(const std::string& folder) {
+void ZoomDialog::choose_dmo(const std::string& folder) {
     std::string at = runlog::expand_user(folder);
     while (at.size() > 1 && at.back() == '/') at.pop_back();
-    const std::string was = twin();
-    fill_twins(at.empty() ? was : at);             // (the runs that have finished since are in the list too)
+    const std::string was = dmo();
+    fill_dmos(at.empty() ? was : at);             // (the runs that have finished since are in the list too)
     // (another run, or the same one with other snapshots than the table was made from)
-    if (twin() != was || (!listed_.empty() && listed_ != snapshot_now())) twin_changed();
+    if (dmo() != was || (!listed_.empty() && listed_ != snapshot_now())) dmo_changed();
     else refresh();
 }
 
 void ZoomDialog::runs_changed() {
     runs_changed_ = ask_->going();
     if (runs_changed_) refresh();
-    else choose_twin("");
+    else choose_dmo("");
 }
 
 void ZoomDialog::set_data_root(const std::string& root) {
     const std::string was = runlog::expand_user(data_root_), now = runlog::expand_user(root);
     data_root_ = root;
-    if (now != was && !was.empty() && !twin().empty() && (twin() + "/").rfind(was + (was.back() == '/' ? "" : "/"), 0) == 0) {
-        fill_twins("");                            // (a run of the other data folder: this one has its own)
-        twin_changed();
+    if (now != was && !was.empty() && !dmo().empty() && (dmo() + "/").rfind(was + (was.back() == '/' ? "" : "/"), 0) == 0) {
+        fill_dmos("");                            // (a run of the other data folder: this one has its own)
+        dmo_changed();
     } else {
         runs_changed();
     }
 }
 
-void ZoomDialog::twin_changed() {
+void ZoomDialog::dmo_changed() {
     end_search();
     ask_->stop();
     filling_ = true;
@@ -218,18 +218,18 @@ void ZoomDialog::twin_changed() {
     folder_edited_ = false;
     default_folder();
     changed();
-    if (simjobs::clusters_known(twin())) find_clusters();
+    if (simjobs::clusters_known(dmo())) find_clusters();
 }
 
 void ZoomDialog::default_folder() {
     if (folder_edited_) return;
     const ZoomSettings z = settings();
-    folder_->setText(z.halo && !z.twin.empty() ? qs(simjobs::zoom_folder_default(z.twin, z.halo, z.refine)) : QString());
+    folder_->setText(z.halo && !z.dmo.empty() ? qs(simjobs::zoom_folder_default(z.dmo, z.halo, z.refine)) : QString());
 }
 
 ZoomSettings ZoomDialog::settings() const {
     ZoomSettings z;
-    z.twin = twin();
+    z.dmo = dmo();
     z.halo = table_->rowCount() ? table_->currentRow() + 1 : 0;
     z.snapshot = z.halo ? snapshot_ : -1;
     z.refine = refine_->currentData().toInt();
@@ -247,7 +247,7 @@ SimWindow::Found ZoomDialog::found(const simjobs::SimJob& job) const {
     if (st.what == RunState::stopped && !st.code.empty()) {
         // (which one: the rows above can say another cluster)
         const auto z = simjobs::zoom_in(folder);
-        const QString what = z && z->halo ? "Cluster " + QString::number(z->halo) + " of " + qs(name_of(z->twin)) + " at " + QString::number(z->refine) + "× stopped" : QString("Stopped");
+        const QString what = z && z->halo ? "Cluster " + QString::number(z->halo) + " of " + qs(name_of(z->dmo)) + " at " + QString::number(z->refine) + "× stopped" : QString("Stopped");
         return {what + (st.wanted ? " after " + QString::number(st.there) + " of " + QString::number(st.wanted) + (st.wanted == 1 ? " snapshot" : " snapshots") + (z ? " (z = " + qs(z->redshifts) + ")" : QString()) : QString()) +
                 ": Run continues it"};
     }
@@ -258,14 +258,14 @@ void ZoomDialog::update_rows() {
     const ZoomSettings z = settings();
     if (simjobs::run_state(z.folder).what != RunState::none) drop_estimate();       // (what is there is not what was worked out)
     const bool asked = ask_->going();
-    find_->setEnabled(!asked && !z.twin.empty() && simjobs::run_state(z.twin).what == RunState::finished);
+    find_->setEnabled(!asked && !z.dmo.empty() && simjobs::run_state(z.dmo).what == RunState::finished);
     estimate_->setEnabled(!asked && z.halo > 0 && simjobs::run_state(z.folder).what == RunState::none);
     use_->setEnabled(static_cast<bool>(use_zoom));
     if (!searching_) table_note_->setText(table_->rowCount() ? QString::number(table_->rowCount()) + (table_->rowCount() == 1 ? " cluster" : " clusters") + " at z = " + at_z_ : said_);
 }
 
 void ZoomDialog::find_clusters() {
-    const std::string of = twin();
+    const std::string of = dmo();
     if (of.empty() || ask_->going()) return;
     const bool known = simjobs::clusters_known(of);
     said_.clear();
@@ -298,7 +298,7 @@ void ZoomDialog::find_clusters() {
 void ZoomDialog::estimate() {
     if (ask_->going()) return;
     ZoomSettings z = settings();
-    if (z.folder.empty()) z.folder = simjobs::zoom_folder_default(z.twin, z.halo, z.refine);
+    if (z.folder.empty()) z.folder = simjobs::zoom_folder_default(z.dmo, z.halo, z.refine);
     std::vector<std::string> a = z.argv("lamina");
     a.erase(a.begin());
     a.push_back("--write-only");

@@ -1,8 +1,9 @@
-// The New simulation window: a twin of a TNG box, a 1 Gpc box or a box set, made with 'lamina twin' and 'lamina box-set'.
-// They start from a cubic lattice (monofonIC, a separate program, makes the initial conditions), which PS-DTFE's curved cells
-// need and TNG does not have, and are evolved by lamina's particle-mesh code or its tree code (slower, halos resolved);
-// Gadget-4 only goes on here with a folder whose settings name it. The window shows the rows that go with what is made, says
-// what the run needs before it starts, and hands a finished run to the Grids tab and to the zoom window (zoom_dialog.h).
+// The New simulation window: a DMO run of a TNG box, a 1 Gpc box or a box set, made with 'lamina dmo' and 'lamina
+// box-set'. They start from a cubic lattice (monofonIC, a separate program, makes the initial conditions), which
+// PS-DTFE's curved cells need and TNG does not have, and are evolved by lamina's particle-mesh code or its tree code
+// (slower, halos resolved); Gadget-4 only goes on here with a folder whose settings name it. The window shows the rows
+// that go with what is made, says what the run needs before it starts, and hands a finished run to the Grids tab and to
+// the zoom window (zoom_dialog.h).
 #pragma once
 #include <functional>
 #include <memory>
@@ -21,18 +22,18 @@ class ChoiceRadios;
 
 inline constexpr const char* kNewSimText = "New simulation…";
 
-class TwinDialog : public SimWindow {
+class DmoDialog : public SimWindow {
 public:
-    TwinDialog(QWidget* parent, const std::string& data_root);
+    DmoDialog(QWidget* parent, const std::string& data_root);
 
     std::function<void(const std::string&, const std::string&)> use_snapshot;    // (snapshot, output folder)
     std::function<void(const std::string&)> open_zoom;                           // (the finished run's folder)
     std::function<void(const std::string&)> open_plots;                          // (the finished set's folder)
-    void choose(const std::string& what);      // twin, gpc or set; or a box: TNG300, TNG100, TNG50, Gpc
+    void choose(const std::string& what);      // dmo, gpc or set; or a box: TNG300, TNG100, TNG50, Gpc
     void set_programs(const std::string& monofonic, const std::string& gadget);
-    simjobs::TwinSettings settings() const;
+    simjobs::DmoSettings settings() const;
 
-    std::shared_ptr<simjobs::SimJob> job() const override { return std::make_shared<simjobs::TwinSettings>(settings()); }
+    std::shared_ptr<simjobs::SimJob> job() const override { return std::make_shared<simjobs::DmoSettings>(settings()); }
     void set_data_root(const std::string& root) override;
     void wait() override;
 

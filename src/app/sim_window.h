@@ -1,4 +1,4 @@
-// What the simulation windows (twin_dialog.h, zoom_dialog.h, quijote_dialog.h) have in common: their job (analysis/
+// What the simulation windows (dmo_dialog.h, zoom_dialog.h, quijote_dialog.h) have in common: their job (analysis/
 // sim_jobs.h) to the run panel with the same two buttons, Run and Add to queue; one line that says what the folder holds,
 // or what is still missing; and the finished run's next steps. The windows stay open beside the main one and keep what was
 // filled in. Return in a field presses no button.

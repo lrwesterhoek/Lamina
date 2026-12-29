@@ -17,9 +17,9 @@ exist.
 
 | variable | effect | default |
 |---|---|---|
-| `LAMINA_GPU` | `lamina zoom` and `lamina twin --code tree`: `0` makes the tree's forces on the CPU, `1` warns where there is no GPU for them | the GPU, where there is one |
+| `LAMINA_GPU` | `lamina zoom` and `lamina dmo --code tree`: `0` makes the tree's forces on the CPU, `1` warns where there is no GPU for them | the GPU, where there is one |
 | `LAMINA_RUN_MODE` | the run mode, as `--run-mode` | `balanced` |
-| `LAMINA_VERBOSE` | the log, as `--verbose`: `1` short, `2` every step, `3` everything; `lamina stack`, `twin`, `zoom` and `box-set` show every step from `2` on | short on the screen, everything in a run's log file |
+| `LAMINA_VERBOSE` | the log, as `--verbose`: `1` short, `2` every step, `3` everything; `lamina stack`, `dmo`, `zoom` and `box-set` show every step from `2` on | short on the screen, everything in a run's log file |
 | `LAMINA_EXACT_AVERAGE` | `1` as `--exact`, `0` as `--sampled` | Exact |
 | `LAMINA_FACE_GRADIENT` | `1` as `--face-gradient`, `0` as `--per-tet-gradient` | the mode's |
 | `LAMINA_RAM_GB` | the RAM the auto-tuner plans with, in GB (it then skips the free-memory cap) | the computer's |

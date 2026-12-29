@@ -1,15 +1,15 @@
-// lamina anti-halos: a lattice twin against its mirror universe (lamina twin --invert: the same random field with its
+// lamina anti-halos: a DMO run against its mirror universe (lamina dmo --invert: the same random field with its
 // sign flipped), matched particle by particle. The mirror's friends-of-friends halos are found; the same particles
-// (lattice IDs) in the twin fill an expanding region there, the halo's anti-halo (Pontzen et al. 2016; Shim et al.
+// (lattice IDs) in the DMO run fill an expanding region there, the halo's anti-halo (Pontzen et al. 2016; Shim et al.
 // 2021; Stopyra et al. 2021). Per halo: its mass; its Lagrangian patch, the halo and the anti-halo as centres and
 // second-moment ellipsoids; the anti-halo's volume and mean density. The region an anti-halo occupies is the part of
 // the box nearer to one of its particles than to any other particle (a Voronoi volume, sampled on a grid), so the
 // regions never overlap and a sparse interior weighs as much as a dense wall. Also: the cross-correlation of the two
 // density fields per |k| (-1 in linear theory), the volume the anti-halos fill above each mass, the spherical model's
-// density of a void whose mirror just collapsed, and, with --voids, the void catalogue of the twin matched to the
-// anti-halos by the volume they share, against the same catalogue moved by random offsets. With two twin folders the
+// density of a void whose mirror just collapsed, and, with --voids, the void catalogue of the DMO run matched to the
+// anti-halos by the volume they share, against the same catalogue moved by random offsets. With two run folders the
 // same particles are also followed through the earlier snapshots. Swap the two arguments for the opposite pairing (the
-// twin's clusters, voids in the mirror). One HDF5 table (-o); plot_anti_halos.py draws it.
+// DMO run's clusters, voids in the mirror). One HDF5 table (-o); plot_anti_halos.py draws it.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -55,7 +55,7 @@ const double kNan = std::numeric_limits<double>::quiet_NaN();
 constexpr double kStrainMinZ = 3.;           // the patches' strain comes from a snapshot at least this early
 using V3 = std::array<double, 3>;
 
-// a snapshot of a lattice twin: its particles' positions in lattice (ID) order, in box units
+// a snapshot of a DMO run: its particles' positions in lattice (ID) order, in box units
 struct Lattice {
     std::string file;
     int n = 0;
@@ -76,14 +76,14 @@ Lattice read_lattice(const std::string& file) {
     s.file = file;
     s.box = header_value(file, "BoxSize");
     s.a = header_value(file, "Time");
-    const theory::Cosmo c = theory::twin_cosmology(file, (fs::absolute(file).parent_path().parent_path() / "ics" / "ics.hdf5").string());
+    const theory::Cosmo c = theory::dmo_cosmology(file, (fs::absolute(file).parent_path().parent_path() / "ics" / "ics.hdf5").string());
     s.h = c.h, s.om = c.omega_m;
     h5::Id f = h5::open_file(file);
     h5::Id dx = h5::open_dataset(f, "PartType1/Coordinates"), di = h5::open_dataset(f, "PartType1/ParticleIDs");
     const hsize_t np = h5::shape_of(dx).rows();
     s.n = int(std::lround(std::cbrt(double(np))));
     if (hsize_t(s.n) * hsize_t(s.n) * hsize_t(s.n) != np)
-        throw std::runtime_error(file + ": " + std::to_string(np) + " particles, not a cubic lattice's (a lamina twin snapshot is needed)");
+        throw std::runtime_error(file + ": " + std::to_string(np) + " particles, not a cubic lattice's (a lamina dmo snapshot is needed)");
     // one thread reads the next rows while the others put the last ones in place. A site the IDs leave empty stays NaN:
     // np consecutive IDs without a gap are the lattice's, whichever the first of them is
     const hsize_t chunk = std::min<hsize_t>(1 << 22, np);
@@ -141,7 +141,7 @@ Lattice read_lattice(const std::string& file) {
     return s;
 }
 
-// a twin folder's snapshots (<folder>/output/snapshot_NNN.hdf5), or the one file given
+// a run folder's snapshots (<folder>/output/snapshot_NNN.hdf5), or the one file given
 std::vector<std::string> snapshots_of(const std::string& path) {
     if (!fs::is_directory(path)) {
         if (!fs::exists(path)) throw std::runtime_error(path + " does not exist");
@@ -407,7 +407,8 @@ std::vector<float> slab_image(const std::vector<float>& x, double box, int axis,
     return out;
 }
 
-// the twin's void catalogue: its voids as spheres of R_v and their fitted ellipsoids, lengths as fractions of the box
+// the DMO run's void catalogue: its voids as spheres of R_v and their fitted ellipsoids, lengths as fractions of the
+// box
 struct Voids {
     std::vector<int64_t> row;
     std::vector<V3> centre, axes;
@@ -415,13 +416,13 @@ struct Voids {
     std::vector<std::array<double, 9>> vec;       // rows: major, intermediate, minor
     std::vector<V3> minima;                       // every underdense minimum, also those the catalogue leaves unresolved
 };
-Voids read_voids(const std::string& file, bool overlaps, double twin_box_mpc) {
+Voids read_voids(const std::string& file, bool overlaps, double dmo_box_mpc) {
     const TableReader t(file);
     const double box = t.attr_f64("box_mpc"), cell = t.attr_f64("cell_mpc");
     // a grid without a sidecar has cells of 1 Mpc for 'lamina voids' unless it is told the box
-    if (std::fabs(box - twin_box_mpc) > 1e-3 * twin_box_mpc)
-        throw std::runtime_error(file + ": its box is " + fmt_g(box) + " Mpc, the twin's " + fmt_g(twin_box_mpc) +
-                                 ": make the catalogue with 'lamina voids <grids> --box-mpc " + fmt_g(twin_box_mpc) + " --periodic'");
+    if (std::fabs(box - dmo_box_mpc) > 1e-3 * dmo_box_mpc)
+        throw std::runtime_error(file + ": its box is " + fmt_g(box) + " Mpc, the DMO run's " + fmt_g(dmo_box_mpc) +
+                                 ": make the catalogue with 'lamina voids <grids> --box-mpc " + fmt_g(dmo_box_mpc) + " --periodic'");
     const std::vector<double> c = t.f64("voids/coords"), r = t.f64("voids/r_v_cells"), ax = t.f64("voids/semi_axes"),
                               o = t.f64("voids/orientations"), ok = t.f64("voids/well_resolved"),
                               di = t.f64("voids/distinct"), dl = t.f64("voids/delta_values");
@@ -449,7 +450,7 @@ Voids read_voids(const std::string& file, bool overlaps, double twin_box_mpc) {
 
 // The snapshot that a catalogue's grid was made from, by the settings beside the grid (.gui.json): refused when it is of
 // another time or of the mirror, and named where nothing says it
-void check_catalogue(const std::string& file, const Lattice& twin, const Lattice& mirror, double max_z_step) {
+void check_catalogue(const std::string& file, const Lattice& dmo, const Lattice& mirror, double max_z_step) {
     const TableReader t(file);
     fs::path grid = h5::has_attr(t.id(), "grid") ? t.attr_str("grid") : std::string();
     std::error_code ec;
@@ -464,19 +465,19 @@ void check_catalogue(const std::string& file, const Lattice& twin, const Lattice
     for (const std::string& f : {input, first_combined_in(grid.parent_path().string())})
         if (!z && !f.empty())
             if (const auto v = h5_attr(f, "Header", "Redshift"); v && !v->empty()) z = v->at(0);
-    if (z && std::fabs(1. / (1. + *z) - twin.a) > max_z_step * twin.a)
-        throw std::runtime_error(file + ": its grid is of z = " + fmt_g(*z, 3) + ", the twin's snapshot of z = " + fmt_g(twin.z(), 3) +
+    if (z && std::fabs(1. / (1. + *z) - dmo.a) > max_z_step * dmo.a)
+        throw std::runtime_error(file + ": its grid is of z = " + fmt_g(*z, 3) + ", the DMO run's snapshot of z = " + fmt_g(dmo.z(), 3) +
                                  ": give the catalogue of that snapshot, or the two snapshots of the catalogue's redshift");
     // a run's folder: its snapshots are in <folder>/output, its grids in <folder>/snapdir_NNN
     auto run_of = [](const std::string& snapshot) {
         const fs::path d = fs::weakly_canonical(snapshot).parent_path();
         return d.filename() == "output" ? d.parent_path() : d;
     };
-    const fs::path a = run_of(twin.file), b = run_of(mirror.file);
-    auto whose = [&](const fs::path& p) {                  // 1: the twin's, -1: the mirror's, 0: not known
+    const fs::path a = run_of(dmo.file), b = run_of(mirror.file);
+    auto whose = [&](const fs::path& p) {                  // 1: the DMO run's, -1: the mirror's, 0: not known
         if (p.empty()) return 0;
         const fs::path q = fs::weakly_canonical(p);
-        if (q == fs::weakly_canonical(twin.file)) return 1;
+        if (q == fs::weakly_canonical(dmo.file)) return 1;
         if (q == fs::weakly_canonical(mirror.file)) return -1;
         auto depth = [&](const fs::path& d) {              // (one run's folder may be in the other's: the nearer one)
             return std::mismatch(d.begin(), d.end(), q.begin(), q.end()).first == d.end() ? std::distance(d.begin(), d.end()) : 0;
@@ -488,7 +489,7 @@ void check_catalogue(const std::string& file, const Lattice& twin, const Lattice
     if (!who) who = whose(grid);
     if (who < 0)
         throw std::runtime_error(file + ": its grid is the mirror's (" + (input.empty() ? grid.string() : input) +
-                                 "): give a catalogue of the twin");
+                                 "): give a catalogue of the DMO run");
     if (!z || !who)
         say("  could not check " + std::string(z ? "" : "the redshift") + (z || who ? "" : " and ") + (who ? "" : "the run") +
             " of the void catalogue's grid: " + (input.empty() ? "nothing is recorded beside it" : "it was made from " + input));
@@ -544,7 +545,7 @@ std::vector<double> finite(const std::vector<double>& v) {
 
 // what a person asks for
 struct Options {
-    std::string twin, mirror, out, voids_file, labels_out;
+    std::string dmo, mirror, out, voids_file, labels_out;
     double link = 0.2, map_depth = 0.;
     int64_t min_particles = 100, shape_particles = 300, grid = 0, mesh = 0, min_count = 5;
     int n_random = 20, threads = 0, map_axis = 2;
@@ -556,15 +557,15 @@ struct Options {
 
 po::options_description options_of(Options& o) {
     po::options_description opts(
-        "lamina anti-halos <twin> <mirror> -o <table.h5> [options]\n\n"
-        "The halos of a mirror universe ('lamina twin --invert') and the regions the same particles fill in its twin, the "
-        "anti-halos: their volume, density and shape. <twin> and <mirror> are snapshots of one redshift or the two twins' "
-        "folders.\n\n"
+        "lamina anti-halos <dmo> <mirror> -o <table.h5> [options]\n\n"
+        "The halos of a mirror universe ('lamina dmo --invert') and the regions the same particles fill in the "
+        "dark-matter-only (DMO) run it mirrors, the anti-halos: their volume, density and shape. <dmo> and <mirror> are "
+        "snapshots of one redshift or the two runs' folders.\n\n"
         "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&o.out), "the table to write (HDF5)")
-        ("voids", po::value(&o.voids_file), "match the voids of this catalogue of the twin ('lamina voids') to the anti-halos")
+        ("voids", po::value(&o.voids_file), "match the voids of this catalogue of the DMO run ('lamina voids') to the anti-halos")
         ("overlaps", po::bool_switch(&o.overlaps), "with --voids: also voids that overlap a deeper one")
         ("min-jaccard", po::value(&o.min_jaccard), "the least shared fraction of the joint volume for a match (default 0.2)")
         ("n-random", po::value(&o.n_random), "with --voids: random offsets of the catalogue for the matches chance gives (default "
@@ -579,7 +580,7 @@ po::options_description options_of(Options& o) {
         ("grid", po::value(&o.grid), "points per axis that sample the regions (default: the particles per axis)")
         ("mesh", po::value(&o.mesh), "the density mesh of the cross-correlation (default: the particles per axis)")
         ("labels", po::value(&o.labels_out), "also write the regions, a raw int32 grid of halo numbers (-1: none)")
-        ("no-history", po::bool_switch(&o.no_history), "with two twin folders: the last snapshots only")
+        ("no-history", po::bool_switch(&o.no_history), "with two run folders: the last snapshots only")
         ("map-axis", po::value(&o.map_axis), "the maps' line of sight, 0 to 2 (default 2), through the largest anti-halo")
         ("map-depth", po::value(&o.map_depth), "their depth in Mpc (default: a thirtieth of the box)")
         ("threads", po::value(&o.threads), "threads (default: all cores)");
@@ -588,8 +589,8 @@ po::options_description options_of(Options& o) {
 
 // why the options cannot be taken; "" when they can
 std::string problem_of(const Options& o) {
-    if (o.twin.empty() || o.mirror.empty() || o.out.empty())
-        return "give the twin, its mirror and -o <table.h5> ('lamina anti-halos --help')";
+    if (o.dmo.empty() || o.mirror.empty() || o.out.empty())
+        return "give the DMO run, its mirror and -o <table.h5> ('lamina anti-halos --help')";
     if (!(o.link > 0) || o.link > 1) return "--link takes a fraction of the mean spacing, above 0 and at most 1";
     if (o.min_particles < 2 || o.shape_particles < o.min_particles)
         return "--min-particles takes 2 or more, --shape-particles at least that";
@@ -603,26 +604,26 @@ std::string problem_of(const Options& o) {
     return "";
 }
 
-// the snapshots of the twin and of its mirror up to the last time that both have, and the two of that time
+// the snapshots of the DMO run and of its mirror up to the last time that both have, and the two of that time
 struct Runs {
-    std::vector<std::string> twin, mirror;
+    std::vector<std::string> dmo, mirror;
     Lattice a, b;
 };
 
 Runs read_runs(const Options& o) {
     Runs r;
-    r.twin = snapshots_of(o.twin);
+    r.dmo = snapshots_of(o.dmo);
     r.mirror = snapshots_of(o.mirror);
-    // a twin continued past z = 0 has later snapshots than its mirror
+    // a DMO run continued past z = 0 has later snapshots than its mirror
     auto drop_later = [&](std::vector<std::string>& v, const std::string& end) {
         while (v.size() > 1 && header_value(v.back(), "Time") > header_value(end, "Time") * (1. + o.max_z_step)) v.pop_back();
     };
-    drop_later(r.twin, r.mirror.back());
-    drop_later(r.mirror, r.twin.back());
-    r.a = read_lattice(r.twin.back());
+    drop_later(r.dmo, r.mirror.back());
+    drop_later(r.mirror, r.dmo.back());
+    r.a = read_lattice(r.dmo.back());
     r.b = read_lattice(r.mirror.back());
     if (r.a.n != r.b.n || std::fabs(r.a.box - r.b.box) > 1e-6 * r.a.box)
-        throw std::runtime_error("the twin and the mirror are not the same box and lattice (" + std::to_string(r.a.n) + "^3 in " +
+        throw std::runtime_error("the DMO run and the mirror are not the same box and lattice (" + std::to_string(r.a.n) + "^3 in " +
                                  fmt_g(r.a.box) + " Mpc/h, " + std::to_string(r.b.n) + "^3 in " + fmt_g(r.b.box) + " Mpc/h)");
     if (std::fabs(r.a.a - r.b.a) > o.max_z_step * r.a.a)
         throw std::runtime_error("the snapshots are not of one time: z = " + fmt_g(r.a.z()) + " and " + fmt_g(r.b.z()));
@@ -678,7 +679,7 @@ Regions regions_of(const std::vector<float>& x, const Scales& s, const std::vect
     return r;
 }
 
-// the mirror's halos and the same particles in the twin
+// the mirror's halos and the same particles in the DMO run
 struct AntiHalos {
     FofGroups fof;
     Members members;
@@ -760,7 +761,7 @@ void write_labels(const std::string& file, const std::vector<int32_t>& label) {
 
 void write_header(TableWriter& t, const Options& o, const Scales& s, const Runs& runs, double delta_c, double rho_sph) {
     t.attr("format", "lamina-anti-halos-1");
-    t.attr("twin", fs::absolute(runs.a.file).string());
+    t.attr("dmo", fs::absolute(runs.a.file).string());
     t.attr("mirror", fs::absolute(runs.b.file).string());
     t.attr("particles_per_axis", s.n);
     t.attr("box_mpc", s.box * s.mpc);
@@ -824,9 +825,9 @@ void write_alignments(TableWriter& t, const AntiHalos& ah, Named& cosines) {
         }
 }
 
-// The strain of each patch, from the twin's earliest snapshot (e0) while growth is still linear: the symmetric part of
-// the least-squares gradient of its particles' displacements; the axes from the strongest expansion of the twin (the
-// mirror's strongest compression) to the weakest.
+// The strain of each patch, from the DMO run's earliest snapshot (e0) while growth is still linear: the symmetric part
+// of the least-squares gradient of its particles' displacements; the axes from the strongest expansion of the DMO run
+// (the mirror's strongest compression) to the weakest.
 void write_strain(TableWriter& t, const Lattice& e0, const Scales& s, const AntiHalos& ah, Named& cosines) {
     const size_t nh = ah.size();
     std::vector<double> ev(3 * nh, kNan), dir(9 * nh, kNan), sa(nh, kNan), sp(nh, kNan), sh(nh, kNan);
@@ -948,7 +949,7 @@ void write_spectra(TableWriter& t, const CrossSpectrum& cs, double mpc) {
         pb.push_back(cs.pb[i] * mpc * mpc * mpc);
     }
     t.f64("k_per_mpc", kk);
-    t.f64("power_twin_mpc3", pa);
+    t.f64("power_dmo_mpc3", pa);
     t.f64("power_mirror_mpc3", pb);
     t.f64("cross_correlation", cs.r);
     t.i64("k_modes", cs.modes);
@@ -960,7 +961,7 @@ void write_maps(TableWriter& t, const Options& o, const Scales& s, const Runs& r
     const int axis = o.map_axis;
     const double depth = (o.map_depth > 0 ? o.map_depth / s.mpc : s.box / 30.), at = anti.e[0].centre[size_t(axis)];
     const hsize_t nm = hsize_t(s.n);
-    t.f32("map_twin", slab_image(runs.a.x, s.box, axis, at, depth, s.n), {nm, nm});
+    t.f32("map_dmo", slab_image(runs.a.x, s.box, axis, at, depth, s.n), {nm, nm});
     t.f32("map_mirror", slab_image(runs.b.x, s.box, axis, at, depth, s.n), {nm, nm});
     std::vector<int64_t> lab(size_t(g * g));
     const int64_t sl = std::min(g - 1, int64_t(at / s.box * double(g)));
@@ -1146,7 +1147,7 @@ std::vector<double> write_random_matches(TableWriter& t, const Options& o, const
     return rf;
 }
 
-// the twin's own voids against the anti-halos
+// the DMO run's own voids against the anti-halos
 void compare_voids(TableWriter& t, const Options& o, const Voids& v, const AntiHalos& ah, const Scales& s, const Cumulative& cu) {
     const size_t nv = v.r.size();
     if (!nv) throw std::runtime_error(o.voids_file + ": no resolved void with a radius");
@@ -1167,12 +1168,12 @@ void compare_voids(TableWriter& t, const Options& o, const Voids& v, const AntiH
         fmt_g(rf.empty() ? kNan : 100. * std::accumulate(rf.begin(), rf.end(), 0.) / double(rf.size()), 3) + "%)");
 }
 
-// the snapshots of the twin and the mirror at the same earlier times
+// the snapshots of the DMO run and the mirror at the same earlier times
 std::vector<std::pair<std::string, std::string>> earlier_steps(const Runs& runs, double max_z_step) {
     std::vector<std::pair<std::string, std::string>> steps;
-    for (const std::string& p : runs.twin)
+    for (const std::string& p : runs.dmo)
         for (const std::string& q : runs.mirror) {
-            if (p == runs.twin.back() || q == runs.mirror.back()) continue;
+            if (p == runs.dmo.back() || q == runs.mirror.back()) continue;
             const double a = header_value(p, "Time");
             if (std::fabs(a - header_value(q, "Time")) <= max_z_step * a) steps.emplace_back(p, q);
         }
@@ -1251,7 +1252,7 @@ void write_history(TableWriter& t, const Options& o, const Scales& s, Runs& runs
         add(a.z(), c.r, reg, hh);
         say("  z = " + fmt_g(a.z(), 3) + " done");
     }
-    add(1. / header_value(runs.twin.back(), "Time") - 1., last.r, ah.anti, ah.halo);
+    add(1. / header_value(runs.dmo.back(), "Time") - 1., last.r, ah.anti, ah.halo);
     const hsize_t ns = hi.z.size();
     t.f64("history_redshift", hi.z);
     t.f64("history_large_scale_correlation", hi.correlation);
@@ -1286,15 +1287,15 @@ void measure_and_write(const Options& o) {
 
     fs::create_directories(fs::absolute(o.out).parent_path());
     TableWriter t(o.out);
-    // a halo of the mirror has just collapsed: linear contrast 1.686 there, -1.686 in the twin
+    // a halo of the mirror has just collapsed: linear contrast 1.686 there, -1.686 in the DMO run
     const double delta_c = 3. / 20. * std::pow(12. * M_PI, 2. / 3.), rho_sph = spherical_void_density(-delta_c);
     write_header(t, o, s, runs, delta_c, rho_sph);
     write_objects(t, ah, s.mpc);
     Named cosines;
     write_alignments(t, ah, cosines);
-    if (runs.twin.size() > 1 && 1. / header_value(runs.twin.front(), "Time") - 1. >= kStrainMinZ) {
-        const Lattice e0 = read_lattice(runs.twin.front());
-        if (e0.n != s.n) throw std::runtime_error(runs.twin.front() + ": another lattice than the last snapshot's");
+    if (runs.dmo.size() > 1 && 1. / header_value(runs.dmo.front(), "Time") - 1. >= kStrainMinZ) {
+        const Lattice e0 = read_lattice(runs.dmo.front());
+        if (e0.n != s.n) throw std::runtime_error(runs.dmo.front() + ": another lattice than the last snapshot's");
         write_strain(t, e0, s, ah, cosines);
         clock.mark("strain");
     }
@@ -1313,7 +1314,7 @@ void measure_and_write(const Options& o) {
     t.attr("lamina", "anti-halos");
     t.close();
     std::vector<double> d = finite(ah.density);
-    say("  anti-halos fill " + fmt_g(100. * cu.volume_share[0], 3) + "% of the twin's volume with " + fmt_g(100. * cu.mass_share[0], 3) +
+    say("  anti-halos fill " + fmt_g(100. * cu.volume_share[0], 3) + "% of the DMO run's volume with " + fmt_g(100. * cu.mass_share[0], 3) +
         "% of its mass; median density " + fmt_g(np_median(d), 3) + " (spherical model " + fmt_g(rho_sph, 3) + ")");
     std::cout << o.out << std::endl;
 }
@@ -1324,9 +1325,9 @@ int run_anti_halos(int argc, char** argv) {
     Options o;
     const po::options_description opts = options_of(o);
     po::options_description hidden;
-    hidden.add_options()("twin", po::value(&o.twin))("mirror", po::value(&o.mirror));
+    hidden.add_options()("dmo", po::value(&o.dmo))("mirror", po::value(&o.mirror));
     po::positional_options_description pos;
-    pos.add("twin", 1).add("mirror", 1);
+    pos.add("dmo", 1).add("mirror", 1);
     po::options_description all;
     all.add(opts).add(hidden);
     po::variables_map vm;

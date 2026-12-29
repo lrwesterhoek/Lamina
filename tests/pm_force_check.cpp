@@ -1,5 +1,5 @@
-/* The particle-mesh force of 'lamina twin --code pm' (src/analysis/sim/pm_force.cc) and its transforms (batch_fft.cc) against
- * FFTW in double precision; compiled and run by tests/pm_force_check.sh.
+/* The particle-mesh force of 'lamina dmo --code pm' (src/analysis/sim/pm_force.cc) and its transforms (batch_fft.cc)
+ * against FFTW in double precision; compiled and run by tests/pm_force_check.sh.
  *   lines:  BatchFft at the lengths a mesh can have (every radix with a kernel, larger primes, 1), forward and backward;
  *           no pass without a kernel but for the primes above 13
  *   forces: the plain way (cloud in cell, one 3D transform of the density, i k / k^2, one back for each axis) on random

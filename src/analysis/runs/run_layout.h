@@ -1,5 +1,5 @@
 // Where a run's grids are written and how a run is recognised, the same for every kind of simulation:
-//   <data root>/<box>/<run>/snapdir_NNN/<prefix>.*     e.g. TNG300/TNG300-3-Dark, TNG300/TNG300-twin-624, Gpc/Gpc-910
+//   <data root>/<box>/<run>/snapdir_NNN/<prefix>.*     e.g. TNG300/TNG300-3-Dark, TNG300/TNG300-DMO-624, Gpc/Gpc-910
 // NNN is TNG's snapshot number at that redshift (z = 0: 099), so up to today the same number is the same moment in every
 // run; outputs past today are 100, 101, ...; a run with outputs that match no TNG snapshot, or more than one per TNG
 // snapshot, keeps its own numbers. The settings sidecar '<prefix>.gui.json' beside the grids names the particles they came from.
@@ -19,10 +19,10 @@ namespace lamina::runs {
 namespace json = boost::json;
 
 // the kinds of simulation, in the order the menus list them
-enum class Kind { tng, twin, gpc, zoom, box_set, quijote, other, custom, opened };
-const char* kind_title(Kind k);                 // "TNG", "Twins", "1 Gpc boxes", ... (a heading)
-const char* kind_name(Kind k);                  // "TNG", "Twin", "1 Gpc box", ... (of one run)
-const char* kind_key(Kind k);                   // "tng", "twin", "gpc", ... (lamina runs list --json)
+enum class Kind { tng, dmo, gpc, zoom, box_set, quijote, other, custom, opened };
+const char* kind_title(Kind k);                 // "TNG", "DMO", "1 Gpc boxes", ... (a heading)
+const char* kind_name(Kind k);                  // "TNG", "DMO", "1 Gpc box", ... (of one run)
+const char* kind_key(Kind k);                   // "tng", "dmo", "gpc", ... (lamina runs list --json)
 
 // One simulation: a folder with snapshots or grids in it.
 struct Run {
@@ -34,13 +34,13 @@ struct Run {
     int64_t particles = 0;                      // per axis (0: not known); a zoom: those its window would need
     std::string variant;                        // '' for the usual initial conditions and dark energy
     std::vector<double> redshifts;              // of output/snapshot_000.hdf5, 001, ... as its marker file lists them
-    bool marked = false;                        // it has a twin.json, zoom.json or quijote.json
+    bool marked = false;                        // it has a dmo.json, zoom.json or quijote.json (dmo_settings)
     std::string flags;                          // the PS-DTFE options its marker file gives
 
     std::string size_text() const;              // "302.6 Mpc, 624³ particles" ('' when neither is known)
 };
 
-// the run in 'folder', from its marker file (twin.json, zoom.json, quijote.json) or its name
+// the run in 'folder', from its marker file (dmo.json, zoom.json, quijote.json) or its name
 std::shared_ptr<Run> read_run(const std::string& folder);
 // the folder of the run a file or folder belongs to: the nearest one up that has a marker file ('' none), not above 'top'
 std::string marked_folder(const std::string& path, const std::string& top = "");
@@ -61,8 +61,9 @@ std::string snapdir(const Run& r, int own);                  // <folder>/snapdir
 std::string box_table(const std::string& dir, double z, double sigma, const std::string& what);
 bool box_done(const std::string& dir, const std::vector<double>& redshifts, const std::vector<double>& smooth_mpc, bool streams);
 
-// A run's folder while a program writes the run into it: lamina twin, zoom and box-set hold a lock on '<folder>/.running',
-// which the system lets go of however they end. Where the file system has no locks the run goes ahead without one.
+// A run's folder while a program writes the run into it: lamina dmo, zoom and box-set hold a lock on
+// '<folder>/.running', which the system lets go of however they end. Where the file system has no locks the run goes
+// ahead without one.
 class FolderHold {
 public:
     FolderHold(const std::string& folder, const std::string& program);     // throws std::runtime_error: another one has it
@@ -74,7 +75,7 @@ private:
     std::string path_;
     int fd_ = -1;
 };
-std::string running_in(const std::string& folder);           // "lamina twin, process 1234"; '' nothing runs there
+std::string running_in(const std::string& folder);           // "lamina dmo, process 1234"; '' nothing runs there
 void refuse_running(const std::string& folder);              // throws as FolderHold does, and holds nothing
 
 // the settings sidecar of a run's grids made with 'flags' (its own when empty), as the app's Grids tab writes one:

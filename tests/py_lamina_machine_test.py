@@ -8,9 +8,9 @@
     names hold spaces: the processes found, the sidecars found, the entries, the free memory;
   * the memory (src/free_memory.h, src/gb_units.h): one free figure and one kind of GB in lamina, PS-DTFE and DTFE, the
     memory pressure in the strip;
-  * the tools: 'lamina twin' and its Gadget-4, 'lamina voids', 'lamina run' (one row with the PS-DTFE it started, or before
-    it starts one), 'meanfield', 'coarse', 'bricks' and 'merge', a Gadget-4 started without lamina (two ranks: one row), and
-    not 'lamina twin --plan' or 'lamina run --dry-run';
+  * the tools: 'lamina dmo' and its Gadget-4, 'lamina voids', 'lamina run' (one row with the PS-DTFE it started, or before
+    it starts one), 'meanfield', 'coarse', 'bricks' and 'merge', a Gadget-4 started without lamina (two ranks: one row),
+    and not 'lamina dmo --plan' or 'lamina run --dry-run';
   * the Qt app's Running now tab (lamina-app --dump-running): the runs going and the tools, in the same order;
   * words: the tab's table, note and memory line, and lamina runs now's table, as in
     tests/golden/app/py_lamina_machine_test.json (_app_golden.py).
@@ -145,17 +145,17 @@ def build():
     (cust / "notes.txt").write_text("x")
     # lamina at work, its Gadget-4 and its DTFE run, a Gadget-4 of its own and a question to lamina
     lam, gadget = fake_program("lamina"), fake_program("Gadget4")
-    twin, alone = root / "TNG300" / "my twin", root / "TNG300" / "by hand"
-    for d in (twin, alone):
+    dmo, alone = root / "TNG300" / "my DMO run", root / "TNG300" / "by hand"
+    for d in (dmo, alone):
         (d / "gadget4").mkdir(parents=True)
         (d / "gadget4" / "param.txt").write_text("sleep 300\n")
     at = lambda cwd, argv: subprocess.Popen(argv, start_new_session=True, cwd=cwd)   # noqa: E731
-    (twin / "twin").write_text(f"'{gadget}' gadget4/param.txt 1 &\nsleep 300\n")
-    (twin / "voids").write_text("sleep 300\n")
-    procs.append(at(twin, [str(lam), "twin", str(twin), "--code", "gadget4"]))
-    procs.append(at(twin, [str(lam), "voids", str(run_out) + ".a_den", "--cache-dir", str(TMP / "voids cache")]))
-    (alone / "twin").write_text("sleep 300\n")
-    procs.append(at(alone, [str(lam), "twin", str(twin), "--plan"]))
+    (dmo / "dmo").write_text(f"'{gadget}' gadget4/param.txt 1 &\nsleep 300\n")
+    (dmo / "voids").write_text("sleep 300\n")
+    procs.append(at(dmo, [str(lam), "dmo", str(dmo), "--code", "gadget4"]))
+    procs.append(at(dmo, [str(lam), "voids", str(run_out) + ".a_den", "--cache-dir", str(TMP / "voids cache")]))
+    (alone / "dmo").write_text("sleep 300\n")
+    procs.append(at(alone, [str(lam), "dmo", str(dmo), "--plan"]))
     (alone / "ranks").write_text(f"'{gadget}' gadget4/param.txt 1 &\n'{gadget}' gadget4/param.txt 1 &\nwait\n")
     # a batch of grids at a snapshot, one before its first, a dry run, and the steps after a run
     batch, first, steps = TMP / "batch", TMP / "first", TMP / "steps"
@@ -185,15 +185,15 @@ def children(pid):
 def t_tools():
     """What lamina itself and Gadget-4 are at: one row for each piece of work."""
     need_lamina()
-    twin, voids, plan, batch, first, dry, *steps, ranks = PROCS[3:]
+    dmo, voids, plan, batch, first, dry, *steps, ranks = PROCS[3:]
     got = json.loads(lamina("now", "--root", " ", "--json"))
-    mine = {p.pid: p for p in (twin, voids, plan, dry, *steps)}
-    of = [*children(twin.pid), *children(ranks.pid)]
+    mine = {p.pid: p for p in (dmo, voids, plan, dry, *steps)}
+    of = [*children(dmo.pid), *children(ranks.pid)]
     tools = [t for t in got["processes"]["tools"] if t[0] in mine or t[0] in of]
-    assert sorted(t[1] for t in tools) == ["Gadget-4", "lamina bricks", "lamina coarse", "lamina meanfield", "lamina merge",
-                                           "lamina tng-fields", "lamina twin", "lamina voids"], tools
+    assert sorted(t[1] for t in tools) == ["Gadget-4", "lamina bricks", "lamina coarse", "lamina dmo", "lamina meanfield",
+                                           "lamina merge", "lamina tng-fields", "lamina voids"], tools
     rows = {e["name"]: e for e in got["running"] if e["pid"] in mine or e["pid"] in of}
-    assert (rows["lamina twin"]["sim"], rows["lamina twin"]["output"]) == ("my twin", str(ROOT / "TNG300" / "my twin")), rows
+    assert (rows["lamina dmo"]["sim"], rows["lamina dmo"]["output"]) == ("my DMO run", str(ROOT / "TNG300" / "my DMO run")), rows
     assert (rows["lamina voids"]["sim"], rows["lamina voids"]["snap"]) == ("TNG50-3", 99), rows
     assert rows["Gadget-4"]["sim"] == "by hand", rows
     assert all((rows[f"lamina {what}"]["sim"], rows[f"lamina {what}"]["snap"]) == ("TNG300-3-Dark", 50)

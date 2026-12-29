@@ -131,7 +131,7 @@ bool api_key_available() {
 }
 
 std::vector<std::string> tng_simulations() {
-    // by box size, then by resolution, each with its -Dark twin first
+    // by box size, then by resolution, each with its -Dark run first
     static const char* const order[] = {"TNG50-1",  "TNG50-2",  "TNG50-3",  "TNG50-4",  "TNG100-1",
                                         "TNG100-2", "TNG100-3", "TNG300-1", "TNG300-2", "TNG300-3"};
     std::vector<std::string> out;

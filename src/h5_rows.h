@@ -1,7 +1,7 @@
 /* Rows of a particle dataset read and written with every thread. HDF5 reads, converts and decompresses on one thread. Here
    HDF5 says where a dataset's values lie in its file, and every thread reads a part of them from there: a contiguous dataset,
    chunks without a filter (those of raw snapshots), and byte-shuffled, deflated chunks (the compact snapshots of 'lamina
-   twin --code pm'), which are inflated side by side, and written the same way round. The files are plain HDF5 with its two
+   dmo --code pm'), which are inflated side by side, and written the same way round. The files are plain HDF5 with its two
    standard filters: every reader (h5py, Gadget tools) opens them. Any other dataset, type or file goes through H5Dread.
    Header-only, HDF5's C API and zlib: PS-DTFE and lamina share it. */
 

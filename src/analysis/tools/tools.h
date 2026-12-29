@@ -51,7 +51,7 @@ int run_split_log(int argc, char** argv);   // a program's two logs, for the pip
 void supersede_earlier_run(const std::string& root);     // after a run of the program: an earlier run's other files at 'root' set aside
 int run_runs(int argc, char** argv);        // earlier runs read back from their run logs (the Runs browser)
 int run_runs_list(int argc, char** argv);   // ... every set of grids on disk, as Explore lists them
-int run_runs_grids(int argc, char** argv);  // ... the grids of a twin's, zoom's or box's snapshots, in their place
+int run_runs_grids(int argc, char** argv);  // ... the grids of a DMO run's, zoom's or box's snapshots, in their place
 int run_runs_place(int argc, char** argv);  // ... that place, for one snapshot
 int run_job(int argc, char** argv);
 int run_streams(int argc, char** argv);     // the per-stream maps of a --ps-cell-streams output (src/cell_stream_maps.h)
@@ -61,11 +61,11 @@ int run_fold_class(int argc, char** argv);     // void, wall, filament or halo f
 int run_multistream(int argc, char** argv);    // the share of the volume with three streams or more, counted at points (sheet_count.h)
 int run_nexus(int argc, char** argv);       // node, filament, wall or void: the NEXUS+ map over several scales (nexus.h)
 int run_tng_fields(int argc, char** argv);  // TNG's own potential, dispersion and gas as grids (tng_columns.h)
-int run_anti_halos(int argc, char** argv);  // a twin against its mirror universe (lamina twin --invert): halos and their voids
+int run_anti_halos(int argc, char** argv);  // a DMO run against its mirror universe (lamina dmo --invert): halos and their voids
 int run_quijote(int argc, char** argv);     // downloaded Quijote boxes into Lamina's layout (quijote.h)
-int run_twin(int argc, char** argv);        // a lattice-start twin of a TNG box (monofonIC + Gadget-4 settings, runs, seed check)
-int run_box_set(int argc, char** argv);     // many boxes with different seeds, their voids combined (lamina twin + PS-DTFE + voids)
-int run_zoom(int argc, char** argv);        // a cluster of a twin simulated again at 2, 4 or 8 times its resolution
+int run_dmo(int argc, char** argv);         // a TNG box in dark matter only (DMO), from a lattice (monofonIC, the run, seed check)
+int run_box_set(int argc, char** argv);     // many boxes with different seeds, their voids combined (lamina dmo + PS-DTFE + voids)
+int run_zoom(int argc, char** argv);        // a cluster of a DMO run simulated again at 2, 4 or 8 times its resolution
 int run_explore(int argc, char** argv);     // the Explore tab's data side: runs with grids, what their grids are
 
 }  // namespace lamina

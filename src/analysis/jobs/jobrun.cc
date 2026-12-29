@@ -488,7 +488,7 @@ void Run::output(std::string_view raw) {
     tick();
 }
 
-// The lines of lamina's own N-body runs (twin_pm.cc, treepm_run.cc) and of a set of boxes (tool_box_set.cc):
+// The lines of lamina's own N-body runs (dmo_pm.cc, treepm_run.cc) and of a set of boxes (tool_box_set.cc):
 //   '  pm: step 12 of 80, a = 0.0183 (z = 53.7), 5 s so far, about 103 s left'
 //   '  tree: step 12, z = 1.2, ... 45% of ln a'
 //   'lamina box-set: box 3 of 8 (seed 1003)', 'lamina box-set: seed 1003, z = 0.00: the voids at 5.91 Mpc'

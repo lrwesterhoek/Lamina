@@ -96,9 +96,9 @@ and offers a demo run. [docs/launcher.md](docs/launcher.md) is its guide.
 | [docs/running.md](docs/running.md) | Exact and Sampled averages, device, run mode, memory, caches, resume, point evaluation |
 | [docs/output-files.md](docs/output-files.md) | Every output file and its format, reading them with `dtfelib` |
 | [docs/environment.md](docs/environment.md) | Environment variables |
-| [docs/tng.md](docs/tng.md) | IllustrisTNG: download, batch drivers, pipeline, analysis, twins and zooms, slice stacks |
+| [docs/tng.md](docs/tng.md) | IllustrisTNG: download, batch drivers, pipeline, analysis, dark-matter-only (DMO) runs and zooms, slice stacks |
 | [docs/quijote.md](docs/quijote.md) | Quijote's 1000 Mpc/h boxes: download, set-up, running on them |
-| [docs/cluster.md](docs/cluster.md) | Slurm clusters (Snellius, Hábrók): setup with EESSI, job scripts, twins over several jobs |
+| [docs/cluster.md](docs/cluster.md) | Slurm clusters (Snellius, Hábrók): setup with EESSI, job scripts, DMO runs over several jobs |
 | [docs/launcher.md](docs/launcher.md) | The app: what each tab does, keys and mouse |
 | [docs/developing.md](docs/developing.md) | Tests, conventions, how to add a command, how Explore works and developer switches |
 | [docs/credits.md](docs/credits.md) | The people, programs, papers and data behind Lamina |

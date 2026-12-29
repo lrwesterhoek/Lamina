@@ -1,12 +1,13 @@
-"""The density profile of a zoom simulation's cluster beside the same cluster in the twin it was taken from, as
+"""The density profile of a zoom simulation's cluster beside the same cluster in the parent run it was taken from, as
 'lamina zoom FOLDER --report' measured them (its cluster.json; made here when it is missing). With --map also the
 cluster's density, the mean along the line of sight through the zoom's window (zoom.json): PS-DTFE makes it on --cells
-cells a side and a few long ones in depth, where the map averages (--ps-map); --twin-map the twin's own map of the same
-place, in the same colours. A PNG and a PDF each.
+cells a side and a few long ones in depth, where the map averages (--ps-map); --parent-map the parent run's own map of
+the same place, in the same colours. A PNG and a PDF each.
 
-  plot_zoom.py /path/to/twin-zoom-halo1-4x [--map | --twin-map] [--cells 2048] [--out DIR]"""
+  plot_zoom.py /path/to/dmo-zoom-halo1-4x [--map | --parent-map] [--cells 2048] [--out DIR]"""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import argparse
 import json
 import re
 import shutil
@@ -37,7 +38,7 @@ def draw(zoom: dict, report: dict, out: Path) -> str:
     halo = report["zoom"]
     names = [(halo, f"zoom, {zoom['refine']}× finer", style.COLORS[0])]
     if "profile" in report.get("parent", {}):
-        names.append((report["parent"], "the twin", style.COLORS[1]))
+        names.append((report["parent"], "the parent run", style.COLORS[1]))
     for one, name, color in names:
         style.line(ax, *profile(one, h), color=color, label=name)
     style.level(ax, x=halo["r200c_mpc_h"] / h)
@@ -99,17 +100,19 @@ def column_density(zoom: dict, snapshot: Path, options, cells: int, keep: Path):
     return rho, tuple(extent)
 
 
-def draw_maps(folder: Path, zoom: dict, report: dict, twin: bool, cells: int, out: Path) -> list:
-    """The zoom's map, and the twin's; the file names."""
+def draw_maps(folder: Path, zoom: dict, report: dict, parent_too: bool, cells: int, out: Path) -> list:
+    """The zoom's map, and the parent run's; the file names."""
     snap = folder / "output" / report["snapshot"]
     species = zoom["ps_dtfe"].split("--periodic")[0].split()                     # the input format and particle types
     ics = [] if zoom["code"] == "tree" else ["--ps-lagrangian-input", str(folder / "ics/ics.hdf5")]
     maps = [("zoom", f"the zoom, {zoom['refine']}× finer", report["zoom"], snap, species + ics)]
-    if twin:
+    if parent_too:
         if "snapshot" not in report.get("parent", {}):
-            raise SystemExit("the twin has no snapshot of this redshift")
+            raise SystemExit("the parent run has no snapshot of this redshift")
         parent = Path(zoom["parent"]["snapshot"]).with_name(Path(report["parent"]["snapshot"]).name)
-        maps.append(("twin", "the twin", report["parent"], parent, ["--ps-lagrangian-input", zoom["parent"]["ics"]]))
+        maps.append(("parent", "the parent run", report["parent"], parent, ["--ps-lagrangian-input", zoom["parent"]["ics"]]))
+    for old in (folder / "maps").glob("density_twin_*.npz"):              # (the parent's map as named before 2027)
+        old.replace(old.with_name(old.name.replace("_twin_", "_parent_")))
     names, limits = [], None
     for name, what, halo, snapshot, options in maps:
         rho, extent = column_density(zoom, snapshot, options, cells, folder / "maps" / f"density_{name}_{snapshot.stem[-3:]}.npz")
@@ -130,10 +133,11 @@ def draw_maps(folder: Path, zoom: dict, report: dict, twin: bool, cells: int, ou
 
 
 def main(argv=None):
-    p = new_parser(description="The density of a zoomed cluster beside the same one in its twin.")
+    p = new_parser(description="The density of a zoomed cluster beside the same one in its parent run.")
     p.add_argument("zoom", type=Path, help="the zoom's folder")
     p.add_argument("--map", action="store_true", help="also a map of its density")
-    p.add_argument("--twin-map", action="store_true", help="and one of the twin's")
+    p.add_argument("--parent-map", action="store_true", help="and one of the parent run's")
+    p.add_argument("--twin-map", dest="parent_map", action="store_true", help=argparse.SUPPRESS)   # (before 2027)
     p.add_argument("--cells", type=int, default=2048, help="cells a side of the maps (default 2048)")
     add_out_arg(p, "the figure folder's zoom/<name>")
     a = p.parse_args(argv)
@@ -149,8 +153,8 @@ def main(argv=None):
     style.apply()
     out = Path(a.out) if a.out else Path(config.LOCAL_FIGURES_ROOT) / "zoom" / a.zoom.resolve().name
     names = [draw(zoom, report, out)]
-    if a.map or a.twin_map:
-        names += draw_maps(a.zoom, zoom, report, a.twin_map, a.cells, out)
+    if a.map or a.parent_map:
+        names += draw_maps(a.zoom, zoom, report, a.parent_map, a.cells, out)
     for name in names:
         print(f"  {out / name}.png")
 

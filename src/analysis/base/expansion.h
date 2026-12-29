@@ -1,4 +1,4 @@
-// The background of the twin's particle-mesh runs (twin_pm.h): the expansion rate E(a) = H(a) / H0 of a universe with
+// The background of lamina dmo's particle-mesh runs (dmo_pm.h): the expansion rate E(a) = H(a) / H0 of a universe with
 // matter and dark energy, and the linear growth of its matter density. Dark energy is the cosmological constant unless
 // told otherwise: its equation of state is w(a) = w0 + wa (1 - a) (Chevallier & Polarski 2001, Linder 2003), smooth
 // (no clustering of its own). omega_l = 0 leaves it out, with no curvature in its place: E^2 = omega_m / a^3, an

@@ -1,5 +1,5 @@
 // The Runs tab's Load settings (a run's options back into the Grids tab), the Grids tab set up for a simulation
-// that the app has made (a lattice twin, a zoom), and its new hi-res slice as Explore's map shows it
+// that the app has made (a DMO run, a zoom), and its new hi-res slice as Explore's map shows it
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -17,7 +17,7 @@
 #include "../analysis/jobs/launcher_text.h"
 #include "../analysis/runs/run_layout.h"
 #include "../analysis/base/util.h"
-#include "twin_dialog.h"
+#include "dmo_dialog.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -58,7 +58,7 @@ static bool settings_of(const json::object& side, const runlog::RunRecord& rec) 
            was.grid() == rec.grid() && was.has("--exact") == rec.exact() && was.smooth() == rec.smooth() && sorted(was.fields()) == sorted(rec.fields());
 }
 
-// a run on a file of one's own, wherever its outputs are: a twin's, a zoom's and a box's of a set too
+// a run on a file of one's own, wherever its outputs are: a DMO run's, a zoom's and a box's of a set too
 static bool own_file(const runlog::RunRecord& rec) { return rec.sim.empty() || (rec.kind != "tng" && rec.kind != "quijote" && rec.kind != "other"); }
 
 // the settings file beside a run's log, where it is of this run
@@ -178,28 +178,28 @@ std::optional<jobqueue::Built> JobTabs::run_again(const runlog::RunRecord& rec, 
     return add(s);
 }
 
-// a twin's or zoom's length unit: 1 Mpc in its files' Mpc/h (its h), so its grids are in Mpc like every other simulation's
-static double twin_unit(const std::string& snapshot) {
+// a DMO run's or zoom's length unit: 1 Mpc in its files' Mpc/h (its h), so its grids are in Mpc as all others are
+static double dmo_unit(const std::string& snapshot) {
     const std::string folder = runs::marked_folder(snapshot);
     const double h = folder.empty() ? 0 : runs::read_run(folder)->h;
     return h > 0 ? h : 1.0;
 }
 
-// A lattice twin's snapshot (twin_dialog.cc's Use): the file page set for curved cells on it. The twin's snapshots
+// A DMO run's snapshot (dmo_dialog.cc's Use): the file page set for curved cells on it. The run's snapshots
 // hold Gadget-4's positions in Mpc/h and IDs in N-GenIC's lattice order, so the sites come from the IDs; the
 // initial conditions monofonIC wrote are given too, so the run checks the IDs against them. The rest of the page
 // stays as it was but what curved cells refuse (fields other than the density, velocity, its gradient and
 // dispersion; sample points, cusps, halo release).
-void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& output_dir) {
+void JobTabs::use_dmo_snapshot(const std::string& snapshot, const std::string& output_dir) {
     fetch([this, snapshot, output_dir] {
         const std::filesystem::path ics = std::filesystem::path(snapshot).parent_path().parent_path() / "ics" / "ics.hdf5";
         std::error_code ec;
         const std::string there = std::filesystem::is_regular_file(ics, ec) ? ics.generic_string() : "";
-        return [this, snapshot, output_dir, there, unit = twin_unit(snapshot)] { use_twin_snapshot(snapshot, output_dir, there, unit); };
+        return [this, snapshot, output_dir, there, unit = dmo_unit(snapshot)] { use_dmo_snapshot(snapshot, output_dir, there, unit); };
     });
 }
 
-void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& output_dir, const std::string& ics, double unit) {
+void JobTabs::use_dmo_snapshot(const std::string& snapshot, const std::string& output_dir, const std::string& ics, double unit) {
     jobs::CustomSpec& c = custom;
     c.input_file = snapshot;
     c.input_type = 105;
@@ -228,7 +228,7 @@ void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& 
     c.caustic_cusps = false;
     c.halo_release_ = 0.0;
     c.output_dir = output_dir;
-    if (output_dir.empty()) {                    // (a folder without its twin.json: the snapshot's own number)
+    if (output_dir.empty()) {                    // (a folder without its dmo.json: the snapshot's own number)
         const std::filesystem::path f(snapshot);
         const std::string own = f.stem().generic_string();
         c.output_dir = (f.parent_path().parent_path() / ("snapdir_" + own.substr(own.rfind('_') + 1))).generic_string();
@@ -259,7 +259,7 @@ void JobTabs::use_zoom(const std::string& folder, const std::function<void(bool)
             return [done] {
                 if (done) done(false);
             };
-        Zoom z{snaps.back(), runs::grids_folder_of(snaps.back()), twin_unit(snaps.back()), jobs::hdf5_has(snaps.back(), "InitialCoordinates").value_or(true), 0, {}};
+        Zoom z{snaps.back(), runs::grids_folder_of(snaps.back()), dmo_unit(snaps.back()), jobs::hdf5_has(snaps.back(), "InitialCoordinates").value_or(true), 0, {}};
         if (const json::value* w = j->as_object().if_contains("window"); w && w->is_object()) {
             z.grid = json_int(w->as_object().at("grid"));
             for (const json::value& v : w->as_object().at("mpc_h").as_array()) z.window.push_back(json_num(v) / z.unit);

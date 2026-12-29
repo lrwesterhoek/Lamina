@@ -227,10 +227,10 @@ const std::vector<CommandGroup>& command_groups() {
           {"ics", "TNG initial conditions without h in the units", run_ics},
           {"redshifts", "the redshifts of a simulation's snapshots", run_redshifts},
           {"quijote", "a downloaded Quijote box as a simulation", run_quijote},
-          {"twin", "a lattice-start simulation of a TNG or 1 Gpc box", run_twin},
+          {"dmo", "a dark-matter-only run of a TNG or 1 Gpc box", run_dmo},
           {"box-set", "many boxes with different seeds and their voids", run_box_set},
-          {"zoom", "a cluster of a twin again with more particles", run_zoom},
-          {"anti-halos", "a twin against its mirror universe", run_anti_halos}}},
+          {"zoom", "a cluster of a DMO run again with more particles", run_zoom},
+          {"anti-halos", "a DMO run against its mirror universe", run_anti_halos}}},
         {"Slices and points",
          {{"stack", "a stack of slices through the box", run_stack},
           {"columns", "a stack's copies for planes across the slices", run_columns},
@@ -314,7 +314,8 @@ int main(int argc, char** argv) {
         std::cerr << usage() << std::endl;
         return 2;
     }
-    const std::string cmd = argv[1];
+    std::string cmd = argv[1];
+    if (cmd == "twin") cmd = "dmo";        // (its name before 2027: the run_twin.sh of a run made then)
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         std::cout << usage() << std::endl;
         return 0;

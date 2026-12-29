@@ -235,6 +235,12 @@ PlotSpec PlotSpec::from_dict(const json::object& d) {
     PlotSpec s = read_options<PlotSpec, NumbersOrZero>(d);
     if (const json::value* v = d.if_contains("sets"); !v || !v->is_array()) s.sets.clear();
     std::erase_if(s.sets, [](const std::string& key) { return !figure_table().find(key); });
+    if (json::value* o = s.options.is_object() ? s.options.as_object().if_contains("antihalos") : nullptr; o && o->is_object())
+        if (const json::value* run = o->as_object().if_contains("twin")) {              // (the option's name before 2027)
+            const json::value was = *run;
+            o->as_object().erase("twin");
+            if (!o->as_object().contains("dmo")) o->as_object()["dmo"] = was;
+        }
     s.smooth_mpc = std::max(s.smooth_mpc, 0.0);
     s.smooth_maps_mpc = d.contains("smooth_maps_mpc") ? std::max(s.smooth_maps_mpc, 0.0) : s.smooth_mpc;       // (one length for both, before)
     if (!s.figures_root_.empty() && py_path(s.figures_root_) == py_path(places().repo + "/python/figures"))
@@ -528,7 +534,7 @@ std::vector<std::string> PlotSpec::clean_args(const std::string& key, const std:
         return a;
     }
     if (key == "antihalos") {
-        given("twin", "--twin");
+        given("dmo", "--dmo");
         given("mirror", "--mirror");
         given("voids", "--voids");
         if (as_int(opt(key, "min_particles")) != 100)
@@ -1108,7 +1114,7 @@ Problems PlotSpec::problems() const {
             out.emplace_back("error", title("voidpairs") + ": give one snapshot of the second run per ticked one");
     }
     if (has("antihalos") && !redraws("antihalos") && text("antihalos", "mirror").empty())
-        out.emplace_back("error", title("antihalos") + ": choose the inverted twin's folder");
+        out.emplace_back("error", title("antihalos") + ": choose the inverted run's folder");
     if (has("boxset") && text("boxset", "folder").empty())
         out.emplace_back("error", title("boxset") + ": choose the set's folder");
     if (has("voidpop") && truthy(opt("voidpop", "size_fixed_r"))) {

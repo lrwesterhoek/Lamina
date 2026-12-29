@@ -1,4 +1,4 @@
-// Clusters in a snapshot whose particles may have several masses (a lattice twin's, or a zoom's): friends-of-friends
+// Clusters in a snapshot whose particles may have several masses (a DMO run's, or a zoom's): friends-of-friends
 // groups of the equal-mass particles, their centre by the shrinking-sphere method (Power et al. 2003) and the
 // spherical-overdensity mass around it from all particles.
 #pragma once

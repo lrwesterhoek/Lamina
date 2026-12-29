@@ -1,6 +1,6 @@
 """One cosmology for every reader of a snapshot (src/analysis/base/h5util.cc snapshot_value, theory.cc find_cosmology): mock runs whose
 codes keep it in different places (Gadget-4 in /Parameters, SWIFT in /Cosmology as arrays of one, with a w0 of its own, TNG and
-the built-in solvers in the Header, a file without it beside a twin.json), a cluster's grids and initial conditions beside each.
+the built-in solvers in the Header, a file without it beside a dmo.json), a cluster's grids and initial conditions beside each.
   * lamina veldiv and Explore take the same numbers from the same place: Omega_m, Omega_Lambda and h, H(z) of the flow lines, the
     R200c of the cluster preset and the caustic skeleton's growth, each against its closed form or the growth equation here.
   * what Explore remembers of a header is not read again, and an absence remembered by a version that looked in the Header alone is
@@ -81,7 +81,7 @@ RHO, VEL = grids()
 def header(f, layout, z, c):
     """The numbers of 'c' where this layout's code writes them, and the header every code has"""
     h = f.create_group("Header").attrs
-    side = BOX * c["h"]                                            # Mpc/h, as the lattice twins
+    side = BOX * c["h"]                                            # Mpc/h, as lamina's DMO runs
     h["NumPart_ThisFile"] = h["NumPart_Total"] = np.array([0, NP ** 3, 0, 0, 0, 0], np.int64)
     h["MassTable"], h["NumFilesPerSnapshot"] = np.array([0, 1.0, 0, 0, 0, 0]), 1
     if layout == "swift":
@@ -97,7 +97,7 @@ def header(f, layout, z, c):
 
 
 def run_folder(name, layout, c, marker=False):
-    """<name>/snapdir_050/ps_output of its own snapshot, the initial conditions beside; 'marker': a twin.json"""
+    """<name>/snapdir_050/ps_output of its own snapshot, the initial conditions beside; 'marker': a dmo.json"""
     d = TMP / name
     (d / "ics").mkdir(parents=True), (d / "output").mkdir(), (d / "snapdir_050").mkdir()
     q = (np.indices((NP, NP, NP)).reshape(3, -1).T + 0.5) * BOX / NP
@@ -110,7 +110,7 @@ def run_folder(name, layout, c, marker=False):
             f["PartType1/Velocities"] = np.zeros((len(q), 3), np.float32)
             f["PartType1/ParticleIDs"] = np.arange(1, len(q) + 1, dtype=np.uint32)
     if marker:
-        (d / "twin.json").write_text(json.dumps({"cosmology": {"h": c["h"], "Omega_m": c["om"], "Omega_L": c["ol"]}}))
+        (d / "dmo.json").write_text(json.dumps({"cosmology": {"h": c["h"], "Omega_m": c["om"], "Omega_L": c["ol"]}}))
     root = d / "snapdir_050/ps_output"
     RHO.tofile(f"{root}.a_den"), VEL.tofile(f"{root}.a_vel")
     (RHO * 0 - 50 + RHO / RHO.max()).tofile(f"{root}.a_velDiv")
@@ -162,7 +162,7 @@ def table(root, tool="veldiv"):
 NOTE = "no cosmology in the snapshot's header: Planck 2015's"
 OPEN = dict(om=0.25, ol=0.75, h=0.7, w0=-1.0)
 for name, layout, c, marker, source in (("gadget4", "gadget4", OPEN, False, "header"), ("swift", "swift", {**PLANCK, "w0": -0.7}, False, "header"),
-                                        ("tng", "tng", dict(PLANCK), False, "header"), ("twin", "none", OPEN, True, "twin.json"),
+                                        ("tng", "tng", dict(PLANCK), False, "header"), ("dmo", "none", OPEN, True, "dmo.json"),
                                         ("nothing", "none", dict(PLANCK), False, "planck2015")):
     root = run_folder(name, layout, c, marker)
     at, said = table(root)

@@ -845,6 +845,10 @@ bool is_dir(const fs::path& p) {
     std::error_code ec;
     return fs::is_directory(p, ec);
 }
+fs::path dmo_settings(const fs::path& folder) {
+    const fs::path file = folder / "dmo.json", old = folder / "twin.json";
+    return !is_file(file) && is_file(old) ? old : file;
+}
 bool is_program(const std::string& p) {
 #ifdef _WIN32
     if (is_file(p + ".exe")) return true;

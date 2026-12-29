@@ -24,13 +24,13 @@ namespace lamina::theory {
 // IllustrisTNG (Planck 2015).
 struct Cosmo {
     double h = kTngH, omega_m = kTngOmegaM, omega_l = kTngOmegaL, omega_b = kTngOmegaB, sigma8 = kTngSigma8, n_s = kTngNs;
-    DarkEnergy de;              // a twin's other dark energy (lamina twin --w0, --wa): omega_l is then its density
+    DarkEnergy de;              // a DMO run's other dark energy (lamina dmo --w0, --wa): omega_l is then its density
     bool curvature = true;      // the rest 1 - Omega_m - Omega_Lambda is curvature; false: nothing (--no-dark-energy)
     double omega_k() const { return curvature ? 1.0 - omega_m - omega_l : 0.0; }
     bool lambda() const { return de.lambda() && curvature; }   // matter, a cosmological constant and curvature
 };
 
-// A run's cosmology as its zoom.json or twin.json has it ('path': a file or folder of the run), and which of the two
+// A run's cosmology as its zoom.json or dmo.json has it ('path': a file or folder of the run), and which of the two
 struct RunCosmology {
     Cosmo c;
     std::string marker;
@@ -38,7 +38,7 @@ struct RunCosmology {
 std::optional<RunCosmology> run_cosmology(const std::string& path);
 
 // A snapshot's cosmology and where Omega_m, Omega_Lambda and h came from: "header" (the snapshot itself, wherever its code
-// keeps them: h5util.h), "twin.json" or "zoom.json" (its run's), "planck2015", or "header+" one of these
+// keeps them: h5util.h), "dmo.json" or "zoom.json" (its run's), "planck2015", or "header+" one of these
 struct FoundCosmo {
     Cosmo c;
     std::string source;
@@ -56,9 +56,9 @@ FoundCosmo find_cosmology(const std::function<std::optional<double>(const char*)
 // merged combined_*.hdf5 in the folder, else of the snapshot the grids were made from ('<root>.gui.json'), with a line on
 // the terminal where Planck 2015's had to be taken. 'source': FoundCosmo's.
 Cosmo snapshot_cosmology(const std::string& path, std::string* source = nullptr);
-// That of a lattice twin's snapshot, which has to be known: what the file lacks is its initial conditions' ('ics', there or
-// not), then its twin.json's or zoom.json's. Throws std::runtime_error where none of them has Omega_m or h.
-Cosmo twin_cosmology(const std::string& file, const std::string& ics);
+// That of a DMO run's snapshot, which has to be known: what the file lacks is its initial conditions' ('ics', there or
+// not), then its dmo.json's or zoom.json's. Throws std::runtime_error where none of them has Omega_m or h.
+Cosmo dmo_cosmology(const std::string& file, const std::string& ics);
 // A table's attributes that record the cosmology (omega_m, omega_lambda, hubble_h, omega_b, sigma8, n_s and
 // 'cosmology', the source), and the cosmology read back from them (Planck 2015's for each one missing: a table written
 // before they were recorded).
@@ -92,7 +92,7 @@ double tophat_w(double x);
 // sigma(R, z) of the linear density in top-hat spheres of radius R [Mpc].
 std::vector<double> sigma_tophat(const std::vector<double>& r_mpc, double z, const Cosmo& c = {});
 
-// Halofit (Takahashi et al. 2012; its w = -1 form, also for a twin's other dark energy): the nonlinear P(k, z) [Mpc^3] at each k [1/Mpc], from the linear spectrum
+// Halofit (Takahashi et al. 2012; its w = -1 form, also for a DMO run's other dark energy): the nonlinear P(k, z) [Mpc^3] at each k [1/Mpc], from the linear spectrum
 // linear_pk gives (EH98 without wiggles, sigma_8). The linear spectrum's Gaussian-filtered variance sets the nonlinear
 // scale k_sigma (sigma(1 / k_sigma) = 1), the effective index n_eff and the curvature C (integrals in ln k over the
 // z = 0 table sigma_tophat uses, trapezoids; k_sigma by bisection in ln R). Omega_m(z) and Omega_Lambda(z) enter the

@@ -1,5 +1,5 @@
-// See twin_files.h.
-#include "twin_files.h"
+// See dmo_files.h.
+#include "dmo_files.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -17,7 +17,7 @@ namespace fs = std::filesystem;
 
 namespace lamina {
 
-void write_twin_header(hid_t header, hid_t ics, double a, double om, double ol, const DarkEnergy& de, double sigma8, bool double_coords) {
+void write_dmo_header(hid_t header, hid_t ics, double a, double om, double ol, const DarkEnergy& de, double sigma8, bool double_coords) {
     h5::copy_attrs(ics, header);
     h5::set_attr_f64(header, "Time", a);
     h5::set_attr_f64(header, "Redshift", 1. / a - 1.);

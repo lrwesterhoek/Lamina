@@ -43,7 +43,7 @@ class RunsTab;
 class RunsWindow;
 class SetupDialog;
 class SimWindow;
-class TwinDialog;
+class DmoDialog;
 class ZoomDialog;
 
 std::string version_text();              // the program, its git revision and build time
@@ -114,8 +114,8 @@ public:
     void apply_settings(const SetupDialog& dlg);
     // the simulation windows (sim_window.h), opened from the Simulations menu, the Data tab and the Cells row. Each is made
     // once and keeps what was filled in; its job goes to the run panel, now or through the queue
-    void run_twin(const std::string& what = "");
-    void run_zoom(const std::string& twin = "");
+    void run_dmo(const std::string& what = "");
+    void run_zoom(const std::string& dmo = "");
     void run_quijote();
 
 private:
@@ -216,7 +216,7 @@ private:
     WindowOptions opts_;
     std::function<void()> when_drawn_;               // to be done once the window has been drawn for the first time
     QSettings* settings_;
-    TwinDialog* twin_window_ = nullptr;
+    DmoDialog* dmo_window_ = nullptr;
     ZoomDialog* zoom_window_ = nullptr;
     QuijoteDialog* quijote_window_ = nullptr;
     RunPanel* panel_;

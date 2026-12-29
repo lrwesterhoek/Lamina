@@ -20,7 +20,7 @@
 #include "../base/h5util.h"
 #include "../base/json_get.h"
 #include "quijote.h"
-#include "twin_presets.h"
+#include "dmo_presets.h"
 #include "../base/util.h"
 
 namespace lamina::runs {
@@ -29,7 +29,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kMarkers[] = {"twin.json", "zoom.json", "quijote.json"};
+constexpr const char* kMarkers[] = {"dmo.json", "twin.json", "zoom.json", "quijote.json"};   // (twin.json: before 2027)
 
 bool starts(const std::string& s, const std::string& p) { return s.compare(0, p.size(), p) == 0; }
 bool ends(const std::string& s, const std::string& p) {
@@ -71,14 +71,14 @@ std::vector<double> redshifts_of(const json::object& o) {
     return z;
 }
 
-// what a run's cosmology and initial conditions differ in from the box it is a twin of
+// what a run's cosmology and initial conditions differ in from those of its box
 std::string variant_of(const json::object& o) {
     std::string out;
     if (const json::value* v = o.if_contains("inverted"); v && v->is_bool() && v->as_bool()) out = "inverted";
     if (const json::object* c = obj(o, "cosmology")) {
         auto add = [&](const std::string& w) { out += (out.empty() ? "" : ", ") + w; };
-        if (const double om = num(*c, "Omega_m", kTwinOmegaM); om != kTwinOmegaM) add("Omega_m = " + short_num(om));
-        if (const double s8 = num(*c, "sigma_8", kTwinSigma8); s8 != kTwinSigma8) add("sigma_8 = " + short_num(s8));
+        if (const double om = num(*c, "Omega_m", kDmoOmegaM); om != kDmoOmegaM) add("Omega_m = " + short_num(om));
+        if (const double s8 = num(*c, "sigma_8", kDmoSigma8); s8 != kDmoSigma8) add("sigma_8 = " + short_num(s8));
         const double w0 = num(*c, "w0", -1), wa = num(*c, "wa");
         std::string de;
         if (num(*c, "Omega_L", 1) == 0) de = "no dark energy";
@@ -114,12 +114,12 @@ bool tng_name(const std::string& name, Run& r) {
     return true;
 }
 
-// the folder's own name; a part of something larger (a zoom inside its twin's folder, a box of a set) with that in front
+// the folder's own name; a part of something larger (a zoom in its parent run's folder, a box of a set) with that first
 std::string run_name(const fs::path& folder, Kind kind) {
     std::string name = folder.filename().generic_string();
     const fs::path up = folder.parent_path();
     if (kind == Kind::box_set) return up.filename().generic_string() + "-" + (starts(name, "box-") ? name.substr(4) : name);
-    if (kind == Kind::zoom && is_file(up / "twin.json")) return up.filename().generic_string() + "-" + name;
+    if (kind == Kind::zoom && is_file(dmo_settings(up))) return up.filename().generic_string() + "-" + name;
     return name;
 }
 
@@ -162,7 +162,7 @@ bool grids_folder(const std::string& name) {
 const char* kind_title(Kind k) {
     switch (k) {
         case Kind::tng: return "TNG";
-        case Kind::twin: return "Twins";
+        case Kind::dmo: return "DMO";
         case Kind::gpc: return "1 Gpc boxes";
         case Kind::zoom: return "Cluster zooms";
         case Kind::box_set: return "Box sets";
@@ -176,7 +176,7 @@ const char* kind_title(Kind k) {
 
 const char* kind_name(Kind k) {
     switch (k) {
-        case Kind::twin: return "Twin";
+        case Kind::dmo: return "DMO";
         case Kind::gpc: return "1 Gpc box";
         case Kind::zoom: return "Cluster zoom";
         case Kind::box_set: return "Box of a set";
@@ -190,7 +190,7 @@ const char* kind_name(Kind k) {
 const char* kind_key(Kind k) {
     switch (k) {
         case Kind::tng: return "tng";
-        case Kind::twin: return "twin";
+        case Kind::dmo: return "dmo";
         case Kind::gpc: return "gpc";
         case Kind::zoom: return "zoom";
         case Kind::box_set: return "box-set";
@@ -226,9 +226,9 @@ std::shared_ptr<Run> read_run(const std::string& folder_in) {
         r->particles = std::llround(std::cbrt(num(*q, "particles")));
         return r;
     }
-    const auto twin = marker(dir / "twin.json"), zoom = marker(dir / "zoom.json");
-    if (twin || zoom) {
-        const json::object& o = zoom ? *zoom : *twin;
+    const auto dmo = marker(dmo_settings(dir)), zoom = marker(dir / "zoom.json");
+    if (dmo || zoom) {
+        const json::object& o = zoom ? *zoom : *dmo;
         r->marked = true;
         r->h = kTngH;
         if (const json::object* c = obj(o, "cosmology"); c && num(*c, "h") > 0) r->h = num(*c, "h");
@@ -243,7 +243,7 @@ std::shared_ptr<Run> read_run(const std::string& folder_in) {
         } else {
             r->kind = is_file(dir.parent_path() / "set.json") ? Kind::box_set
                       : str(o, "sim") == "Gpc" || r->box > 900 ? Kind::gpc
-                                                                : Kind::twin;
+                                                                : Kind::dmo;
         }
         r->name = run_name(dir, r->kind);
         return r;
@@ -362,7 +362,7 @@ json::object grid_settings(const Run& r, int own, const std::vector<std::string>
             if (at("--ps-starts-as-given")) o["starts_as_given"] = true;
         }
     }
-    std::string ics = r.folder + "/ics/ics.hdf5";       // (or another file given for them: a twin that shares another's)
+    std::string ics = r.folder + "/ics/ics.hdf5";       // (or another file given for them: a DMO run that shares another's)
     if (const std::string l = lamina_slashes(value("--ps-lagrangian-input")); lamina_is_abs(l) && is_file(l)) ics = l;
     if (is_file(ics) && (r.kind != Kind::zoom || o.contains("elements"))) {
         o["lagrangian"] = "separate";

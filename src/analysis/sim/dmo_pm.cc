@@ -1,4 +1,4 @@
-// lamina twin --code pm (twin_pm.h): a particle-mesh N-body run with FastPM's kick and drift factors.
+// lamina dmo --code pm (dmo_pm.h): a particle-mesh N-body run with FastPM's kick and drift factors.
 //
 // Units: comoving x in Mpc/h, time in 1/H0, momentum p = a^2 dx/dt in (Mpc/h) H0 = 100 km/s. Gadget's snapshot
 // velocity w = v_pec / sqrt(a) gives p = a^1.5 w / 100. The force is F = -grad lap^-1 delta (Mpc/h), so that
@@ -7,7 +7,7 @@
 //   kick   p += F(a_r) (g_p(a1) - g_p(a0)) / D(a_r)        (d g_p / da = 1.5 Omega_m D / (a^2 E): the growth equation)
 // so the Zel'dovich motion x = q + D psi comes out exact whatever the step. E(a) and D(a) are expansion.h's: the dark
 // energy acts on the particles through them alone.
-#include "twin_pm.h"
+#include "dmo_pm.h"
 
 #include <algorithm>
 #include <chrono>
@@ -24,7 +24,7 @@
 #include "../../h5_rows.h"
 #include "../base/h5util.h"
 #include "pm_force.h"
-#include "twin_files.h"
+#include "dmo_files.h"
 #include "../base/util.h"
 #include "../../gb_units.h"
 
@@ -85,7 +85,7 @@ bool same(double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(std::a
 
 int pm_mesh_size(double factor, int particles) {
     // a whole number of cells per particle spacing: a mesh that does not divide the lattice gave beat patterns in the
-    // multi-stream field (1.5 and 2.5 x: stream volume +5 to 7 points on a 64^3 twin)
+    // multi-stream field (1.5 and 2.5 x: stream volume +5 to 7 points on a 64^3 DMO run)
     return std::max(1, int(std::lround(factor))) * particles;
 }
 
@@ -377,7 +377,7 @@ bool run_pm(const PmRun& r, const RunLines& say) {
         {
             h5::Id of = h5::create_file(tmp.string());
             h5::Id hdr = h5::create_group(of, "Header");
-            write_twin_header(hdr, ihdr, a, om, ol, r.de, r.sigma8, false);
+            write_dmo_header(hdr, ihdr, a, om, ol, r.de, r.sigma8, false);
             h5::Id grp = h5::create_group(of, "PartType1");
             const hid_t id_type = long_ids ? H5T_NATIVE_UINT64 : H5T_NATIVE_UINT32;
             const double qx = step_below(cell / 1000.), qv = 1. / 16.;

@@ -379,7 +379,7 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Fol
     auto* v = new QVBoxLayout(this);
     auto* top = beside();
     filter_ = new QLineEdit;
-    filter_->setPlaceholderText("Filter, e.g. twin 1024 curved");
+    filter_->setPlaceholderText("Filter, e.g. DMO 1024 curved");
     filter_->setClearButtonEnabled(true);
     connect(filter_, &QLineEdit::textChanged, this, [this] { fill(); });
     filter_->installEventFilter(this);

@@ -1,13 +1,15 @@
-"""A lattice twin against its mirror universe (lamina twin --invert: the same initial field with its sign flipped), where every
-void of the twin is made of the matter that forms a halo in the mirror (an anti-halo). The two universes side by side, how
-opposite they stay, how dense, large and round the anti-halos are for the mass of their halo, how they grow, and, with a
-void catalogue, how the twin's voids match them. 'lamina anti-halos' measures everything (src/analysis/tools/tool_antihalos.cc);
-this script draws its table, one thing per figure, each as a PNG and a PDF, and keeps the table beside them.
+"""A dark-matter-only (DMO) run against its mirror universe (lamina dmo --invert: the same initial field with its sign
+flipped), where every void of the run is made of the matter that forms a halo in the mirror (an anti-halo). The two
+universes side by side, how opposite they stay, how dense, large and round the anti-halos are for the mass of their halo,
+how they grow, and, with a void catalogue, how the DMO run's voids match them. 'lamina anti-halos' measures everything
+(src/analysis/tools/tool_antihalos.cc); this script draws its table, one thing per figure, each as a PNG and a PDF, and
+keeps the table beside them.
 
-  plot_anti_halos.py --twin twin300 --mirror mirror300 [--voids twin300/grids/ps_output.voids_gatenone.h5] [--out DIR]
+  plot_anti_halos.py --dmo dmo300 --mirror mirror300 [--voids dmo300/grids/ps_output.voids_gatenone.h5] [--out DIR]
   plot_anti_halos.py --table anti_halos.h5 [--out DIR]"""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -48,7 +50,7 @@ def maps(t, out):
             style.outline(ax, label == h, box, box / 200)
     return [style.slice_map(np.asarray(t[key]).T, box, int(t["@map_axis"]), "density", out / f"{name}.png", norm=DENSITY, redshift=t["@redshift"],
                             run=run, over=outlines)
-            for key, name, run in (("map_twin", "universe", ""), ("map_mirror", "inverted_universe", "inverted universe"))]
+            for key, name, run in (("map_dmo", "universe", ""), ("map_mirror", "inverted_universe", "inverted universe"))]
 
 
 def opposite(t, out):
@@ -151,7 +153,7 @@ def shape_history(t, out):
 
 
 def homes(t, out):
-    """The share of the twin's voids (their minima) in anti-halos above a mass, against random points."""
+    """The share of the DMO run's voids (their minima) in anti-halos above a mass, against random points."""
     if "voids" not in t:
         return None
     fig, ax = style.line_figure()
@@ -189,20 +191,21 @@ def draw(t, out) -> list:
 
 
 def main(argv=None):
-    p = new_parser(description="The voids of a twin beside the halos of its inverted universe.")
+    p = new_parser(description="The voids of a DMO run beside the halos of its inverted universe.")
     p.add_argument("--data-root", type=Path, default=None, help="the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
-    p.add_argument("--sim", default=None, help="the twin, by its simulation's name")
-    p.add_argument("--twin", type=Path, help="the twin's folder, or one of its snapshots")
-    p.add_argument("--mirror", help="the inverted twin's folder, or its snapshot of the same redshift")
-    p.add_argument("--voids", type=Path, help="the twin's void catalogue, to match with the halos")
+    p.add_argument("--sim", default=None, help="the DMO run, by its simulation's name")
+    p.add_argument("--dmo", type=Path, help="the DMO run's folder, or one of its snapshots")
+    p.add_argument("--twin", dest="dmo", type=Path, help=argparse.SUPPRESS)       # (its name before 2027)
+    p.add_argument("--mirror", help="the inverted run's folder, or its snapshot of the same redshift")
+    p.add_argument("--voids", type=Path, help="the DMO run's void catalogue, to match with the halos")
     p.add_argument("--min-particles", type=int, default=100, help="least particles per halo (default 100)")
     p.add_argument("--shape-particles", type=int, default=300, help="least particles for a shape (default 300)")
     add_list_arg(p, "--mass-edges", kind=float, default=None, metavar="MSUN", help="lower edges of the mass bins")
     p.add_argument("--table", type=Path, help="draw this table instead of measuring")
     p.add_argument("--out", type=Path, default=None, help="folder for the figures and the table")
     args = p.parse_args(argv)
-    if not args.table and not ((args.twin or args.sim) and args.mirror):
-        p.error("give --twin (or --sim) and --mirror, or --table")
+    if not args.table and not ((args.dmo or args.sim) and args.mirror):
+        p.error("give --dmo (or --sim) and --mirror, or --table")
     out = (args.out or Path(config.figures_path("anti_halos")) / (args.sim or "")).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     table = args.table
@@ -213,12 +216,14 @@ def main(argv=None):
         opts += ["--voids", args.voids] if args.voids else []
         opts += ["--mass-edges", *map(repr, args.mass_edges)] if args.mass_edges else []
         mirror = Path(args.mirror).expanduser()
-        twin = args.twin or sim_dir(args.sim)
+        dmo = args.dmo or sim_dir(args.sim)
         try:
-            lamina.run("anti-halos", twin, mirror if mirror.exists() or not args.sim else sim_dir(args.mirror), "-o", table, *opts)
+            lamina.run("anti-halos", dmo, mirror if mirror.exists() or not args.sim else sim_dir(args.mirror), "-o", table, *opts)
         except RuntimeError as e:
             raise SystemExit(str(e))
     t = lamina.read_table(table)
+    if "map_twin" in t:                               # a table made before 2027
+        t["map_dmo"] = t.pop("map_twin")
     done = draw(t, out)
     if "voids" in t:
         print(f"    {float(t['@home_fraction']):.0%} of {len(t['voids']['delta'])} voids have their centre in an anti-halo")

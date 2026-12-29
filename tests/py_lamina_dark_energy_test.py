@@ -1,16 +1,16 @@
-"""Other universes in lamina twin: dark energy other than Lambda, another matter density or sigma_8 (--code pm,
-src/analysis/base/expansion.cc), and in the tools that read the twin's snapshots.
-  * settings: --w0/--wa and --no-dark-energy in twin.json with the run's own sigma_8, in SWIFT's params.yml, and the
+"""Other universes in lamina dmo: dark energy other than Lambda, another matter density or sigma_8 (--code pm,
+src/analysis/base/expansion.cc), and in the tools that read the run's snapshots.
+  * settings: --w0/--wa and --no-dark-energy in dmo.json with the run's own sigma_8, in SWIFT's params.yml, and the
     refusals (Gadget-4, both together, an early dark energy); --omega-m and --sigma-8 in the settings of every code, and the
-    start at the redshift where the matter has grown as far as the usual twin's has at z = 127.
+    start at the redshift where the matter has grown as far as the usual run's has at z = 127.
   * growth: sigma_8 and the matched Lambda redshift against the second-order growth equation solved here in numpy.
   * a plane wave with w0 = -0.7, wa = -0.4, with no dark energy and with Omega_m = 0.5 follows its own Zel'dovich solution to z = 0, and
     past it with --continue (refused without the cosmology the snapshot was made with).
   * the snapshot header's DarkEnergyW0/Wa, OmegaCurvature and Sigma8, and 'lamina veldiv' taking H(z) and the growth
     rate f = dlnD / dlna from them, before and past z = 0 (a curved universe with Lambda too).
-  * the grids 'lamina runs grids' makes of those twins: every tool with a theory curve takes the cosmology of the snapshot
-    they were made from (Gadget-4's and SWIFT's own groups too), of twin.json without it, and says so when it is left with
-    Planck 2015's; so do Explore's path lines.
+  * the grids 'lamina runs grids' makes of those runs: every tool with a theory curve takes the cosmology of the
+    snapshot they were made from (Gadget-4's and SWIFT's own groups too), of dmo.json without it, and says so when it is
+    left with Planck 2015's; so do Explore's path lines.
 Usage:  python3 tests/py_lamina_dark_energy_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy)"""
 import json
 import os
@@ -95,39 +95,39 @@ small = ("--sim", "custom", "--box", "100", "--seed", "1", "--particles", "32", 
 D1 = growth(1.0)[0]
 for tag, args, kw in (("w", ("--w0", "-0.7", "--wa", "-0.4"), dict(w0=-0.7, wa=-0.4)),
                       ("none", ("--no-dark-energy",), dict(ol=0.0))):
-    rc, log = lamina("twin", TMP / tag, *small, "--code", "pm", "--redshifts", "1,0", *args)
-    js = json.loads((TMP / tag / "twin.json").read_text()) if rc == 0 else {}
+    rc, log = lamina("dmo", TMP / tag, *small, "--code", "pm", "--redshifts", "1,0", *args)
+    js = json.loads((TMP / tag / "dmo.json").read_text()) if rc == 0 else {}
     c = js.get("cosmology", {})
     want = S8 * growth(1.0, **kw)[0] / D1
-    check(f"--code pm {' '.join(args)}: twin.json keeps the ICs' sigma_8 and records the run's own ({c.get('sigma_8_run')}, "
+    check(f"--code pm {' '.join(args)}: dmo.json keeps the ICs' sigma_8 and records the run's own ({c.get('sigma_8_run')}, "
           f"here {want:.6f})", c.get("sigma_8") == S8 and abs(c.get("sigma_8_run", 0) - want) < 2e-5
           and c.get("Omega_L") == kw.get("ol", OL) and c.get("w0") == kw.get("w0", -1), log[-300:])
     m = re.search(r"z = 1: growth as in LCDM at z = ([\d.]+)", log)
     zl = float(m.group(1)) if m else np.nan
     d, dl = growth(0.5, **kw)[0], growth(1 / (1 + zl))[0] if m else np.nan
-    check(f"  z = 1 matches the Lambda twin's growth at z = {zl:.4f} (D {d:.6f} and {dl:.6f})", abs(dl / d - 1) < 1e-5, log[-500:])
-rc, log = lamina("twin", TMP / "lam", *small, "--code", "pm")
-js = json.loads((TMP / "lam/twin.json").read_text())
-check("without the options twin.json and the log say nothing of dark energy", rc == 0 and "w0" not in js["cosmology"]
+    check(f"  z = 1 matches the Lambda run's growth at z = {zl:.4f} (D {d:.6f} and {dl:.6f})", abs(dl / d - 1) < 1e-5, log[-500:])
+rc, log = lamina("dmo", TMP / "lam", *small, "--code", "pm")
+js = json.loads((TMP / "lam/dmo.json").read_text())
+check("without the options dmo.json and the log say nothing of dark energy", rc == 0 and "w0" not in js["cosmology"]
       and "sigma_8_run" not in js["cosmology"] and "dark energy" not in log, log[-300:])
-rc, log = lamina("twin", TMP / "sw", *small, "--code", "swift", "--w0", "-0.7", "--wa", "-0.4")
+rc, log = lamina("dmo", TMP / "sw", *small, "--code", "swift", "--w0", "-0.7", "--wa", "-0.4")
 yml = (TMP / "sw/swift/params.yml").read_text() if rc == 0 else ""
 check("--code swift: w_0 and w_a in params.yml", "\n  w_0: -0.7\n  w_a: -0.4\n" in yml, log[-300:])
 for why, args in (("--w0 with Gadget-4", ("--w0", "-0.7")), ("--no-dark-energy with Gadget-4", ("--no-dark-energy",)),
                   ("--no-dark-energy with --w0", ("--code", "pm", "--no-dark-energy", "--w0", "-0.7")),
                   ("w0 + wa = -0.2 (dark energy already at the start)", ("--code", "pm", "--w0", "-0.7", "--wa", "0.5"))):
-    rc, log = lamina("twin", TMP / "bad", *small, *args)
+    rc, log = lamina("dmo", TMP / "bad", *small, *args)
     check(f"refused: {why}", rc != 0, log[-200:])
 
 # ---- another matter density and sigma_8 ----
 other = ("--omega-m", "0.25", "--sigma-8", "0.9")
 for code, file in (("pm", None), ("tree", None), ("gadget4", "gadget4/param.txt"), ("swift", "swift/params.yml")):
-    rc, log = lamina("twin", TMP / f"om_{code}", *small, "--code", code, *other)
-    js = json.loads((TMP / f"om_{code}/twin.json").read_text()) if rc == 0 else {}
+    rc, log = lamina("dmo", TMP / f"om_{code}", *small, "--code", code, *other)
+    js = json.loads((TMP / f"om_{code}/dmo.json").read_text()) if rc == 0 else {}
     c = js.get("cosmology", {})
     conf = dict(re.findall(r"^(\w+) = (\S+)$", (TMP / f"om_{code}/ics/monofonic.conf").read_text(), re.M)) if rc == 0 else {}
     said = (TMP / f"om_{code}" / file).read_text() if rc == 0 and file else ""
-    check(f"--omega-m 0.25 --sigma-8 0.9 with --code {code}: flat, in twin.json, monofonIC's settings and the code's own",
+    check(f"--omega-m 0.25 --sigma-8 0.9 with --code {code}: flat, in dmo.json, monofonIC's settings and the code's own",
           (c.get("Omega_m"), c.get("Omega_L"), c.get("sigma_8"), c.get("Omega_b"), c.get("h")) == (0.25, 0.75, 0.9, 0.0486, 0.6774)
           and "w0" not in c and [float(conf[k]) for k in ("Omega_m", "Omega_L", "sigma_8")] == [0.25, 0.75, 0.9]
           and (code != "gadget4" or "\nOmega0 0.25\nOmegaLambda 0.75\n" in said)
@@ -135,20 +135,20 @@ for code, file in (("pm", None), ("tree", None), ("gadget4", "gadget4/param.txt"
     a = 1 / (1 + js.get("zstart", 0))
     asked = S8 * growth(1 / 128)[0] / D1
     got = 0.9 * growth(a, om=0.25, ol=0.75)[0] / growth(1.0, om=0.25, ol=0.75)[0]
-    check(f"  it starts where its sigma_8 is the usual twin's at z = 127: z = {1 / a - 1:.3f} ({got:.7f}, {asked:.7f})", abs(got / asked - 1) < 2e-5
+    check(f"  it starts where its sigma_8 is the usual run's at z = 127: z = {1 / a - 1:.3f} ({got:.7f}, {asked:.7f})", abs(got / asked - 1) < 2e-5
           and float(conf["zstart"]) == js["zstart"] and (not file or f" {a:.6g}\n" in said), log[-300:])
     check("  the first steps change over as far grown too", code != "pm" or abs(js["pm_filter_a"] / (0.1 * 128 * a) - 1) < 1e-5, str(js.get("pm_filter_a")))
-rc, log = lamina("twin", TMP / "low", *small, "--code", "pm", "--sigma-8", "0.6")
-js = json.loads((TMP / "low/twin.json").read_text()) if rc == 0 else {}
-check(f"--sigma-8 0.6: from z = {js.get('zstart')}, still with second-order motions as the usual twin", rc == 0 and js["zstart"] < 100 and js["lpt_order"] == 2)
-rc, log = lamina("twin", TMP / "usual", *small, "--code", "pm", "--omega-m", "0.3089", "--sigma-8", "0.8159")
-check("--omega-m 0.3089 --sigma-8 0.8159 is the usual twin", rc == 0 and "Omega_m" not in log
-      and all((TMP / "usual" / f).read_text().replace("/usual/", "/lam/") == (TMP / "lam" / f).read_text() for f in ("twin.json", "ics/monofonic.conf")), log[-300:])
+rc, log = lamina("dmo", TMP / "low", *small, "--code", "pm", "--sigma-8", "0.6")
+js = json.loads((TMP / "low/dmo.json").read_text()) if rc == 0 else {}
+check(f"--sigma-8 0.6: from z = {js.get('zstart')}, still with second-order motions as the usual run", rc == 0 and js["zstart"] < 100 and js["lpt_order"] == 2)
+rc, log = lamina("dmo", TMP / "usual", *small, "--code", "pm", "--omega-m", "0.3089", "--sigma-8", "0.8159")
+check("--omega-m 0.3089 --sigma-8 0.8159 is the usual run", rc == 0 and "Omega_m" not in log
+      and all((TMP / "usual" / f).read_text().replace("/usual/", "/lam/") == (TMP / "lam" / f).read_text() for f in ("dmo.json", "ics/monofonic.conf")), log[-300:])
 for args in (("--omega-m", "0.05"), ("--omega-m", "1.2"), ("--sigma-8", "0"), ("--sigma-8", "2")):
-    rc, log = lamina("twin", TMP / "bad", *small, "--code", "pm", *args)
+    rc, log = lamina("dmo", TMP / "bad", *small, "--code", "pm", *args)
     check(f"refused: {' '.join(args)}", rc != 0 and args[0] in log, log[-200:])
 
-# ---- a plane wave in each universe (as py_lamina_twin_test.py's) ----
+# ---- a plane wave in each universe (as py_lamina_dmo_test.py's) ----
 n, L, a0, amp = 32, 100.0, 0.02, 0.01
 q = np.stack(np.meshgrid(*[np.arange(n) * L / n] * 3, indexing="ij"), -1).reshape(-1, 3)
 s0 = np.zeros_like(q)
@@ -168,7 +168,7 @@ for tag, args, kw in (("pw", ("--w0", "-0.7", "--wa", "-0.4"), dict(w0=-0.7, wa=
         g["Coordinates"] = np.mod(q + s0, L).astype(np.float32)
         g["Velocities"] = (100 * a0**-1.5 * g0 / d0 * s0).astype(np.float32)
         g["ParticleIDs"] = np.arange(n**3, dtype=np.uint32)
-    rc, log = lamina("twin", TMP / tag, *small[:-1], "--zstart", "49", "--redshifts", "0", "--code", "pm", "--reuse-ics", *args)
+    rc, log = lamina("dmo", TMP / tag, *small[:-1], "--zstart", "49", "--redshifts", "0", "--code", "pm", "--reuse-ics", *args)
     snap = TMP / tag / "output/snapshot_000.hdf5"
     if rc != 0 or not snap.exists():
         check(f"the plane-wave run ({' '.join(args)})", False, log[-600:])
@@ -182,8 +182,8 @@ for tag, args, kw in (("pw", ("--w0", "-0.7", "--wa", "-0.4"), dict(w0=-0.7, wa=
     d1, g1 = growth(1.0, **kw)
     first = lambda y: np.abs(np.fft.rfft(y.reshape(n, n, n)[:, 0, 0])[1])
     gx, gv = first(sx) / first(d1 / d0 * s0[:, 0]), first(vx) / first(g1 / d0 * s0[:, 0])
-    rc, log = lamina("twin", TMP / tag, *small[:-1], "--zstart", "49", "--redshifts", "-0.5", "--code", "pm", "--continue")
-    rc2, log2 = lamina("twin", TMP / tag, *small[:-1], "--zstart", "49", "--redshifts", "-0.5", "--code", "pm", "--continue", *args)
+    rc, log = lamina("dmo", TMP / tag, *small[:-1], "--zstart", "49", "--redshifts", "-0.5", "--code", "pm", "--continue")
+    rc2, log2 = lamina("dmo", TMP / tag, *small[:-1], "--zstart", "49", "--redshifts", "-0.5", "--code", "pm", "--continue", *args)
     with h5py.File(TMP / tag / "output/snapshot_001.hdf5" if rc2 == 0 else snap) as f:
         o2 = np.argsort(f["PartType1/ParticleIDs"][...])
         s2 = f["PartType1/Coordinates"][...].astype(float)[o2, 0] - q[:, 0]
@@ -216,8 +216,8 @@ for tag, args, kw in (("pw", ("--w0", "-0.7", "--wa", "-0.4"), dict(w0=-0.7, wa=
         for tool in ("population", "profiles", "environment", "spectrum", "veldiv", "void-tree"):
             rc, log = lamina(tool, d, "-o", TMP / f"{tag}_{tool}.h5")
             got[tool] = table(TMP / f"{tag}_{tool}.h5") if rc == 0 else {"log": log[-300:]}
-        check(f"  'lamina runs grids', a = {a:g}: {', '.join(got)} take the cosmology of the twin's own snapshot",
-              all(alike(at) and at.get("cosmology") == "header+twin.json" for at in got.values()),
+        check(f"  'lamina runs grids', a = {a:g}: {', '.join(got)} take the cosmology of the run's own snapshot",
+              all(alike(at) and at.get("cosmology") == "header+dmo.json" for at in got.values()),
               str({t: {n: at.get(n) for n in ("cosmology", "log", *want)} for t, at in got.items()}))
         e, f = rate(a, kw.get("ol", OL), kw.get("w0", -1.0), kw.get("wa", 0.0), om), rates([a], **kw)[0]
         at = got["veldiv"]
@@ -236,20 +236,20 @@ for tag, args, kw in (("pw", ("--w0", "-0.7", "--wa", "-0.4"), dict(w0=-0.7, wa=
         {"op": "steps", "output": str(d / "ps_output"), "z0": 0, "z1": -0.5, "points": [], "cache_dir": str(TMP / "flow")}]))
     got = json.loads(p.stdout)[0] if p.returncode == 0 else {"error": p.stderr[-300:]}
     want_k = [1 / (67.74 * a * a * rate(a, kw.get("ol", OL), kw.get("w0", -1.0), kw.get("wa", 0.0), om)) for a in (1.0, 2.0)]
-    check("  Explore's path lines go by the twin's own H(z)", np.allclose(got.get("k", 0), want_k, rtol=1e-6), str(got)[:300])
-    # the snapshots gone: twin.json has the same numbers; that gone too: Planck 2015, and a line that says so
+    check("  Explore's path lines go by the run's own H(z)", np.allclose(got.get("k", 0), want_k, rtol=1e-6), str(got)[:300])
+    # the snapshots gone: dmo.json has the same numbers; that gone too: Planck 2015, and a line that says so
     d = TMP / tag / "snapdir_099"
     (TMP / tag / "output").rename(TMP / tag / "moved")
     rc, log = lamina("population", d, "-o", TMP / "gone.h5")
     at = table(TMP / "gone.h5") if rc == 0 else {}
-    check("  without the snapshot: twin.json's", alike(at) and at["cosmology"] == "twin.json" and "Planck" not in log, log[-300:] + str(at))
-    (TMP / tag / "twin.json").rename(TMP / tag / "moved.json")
+    check("  without the snapshot: dmo.json's", alike(at) and at["cosmology"] == "dmo.json" and "Planck" not in log, log[-300:] + str(at))
+    (TMP / tag / "dmo.json").rename(TMP / tag / "moved.json")
     rc, log = lamina("population", d, "-o", TMP / "gone.h5")
     at = table(TMP / "gone.h5") if rc == 0 else {}
     check("  without both: Planck 2015's, said once", at.get("cosmology") == "planck2015" and at["sigma8"] == S8
           and log.count("no cosmology found with ") == 1 and log.count("Planck 2015's taken") == 1, log[-300:] + str(at))
 
-# ---- the cosmology where Gadget-4 and SWIFT keep it, in a run without twin.json ----
+# ---- the cosmology where Gadget-4 and SWIFT keep it, in a run without dmo.json ----
 own = json.loads((TMP / "pn/snapdir_099/ps_output.gui.json").read_text())["input_file"]
 Path(own).parent.mkdir(exist_ok=True)
 for group, names in (("Parameters", ("Omega0", "OmegaLambda", "HubbleParam")), ("Cosmology", ("Omega_m", "Omega_lambda", "h", "w_0", "w_a"))):
@@ -263,39 +263,39 @@ for group, names in (("Parameters", ("Omega0", "OmegaLambda", "HubbleParam")), (
           and (at.get("dark_energy_w0"), at.get("dark_energy_wa")) == ((-0.9, 0.1) if group == "Cosmology" else (None, None)), log[-300:] + str(at))
 
 # ---- a finished run is made again as the same universe only ----
-(TMP / "pw/moved").rename(TMP / "pw/output"), (TMP / "pw/moved.json").rename(TMP / "pw/twin.json")
+(TMP / "pw/moved").rename(TMP / "pw/output"), (TMP / "pw/moved.json").rename(TMP / "pw/dmo.json")
 snap = TMP / "pw/output/snapshot_000.hdf5"
-again = lambda *args: lamina("twin", TMP / "pw", *small[:-1], "--zstart", "49", "--redshifts", "0", "--code", "pm",
+again = lambda *args: lamina("dmo", TMP / "pw", *small[:-1], "--zstart", "49", "--redshifts", "0", "--code", "pm",
                              "--pm-steps", "10", "--reuse-ics", *args)
 made = snap.stat().st_mtime_ns
 for args in (("--w0", "-1.2", "--wa", "-0.4"), ("--w0", "-0.7"), ("--no-dark-energy",), ()):
     rc, log = again(*args)
     check(f"--reuse-ics over a run of w0 = -0.7, wa = -0.4 with {' '.join(args) or 'a cosmological constant'}: refused",
-          rc != 0 and "another twin" in log and "--w0" in log and snap.stat().st_mtime_ns == made, log[-300:])
+          rc != 0 and "another DMO run" in log and "--w0" in log and snap.stat().st_mtime_ns == made, log[-300:])
 rc, log = again("--ics-only")
 check("  its initial conditions alone are the same for any", rc == 0 and snap.stat().st_mtime_ns == made, log[-300:])
 rc, log = again("--w0", "-0.7", "--wa", "-0.4")
 check("  with its own dark energy: run again", rc == 0 and snap.stat().st_mtime_ns != made, log[-300:])
 
 # ---- and of the same matter density and sigma_8, through a stop too ----
-(TMP / "pm/moved").rename(TMP / "pm/output"), (TMP / "pm/moved.json").rename(TMP / "pm/twin.json")
+(TMP / "pm/moved").rename(TMP / "pm/output"), (TMP / "pm/moved.json").rename(TMP / "pm/dmo.json")
 wave = (*small[:-1], "--zstart", "49", "--redshifts", "0", "--pm-steps", "10")
 mine = ("--omega-m", "0.5", "--sigma-8", "0.7")
 snap = TMP / "pm/output/snapshot_000.hdf5"
 made = snap.stat().st_mtime_ns
 for args in ((), ("--omega-m", "0.5"), ("--sigma-8", "0.7"), ("--omega-m", "0.4", "--sigma-8", "0.7")):
     for how in ("--reuse-ics", "--ics-only"):
-        rc, log = lamina("twin", TMP / "pm", *wave, "--code", "pm", how, *args)
+        rc, log = lamina("dmo", TMP / "pm", *wave, "--code", "pm", how, *args)
         check(f"{how} over a run of Omega_m = 0.5, sigma_8 = 0.7 with {' '.join(args) or 'the usual ones'}: refused",
-              rc != 0 and "another twin" in log and "--sigma-8" in log and snap.stat().st_mtime_ns == made, log[-300:])
+              rc != 0 and "another DMO run" in log and "--sigma-8" in log and snap.stat().st_mtime_ns == made, log[-300:])
 snap.unlink(), (TMP / "pm/output/snapshot_001.hdf5").unlink()
-rc, log = lamina("twin", TMP / "pm", *wave, "--code", "pm", "--reuse-ics", "--omega-m", "0.4", "--sigma-8", "0.7")
+rc, log = lamina("dmo", TMP / "pm", *wave, "--code", "pm", "--reuse-ics", "--omega-m", "0.4", "--sigma-8", "0.7")
 check("--reuse-ics with initial conditions of another matter density: refused", rc != 0 and "is of Omega_m = 0.5" in log, log[-300:])
-rc, log = lamina("twin", TMP / "pm", *small[:-1], "--redshifts", "0", "--code", "pm", "--reuse-ics", *mine)
+rc, log = lamina("dmo", TMP / "pm", *small[:-1], "--redshifts", "0", "--code", "pm", "--reuse-ics", *mine)
 check("  and of another start", rc != 0 and "starts at z = 49" in log, log[-300:])
 headers = {}
 for code, step in (("pm", ("--pm-steps", "10")), ("tree", ())):
-    go = ("twin", TMP / "pm", *wave[:-2], "--code", code, *step, "--no-dark-energy")
+    go = ("dmo", TMP / "pm", *wave[:-2], "--code", code, *step, "--no-dark-energy")
     env = {"LAMINA_JOB_SECONDS_LEFT": "300"}
     os.environ.update(env)
     rc, log = lamina(*go, "--reuse-ics", "--restart-minutes", "0.000001", *mine)

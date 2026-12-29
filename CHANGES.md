@@ -18,11 +18,13 @@ the results as they were, but for the last digits of single precision. New comma
   now, not 256 directions. The old ones were 1 to 17% off (rms), up to 54% in one void. *Redo* tables and figures of these
   radii; kept void lists are made again by themselves. R_v, R_eff and the smoothed radii stay.
 - **Linear theory of Gadget-4 and SWIFT snapshots** in every table: Ω_b is the snapshot's own now (`/Parameters`,
-  `/Cosmology`), no longer Planck 2015's 0.0486 where the header itself has none. The excursion set's void counts, for one, move
-  by 2.5% at Ω_b = 0.03. TNG and the twins of `lamina twin` keep theirs. *Redo* the tables that go into one figure together.
-- **Explore's flow lines and cluster preset, and the meshes of the caustic skeleton**, for Gadget-4 and SWIFT snapshots and twins
-  with another cosmology than Planck 2015's: Ω_m, Ω_Λ, h and w0 are the snapshot's own now. At Ω_m = 0.25 and h = 0.7 the
-  preset's R200c was 5% too large and the skeleton's growth factor 3%. *Redo* their pictures and meshes.
+  `/Cosmology`), no longer Planck 2015's 0.0486 where the header itself has none. The excursion set's void counts, for
+  one, move by 2.5% at Ω_b = 0.03. TNG and the runs of `lamina dmo` keep theirs. *Redo* the tables that go into one
+  figure together.
+- **Explore's flow lines and cluster preset, and the meshes of the caustic skeleton**, for Gadget-4 and SWIFT snapshots
+  and dark-matter-only (DMO) runs with another cosmology than Planck 2015's: Ω_m, Ω_Λ, h and w0 are the snapshot's own
+  now. At Ω_m = 0.25 and h = 0.7 the preset's R200c was 5% too large and the skeleton's growth factor 3%. *Redo* their
+  pictures and meshes.
 - **Grids too large for the memory** in `lamina fields`, `phi-voids` and `convergence`: they measure the 2³ block averages now, as
   `lamina voids` did already (`n_grid` halved, `_avg2` in the names): 512³ on 8 GB, 1024³ on 32 GB; on 64 GB from about 1080³ on.
   `fields` and `phi-voids` took the grid's own cells before; `--coarsen 1` still does. *Redo* the tables that go into one figure
@@ -51,9 +53,9 @@ the results as they were, but for the last digits of single precision. New comma
 
 - **Linear theory** (`v_linear`, `slope_theory`, the means of `lamina box-set`): f = dlnD/dlna is exact, no longer a power of
   Ω_m. At most 0.5% at z ≥ 0, 5.8% at a = 2, 25% at a = 5. *Redo* the tables that go into one figure together.
-- **Twins with other dark energy made by `lamina runs grids`**: the theory curves and Explore's path lines took Planck 2015's Λ
-  (dt/da at a = 2 off by 1.2 for w0 = −0.8, by 4.3 without dark energy). *Redo* those tables; `lamina profiles --restack` keeps
-  the old table's cosmology.
+- **DMO runs with other dark energy made by `lamina runs grids`**: the theory curves and Explore's path lines took
+  Planck 2015's Λ (dt/da at a = 2 off by 1.2 for w0 = −0.8, by 4.3 without dark energy). *Redo* those tables; `lamina
+  profiles --restack` keeps the old table's cosmology.
 - **`velocity_linear` grids**, and the potential and acceleration of runs whose Ω_m or h is not Planck 2015's.
   `lamina meanfield --extra velocity_linear` makes the first again by itself; the other two need `--force`.
 - **The figure of void statistics against smoothing** (`plot_smoothing_comparison.py`) on grids that are not 512³: its 10-cell

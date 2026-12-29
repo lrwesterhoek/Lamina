@@ -182,7 +182,7 @@ std::string particles_file(const std::string& density) {
         const std::string name = dir.filename().generic_string();
         if (name.rfind("snapdir_", 0) == 0)
             if (const std::string beside = (dir / ("combined_" + name.substr(8) + ".hdf5")).generic_string(); file_stamp(beside).ok()) return beside;
-        const auto side = read_json_file(fs::path(density).replace_extension(".gui.json").generic_string());       // (a twin's or zoom's are in its output/ folder)
+        const auto side = read_json_file(fs::path(density).replace_extension(".gui.json").generic_string());       // (a DMO run's or zoom's are in its output/ folder)
         const auto* file = side && side->is_object() ? side->as_object().if_contains("input_file") : nullptr;
         if (file && file->is_string())
             if (const std::string made_from(file->as_string()); file_stamp(made_from).ok()) return made_from;

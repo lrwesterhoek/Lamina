@@ -11,7 +11,7 @@ boxes whose initial conditions come from a stand-in for monofonIC (a Gaussian fi
     and a first box without profiles does not hide the others'.
   * --pair: the same boxes without dark energy, at the redshifts of equal growth; every change and its error against
     numbers from the two sets' own tables; the settings that make no pair are refused; a partner that moved is said and
-    found again. Another matter density and sigma_8 reach lamina twin.
+    found again. Another matter density and sigma_8 reach lamina dmo.
   * plot_box_set.py draws the set and the comparison, one idea a figure, PNG and PDF.
 Usage:  python3 tests/py_lamina_box_set_test.py      (exit 0 = pass; needs ./lamina, ./PS-DTFE, h5py, numpy)"""
 import json
@@ -101,7 +101,7 @@ FAILED = TMP / "failed"
 first = ("--boxes", "2", "--monofonic", "/bin/false")
 rc, log = box_set(*first, folder=FAILED, base=without("--monofonic"))
 left = sorted(str(p.relative_to(FAILED)) for p in FAILED.rglob("*") if p.is_file())
-check("a first box that fails leaves nothing but its logs", rc == 1 and left == ["box-1001/ics/monofonic.log", "box-1001/logs/twin.log"],
+check("a first box that fails leaves nothing but its logs", rc == 1 and left == ["box-1001/ics/monofonic.log", "box-1001/logs/dmo.log"],
       str(left) + log[-400:])
 rc, log = box_set("--boxes", "1", "--particles", "32", "--plan", folder=FAILED, base=without("--particles"))
 check("  the same folder takes another set", rc == 0 and "32^3 particles" in log, log[-300:])
@@ -115,12 +115,12 @@ check("  a set.json of z = 200 does not keep the folder", rc == 0 and "2 boxes o
 
 # ---- two boxes ----
 rc, log = box_set("--boxes", "2", "--keep", "grids")
-check("two boxes run through (twin, PS-DTFE, voids, combined)", rc == 0 and "done; the combined tables" in log, log[-900:])
+check("two boxes run through (DMO run, PS-DTFE, voids, combined)", rc == 0 and "done; the combined tables" in log, log[-900:])
 if rc == 0:
     seeds = [1001, 1002]
     js = json.loads((SET / "set.json").read_text())
-    tw = [json.loads((SET / f"box-{s}/twin.json").read_text()) for s in seeds]
-    check("each box a twin of its own seed, all of one size", js["seeds"] == seeds and [t["seed"] for t in tw] == seeds
+    tw = [json.loads((SET / f"box-{s}/dmo.json").read_text()) for s in seeds]
+    check("each box a DMO run of its own seed, all of one size", js["seeds"] == seeds and [t["seed"] for t in tw] == seeds
           and all(t["code"] == "pm" and t["particles"] == 48 for t in tw), str(js) + str(tw[0]))
     d050 = {s: json.loads((SET / f"box-{s}/snapdir_050/ps_output.gui.json").read_text()) for s in seeds}
     check("the grids lie where Explore looks, numbered as TNG's snapshots, with their settings beside them",
@@ -235,7 +235,7 @@ if rc == 0:
                             (("--pair", str(SET), "--no-dark-energy", "--pm-factor", "3"), "forces from another mesh than the partner's", "the forces of a set are from a 96^3 mesh, not 144^3"),
                             (("--pair", str(SET), "--no-dark-energy", "--multistream", "8"), "streams counted from other particles", "a set has multistream_mpc 6.459, not 8"),
                             (("--pair", str(SET), "--no-dark-energy", "--multistream", "1"), "streams counted from more particles than there are", "--multistream takes a length in Mpc from the particles' distance (2.15)"),
-                            (("--pair", str(SET), "--w0", "-0.2"), "a universe that lamina twin refuses, in its words", "--w0 takes"),
+                            (("--pair", str(SET), "--w0", "-0.2"), "a universe that lamina dmo refuses, in its words", "--w0 takes"),
                             (("--pair", str(SET), "--sigma-8", "0.4"), "a growth that is never reached", "is never reached")):
         rc, log = box_set(*args, folder=TMP / "bad", base=RUN)
         check(f"refused: {why}", rc != 0 and word in log and not (TMP / "bad").exists(), log[-300:])
@@ -249,7 +249,7 @@ if rc == 0:
           and before == {p: p.stat().st_mtime_ns for p in SET.rglob("*") if p.is_file()}, log[-900:])
     names = [f"z{a}_with_z{b}_s4.h5" for a, b in (("0.28", "0.00"), ("1.09", "1.00"))]
     if rc == 0:
-        js, tw = json.loads((PAIR / "set.json").read_text()), json.loads((PAIR / "box-1002/twin.json").read_text())
+        js, tw = json.loads((PAIR / "set.json").read_text()), json.loads((PAIR / "box-1002/dmo.json").read_text())
         check("the partner's boxes, in a universe of its own", js["seeds"] == [1001, 1002, 1003] and js["pair"] == "../a set" and js["particles"] == 48
               and js["cosmology"]["Omega_L"] == 0 and tw["cosmology"]["Omega_L"] == 0 and tw["seed"] == 1002 and tw["pm_mesh"] == 96, str(js) + str(tw["cosmology"]))
         # without dark energy the growth is the scale factor itself; with it 2.5 Om E int da / (a E)^3
@@ -364,11 +364,11 @@ SMALL = ("--box", "70", "--particles", "32", "--redshifts", "0", "--smooth-mpc",
          "--min-free-gb", "0.1", "--monofonic", str(MOCK), "--ps-dtfe", str(PS))
 rc, log = box_set("--boxes", "1", "--keep", "all", folder=S2, base=SMALL)
 if rc == 0:                     # as if the first box had been made on a machine with less memory, on a 2x mesh
-    js = json.loads((S2 / "box-1001/twin.json").read_text())
-    check("lamina twin's own choice of mesh in the first box: 3x", js["pm_mesh"] == 96, str(js["pm_mesh"]))
-    (S2 / "box-1001/twin.json").write_text(json.dumps({**js, "pm_mesh": 64}))
+    js = json.loads((S2 / "box-1001/dmo.json").read_text())
+    check("lamina dmo's own choice of mesh in the first box: 3x", js["pm_mesh"] == 96, str(js["pm_mesh"]))
+    (S2 / "box-1001/dmo.json").write_text(json.dumps({**js, "pm_mesh": 64}))
 rc2, log2 = box_set("--boxes", "2", folder=S2, base=SMALL)
-mesh = json.loads((S2 / "box-1002/twin.json").read_text()).get("pm_mesh") if rc == rc2 == 0 else 0
+mesh = json.loads((S2 / "box-1002/dmo.json").read_text()).get("pm_mesh") if rc == rc2 == 0 else 0
 check("the next box runs on the first one's mesh, whatever would fit", rc == rc2 == 0 and mesh == 64, str(mesh) + log[-300:] + log2[-500:])
 check("--keep all is remembered: the initial conditions and grids of both boxes are there",
       len(list(S2.glob("box-*/ics/ics.hdf5"))) == 2 and len(list(S2.glob("box-*/snapdir_099/ps_output.a_den"))) == 2)
@@ -378,11 +378,11 @@ own = (S2 / "set.json").read_text()
 rc, log = box_set("--boxes", "2", folder=S2, base=SMALL)
 check("the settings lost and given again the same: the boxes are taken as they are, no file removed for want of a --keep", rc == 0
       and state == {p: p.stat().st_mtime_ns for p in S2.glob("box-*/**/*") if p.is_file()} and "removed" not in log, log[-400:])
-js = json.loads((S2 / "box-1002/twin.json").read_text())
-(S2 / "box-1002/twin.json").write_text(json.dumps({**js, "cosmology": {**js["cosmology"], "w0": -0.7, "wa": 0.0}}))
+js = json.loads((S2 / "box-1002/dmo.json").read_text())
+(S2 / "box-1002/dmo.json").write_text(json.dumps({**js, "cosmology": {**js["cosmology"], "w0": -0.7, "wa": 0.0}}))
 rc, log = box_set("--boxes", "2", folder=S2, base=SMALL)
-check("refused: a twin with other dark energy in a box's folder", rc != 0 and "another universe: w0 = -0.7, not w0 = -1" in log, log[-300:])
-(S2 / "box-1002/twin.json").write_text(json.dumps(js))
+check("refused: a DMO run with other dark energy in a box's folder", rc != 0 and "another universe: w0 = -0.7, not w0 = -1" in log, log[-300:])
+(S2 / "box-1002/dmo.json").write_text(json.dumps(js))
 state = {p: p.stat().st_mtime_ns for p in S2.glob("box-*/**/*") if p.is_file()}
 for text, what, args, word in (
         (None, "the set's settings lost, other ones given: the boxes there are another set's", ("--particles", "40", "--keep", "tables"), "particles 32, not 40"),
@@ -405,8 +405,8 @@ check("refused: a folder of someone's own with a box's name", rc != 0 and "holds
 OTHER = TMP / "other"
 for again in (False, True):
     rc, log = box_set("--boxes", "1", *(() if again else ("--omega-m", "0.25", "--sigma-8", "0.7")), folder=OTHER, base=SMALL)
-    tw = json.loads((OTHER / "box-1001/twin.json").read_text()) if rc == 0 else {}
-    check("--omega-m, --sigma-8: " + ("kept for the next call" if again else "the boxes are lamina twin's in that universe"), rc == 0 and "universe: Omega_m = 0.25, sigma_8 = 0.7" in log
+    tw = json.loads((OTHER / "box-1001/dmo.json").read_text()) if rc == 0 else {}
+    check("--omega-m, --sigma-8: " + ("kept for the next call" if again else "the boxes are lamina dmo's in that universe"), rc == 0 and "universe: Omega_m = 0.25, sigma_8 = 0.7" in log
           and tw["cosmology"]["Omega_m"] == 0.25 and tw["cosmology"]["sigma_8"] == 0.7 and tw["zstart"] != 127, log[-500:])
 
 rc, log = box_set("--pair", str(OTHER), "--no-dark-energy", "--plan", folder=TMP / "bad", base=SMALL[-6:])

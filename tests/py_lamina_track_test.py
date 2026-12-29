@@ -618,7 +618,7 @@ def t_headers():
             assert "no snapshot under" in str(e), e
         else:
             raise AssertionError("no box without a combined file")
-        # a twin's folder holds no snapshots, only grids with their settings beside them: the newest grids' box, and what a
+        # a DMO run's folder holds no snapshots, only grids with their settings beside them: the newest grids' box, and what a
         # figure script's '--sim' works with
         for snap, box in (("008", 100.0), ("017", 302.5)):
             (sim / f"snapdir_{snap}" / "ps_output.gui.json").write_text(json.dumps(

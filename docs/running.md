@@ -151,7 +151,7 @@ longer than quadratic cells.
   grid tiled to 512^3, read from their initial-conditions files). `--ps-lattice-tiles auto` finds the tiling itself:
   it tries each divisor of n on about 100,000 particles and keeps the one whose sites lie closest to the initial
   positions (the `--verbose` log names it), so it needs those positions (`--ps-lagrangian-input` or the snapshot's own).
-- `./lamina twin` makes such a run for a TNG box: see [tng.md](tng.md#a-lattice-twin-for-curved-cells).
+- `./lamina dmo` makes such a run for a TNG box: see [tng.md](tng.md#a-dmo-run-for-curved-cells).
   A zoom simulation of one of its clusters ([`lamina zoom`](tng.md#zoom-simulations-lamina-zoom)) has particles of
   several sizes and takes the straight cells.
 - `--ps-fold-levels L` (default 0) halves a sub-cube again where a fold crosses it. On the tests this closed only
@@ -301,14 +301,15 @@ python3 python/plot/plot_multistream.py --table tng300.h5 tng100.h5      # table
   9.3%, 9.9% and 10.0%: the coarser force of a run with fewer particles still shows there). At high redshift take three times
   for a lattice too: at z = 2 the first box gave 6 to 7% less than the others at twice its spacing, and within 3% at three times.
   At 1.45 Mpc the dark matter runs of TNG50-3, TNG100-2, TNG100-3, TNG300-2 and TNG300-3 all give 8.0 to 8.2% at z = 0.
-- **Two runs of one matter**: few particles hold its smallest folds back, and tree gravity more than the particle mesh of
-  `--code pm`. With one set of waves (a 21 Mpc/h box, particles 0.33 Mpc/h apart, counted at three times that) and 256^3
-  particles with `--code pm` as the measure, 64^3 with `--code pm` had 97 to 98% of the share at z = 2 and 1, the tree 78 to
-  84% from a lattice and 81 to 87% from a glass, and 91 to 93% with eight times the particles. So TNG300-3 has less than its
-  `--code pm` twin from an equally strong start: 5% less at z = 0, 10% at z = 1, 17% at z = 2 (at 1.45 Mpc; TNG300-2 has 2%
-  more than TNG300-3 at z = 0). Compare runs of one solver and one number of particles. What such a pair says does not hang
-  on the solver: in a 42 Mpc/h box the share without dark energy was 4.8 to 5.2% larger with the tree and 4.5 to 4.8% with
-  `--code pm`, that at a = 1.5, 3 and 5 larger than today's by 18, 25 and 24% and by 17, 24 and 23%.
+- **Two runs of one matter**: few particles hold its smallest folds back, and tree gravity more than the particle mesh
+  of `--code pm`. With one set of waves (a 21 Mpc/h box, particles 0.33 Mpc/h apart, counted at three times that) and
+  256^3 particles with `--code pm` as the measure, 64^3 with `--code pm` had 97 to 98% of the share at z = 2 and 1, the
+  tree 78 to 84% from a lattice and 81 to 87% from a glass, and 91 to 93% with eight times the particles. So TNG300-3
+  has less than a `--code pm` run of the same box and seed from an equally strong start: 5% less at z = 0, 10% at z = 1,
+  17% at z = 2 (at 1.45 Mpc; TNG300-2 has 2% more than TNG300-3 at z = 0). Compare runs of one solver and one number of
+  particles. What such a pair says does not hang on the solver: in a 42 Mpc/h box the share without dark energy was 4.8
+  to 5.2% larger with the tree and 4.5 to 4.8% with `--code pm`, that at a = 1.5, 3 and 5 larger than today's by 18, 25
+  and 24% and by 17, 24 and 23%.
 - **A glass or a lattice**: a glass's particles lie off the sites, which folds the sheet a little sooner. With the same matter and
   sites 1 to 2 Mpc apart it gave 4 to 6% more of the share than a lattice at twice its spacing and 1 to 4% at three times (z = 0);
   7 to 16% and 1 to 9% at z = 2; more with sites further apart. The program warns below three times. It knows a lattice by its

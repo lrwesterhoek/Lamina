@@ -24,7 +24,7 @@ int dump_running(MainWindow& w);
 int run_steps(MainWindow& w, const std::string& path);
 int run_queue(MainWindow& w, const std::string& path);
 int dump_setup(const std::string& path);
-int dump_twin(MainWindow& w, const std::string& path);
+int dump_dmo(MainWindow& w, const std::string& path);
 int dump_quijote(MainWindow& w, const std::string& path);
 int dump_tabs(MainWindow& w, const std::string& path);
 int explore_steps(MainWindow& w, const std::string& path);

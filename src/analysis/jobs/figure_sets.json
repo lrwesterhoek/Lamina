@@ -1134,13 +1134,13 @@
    "title": "Voids as inverted halos",
    "script": "plot/plot_anti_halos.py",
    "per": "sim",
-   "about": "The voids of a twin beside the halos of its inverted universe",
+   "about": "The voids of a DMO run beside the halos of its inverted universe",
    "output": "anti_halos/<sim>",
    "common": false,
    "opts": [
     {
-     "key": "twin",
-     "label": "Twin",
+     "key": "dmo",
+     "label": "DMO",
      "kind": "run",
      "default": "",
      "choices": [],
@@ -1153,7 +1153,7 @@
     },
     {
      "key": "mirror",
-     "label": "Inverted twin",
+     "label": "Inverted DMO",
      "kind": "run",
      "default": "",
      "choices": [],
@@ -1170,7 +1170,7 @@
      "kind": "file",
      "default": "",
      "choices": [],
-     "help": ".h5 file of the twin",
+     "help": ".h5 file of the DMO",
      "limits": [],
      "row": "",
      "when": {

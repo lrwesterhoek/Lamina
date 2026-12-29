@@ -692,7 +692,7 @@ void save_api_key(const std::string& key, const std::string& path = "");   // 06
 bool in_icloud(const std::string& path);
 std::optional<std::string> icloud_cache_offer();  // local_cache_dir when the repository AND the cache are in iCloud
 bool api_key_available();                         // $TNG_API_KEY, or a readable key file
-std::vector<std::string> tng_simulations();       // every TNG run the app knows, -Dark twin first
+std::vector<std::string> tng_simulations();       // every TNG run the app knows, -Dark ones first
 std::optional<int64_t> dm_particles(const std::string& sim);
 const std::vector<std::pair<int64_t, double>>& snapshot_ladder();   // TNG's snapshots and their redshifts
 struct SnapshotState {

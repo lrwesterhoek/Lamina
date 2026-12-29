@@ -1,5 +1,5 @@
-// Which outputs are twins at equal linear growth: see twin_match.h.
-#include "twin_match.h"
+// Which outputs of two cosmologies are at equal linear growth: see growth_match.h.
+#include "growth_match.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,9 +22,9 @@ namespace json = boost::json;
 
 namespace {
 
-struct Universe {                                     // a run as its outputs' twins are judged by
+struct Universe {                                     // a run, as its outputs' matches are judged by
     std::string folder, ics;
-    json::object mark;                                // its twin.json (empty: none)
+    json::object mark;                                // its dmo.json (empty: none)
     double box = 0;
     theory::Cosmo c;
     int64_t particles = 0;                            // in all
@@ -40,7 +40,7 @@ std::string run_folder(const OutputSet& o) {
 std::optional<Universe> read_universe(const std::string& folder, const std::vector<std::shared_ptr<const OutputSet>>& outs) {
     Universe u;
     u.folder = folder, u.outs = outs, u.box = simulation_box(*outs.front());
-    if (const auto v = read_json_file(folder + "/twin.json"); v && v->is_object()) u.mark = v->as_object();
+    if (const auto v = read_json_file(dmo_settings(folder).string()); v && v->is_object()) u.mark = v->as_object();
     std::error_code ec;
     std::string snapshot;
     for (const auto& o : outs)
@@ -52,7 +52,7 @@ std::optional<Universe> read_universe(const std::string& folder, const std::vect
     if (u.ics.empty() && fs::is_regular_file(folder + "/ics/ics.hdf5", ec)) u.ics = folder + "/ics/ics.hdf5";
     const theory::FoundCosmo found = cosmology(snapshot, folder);
     u.c = found.c;
-    if (found.no_omega || std::fabs(u.c.omega_k()) > 1e-3) return std::nullopt;   // (lamina's twins and TNG are flat, or have nothing in place of the dark energy)
+    if (found.no_omega || std::fabs(u.c.omega_k()) > 1e-3) return std::nullopt;   // (lamina's runs and TNG are flat, or have nothing in place of the dark energy)
     if (const json::value* n = u.mark.if_contains("particles"); n && n->is_number()) u.particles = std::llround(std::pow(n->to_number<double>(), 3));
     else if (outs.front()->run && outs.front()->run->particles > 0) u.particles = std::llround(std::pow(double(outs.front()->run->particles), 3));
     else if (!snapshot.empty()) u.particles = std::llround(dark_particles(snapshot));
@@ -73,7 +73,7 @@ bool same_beginning(const Universe& a, const Universe& b, const std::atomic<bool
         const json::value *x = a.mark.if_contains(k), *y = b.mark.if_contains(k);
         if (bool(x) != bool(y) || (x && *x != *y)) return false;
     }
-    if (a.ics.empty() || b.ics.empty()) return !a.mark.empty();        // (as their twin.json files say)
+    if (a.ics.empty() || b.ics.empty()) return !a.mark.empty();        // (as their dmo.json files say)
     std::error_code ec;
     const std::string other = fs::weakly_canonical(b.ics, ec).generic_string() + "|" + file_identity(b.ics).value_or("");
     try {
@@ -160,7 +160,7 @@ std::optional<bool> same_starts(const std::string& a, const std::string& b, doub
     }
 }
 
-std::map<std::string, GrowthTwin> growth_twins(const std::shared_ptr<const OutputSet>& o,
+std::map<std::string, GrowthMatch> growth_matches(const std::shared_ptr<const OutputSet>& o,
                                                const std::vector<std::shared_ptr<const OutputSet>>& all,
                                                const std::vector<std::string>& fields, const std::atomic<bool>& stop) {
     const auto has = [&fields](const OutputSet& x) {
@@ -179,10 +179,10 @@ std::map<std::string, GrowthTwin> growth_twins(const std::shared_ptr<const Outpu
         if (folder == own->first || std::fabs(simulation_box(*outs.front()) - u->box) > 1e-4 * u->box) continue;
         if (auto v = read_universe(folder, outs); v && !same_cosmology(*u, *v) && same_beginning(*u, *v, stop)) others.push_back(std::move(*v));
     }
-    std::map<std::string, GrowthTwin> found;
+    std::map<std::string, GrowthMatch> found;
     if (u)
         for (const auto& x : u->outs) {
-            GrowthTwin best;
+            GrowthMatch best;
             bool type = false;
             for (const Universe& v : others) {
                 for (const auto& y : v.outs) {
@@ -194,11 +194,11 @@ std::map<std::string, GrowthTwin> growth_twins(const std::shared_ptr<const Outpu
                     if (!best.out || by < -1e-6 || (by < 1e-6 && same && !type)) best = {y, off, ""}, type = same;
                 }
             }
-            if (!best.out) best.why = "needs a twin at equal growth";
-            else if (std::fabs(best.off) > kEqualGrowth) best.out.reset(), best.why = "the nearest twin's growth is " + fmt_g(100 * std::fabs(best.off), 2) + "% off";
+            if (!best.out) best.why = "needs another cosmology at equal growth";
+            else if (std::fabs(best.off) > kEqualGrowth) best.out.reset(), best.why = "the nearest output's growth is " + fmt_g(100 * std::fabs(best.off), 2) + "% off";
             found[x->root] = best;
         }
-    if (!found.count(o->root)) found[o->root] = {nullptr, 0, "needs a twin at equal growth"};
+    if (!found.count(o->root)) found[o->root] = {nullptr, 0, "needs another cosmology at equal growth"};
     return found;
 }
 

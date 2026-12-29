@@ -1,7 +1,7 @@
 {
  "the Running now tab": [
   "row: <TMP>/data root/TNG50-3/snapdir_099/ps_output | TNG50-3 | 099 | PS-DTFE | <pid> | deposit | 3/8 (38%) | ~67 min | < 0.1 GB | <elapsed> | running",
-  "row: <TMP>/data root/TNG300/my twin | my twin |  | lamina twin | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
+  "row: <TMP>/data root/TNG300/my DMO run | my DMO run |  | lamina dmo | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
   "row: <TMP>/data root/TNG50-3/snapdir_099/ps_output.a_den | TNG50-3 | 099 | lamina voids | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
   "row: <TMP>/batch/TNG300-3-Dark/snapdir_050/ps_output | TNG300-3-Dark | 050 | lamina run | <pid> | deposit | 1/4 (25%) | — | < 0.1 GB | <elapsed> | running",
   "row: TNG100-3 | TNG100-3 |  | lamina run | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",

@@ -1,4 +1,4 @@
-// --dump-setup, --dump-twin and --dump-quijote: the windows of the first start, the settings and the simulations.
+// --dump-setup, --dump-dmo and --dump-quijote: the windows of the first start, the settings and the simulations.
 #include "drive.h"
 #include "places.h"
 
@@ -41,7 +41,7 @@
 #include "../main_window.h"
 #include "../quijote_dialog.h"
 #include "../setup_dialog.h"
-#include "../twin_dialog.h"
+#include "../dmo_dialog.h"
 #include "../widget_dump.h"
 #include "../zoom_dialog.h"
 
@@ -239,7 +239,7 @@ void later(lamina::app::SimWindow& w, const json::object& req, json::object& out
                 if (QPushButton* b = w.button(std::string(v.as_string()).c_str()); b && b->isEnabled() && !b->isHidden()) b->click();
             } else if (k == "wait") {
                 w.wait();
-            } else if (auto* t = dynamic_cast<TwinDialog*>(&w); t && k == "make") {
+            } else if (auto* t = dynamic_cast<DmoDialog*>(&w); t && k == "make") {
                 t->choose(std::string(v.as_string()));
             } else {
                 fill(w, k, v);
@@ -305,12 +305,12 @@ void stand_in_panel(lamina::app::SimWindow& w, const json::object& req, json::ob
     w.queue_job = [&out, folder](const lamina::jobqueue::Built& b) { out["queued"] = job_state(b), *folder = b.sim()->run_folder(); };
 }
 
-// --dump-twin with "zoom": the Zoom window (zoom_dialog.cc) filled the same way, its clusters found, what a zoom needs, its
-// job and the Grids tab after its Use button (tests/py_lamina_new_methods_app_test.py)
+// --dump-dmo with "zoom": the Zoom window (zoom_dialog.cc) filled the same way, its clusters found, what a zoom needs,
+// its job and the Grids tab after its Use button (tests/py_lamina_new_methods_app_test.py)
 int dump_zoom(MainWindow& w, const json::object& req) {
     auto str = [&](const char* k) { return jget::str(req, k); };
     auto flag = [&](const char* k) { return jget::flag(req, k); };
-    ZoomDialog dlg(&w, str("data_root"), str("twin"));
+    ZoomDialog dlg(&w, str("data_root"), str("dmo"));
     json::object out;
     stand_in_panel(dlg, req, out);
     bool used = false;
@@ -330,7 +330,7 @@ int dump_zoom(MainWindow& w, const json::object& req) {
     out["dialog"] = lamina::app::dump_widget(&dlg);
     drive_window(dlg, req, out);
     out["searches"] = searches, out["searched"] = searched;
-    json::array rows, twins, heads;
+    json::array rows, dmos, heads;
     auto* t = dlg.findChild<QTableWidget*>("clusters");
     for (int k = 0; k < t->columnCount(); ++k) heads.push_back(json::value(t->horizontalHeaderItem(k)->text().toStdString()));
     for (int i = 0; i < t->rowCount(); ++i) {
@@ -338,9 +338,9 @@ int dump_zoom(MainWindow& w, const json::object& req) {
         for (int k = 0; k < t->columnCount(); ++k) row.push_back(json::value(t->item(i, k)->text().toStdString()));
         rows.push_back(row);
     }
-    auto* tw = dlg.findChild<QComboBox*>("twin");
-    for (int i = 0; i < tw->count(); ++i) twins.push_back(json::array{tw->itemText(i).toStdString(), tw->itemData(i).toString().toStdString()});
-    out["heads"] = heads, out["clusters"] = rows, out["twins"] = twins;
+    auto* runs = dlg.findChild<QComboBox*>("dmo");
+    for (int i = 0; i < runs->count(); ++i) dmos.push_back(json::array{runs->itemText(i).toStdString(), runs->itemData(i).toString().toStdString()});
+    out["heads"] = heads, out["clusters"] = rows, out["dmos"] = dmos;
     out["folder"] = dlg.settings().folder;
     out["note"] = dlg.findChild<QLabel*>("found_clusters")->text().toStdString();
     if (QPushButton* use = dlg.button("use"); flag("use") && use->isEnabled() && !use->isHidden()) {
@@ -358,9 +358,10 @@ int dump_zoom(MainWindow& w, const json::object& req) {
 
 }  // namespace
 
-// --dump-twin: the New simulation window filled from a JSON file, its widgets, the job its Run button hands the run panel
-// (not run) and, with "use", the Grids tab's own-file job after its Use button (tests/py_lamina_new_methods_app_test.py)
-int dump_twin(MainWindow& w, const std::string& path) {
+// --dump-dmo: the New simulation window filled from a JSON file, its widgets, the job its Run button hands the run
+// panel (not run) and, with "use", the Grids tab's own-file job after its Use button
+// (tests/py_lamina_new_methods_app_test.py)
+int dump_dmo(MainWindow& w, const std::string& path) {
     const auto request = read_request(path);
     if (!request) return 2;
     const json::object& req = *request;
@@ -373,17 +374,17 @@ int dump_twin(MainWindow& w, const std::string& path) {
     auto flag = [&](const char* k) { return jget::flag(req, k); };
     std::string data_root, s;
     str("data_root", data_root);
-    TwinDialog dlg(&w, data_root);
+    DmoDialog dlg(&w, data_root);
     json::object out;
     stand_in_panel(dlg, req, out);
-    dlg.use_snapshot = [&](const std::string& snap, const std::string& to) { w.job_tabs()->use_twin_snapshot(snap, to); };
+    dlg.use_snapshot = [&](const std::string& snap, const std::string& to) { w.job_tabs()->use_dmo_snapshot(snap, to); };
     dlg.open_zoom = [](const std::string&) {};
     dlg.open_plots = [&](const std::string& set) { out["plots"] = set; };
     if (const json::value* c = req.if_contains("custom"); c && c->is_object())      // (the own-file job before Use)
         w.job_tabs()->custom = lamina::jobs::CustomSpec::from_dict(c->as_object());
     if (str("make", s)) dlg.choose(s);
     const json::value* many = req.if_contains("boxes");
-    if (many) dlg.choose(many->to_number<int64_t>() > 1 ? "set" : "twin");
+    if (many) dlg.choose(many->to_number<int64_t>() > 1 ? "set" : "dmo");
     if (str("sim", s)) dlg.choose(s);
     for (const char* k : {"boxes", "code", "keep", "grid", "particles", "redshifts", "folder", "check", "monofonic", "gadget", "ics_only", "no_dark_energy"})
         if (const json::value* v = req.if_contains(k); v && !(v == many && many->to_number<int64_t>() < 2)) fill(dlg, k, *v);

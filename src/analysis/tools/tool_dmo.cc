@@ -1,20 +1,20 @@
-// lamina twin: a lattice-start twin of a TNG box, for PS-DTFE's curved cells (--ps-elements quadratic), which need a
-// simulation started from a cubic lattice (TNG starts from a glass). monofonIC's NGENIC generator with TNG's own GenIC
+// lamina dmo: a dark-matter-only (DMO) run of a TNG box from a cubic lattice, for PS-DTFE's curved cells (--ps-elements
+// quadratic), which need such a start (TNG starts from a glass). monofonIC's NGENIC generator with TNG's own GenIC
 // seed rebuilds TNG's initial perturbations on a lattice (checked for TNG300: cross-correlation 1.00 on large scales,
 // at an EVEN particle count only: monofonIC's field differs at odd sizes); Gadget-4 evolves it. Both are separate
 // programs (GPL-3) that this command only writes settings for and starts, if they are installed.
 //
-// <folder>/twin.json            what the twin is (box, seed, particles, cosmology, lattice ID order)
+// <folder>/dmo.json             what the run is (box, seed, particles, cosmology, lattice ID order)
 // <folder>/ics/monofonic.conf   -> <folder>/ics/ics.hdf5 (positions in Mpc/h, IDs = (i n + j) n + k), and made.json: what
-//                               they were made for (twin_ics.h)
+//                               they were made for (dmo_ics.h)
 // <folder>/gadget4/param.txt, outputs.txt, Config.sh (the compile options the run needs)
 // <folder>/output/snapshot_NNN.hdf5 (Gadget-4's snapshots, one per redshift asked for)
-// <folder>/run_twin.sh          the commands, to run by hand
+// <folder>/run_dmo.sh           the commands, to run by hand
 // In a Slurm job the run takes the job's CPUs, memory, MPI tasks and nodes, starts Gadget-4 with srun, and stops it
 // with restart files before the job's time limit (exit 75); '--continue' resumes it in the next job.
-// --check <TNG ICs>: the cross-correlation of the twin's initial density with TNG's own, per |k| band.
+// --check <TNG ICs>: the cross-correlation of the run's initial density with TNG's own, per |k| band.
 // --invert: the mirror universe, the same random field with its sign flipped (Pontzen et al. 2016): every void of the
-// twin starts as a proto-cluster there and every cluster as a proto-void; 'lamina anti-halos' compares the two.
+// run starts as a proto-cluster there and every cluster as a proto-void; 'lamina anti-halos' compares the two.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -56,9 +56,9 @@
 #include "../runs/run_times.h"
 #include "tools.h"
 #include "../sim/treepm.h"
-#include "../sim/twin_ics.h"
-#include "../sim/twin_pm.h"
-#include "../runs/twin_presets.h"
+#include "../sim/dmo_ics.h"
+#include "../sim/dmo_pm.h"
+#include "../runs/dmo_presets.h"
 #include "../base/util.h"
 #include "../../env_knobs.h"
 
@@ -69,11 +69,12 @@ namespace fs = std::filesystem;
 const RunLines say;
 
 // TNG's cosmology (Planck 2015)
-constexpr double kSameOutput = 1e-5;       // relative, in the scale factor: twin.json used to keep six digits of a redshift
+constexpr double kSameOutput = 1e-5;       // relative, in the scale factor: an early twin.json has six digits of a redshift
 bool snapshot_name(const fs::path& p) { return p.filename().string().rfind("snapshot_", 0) == 0 && p.extension() == ".hdf5"; }
 
-// --reuse-ics over an earlier run of the same twin: its snapshots (and Gadget-4's restart files) are out of the way while
-// the new run goes, since one that is cut off would look finished with them among its own; they go once it is done
+// --reuse-ics over an earlier try of the same run: its snapshots (and Gadget-4's restart files) are out of the way
+// while the new run goes, since one that is cut off would look finished with them among its own; they go once it is
+// done
 const std::string kEarlier = ".earlier";
 void set_aside(const fs::path& output, const std::function<void(const std::string&)>& say) {
     std::error_code ec;
@@ -99,7 +100,7 @@ void drop_earlier(const fs::path& output) {
 }
 
 bool same_dark_energy(const DarkEnergy& a, const DarkEnergy& b) { return std::abs(a.w0 - b.w0) < 1e-5 && std::abs(a.wa - b.wa) < 1e-5; }
-constexpr double kOm = kTwinOmegaM, kOb = kTngOmegaB, kOl = kTngOmegaL, kH = kTngH, kS8 = kTwinSigma8, kNs = kTngNs;
+constexpr double kOm = kDmoOmegaM, kOb = kTngOmegaB, kOl = kTngOmegaL, kH = kTngH, kS8 = kDmoSigma8, kNs = kTngNs;
 
 std::vector<double> parse_list(const std::string& s) {
     std::vector<double> v;
@@ -171,10 +172,10 @@ std::vector<double> cic_density(const std::string& file, int ng) {
 }
 
 // r(k) = Re<d1 d2*> / sqrt(<|d1|^2><|d2|^2>) over bands of |k| (fundamental modes); returns the 3-4 k_f band's r
-// (a mirror universe's, --invert, is -1 where the twin's is 1: times -1 then).
-double seed_check(const std::string& twin_ics, const std::string& tng_ics, int ng, bool inverted) {
-    say.detail("seed check: the twin's initial density against TNG's own (cloud-in-cell, " + std::to_string(ng) + "^3)");
-    std::vector<double> a = cic_density(twin_ics, ng), b = cic_density(tng_ics, ng);
+// (a mirror universe's, --invert, is -1 where the run's is 1: times -1 then).
+double seed_check(const std::string& dmo_ics, const std::string& tng_ics, int ng, bool inverted) {
+    say.detail("seed check: the run's initial density against TNG's own (cloud-in-cell, " + std::to_string(ng) + "^3)");
+    std::vector<double> a = cic_density(dmo_ics, ng), b = cic_density(tng_ics, ng);
     const int nz = ng / 2 + 1;
     std::vector<std::complex<double>> A(size_t(ng) * ng * nz), B(A.size());
     fftw_plan pa = fftw_plan_dft_r2c_3d(ng, ng, ng, a.data(), reinterpret_cast<fftw_complex*>(A.data()), FFTW_ESTIMATE);
@@ -224,10 +225,10 @@ std::optional<bool> ics_inverted(const std::string& file) {
     return v->at(0) != 0.;
 }
 
-// What decides a twin's initial field beside its box and particles, where its twin.json differs from this run: the option
-// that it was made with; '' where all is the same
-std::string other_field(const json::value* twin, long seed, double om, double s8) {
-    const json::object* t = twin ? twin->if_object() : nullptr;
+// What decides a DMO run's initial field beside its box and particles, where its dmo.json differs from this run: the
+// option that it was made with; '' where all is the same
+std::string other_field(const json::value* dmo, long seed, double om, double s8) {
+    const json::object* t = dmo ? dmo->if_object() : nullptr;
     if (!t) return "";
     if (const json::value* v = t->if_contains("seed"); v && v->to_number<int64_t>() != seed) return "--seed " + std::to_string(v->to_number<int64_t>());
     const json::value* c = t->if_contains("cosmology");
@@ -237,11 +238,11 @@ std::string other_field(const json::value* twin, long seed, double om, double s8
     return "";
 }
 
-// What `lamina twin` starts from unless told otherwise, and why (measured on 64^3 and 128^3 twins at the TNG300
-// twin's spacing: docs/tng.md "A lattice twin for curved cells")
+// What `lamina dmo` starts from unless told otherwise, and why (measured on 64^3 and 128^3 runs, 0.33 Mpc/h
+// between the particles: docs/tng.md "A DMO run for curved cells")
 // z = 127 stays: later starts (z = 49 or 24 with 3LPT) ran 13-22% faster but grew the multi-stream volume at z = 0
-// by 1.1 and 2.1 points and the 20-40 particle FoF haloes by 7%, so the twin would differ from TNG's own z = 127 start
-constexpr double kZstartDefault = kTwinStart;
+// by 1.1 and 2.1 points and the 20-40 particle FoF haloes by 7%, so the run would differ from TNG's own z = 127 start
+constexpr double kZstartDefault = kDmoStart;
 constexpr const char* kZstartHelp = "the starting redshift (default 127, as TNG)";
 constexpr const char* kPmFactorDefault = "auto";
 constexpr const char* kPmFactorHelp =
@@ -295,7 +296,7 @@ MemoryEstimate memory_gb(double n3, int pm, int ranks) {
 
 // Gadget-4 keeps its memory pool in an MPI shared-memory window. Open MPI on macOS backs that with a file in the
 // session's TMPDIR on disk (seen on the Mac: an unlinked osc_sm file of 8 x MaxMemSize, its touched pages file-backed),
-// so a large twin would write its whole working memory to the disk and fail when the disk fills; 'posix' keeps it in
+// so a large DMO run would write its whole working memory to the disk and fail when the disk fills; 'posix' keeps it in
 // anonymous memory (checked: Gadget-4 runs the same, nothing on disk)
 [[maybe_unused]] constexpr const char* kOmpiShmemNote =
     "# Open MPI on macOS: Gadget-4's memory pool in RAM, not in a file on the disk";
@@ -371,7 +372,7 @@ std::string shell_join(const std::vector<std::string>& words) {
     return s;
 }
 
-// The last snapshot in a twin's output folder ('--code pm --continue'): its file, number and scale factor
+// The last snapshot in a DMO run's output folder ('--code pm --continue'): its file, number and scale factor
 struct LastSnapshot {
     fs::path file;
     int number = -1;
@@ -395,8 +396,8 @@ LastSnapshot last_snapshot(const fs::path& output, double box, double n3, double
     const double b = h5::attr_doubles(hdr, "BoxSize").at(0);
     const double n = double(h5::shape_of(h5::open_dataset(f, "PartType1/Coordinates")).rows());
     if (std::abs(b / box - 1.) > 1e-5 || n != n3)
-        throw std::runtime_error(l.file.string() + " is not of this twin (its box is " + std::to_string(b) + " with " +
-                                 std::to_string(int64_t(n)) + " particles): give the options the twin was made with");
+        throw std::runtime_error(l.file.string() + " is not of this run (its box is " + std::to_string(b) + " with " +
+                                 std::to_string(int64_t(n)) + " particles): give the options the run was made with");
     auto get = [&](const char* k, double none) { return h5::snapshot_value(f, k).value_or(none); };
     if (std::abs(get("Omega0", om) - om) > 1e-4) throw std::runtime_error(l.file.string() + " has another Omega_m than this run");
     if (std::abs(get("OmegaLambda", ol) - ol) > 1e-4 || std::abs(get("DarkEnergyW0", -1.) - de.w0) > 1e-9 ||
@@ -461,15 +462,15 @@ void add_swift_fields(const std::string& file) {
     for (hsize_t lo = 0; lo < n; lo += chunk) h5::write_rows(ds, lo, std::min(chunk, n - lo), H5T_NATIVE_FLOAT, buf.data());
     say("  added PartType1/Masses (" + std::to_string(n) + " x " + std::to_string(m) + ") for SWIFT to " + file);
 }
-// 'lamina twin <folder> --hold COMMAND...' (run_twin.sh): the command in this program's place, with the folder held for as
-// long as it goes, as lamina's own runs hold theirs
+// 'lamina dmo <folder> --hold COMMAND...' (run_dmo.sh): the command in this program's place, with the folder held for
+// as long as it goes, as lamina's own runs hold theirs
 int run_held(const std::string& folder, char** command) {
     try {
-        const runs::FolderHold hold(folder, "run_twin.sh");
+        const runs::FolderHold hold(folder, "run_dmo.sh");
         ::execvp(command[0], command);
         throw std::runtime_error(std::string(command[0]) + " did not start: " + std::strerror(errno));
     } catch (const std::exception& e) {
-        return say(std::string("lamina twin: ") + e.what()), 1;
+        return say(std::string("lamina dmo: ") + e.what()), 1;
     }
 }
 
@@ -507,8 +508,8 @@ struct Options {
     double omega_l() const { return om == kOm ? kOl : 1. - om; }              // of the initial conditions
     double omega_de() const { return no_dark_energy ? 0. : omega_l(); }
     bool own_universe() const { return om != kOm || s8 != kS8; }
-    bool lambda_twin() const { return de.lambda() && !no_dark_energy; }
-    // a twin with other dark energy starts from the Lambda twin's initial conditions (its sigma_8 is theirs): the
+    bool lambda_run() const { return de.lambda() && !no_dark_energy; }
+    // a DMO run with other dark energy starts from the Lambda run's initial conditions (its sigma_8 is theirs): the
     // clustering it reaches
     double s8_today() const { return s8 * growth_d(1., om, omega_de(), de) / growth_d(1., om, omega_l()); }
     double n3() const { return double(particles) * particles * particles; }
@@ -517,9 +518,9 @@ struct Options {
 
 po::options_description options_of(Options& o) {
     po::options_description opts(
-        "lamina twin <folder> [--sim TNG300|TNG100|TNG50|Gpc] [--particles N] [--redshifts LIST | --redshifts-of DIR]\n\n"
-        "A twin of a TNG box that starts from a cubic lattice, for PS-DTFE's curved cells: monofonIC makes the initial "
-        "conditions from the box's seed, and an N-body code evolves them. The settings go into <folder>.\n\n"
+        "lamina dmo <folder> [--sim TNG300|TNG100|TNG50|Gpc] [--particles N] [--redshifts LIST | --redshifts-of DIR]\n\n"
+        "A dark-matter-only (DMO) run of a TNG box from a cubic lattice, for PS-DTFE's curved cells: monofonIC makes the "
+        "initial conditions from the box's seed, and an N-body code evolves them. The settings go into <folder>.\n\n"
         "Options");
     opts.add_options()("help,h", "this help")
         ("sim", po::value(&o.sim), "TNG300 (default), TNG100, TNG50, Gpc (680 Mpc/h, a seed of its own) or custom (--box, --seed)")
@@ -562,11 +563,11 @@ po::options_description options_of(Options& o) {
                                                                "and compressed")
         ("restart-minutes", po::value(&o.restart_minutes), "pm or tree: minutes between restart files (default 30; 0: only at a "
                                                            "job's time limit)")
-        ("check", po::value(&o.check), "TNG's own IC file: check the twin's initial field against it (cross-correlation)")
+        ("check", po::value(&o.check), "TNG's own IC file: check the run's initial field against it (cross-correlation)")
         ("check-grid", po::value(&o.ng), "the check's grid (default 64)")
         ("ics-only", po::bool_switch(&o.ics_only), "make (and check) the initial conditions, do not run the N-body code")
         ("reuse-ics", po::bool_switch(&o.reuse_ics), "keep an existing ics/ics.hdf5 instead of running monofonIC again")
-        ("write-only", po::bool_switch(&o.write_only), "write the settings and run_twin.sh only")
+        ("write-only", po::bool_switch(&o.write_only), "write the settings and run_dmo.sh only")
         ("plan", po::bool_switch(&o.plan), "say what the run needs (memory, disk) and stop: nothing is written")
         ("verbose", kVerboseHelp)
         ("swift-ics", po::value(&o.swift_ics), "add what SWIFT needs to this initial-conditions file, then stop");
@@ -589,7 +590,7 @@ void settle_box(Options& o) {
     if (o.sim == "custom") {
         if (o.box <= 0 || o.seed <= 0 || o.particles <= 0) throw std::runtime_error("--sim custom needs --box, --seed and --particles");
     } else {
-        const TwinPreset* p = twin_preset(o.sim);
+        const DmoPreset* p = dmo_preset(o.sim);
         if (!p) throw std::runtime_error("unknown --sim '" + o.sim + "' (TNG300, TNG100, TNG50, Gpc or custom)");
         const bool own_seed = o.sim == "Gpc";   // (not a TNG box: any realisation will do)
         if (o.given("box") || (o.given("seed") && !own_seed)) throw std::runtime_error("--box and --seed go with --sim custom");
@@ -598,10 +599,10 @@ void settle_box(Options& o) {
         if (!o.given("seed")) o.seed = p->seed;
         if (!o.particles) o.particles = p->particles;
     }
-    // (run_twin.sh and the steps below start them from the twin's folder)
+    // (run_dmo.sh and the steps below start them from the run's folder)
     for (std::string* p : {&o.monofonic, &o.gadget, &o.swift})
         if (fs::path(*p).has_parent_path()) *p = fs::absolute(*p).generic_string();
-    for (std::string* p : {&o.check, &o.sim_dir})                      // (the run goes on in the twin's folder)
+    for (std::string* p : {&o.check, &o.sim_dir})                      // (the program goes on in the run's folder)
         if (!p->empty()) *p = fs::absolute(*p).generic_string();
     if (o.particles < 8 || o.particles % 2)
         throw std::runtime_error("--particles must be even (monofonIC's NGENIC field matches TNG's only at even sizes)");
@@ -611,10 +612,10 @@ void settle_box(Options& o) {
 void settle_universe(Options& o) {
     if (!(o.om >= 0.1 && o.om <= 1.)) throw std::runtime_error("--omega-m takes 0.1 to 1");
     if (!(o.s8 >= 0.3 && o.s8 <= 1.5)) throw std::runtime_error("--sigma-8 takes 0.3 to 1.5");
-    o.om = std::stod(fmt_g(o.om, 9)), o.s8 = std::stod(fmt_g(o.s8, 9));   // (as twin.json has them, for --continue)
+    o.om = std::stod(fmt_g(o.om, 9)), o.s8 = std::stod(fmt_g(o.s8, 9));   // (as dmo.json has them, for --continue)
     if (!o.lpt) o.lpt = o.given("zstart") && o.zstart <= 100. ? 3 : 2;
     if (o.own_universe()) {   // (and the scale factors at which the first steps change over)
-        const double z = twin_start(o.om, o.s8), sooner = (1. + kZstartDefault) / (1. + z);
+        const double z = dmo_start(o.om, o.s8), sooner = (1. + kZstartDefault) / (1. + z);
         if (!o.given("zstart")) o.zstart = z;
         if (!o.given("pm-a-lin")) o.pm_a_lin = std::min(1., o.pm_a_lin * sooner);
         if (!o.given("pm-filter-a")) o.pm_filter_a *= sooner;
@@ -691,7 +692,7 @@ void settle_nodes(Options& o) {
 }
 
 // ------------------------------------------------------------------ the folder and what is in it
-struct Twin {
+struct DmoRun {
     std::optional<runs::FolderHold> hold;
     fs::path root, ics, pm_restart, tree_restart, ranks_file;
     const Tolerances* tol = nullptr;
@@ -700,8 +701,8 @@ struct Twin {
     PmRestart at;
     TreeRestart tree_at;                           // (--code tree --continue)
     std::vector<double> zs;                        // the output redshifts, high to low
-    LastSnapshot last;                             // ... or from the last snapshot, with the twin.json of the run that made it
-    std::optional<json::value> twin_json;
+    LastSnapshot last;                             // ... or from the last snapshot, with the dmo.json of the run that made it
+    std::optional<json::value> dmo_json;
     int ranks_per_node = 0, listeners = 0;
     double ram = 0;                                // the memory planned for (GB), and whose it is
     const char* ram_whose = "";
@@ -715,94 +716,94 @@ struct Twin {
     }
 };
 
-std::optional<json::value> twin_json_of(const fs::path& root) { return read_json_file((root / "twin.json").string()); }
+std::optional<json::value> dmo_json_of(const fs::path& root) { return read_json_file(dmo_settings(root).string()); }
 
-// (the restart files do not hold the seed and sigma_8: twin.json has them)
-void same_field(const Options& o, const Twin& tw, const fs::path& restart) {
-    const auto t = twin_json_of(tw.root);
+// (the restart files do not hold the seed and sigma_8: dmo.json has them)
+void same_field(const Options& o, const DmoRun& dmo, const fs::path& restart) {
+    const auto t = dmo_json_of(dmo.root);
     if (const std::string other = other_field(t ? &*t : nullptr, o.seed, o.om, o.s8); !other.empty())
         throw std::runtime_error(restart.string() + " is of a run with other settings: " + other + " (delete it to start over)");
 }
 
 // the particle-mesh run's restart file: --continue takes its settings, and refuses other ones given with it
-void take_pm_restart(Options& o, Twin& tw) {
-    tw.stopped = o.code == "pm" && o.resume && fs::exists(tw.pm_restart);   // else --continue: from the last snapshot
-    if (!tw.stopped) {
-        if (o.code == "pm" && !o.write_only && !o.ics_only && fs::exists(tw.pm_restart))
-            throw std::runtime_error("a stopped run's restart file is there (" + tw.pm_restart.string() + "): --continue goes on "
+void take_pm_restart(Options& o, DmoRun& dmo) {
+    dmo.stopped = o.code == "pm" && o.resume && fs::exists(dmo.pm_restart);   // else --continue: from the last snapshot
+    if (!dmo.stopped) {
+        if (o.code == "pm" && !o.write_only && !o.ics_only && fs::exists(dmo.pm_restart))
+            throw std::runtime_error("a stopped run's restart file is there (" + dmo.pm_restart.string() + "): --continue goes on "
                                      "from it; delete it to start over");
         return;
     }
-    tw.at = read_pm_restart(tw.pm_restart);
+    dmo.at = read_pm_restart(dmo.pm_restart);
     auto other = [&](const std::string& what) {
-        return std::runtime_error(tw.pm_restart.string() + " is of a run with other settings: " + what +
+        return std::runtime_error(dmo.pm_restart.string() + " is of a run with other settings: " + what +
                                   " (delete it to start over)");
     };
-    if (tw.at.n != o.particles || std::abs(tw.at.box - o.box) > 1e-5 * o.box)   // (the initial conditions hold the box to 6 digits)
-        throw other(std::to_string(tw.at.n) + "^3 particles in " + std::to_string(tw.at.box) + " Mpc/h (--sim, --particles, --box)");
-    same_field(o, tw, tw.pm_restart);
-    if (o.given("pm-steps") && o.pm_steps != tw.at.steps) throw other("--pm-steps " + std::to_string(tw.at.steps));
-    if (o.pm_arg != "auto" && pm_mesh_size(o.pm_factor, o.particles) != tw.at.mesh)
-        throw other("--pm-factor " + std::to_string(tw.at.mesh / o.particles));
-    for (const auto& [name, given, had] : {std::tuple{"pm-a-lin", o.pm_a_lin, tw.at.a_lin},
-                                           std::tuple{"pm-filter-a", o.pm_filter_a, tw.at.a_filter},
-                                           std::tuple{"pm-offset", o.pm_offset, tw.at.offset}})
+    if (dmo.at.n != o.particles || std::abs(dmo.at.box - o.box) > 1e-5 * o.box)   // (the initial conditions hold the box to 6 digits)
+        throw other(std::to_string(dmo.at.n) + "^3 particles in " + std::to_string(dmo.at.box) + " Mpc/h (--sim, --particles, --box)");
+    same_field(o, dmo, dmo.pm_restart);
+    if (o.given("pm-steps") && o.pm_steps != dmo.at.steps) throw other("--pm-steps " + std::to_string(dmo.at.steps));
+    if (o.pm_arg != "auto" && pm_mesh_size(o.pm_factor, o.particles) != dmo.at.mesh)
+        throw other("--pm-factor " + std::to_string(dmo.at.mesh / o.particles));
+    for (const auto& [name, given, had] : {std::tuple{"pm-a-lin", o.pm_a_lin, dmo.at.a_lin},
+                                           std::tuple{"pm-filter-a", o.pm_filter_a, dmo.at.a_filter},
+                                           std::tuple{"pm-offset", o.pm_offset, dmo.at.offset}})
         if (o.given(name) && std::abs(given - had) > 1e-9) throw other(std::string("--") + name + " " + std::to_string(had));
-    if (std::abs(tw.at.omega_m - o.om) > 1e-9) throw other("--omega-m " + fmt_g(tw.at.omega_m, 9));
-    if (std::abs(tw.at.omega_l - o.omega_de()) > 1e-9 || !same_dark_energy(tw.at.de, o.de))
-        throw other("the dark energy (--w0 " + std::to_string(tw.at.de.w0) + " --wa " + std::to_string(tw.at.de.wa) +
-                    (tw.at.omega_l > 0 ? ")" : " --no-dark-energy)"));
-    o.pm_steps = tw.at.steps, o.pm_a_lin = tw.at.a_lin, o.pm_filter_a = tw.at.a_filter, o.pm_offset = tw.at.offset;
-    o.de = tw.at.de;                      // (twin.json has it rounded)
+    if (std::abs(dmo.at.omega_m - o.om) > 1e-9) throw other("--omega-m " + fmt_g(dmo.at.omega_m, 9));
+    if (std::abs(dmo.at.omega_l - o.omega_de()) > 1e-9 || !same_dark_energy(dmo.at.de, o.de))
+        throw other("the dark energy (--w0 " + std::to_string(dmo.at.de.w0) + " --wa " + std::to_string(dmo.at.de.wa) +
+                    (dmo.at.omega_l > 0 ? ")" : " --no-dark-energy)"));
+    o.pm_steps = dmo.at.steps, o.pm_a_lin = dmo.at.a_lin, o.pm_filter_a = dmo.at.a_filter, o.pm_offset = dmo.at.offset;
+    o.de = dmo.at.de;                      // (dmo.json has it rounded)
 }
 
 // the tree run's: the same
-void take_tree_restart(Options& o, Twin& tw) {
+void take_tree_restart(Options& o, DmoRun& dmo) {
     if (o.code != "tree") return;
     if (!o.resume) {
-        if (!o.write_only && !o.ics_only && fs::exists(tw.tree_restart))
-            throw std::runtime_error("a stopped run's restart file is there (" + tw.tree_restart.string() + "): --continue goes on "
+        if (!o.write_only && !o.ics_only && fs::exists(dmo.tree_restart))
+            throw std::runtime_error("a stopped run's restart file is there (" + dmo.tree_restart.string() + "): --continue goes on "
                                      "from it; delete it to start over");
         return;
     }
-    if (!fs::exists(tw.tree_restart))
-        throw std::runtime_error("no " + tw.tree_restart.string() + " to continue from (--code pm --continue goes on from the last snapshot)");
-    tw.tree_at = read_tree_restart(tw.tree_restart);
-    if (tw.tree_at.particles != int64_t(o.particles) * o.particles * o.particles || std::abs(tw.tree_at.box - o.box) > 1e-5 * o.box ||
-        (o.given("softening") && std::abs(tw.tree_at.softening - o.soft) > 1e-9) ||
-        (o.pm_arg != "auto" && pm_mesh(o.pm_factor, o.particles) != tw.tree_at.mesh))
-        throw std::runtime_error(tw.tree_restart.string() + " is of a run with other settings (delete it to start over)");
-    same_field(o, tw, tw.tree_restart);
+    if (!fs::exists(dmo.tree_restart))
+        throw std::runtime_error("no " + dmo.tree_restart.string() + " to continue from (--code pm --continue goes on from the last snapshot)");
+    dmo.tree_at = read_tree_restart(dmo.tree_restart);
+    if (dmo.tree_at.particles != int64_t(o.particles) * o.particles * o.particles || std::abs(dmo.tree_at.box - o.box) > 1e-5 * o.box ||
+        (o.given("softening") && std::abs(dmo.tree_at.softening - o.soft) > 1e-9) ||
+        (o.pm_arg != "auto" && pm_mesh(o.pm_factor, o.particles) != dmo.tree_at.mesh))
+        throw std::runtime_error(dmo.tree_restart.string() + " is of a run with other settings (delete it to start over)");
+    same_field(o, dmo, dmo.tree_restart);
     if (o.given("accuracy") &&
-        (tw.tree_at.alpha != tw.tol->force_acc || tw.tree_at.eta != tw.tol->int_acc || tw.tree_at.max_step != tw.tol->max_step))
-        throw std::runtime_error(tw.tree_restart.string() + " is of a run with another --accuracy (delete it to start over)");
-    if (std::abs(tw.tree_at.omega_m - o.om) > 1e-9)
-        throw std::runtime_error(tw.tree_restart.string() + " is of a run with other settings: --omega-m " + fmt_g(tw.tree_at.omega_m, 9) +
+        (dmo.tree_at.alpha != dmo.tol->force_acc || dmo.tree_at.eta != dmo.tol->int_acc || dmo.tree_at.max_step != dmo.tol->max_step))
+        throw std::runtime_error(dmo.tree_restart.string() + " is of a run with another --accuracy (delete it to start over)");
+    if (std::abs(dmo.tree_at.omega_m - o.om) > 1e-9)
+        throw std::runtime_error(dmo.tree_restart.string() + " is of a run with other settings: --omega-m " + fmt_g(dmo.tree_at.omega_m, 9) +
                                  " (delete it to start over)");
-    if (std::abs(tw.tree_at.omega_l - o.omega_de()) > 1e-9 || !same_dark_energy(tw.tree_at.de, o.de))
-        throw std::runtime_error(tw.tree_restart.string() + " is of a run with other dark energy (--w0 " + std::to_string(tw.tree_at.de.w0) +
-                                 " --wa " + std::to_string(tw.tree_at.de.wa) + (tw.tree_at.omega_l > 0. ? ")" : " --no-dark-energy)"));
-    o.soft = tw.tree_at.softening;
-    o.de = tw.tree_at.de;
+    if (std::abs(dmo.tree_at.omega_l - o.omega_de()) > 1e-9 || !same_dark_energy(dmo.tree_at.de, o.de))
+        throw std::runtime_error(dmo.tree_restart.string() + " is of a run with other dark energy (--w0 " + std::to_string(dmo.tree_at.de.w0) +
+                                 " --wa " + std::to_string(dmo.tree_at.de.wa) + (dmo.tree_at.omega_l > 0. ? ")" : " --no-dark-energy)"));
+    o.soft = dmo.tree_at.softening;
+    o.de = dmo.tree_at.de;
 }
 
 // Gadget-4's ranks (a continued run: as many as wrote its restart files) and the threads
-void settle_ranks(Options& o, Twin& tw) {
+void settle_ranks(Options& o, DmoRun& dmo) {
     int ranks_before = 0;
     if (o.resume && o.code == "gadget4") {
-        std::ifstream rf(tw.ranks_file);
+        std::ifstream rf(dmo.ranks_file);
         rf >> ranks_before;
     }
-    if (!o.ranks) o.ranks = ranks_before > 0 ? ranks_before : batch_job::tasks() > 0 ? batch_job::tasks() : default_ranks(tw.cpus);
-    if (!o.threads) o.threads = tw.cpus;
+    if (!o.ranks) o.ranks = ranks_before > 0 ? ranks_before : batch_job::tasks() > 0 ? batch_job::tasks() : default_ranks(dmo.cpus);
+    if (!o.threads) o.threads = dmo.cpus;
     if (o.resume && ranks_before > 0 && o.ranks != ranks_before)
         throw std::runtime_error("the restart files were written by " + std::to_string(ranks_before) +
                                  " ranks: Gadget-4 resumes only with the same number (--ranks " +
                                  std::to_string(ranks_before) + ")");
-    tw.ranks_per_node = (o.ranks + o.nodes - 1) / o.nodes;
+    dmo.ranks_per_node = (o.ranks + o.nodes - 1) / o.nodes;
     // Gadget-4 shares memory between at most 64 ranks; on more nodes than one, a node with more ranks is split into
     // islands of at most 64, each with its own listener rank (a single node needs none)
-    tw.listeners = o.nodes > 1 && tw.ranks_per_node > 64 ? (tw.ranks_per_node + 63) / 64 : 0;
+    dmo.listeners = o.nodes > 1 && dmo.ranks_per_node > 64 ? (dmo.ranks_per_node + 63) / 64 : 0;
 }
 
 std::string g3(double v) { return fmt_g(v, 3); }
@@ -822,7 +823,7 @@ std::vector<double> asked_redshifts(const Options& o) {
             zs.push_back(z);
             if (!there && !redshift_on_disk(o.sim_dir, "groups", s)) between += (between.empty() ? "" : ", ") + std::to_string(s);
         }
-        if (!between.empty()) say("lamina twin: not in " + o.sim_dir + ", redshift interpolated: snapshot " + between);
+        if (!between.empty()) say("lamina dmo: not in " + o.sim_dir + ", redshift interpolated: snapshot " + between);
         if (zs.empty()) throw std::runtime_error("no snapshot redshifts found in " + o.sim_dir);
     } else {
         zs = parse_list(o.redshifts);
@@ -853,68 +854,68 @@ void drop_outputs_until(double a, std::vector<double>& zs) {
 }
 
 // --code pm --continue: from the last snapshot to the redshifts after it, with the steps and the mesh of the run that made
-// it (twin.json) unless given
-void go_on_from_snapshot(Options& o, Twin& tw) {
-    if (tw.stopped && tw.at.first_output > 0) {   // the stopped run had gone on from this snapshot
+// it (dmo.json) unless given
+void go_on_from_snapshot(Options& o, DmoRun& dmo) {
+    if (dmo.stopped && dmo.at.first_output > 0) {   // the stopped run had gone on from this snapshot
         char name[64];
-        std::snprintf(name, sizeof name, "snapshot_%03d.hdf5", tw.at.first_output - 1);
-        tw.last.file = tw.root / "output" / name, tw.last.number = tw.at.first_output - 1, tw.last.a = tw.at.a_start;
-        o.zstart = 1. / tw.at.a_ics - 1.;
-        if (!fs::exists(tw.last.file)) throw std::runtime_error("the run in " + tw.pm_restart.string() + " began at " + tw.last.file.string() + ", which is gone");
-        tw.twin_json = twin_json_of(tw.root);
-    } else if (o.resume && o.code == "pm" && !tw.stopped) {
-        tw.twin_json = twin_json_of(tw.root);
-        if (const json::object* t = tw.twin_json ? tw.twin_json->if_object() : nullptr) {
+        std::snprintf(name, sizeof name, "snapshot_%03d.hdf5", dmo.at.first_output - 1);
+        dmo.last.file = dmo.root / "output" / name, dmo.last.number = dmo.at.first_output - 1, dmo.last.a = dmo.at.a_start;
+        o.zstart = 1. / dmo.at.a_ics - 1.;
+        if (!fs::exists(dmo.last.file)) throw std::runtime_error("the run in " + dmo.pm_restart.string() + " began at " + dmo.last.file.string() + ", which is gone");
+        dmo.dmo_json = dmo_json_of(dmo.root);
+    } else if (o.resume && o.code == "pm" && !dmo.stopped) {
+        dmo.dmo_json = dmo_json_of(dmo.root);
+        if (const json::object* t = dmo.dmo_json ? dmo.dmo_json->if_object() : nullptr) {
             if (const json::value* v = t->if_contains("zstart"); v && !o.given("zstart")) o.zstart = v->to_number<double>();
             if (const json::value* v = t->if_contains("pm_steps"); v && !o.given("pm-steps")) o.pm_steps = v->to_number<int>();
             if (const json::value* v = t->if_contains("pm_factor"); v && !o.given("pm-factor") && t->contains("pm_steps"))
-                o.pm_factor = v->to_number<double>(), o.pm_arg = "the twin's";
-            if (const std::string other = other_field(&*tw.twin_json, o.seed, o.om, o.s8); !other.empty())
-                throw std::runtime_error("the twin in " + tw.root.string() + " was made with " + other + ": give the options it was made with");
+                o.pm_factor = v->to_number<double>(), o.pm_arg = "the run's";
+            if (const std::string other = other_field(&*dmo.dmo_json, o.seed, o.om, o.s8); !other.empty())
+                throw std::runtime_error("the run in " + dmo.root.string() + " was made with " + other + ": give the options it was made with");
         }
-        tw.last = last_snapshot(tw.root / "output", o.box, o.n3(), o.om, o.omega_de(), o.de);
-        drop_outputs_until(tw.last.a, tw.zs);
-        if (tw.zs.empty())
-            throw std::runtime_error("no output redshift after the last snapshot, " + tw.last.file.string() + " (z = " +
-                                     std::to_string(1. / tw.last.a - 1.) + "): give later ones with --redshifts");
+        dmo.last = last_snapshot(dmo.root / "output", o.box, o.n3(), o.om, o.omega_de(), o.de);
+        drop_outputs_until(dmo.last.a, dmo.zs);
+        if (dmo.zs.empty())
+            throw std::runtime_error("no output redshift after the last snapshot, " + dmo.last.file.string() + " (z = " +
+                                     std::to_string(1. / dmo.last.a - 1.) + "): give later ones with --redshifts");
     }
     if (o.resume && o.code == "pm") {   // the snapshots in the form of the ones before them
-        const auto own = tw.twin_json ? tw.twin_json : twin_json_of(tw.root);
+        const auto own = dmo.dmo_json ? dmo.dmo_json : dmo_json_of(dmo.root);
         if (const json::object* t = own ? own->if_object() : nullptr)
             if (const json::value* v = t->if_contains("compact_snapshots"); v && v->is_bool() && !v->as_bool()) o.full_snapshots = true;
     }
-    if (o.resume && o.code == "gadget4" && !fs::is_directory(tw.root / "output" / "restartfiles"))
-        throw std::runtime_error("no restart files in " + (tw.root / "output" / "restartfiles").string() + " to continue from");
+    if (o.resume && o.code == "gadget4" && !fs::is_directory(dmo.root / "output" / "restartfiles"))
+        throw std::runtime_error("no restart files in " + (dmo.root / "output" / "restartfiles").string() + " to continue from");
 }
 
-// a twin and its mirror each keep a folder of their own: the second would overwrite the first's ICs and snapshots
-void refuse_another_twin(const Options& o, Twin& tw) {
-    const auto own = twin_json_of(tw.root);
+// a DMO run and its mirror each keep a folder of their own: the second would overwrite the first's ICs and snapshots
+void refuse_another_run(const Options& o, DmoRun& dmo) {
+    const auto own = dmo_json_of(dmo.root);
     const json::object* t = own ? own->if_object() : nullptr;
     if (t) {
         const auto* was = t->if_contains("inverted");
         if ((was && was->is_bool() && was->as_bool()) != o.invert)
-            throw std::runtime_error(tw.root.string() + " holds " + (o.invert ? "a twin that is not inverted" : "an inverted twin (--invert)") +
-                                     ": give the " + (o.invert ? "mirror" : "twin") + " a folder of its own");
+            throw std::runtime_error(dmo.root.string() + " holds " + (o.invert ? "a DMO run that is not inverted" : "an inverted run (--invert)") +
+                                     ": give the " + (o.invert ? "mirror" : "DMO run") + " a folder of its own");
     }
-    // (as lamina zoom: a finished run is not written over, unless --reuse-ics asks for the same twin once more)
+    // (as lamina zoom: a finished run is not written over, unless --reuse-ics asks for the same run once more)
     std::string there;
-    if (std::error_code ec; !o.resume && !o.plan && fs::is_directory(tw.root / "output", ec))
-        for (const auto& e : fs::directory_iterator(tw.root / "output", ec))
+    if (std::error_code ec; !o.resume && !o.plan && fs::is_directory(dmo.root / "output", ec))
+        for (const auto& e : fs::directory_iterator(dmo.root / "output", ec))
             if (snapshot_name(e.path())) there = e.path().filename().string();
     if (!there.empty() && !o.ics_only && !o.reuse_ics)
-        throw std::runtime_error(tw.root.string() + " holds a twin's snapshots already (output/" + there + "): give the new one another folder, or delete them" +
-                                 (o.code == "pm" || (o.code == "gadget4" && fs::is_directory(tw.root / "output" / "restartfiles")) ? "; --continue goes on with a run that stopped" : "") +
+        throw std::runtime_error(dmo.root.string() + " holds a DMO run's snapshots already (output/" + there + "): give the new one another folder, or delete them" +
+                                 (o.code == "pm" || (o.code == "gadget4" && fs::is_directory(dmo.root / "output" / "restartfiles")) ? "; --continue goes on with a run that stopped" : "") +
                                  "; --reuse-ics runs it again from its own initial conditions and replaces them");
-    const bool stopped_one = fs::exists(tw.pm_restart) || fs::exists(tw.tree_restart) || fs::is_directory(tw.root / "output" / "restartfiles");
-    if (!o.resume && !o.plan && (!there.empty() || (o.ics_only && stopped_one))) {       // the same twin only
+    const bool stopped_one = fs::exists(dmo.pm_restart) || fs::exists(dmo.tree_restart) || fs::is_directory(dmo.root / "output" / "restartfiles");
+    if (!o.resume && !o.plan && (!there.empty() || (o.ics_only && stopped_one))) {       // the same run only
         auto same = [&](const char* k, double v, double digits = 0) {
             const json::value* had = t ? t->if_contains(k) : nullptr;
             return had && had->is_number() && std::abs(had->to_number<double>() - v) <= digits * std::abs(v);
         };
         const json::value* tr = t ? t->if_contains("transfer") : nullptr;
-        // (twin.json has w0 and wa only where they are not the cosmological constant's; the initial conditions are the same
-        // for any dark energy, but not for another matter density or sigma_8)
+        // (dmo.json has w0 and wa only where they are not the cosmological constant's; the initial conditions are the
+        // same for any dark energy, but not for another matter density or sigma_8)
         const json::value* c = t ? t->if_contains("cosmology") : nullptr;
         auto had = [&](const char* k, double none) {
             const json::value* v = c && c->is_object() ? c->as_object().if_contains(k) : nullptr;
@@ -926,89 +927,89 @@ void refuse_another_twin(const Options& o, Twin& tw) {
         if ((t || o.ics_only) && !(same("box_mpc_h", o.box, 1e-5) && same("seed", double(o.seed)) && same("particles", o.particles) &&
                                    same("zstart", o.zstart, 1e-5) && same("lpt_order", o.lpt) && same_universe &&
                                    (!tr || *tr == json::string(o.transfer))))
-            throw std::runtime_error(tw.root.string() + " holds a run of another twin (twin.json): give the options it was made with (--sim, --box, --seed, "
-                                     "--particles, --zstart, --lpt, --transfer, --omega-m, --sigma-8, --w0, --wa, --no-dark-energy), or another folder");
-        if (o.ics_only) tw.writes = false;         // (its own initial conditions once more: its settings stay as they are)
+            throw std::runtime_error(dmo.root.string() + " holds another DMO run (" + dmo_settings(dmo.root).filename().string() +
+                                     "): give the options it was made with (--sim, --box, --seed, --particles, --zstart, --lpt, --transfer, --omega-m, --sigma-8, --w0, --wa, --no-dark-energy), or another folder");
+        if (o.ics_only) dmo.writes = false;         // (its own initial conditions once more: its settings stay as they are)
     }
 }
 
 // the memory planned for, and the mesh: as asked, a stopped run's, or by the memory
-void choose_mesh(Options& o, Twin& tw) {
+void choose_mesh(Options& o, DmoRun& dmo) {
     const double n3 = o.n3();
     // the memory planned for: given, or this machine's (a batch job's limit on this node, times its nodes)
-    tw.ram = o.memory_arg > 0 ? o.memory_arg : physical_ram_gb() * o.nodes;
-    tw.ram_whose = o.memory_arg > 0 ? "the " : batch_job::in_slurm() ? (o.nodes > 1 ? "this job's nodes' " : "this job's ") : "this computer's ";
-    tw.mem_ranks = o.code == "gadget4" ? o.ranks : 1;
+    dmo.ram = o.memory_arg > 0 ? o.memory_arg : physical_ram_gb() * o.nodes;
+    dmo.ram_whose = o.memory_arg > 0 ? "the " : batch_job::in_slurm() ? (o.nodes > 1 ? "this job's nodes' " : "this job's ") : "this computer's ";
+    dmo.mem_ranks = o.code == "gadget4" ? o.ranks : 1;
     if (o.code == "pm") {
-        o.pm_factor = tw.stopped ? double(tw.at.mesh) / o.particles : o.pm_arg == "auto" ? pm_mesh_factor(o.particles, tw.ram) : o.pm_factor;
+        o.pm_factor = dmo.stopped ? double(dmo.at.mesh) / o.particles : o.pm_arg == "auto" ? pm_mesh_factor(o.particles, dmo.ram) : o.pm_factor;
     } else if (o.code == "tree") {
         if (o.resume) {
-            o.pm_factor = double(tw.tree_at.mesh) / o.particles;
+            o.pm_factor = double(dmo.tree_at.mesh) / o.particles;
         } else if (o.pm_arg == "auto") {   // 2x: the tree reaches 3.1 particle spacings
             o.pm_factor = 1.;
             for (double fct : {2., 1.5})
-                if (tw.ram <= 0 || treepm_memory_gb(n3, pm_mesh(fct, o.particles)) <= 0.75 * tw.ram) {
+                if (dmo.ram <= 0 || treepm_memory_gb(n3, pm_mesh(fct, o.particles)) <= 0.75 * dmo.ram) {
                     o.pm_factor = fct;
                     break;
                 }
         }
     } else if (o.pm_arg == "auto") {
         // 2x when even the worst case leaves a quarter of the memory free, 1.5x when the likely use does at least
-        // 15%, else 1x. (The 624^3 TNG300 twin on a 64 GB Mac: 1.5x.)
+        // 15%, else 1x. (The 624^3 TNG300 DMO run on a 64 GB Mac: 1.5x.)
         o.pm_factor = 1.;
-        if (tw.ram > 0 && memory_gb(n3, pm_mesh(2., o.particles), tw.mem_ranks).worst <= 0.75 * tw.ram)
+        if (dmo.ram > 0 && memory_gb(n3, pm_mesh(2., o.particles), dmo.mem_ranks).worst <= 0.75 * dmo.ram)
             o.pm_factor = 2.;
-        else if (tw.ram > 0 && memory_gb(n3, pm_mesh(1.5, o.particles), tw.mem_ranks).likely <= 0.85 * tw.ram)
+        else if (dmo.ram > 0 && memory_gb(n3, pm_mesh(1.5, o.particles), dmo.mem_ranks).likely <= 0.85 * dmo.ram)
             o.pm_factor = 1.5;
     }
-    tw.pm = o.code == "pm" ? pm_mesh_size(o.pm_factor, o.particles) : pm_mesh(o.pm_factor, o.particles);
-    if (o.code == "tree" && TreePm::Params{}.rcut * TreePm::Params{}.asmth > 0.25 * tw.pm)
+    dmo.pm = o.code == "pm" ? pm_mesh_size(o.pm_factor, o.particles) : pm_mesh(o.pm_factor, o.particles);
+    if (o.code == "tree" && TreePm::Params{}.rcut * TreePm::Params{}.asmth > 0.25 * dmo.pm)
         throw std::runtime_error("too few particles for the tree code: choose more");
-    const double pm_gb = o.code == "pm" ? pm_memory_gb(n3, tw.pm, o.threads) : o.code == "tree" ? treepm_memory_gb(n3, tw.pm) : 0.;
-    tw.mem = o.built_in() ? MemoryEstimate{pm_gb, pm_gb} : memory_gb(n3, tw.pm, tw.mem_ranks);
+    const double pm_gb = o.code == "pm" ? pm_memory_gb(n3, dmo.pm, o.threads) : o.code == "tree" ? treepm_memory_gb(n3, dmo.pm) : 0.;
+    dmo.mem = o.built_in() ? MemoryEstimate{pm_gb, pm_gb} : memory_gb(n3, dmo.pm, dmo.mem_ranks);
 }
 
 // everything the settings are written from: the options settled, the folder held and looked through
-void settle(Options& o, Twin& tw) {
+void settle(Options& o, DmoRun& dmo) {
     settle_box(o);
     settle_universe(o);
     check_code(o);
-    tw.tol = settle_forces(o);
-    tw.cpus = usable_threads();
+    dmo.tol = settle_forces(o);
+    dmo.cpus = usable_threads();
     settle_nodes(o);
     // the folder is this run's own while it goes (a restart file of a run that is still going is no stopped run's)
     if (std::error_code ec; o.plan) runs::refuse_running(o.folder);
-    else if (fs::is_directory(o.folder, ec)) tw.hold.emplace(o.folder, "lamina twin");
-    tw.root = fs::absolute(o.folder);
-    tw.ics = tw.root / "ics" / "ics.hdf5";
-    tw.pm_restart = tw.root / "pm" / "restart.hdf5";
-    tw.tree_restart = tw.root / "tree" / "restart.hdf5";
-    tw.ranks_file = tw.root / "gadget4" / "ranks";
-    take_pm_restart(o, tw);
-    take_tree_restart(o, tw);
-    settle_ranks(o, tw);
-    tw.zs = asked_redshifts(o);
-    if (tw.stopped) {
+    else if (fs::is_directory(o.folder, ec)) dmo.hold.emplace(o.folder, "lamina dmo");
+    dmo.root = fs::absolute(o.folder);
+    dmo.ics = dmo.root / "ics" / "ics.hdf5";
+    dmo.pm_restart = dmo.root / "pm" / "restart.hdf5";
+    dmo.tree_restart = dmo.root / "tree" / "restart.hdf5";
+    dmo.ranks_file = dmo.root / "gadget4" / "ranks";
+    take_pm_restart(o, dmo);
+    take_tree_restart(o, dmo);
+    settle_ranks(o, dmo);
+    dmo.zs = asked_redshifts(o);
+    if (dmo.stopped) {
         // (a stopped run that had itself gone on from a snapshot has the outputs after it)
-        if (tw.at.first_output > 0) drop_outputs_until(tw.at.a_start, tw.zs);
-        tw.zs = stopped_outputs(o, tw.pm_restart, tw.at.out_a, tw.zs);
+        if (dmo.at.first_output > 0) drop_outputs_until(dmo.at.a_start, dmo.zs);
+        dmo.zs = stopped_outputs(o, dmo.pm_restart, dmo.at.out_a, dmo.zs);
     }
-    if (o.code == "tree" && o.resume) tw.zs = stopped_outputs(o, tw.tree_restart, tw.tree_at.out_a, tw.zs);
-    go_on_from_snapshot(o, tw);
-    tw.writes = !o.resume && !o.plan;
-    refuse_another_twin(o, tw);
-    if (!o.plan && !tw.hold) fs::create_directories(tw.root), tw.hold.emplace(tw.root.string(), "lamina twin");
+    if (o.code == "tree" && o.resume) dmo.zs = stopped_outputs(o, dmo.tree_restart, dmo.tree_at.out_a, dmo.zs);
+    go_on_from_snapshot(o, dmo);
+    dmo.writes = !o.resume && !o.plan;
+    refuse_another_run(o, dmo);
+    if (!o.plan && !dmo.hold) fs::create_directories(dmo.root), dmo.hold.emplace(dmo.root.string(), "lamina dmo");
     if (!o.plan)
-        for (const std::string& d : {std::string("ics"), tw.writes || o.resume ? o.code : std::string("ics"), std::string("output")})
-            fs::create_directories(tw.root / d);
-    choose_mesh(o, tw);
-    if (o.code == "gadget4") tw.launch = mpi_launch(o.launcher, o.ranks);
+        for (const std::string& d : {std::string("ics"), dmo.writes || o.resume ? o.code : std::string("ics"), std::string("output")})
+            fs::create_directories(dmo.root / d);
+    choose_mesh(o, dmo);
+    if (o.code == "gadget4") dmo.launch = mpi_launch(o.launcher, o.ranks);
 }
 
 // ------------------------------------------------------------------ the settings
-std::string monofonic_conf(const Options& o, const Twin& tw) {
+std::string monofonic_conf(const Options& o, const DmoRun& dmo) {
     std::ostringstream conf;
-    conf << "# written by lamina twin: " << o.sim << " on a " << o.particles << "^3 lattice"
+    conf << "# written by lamina dmo: " << o.sim << " on a " << o.particles << "^3 lattice"
          << (o.invert ? ", the initial field's sign flipped (--invert)" : "") << "\n[setup]\nGridRes = " << o.particles << "\nBoxLength = " << f6(o.box) << "\nzstart = " << f6(o.zstart)
          << "\nLPTorder = " << o.lpt << "\nDoBaryons = no\nDoBaryonVrel = no\nDoFixing = no\nDoInversion = " << (o.invert ? "yes" : "no") << "\nParticleLoad = sc\n\n"
          << "[cosmology]\nParameterSet = none\nOmega_m = " << f9(o.om) << "\nOmega_b = " << kOb << "\nOmega_L = " << f9(o.omega_l())
@@ -1018,31 +1019,31 @@ std::string monofonic_conf(const Options& o, const Twin& tw) {
          // monofonIC's HDF5 output also stops without it when the transfer is CLASS
          << "ztarget = 0\n\n"
          << "[random]\ngenerator = NGENIC\nseed = " << o.seed << "\n\n[execution]\nNumThreads = " << o.threads << "\n\n"
-         << "[output]\nformat = gadget_hdf5\nfilename = " << tw.ics.string() << "\nUseLongids = "
+         << "[output]\nformat = gadget_hdf5\nfilename = " << dmo.ics.string() << "\nUseLongids = "
          << (o.n3() >= 4294967295. ? "true" : "false") << "\n";
     return conf.str();
 }
 
-std::string gadget_params(const Options& o, const Twin& tw) {
+std::string gadget_params(const Options& o, const DmoRun& dmo) {
     // Gadget-4's MaxMemSize is per rank (MB), reserved at the start (pages are used only when touched): the worst-case
     // estimate without the fixed part, with 30% headroom, at least 2000
     const double eps = o.soft * o.spacing();
-    const long maxmem = std::max(2000L, long(1.3 * (tw.mem.worst - 0.35 * tw.mem_ranks) * 1024. / o.ranks));
+    const long maxmem = std::max(2000L, long(1.3 * (dmo.mem.worst - 0.35 * dmo.mem_ranks) * 1024. / o.ranks));
     std::ostringstream par;
-    // paths relative to the twin folder, where run_twin.sh and lamina twin start Gadget-4: its parameter reader keeps a
+    // paths relative to the run folder, where run_dmo.sh and lamina dmo start Gadget-4: its parameter reader keeps a
     // value only up to the first space, so absolute paths broke in folders like "Samsung T7"
-    par << "% written by lamina twin: Gadget-4, dark matter only, units Mpc/h (monofonIC's)\n"
-        << "% paths are relative to the twin folder: start Gadget-4 there (continue a stopped run with\n"
-        << "% '" << shell_join(tw.launch) << " Gadget4 gadget4/param.txt 1', or 'lamina twin <folder> --continue')\n"
+    par << "% written by lamina dmo: Gadget-4, dark matter only, units Mpc/h (monofonIC's)\n"
+        << "% paths are relative to the run folder: start Gadget-4 there (continue a stopped run with\n"
+        << "% '" << shell_join(dmo.launch) << " Gadget4 gadget4/param.txt 1', or 'lamina dmo <folder> --continue')\n"
         << "InitCondFile ics/ics\nOutputDir output"
         << "\nSnapshotFileBase snapshot\nOutputListFilename gadget4/outputs.txt"
         << "\nICFormat 3\nSnapFormat 3\nTimeLimitCPU 1e9\nCpuTimeBetRestartFile 7200\nMaxMemSize " << maxmem << "\n"
-        << "TimeBegin " << f6(1. / (1. + o.zstart)) << "\nTimeMax " << (tw.zs.back() < 0 ? f6(1. / (1. + tw.zs.back())) : "1.0") << "\nComovingIntegrationOn 1\n"
+        << "TimeBegin " << f6(1. / (1. + o.zstart)) << "\nTimeMax " << (dmo.zs.back() < 0 ? f6(1. / (1. + dmo.zs.back())) : "1.0") << "\nComovingIntegrationOn 1\n"
         << "Omega0 " << f9(o.om) << "\nOmegaLambda " << f9(o.omega_l()) << "\nOmegaBaryon " << kOb << "\nHubbleParam " << kH << "\nHubble 100.0\n"
         << "BoxSize " << f6(o.box) << "\nOutputListOn 1\nTimeBetSnapshot 0\nTimeOfFirstSnapshot 0\nTimeBetStatistics 0.05\n"
-        << "NumFilesPerSnapshot 1\nMaxFilesWithConcurrentIO 1\nErrTolIntAccuracy " << tw.tol->int_acc << "\nCourantFac 0.3\n"
-        << "MaxSizeTimestep " << tw.tol->max_step << "\nMinSizeTimestep 0.0\nTypeOfOpeningCriterion 1\nErrTolTheta 0.75\nErrTolThetaMax 1.0\n"
-        << "ErrTolForceAcc " << tw.tol->force_acc << "\nTopNodeFactor 3.0\nActivePartFracForNewDomainDecomp 0.01\n"
+        << "NumFilesPerSnapshot 1\nMaxFilesWithConcurrentIO 1\nErrTolIntAccuracy " << dmo.tol->int_acc << "\nCourantFac 0.3\n"
+        << "MaxSizeTimestep " << dmo.tol->max_step << "\nMinSizeTimestep 0.0\nTypeOfOpeningCriterion 1\nErrTolTheta 0.75\nErrTolThetaMax 1.0\n"
+        << "ErrTolForceAcc " << dmo.tol->force_acc << "\nTopNodeFactor 3.0\nActivePartFracForNewDomainDecomp 0.01\n"
         << (o.timesplit == "off" ? "ActivePartFracForPMinsteadOfEwald 0.05\n" : "") << "DesNumNgb 64\n"
         << "MaxNumNgbDeviation 1\nUnitLength_in_cm 3.085678e24\nUnitMass_in_g 1.989e43\nUnitVelocity_in_cm_per_s 1e5\n"
         << "GravityConstantInternal 0\nSofteningComovingClass0 " << f6(eps) << "\nSofteningMaxPhysClass0 " << f6(eps) << "\n";
@@ -1051,16 +1052,16 @@ std::string gadget_params(const Options& o, const Twin& tw) {
     return par.str();
 }
 
-std::string gadget_config(const Options& o, const Twin& tw) {
-    return "# Gadget-4 compile options for lamina twin runs (copy over Gadget-4's Config.sh, then make)\n"
-           "PERIODIC\nSELFGRAVITY\nNTYPES=6\nNSOFTCLASSES=1\nPMGRID=" + std::to_string(tw.pm) + "\n" +
+std::string gadget_config(const Options& o, const DmoRun& dmo) {
+    return "# Gadget-4 compile options for lamina dmo runs (copy over Gadget-4's Config.sh, then make)\n"
+           "PERIODIC\nSELFGRAVITY\nNTYPES=6\nNSOFTCLASSES=1\nPMGRID=" + std::to_string(dmo.pm) + "\n" +
            (o.rcut > 0 ? "RCUT=" + f6(o.rcut) + "\n" : "") +
            // off: the long-range (mesh) force on the largest step and the short-range tree force on each
            // particle's own step; on: both summed every step (the tree takes the whole force on small steps)
            (o.timesplit == "off" ? "TREEPM_NOTIMESPLIT\n" : "") + "RANDOMIZE_DOMAINCENTER\n" +
-           (tw.listeners ? "# " + std::to_string(tw.ranks_per_node) + " ranks a node on " + std::to_string(o.nodes) +
+           (dmo.listeners ? "# " + std::to_string(dmo.ranks_per_node) + " ranks a node on " + std::to_string(o.nodes) +
                             " nodes: islands of at most 64 ranks, one listener each\nNUMBER_OF_MPI_LISTENERS_PER_NODE=" +
-                            std::to_string(tw.listeners) + "\n"
+                            std::to_string(dmo.listeners) + "\n"
                          : std::string()) +
            std::string(o.n3() >= 4294967295. ? "IDS_64BIT\n" : "") +
            "# Gadget-4 writes each output at the nearest point of its largest-timestep grid (a = 0.5 came out as\n"
@@ -1068,8 +1069,8 @@ std::string gadget_config(const Options& o, const Twin& tw) {
            "#OUTPUT_NON_SYNCHRONIZED_ALLOWED\n";
 }
 
-std::string gadget_command(const Options& o, const Twin& tw) {
-    const std::string start = shell_join(tw.launch) + " " + shell_quote(o.gadget);
+std::string gadget_command(const Options& o, const DmoRun& dmo) {
+    const std::string start = shell_join(dmo.launch) + " " + shell_quote(o.gadget);
     const std::string line = "\"${hold[@]}\" " + start + " gadget4/param.txt > gadget4/run.log 2>&1\n"
                              "# to continue a run stopped at a time limit: " + start + " gadget4/param.txt 1\n";
 #if defined(__APPLE__)
@@ -1079,10 +1080,10 @@ std::string gadget_command(const Options& o, const Twin& tw) {
 #endif
 }
 
-// (run_twin.sh from an AppImage: this program's path there is gone once the app closes)
+// (run_dmo.sh from an AppImage: this program's path there is gone once the app closes)
 std::string own_program() { return in_appimage() ? "\"$LAMINA\"" : ""; }
 
-// built in: the same command again, keeping the ICs run_twin.sh has just made (from the twin folder)
+// built in: the same command again, keeping the ICs run_dmo.sh has just made (from the run folder)
 std::string same_command(const Options& o, int argc, char** argv) {
     auto quote = [](const std::string& a) {
         std::string q = "'";
@@ -1090,7 +1091,7 @@ std::string same_command(const Options& o, int argc, char** argv) {
         return q + "'";
     };
     const std::string own = own_program();
-    std::string line = (own.empty() ? quote(self_exe_path()) : own) + " twin";
+    std::string line = (own.empty() ? quote(self_exe_path()) : own) + " dmo";
     bool folder_done = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1098,7 +1099,7 @@ std::string same_command(const Options& o, int argc, char** argv) {
         if (a == "--check" || a == "--check-grid") { ++i; continue; }
         if (a.rfind("--check=", 0) == 0 || a.rfind("--check-grid=", 0) == 0) continue;
         if (!folder_done && a == o.folder) { line += " ."; folder_done = true; continue; }
-        bool path = false;                   // (as they are from any folder: this command starts in the twin's own)
+        bool path = false;                   // (as they are from any folder: this command starts in the run's own)
         for (const auto& [name, value] : {std::pair<std::string, const std::string&>{"--monofonic", o.monofonic}, {"--redshifts-of", o.sim_dir}})
             if (a == name || a.rfind(name + "=", 0) == 0) {
                 line += " " + quote(name) + " " + quote(value);
@@ -1108,25 +1109,25 @@ std::string same_command(const Options& o, int argc, char** argv) {
         if (path) continue;
         line += " " + quote(a);
     }
-    return line + " --reuse-ics > " + o.code + "/twin.log 2>&1\n# to go on with a stopped run: the same command with --continue for "
+    return line + " --reuse-ics > " + o.code + "/dmo.log 2>&1\n# to go on with a stopped run: the same command with --continue for "
                   "--reuse-ics\n";
 }
 
-std::string swift_params(const Options& o, const Twin& tw) {
+std::string swift_params(const Options& o, const DmoRun& dmo) {
     const double eps = o.soft * o.spacing();
     // internal units h-free (SWIFT's convention: cleanup_h_factors converts monofonIC's Mpc/h ICs); snapshots
     // in Mpc/h and 1e10 Msun/h like Gadget-4's, so the PS-DTFE flags are the same
     std::ostringstream y;
-    y << "# written by lamina twin: SWIFT, dark matter only; run with --cosmology --self-gravity\n"
+    y << "# written by lamina dmo: SWIFT, dark matter only; run with --cosmology --self-gravity\n"
       << "InternalUnitSystem:\n  UnitMass_in_cgs: 1.98841e43\n  UnitLength_in_cgs: 3.08567758e24\n"
       << "  UnitVelocity_in_cgs: 1e5\n  UnitCurrent_in_cgs: 1\n  UnitTemp_in_cgs: 1\n"
       << "Cosmology:\n  Omega_cdm: " << f9(o.om - kOb) << "\n  Omega_b: " << kOb << "\n  Omega_lambda: " << f9(o.omega_l())
       << (o.de.lambda() ? std::string() : "\n  w_0: " + f6(o.de.w0) + "\n  w_a: " + f6(o.de.wa))
-      << "\n  h: " << kH << "\n  a_begin: " << f6(1. / (1. + o.zstart)) << "\n  a_end: " << (tw.zs.back() < 0 ? f6(1. / (1. + tw.zs.back())) : "1.0") << "\n"
-      << "TimeIntegration:\n  dt_min: 1e-10\n  dt_max: " << tw.tol->max_step << "\n"
-      << "Gravity:\n  eta: " << tw.tol->int_acc << "\n  MAC: adaptive\n  theta_cr: 0.7\n  epsilon_fmm: " << tw.tol->fmm_eps
+      << "\n  h: " << kH << "\n  a_begin: " << f6(1. / (1. + o.zstart)) << "\n  a_end: " << (dmo.zs.back() < 0 ? f6(1. / (1. + dmo.zs.back())) : "1.0") << "\n"
+      << "TimeIntegration:\n  dt_min: 1e-10\n  dt_max: " << dmo.tol->max_step << "\n"
+      << "Gravity:\n  eta: " << dmo.tol->int_acc << "\n  MAC: adaptive\n  theta_cr: 0.7\n  epsilon_fmm: " << dmo.tol->fmm_eps
       << "\n  comoving_DM_softening: " << f6(eps / kH) << "\n  max_physical_DM_softening: " << f6(eps / kH)
-      << "\n  mesh_side_length: " << tw.pm << "\n" << (o.rcut > 0 ? "  r_cut_max: " + f6(o.rcut) + "\n" : "")
+      << "\n  mesh_side_length: " << dmo.pm << "\n" << (o.rcut > 0 ? "  r_cut_max: " + f6(o.rcut) + "\n" : "")
       // paths relative to <folder>/swift, where SWIFT runs (as in param.txt for Gadget-4)
       << "Snapshots:\n  subdir: ../output\n  basename: snapshot\n  output_list_on: 1\n"
       << "  output_list: outputs.txt\n"
@@ -1140,12 +1141,12 @@ std::string swift_params(const Options& o, const Twin& tw) {
     return y.str();
 }
 
-std::string twin_json_text(const Options& o, const Twin& tw) {
+std::string dmo_json_text(const Options& o, const DmoRun& dmo) {
     std::ostringstream js;
-    js << "{\n  \"made_by\": \"lamina twin\",\n  \"sim\": \"" << o.sim << "\",\n  \"box_mpc_h\": " << f6(o.box)
+    js << "{\n  \"made_by\": \"lamina dmo\",\n  \"sim\": \"" << o.sim << "\",\n  \"box_mpc_h\": " << f6(o.box)
        << ",\n  \"seed\": " << o.seed << ",\n  \"particles\": " << o.particles << ",\n  \"zstart\": " << f6(o.zstart)
        << ",\n  \"inverted\": " << (o.invert ? "true" : "false") << ",\n  \"lpt_order\": " << o.lpt << ",\n  \"transfer\": \"" << o.transfer << "\",\n  \"code\": \"" << o.code
-       << "\",\n  \"pm_mesh\": " << tw.pm << ",\n  \"pm_factor\": " << f6(o.pm_factor) << ",\n  \"rcut\": " << f6(o.code == "tree" ? TreePm::Params{}.rcut * TreePm::Params{}.asmth : o.rcut)
+       << "\",\n  \"pm_mesh\": " << dmo.pm << ",\n  \"pm_factor\": " << f6(o.pm_factor) << ",\n  \"rcut\": " << f6(o.code == "tree" ? TreePm::Params{}.rcut * TreePm::Params{}.asmth : o.rcut)
        << ",\n  \"timesplit\": \"" << (o.code == "gadget4" ? o.timesplit : "on") << "\",\n  \"accuracy\": \"" << o.accuracy << "\",\n  \"softening\": " << f6(o.soft) << ",\n"
        << (o.code == "pm" ? "  \"pm_steps\": " + std::to_string(o.pm_steps) +
                               ",\n  \"pm_filter_a\": " + f6(o.pm_filter_a) +
@@ -1153,59 +1154,60 @@ std::string twin_json_text(const Options& o, const Twin& tw) {
                               (o.full_snapshots ? "false" : "true") + ",\n" : std::string())
        << "  \"cosmology\": {\"Omega_m\": " << f9(o.om) << ", \"Omega_b\": " << kOb << ", \"Omega_L\": " << f9(o.omega_de())
        << ", \"h\": " << kH << ", \"sigma_8\": " << f9(o.s8) << ", \"n_s\": " << kNs
-       << (o.lambda_twin() ? std::string() : ", \"w0\": " + f9(o.de.w0) + ", \"wa\": " + f9(o.de.wa) +
+       << (o.lambda_run() ? std::string() : ", \"w0\": " + f9(o.de.w0) + ", \"wa\": " + f9(o.de.wa) +
                                              ", \"sigma_8_run\": " + f6(o.s8_today())) << "},\n"
        << "  \"lattice\": {\"ids\": \"(i n + j) n + k\", \"tiles\": 1},\n  \"length_unit\": \"Mpc/h\",\n"
        << "  \"redshifts\": [";
-    for (size_t i = 0; i < tw.zs.size(); ++i) js << (i ? ", " : "") << f9(tw.zs[i]);
+    for (size_t i = 0; i < dmo.zs.size(); ++i) js << (i ? ", " : "") << f9(dmo.zs[i]);
     js << "],\n  \"ps_dtfe\": \"--periodic --mpc-unit 1 --ps-elements quadratic --ps-lattice-ids --ps-lagrangian-input ics/ics.hdf5\"\n}\n";
     return js.str();
 }
 
-std::string run_script(const Options& o, const Twin& tw, const std::string& command) {
+std::string run_script(const Options& o, const DmoRun& dmo, const std::string& command) {
     const std::string own = own_program();
     std::ostringstream sh;
-    // (in braces: bash reads all of it first, and 'lamina twin' writes this file again while it runs)
-    sh << "#!/usr/bin/env bash\n# written by lamina twin\nset -e\n{\n";
+    // (in braces: bash reads all of it first, and 'lamina dmo' writes this file again while it runs)
+    sh << "#!/usr/bin/env bash\n# written by lamina dmo\nset -e\n{\n";
     if (!own.empty() && o.code != "gadget4")          // (before anything is made)
         sh << ": \"${LAMINA:?set LAMINA to a lamina program outside the AppImage}\"\n"
-              "LAMINA=$(command -v -- \"$LAMINA\") || { echo 'run_twin.sh: LAMINA is no program' >&2; exit 1; }\n"
+              "LAMINA=$(command -v -- \"$LAMINA\") || { echo 'run_dmo.sh: LAMINA is no program' >&2; exit 1; }\n"
               "case $LAMINA in /*) ;; *) LAMINA=$PWD/$LAMINA ;; esac\n";
-    sh << "cd '" << tw.root.string() << "'\n'" << o.monofonic << "' ics/monofonic.conf > ics/monofonic.log 2>&1\n";
-    if (o.code == "swift") sh << (own.empty() ? "'" + self_exe_path() + "'" : own) << " twin --swift-ics ics/ics.hdf5   # SWIFT reads per-particle masses\n";
+    sh << "cd '" << dmo.root.string() << "'\n'" << o.monofonic << "' ics/monofonic.conf > ics/monofonic.log 2>&1\n";
+    if (o.code == "swift") sh << (own.empty() ? "'" + self_exe_path() + "'" : own) << " dmo --swift-ics ics/ics.hdf5   # SWIFT reads per-particle masses\n";
     if (!o.built_in())                       // (lamina's own codes hold the folder themselves)
-        sh << "hold=(); [ ! -x " << shell_quote(self_exe_path()) << " ] || hold=(" << shell_quote(self_exe_path()) << " twin " << shell_quote(tw.root.string())
+        sh << "hold=(); [ ! -x " << shell_quote(self_exe_path()) << " ] || hold=(" << shell_quote(self_exe_path()) << " dmo " << shell_quote(dmo.root.string())
            << " --hold)   # no second run starts in this folder meanwhile\n";
     sh << command << "exit 0\n}\n";
     return sh.str();
 }
 
-// the settings files; the text of twin.json, written or not
-std::string write_settings(const Options& o, const Twin& tw, int argc, char** argv) {
-    if (!o.resume && !o.plan) write_file(tw.root / "ics" / "monofonic.conf", monofonic_conf(o, tw));
+// the settings files; the text of dmo.json, written or not
+std::string write_settings(const Options& o, const DmoRun& dmo, int argc, char** argv) {
+    if (!o.resume && !o.plan) write_file(dmo.root / "ics" / "monofonic.conf", monofonic_conf(o, dmo));
     std::string command;
     if (o.code == "gadget4") {
         std::ostringstream outs;
-        for (double z : tw.zs) outs << f6(1. / (1. + z)) << "\n";   // z descending = ascending a, as Gadget-4 reads them
-        tw.put(tw.root / "gadget4" / "outputs.txt", outs.str());
-        tw.put(tw.root / "gadget4" / "param.txt", gadget_params(o, tw));
-        tw.put(tw.root / "gadget4" / "Config.sh", gadget_config(o, tw));
-        command = gadget_command(o, tw);
+        for (double z : dmo.zs) outs << f6(1. / (1. + z)) << "\n";   // z descending = ascending a, as Gadget-4 reads them
+        dmo.put(dmo.root / "gadget4" / "outputs.txt", outs.str());
+        dmo.put(dmo.root / "gadget4" / "param.txt", gadget_params(o, dmo));
+        dmo.put(dmo.root / "gadget4" / "Config.sh", gadget_config(o, dmo));
+        command = gadget_command(o, dmo);
     } else if (o.built_in()) {
         command = same_command(o, argc, argv);
     } else {
         std::ostringstream outs;
         outs << "# Redshift\n";
-        for (double z : tw.zs) outs << f6(z) << "\n";
-        tw.put(tw.root / "swift" / "outputs.txt", outs.str());
-        tw.put(tw.root / "swift" / "params.yml", swift_params(o, tw));
+        for (double z : dmo.zs) outs << f6(z) << "\n";
+        dmo.put(dmo.root / "swift" / "outputs.txt", outs.str());
+        dmo.put(dmo.root / "swift" / "params.yml", swift_params(o, dmo));
         command = "(cd swift && \"${hold[@]}\" '" + o.swift + "' --cosmology --self-gravity --threads=" + std::to_string(o.threads) +
                   " params.yml > run.log 2>&1)\n";
     }
-    const std::string settings = twin_json_text(o, tw);
-    tw.put(tw.root / "twin.json", settings);
-    tw.put(tw.root / "run_twin.sh", run_script(o, tw, command));
-    if (!o.resume && !o.plan) fs::permissions(tw.root / "run_twin.sh", fs::perms::owner_exec, fs::perm_options::add);
+    const std::string settings = dmo_json_text(o, dmo);
+    const fs::path file = dmo_settings(dmo.root), script = dmo.root / (file.filename() == "twin.json" ? "run_twin.sh" : "run_dmo.sh");
+    dmo.put(file, settings);
+    dmo.put(script, run_script(o, dmo, command));
+    if (dmo.writes) fs::permissions(script, fs::perms::owner_exec, fs::perm_options::add);
     return settings;
 }
 
@@ -1218,31 +1220,31 @@ struct Needs {
     double most_gb() const { return std::max(ics_gb, run_gb); }
 };
 
-Needs needs_of(const Options& o, const Twin& tw, const json::object& asked) {
+Needs needs_of(const Options& o, const DmoRun& dmo, const json::object& asked) {
     Needs n;
     const double n3 = o.n3();
     // the disk: the snapshots still to come, the initial conditions (monofonIC's 28 bytes a particle, and with --code
     // pm the smaller copy that replaces them) and the restart files of lamina's own codes
     n.snap_gb = (o.code == "pm" ? pm_snapshot_bytes(!o.full_snapshots) : o.code == "tree" ? 28. : 32.) * n3 / 1e9;
-    n.ics_form = twin_ics::form_for(o.code, o.full_snapshots);
-    if (!o.resume && !o.reuse_ics && !o.write_only) n.ics_there = twin_ics::made_earlier(tw.root, asked, n.ics_form);   // (run_twin.sh makes them)
-    const bool make_ics = !o.resume && n.ics_there.empty() && !(o.reuse_ics && fs::exists(tw.ics));
-    const bool shrinks = o.code == "pm" && !o.full_snapshots && !o.write_only;   // (run_twin.sh keeps monofonIC's own file)
+    n.ics_form = dmo_ics::form_for(o.code, o.full_snapshots);
+    if (!o.resume && !o.reuse_ics && !o.write_only) n.ics_there = dmo_ics::made_earlier(dmo.root, asked, n.ics_form);   // (run_dmo.sh makes them)
+    const bool make_ics = !o.resume && n.ics_there.empty() && !(o.reuse_ics && fs::exists(dmo.ics));
+    const bool shrinks = o.code == "pm" && !o.full_snapshots && !o.write_only;   // (run_dmo.sh keeps monofonIC's own file)
     const double ics_gb = make_ics ? (28. + (shrinks ? pm_snapshot_bytes(true) : 0.)) * n3 / 1e9
-                                   : shrinks && n.ics_there == twin_ics::kPlain ? pm_snapshot_bytes(true) * n3 / 1e9 : 0.;
+                                   : shrinks && n.ics_there == dmo_ics::kPlain ? pm_snapshot_bytes(true) * n3 / 1e9 : 0.;
     const double kept_gb = make_ics ? (shrinks ? pm_snapshot_bytes(true) : 28.) * n3 / 1e9 : 0.;
-    n.going_on = tw.stopped || (o.code == "tree" && o.resume);
-    const double from_a = !n.going_on ? 0. : tw.stopped ? tw.at.a : tw.tree_at.a;
-    const long to_come = std::count_if(tw.zs.begin(), tw.zs.end(), [&](double z) { return 1. / (1. + z) > from_a * (1. + 1e-7); });
+    n.going_on = dmo.stopped || (o.code == "tree" && o.resume);
+    const double from_a = !n.going_on ? 0. : dmo.stopped ? dmo.at.a : dmo.tree_at.a;
+    const long to_come = std::count_if(dmo.zs.begin(), dmo.zs.end(), [&](double z) { return 1. / (1. + z) > from_a * (1. + 1e-7); });
     const bool restarts = o.built_in() && !o.ics_only && (o.restart_minutes > 0 || (o.code == "tree" && to_come > 1));   // (tree: one with each output)
     const double restart_gb = (o.code == "tree" ? 56e-9 : 24e-9) * n3;
     n.disk_gb = std::max(ics_gb, kept_gb + (o.ics_only ? 0. : double(to_come) * n.snap_gb + (restarts && !n.going_on ? restart_gb : 0.)));
     n.ics_gb = make_ics || (o.ics_only && n.ics_there.empty()) ? monofonic_memory_gb(n3) : 0.;
-    n.run_gb = o.ics_only ? 0. : tw.mem.likely;
+    n.run_gb = o.ics_only ? 0. : dmo.mem.likely;
     return n;
 }
 
-// the twin of another matter density or sigma_8: its clustering in the usual twin's epochs
+// the run of another matter density or sigma_8: its clustering in the usual run's epochs
 void say_universe(const Options& o, const std::vector<double>& zs) {
     const double d_lambda = growth_d(1., o.om, o.omega_l());
     auto universe = [&](const auto& digits) {
@@ -1250,11 +1252,11 @@ void say_universe(const Options& o, const std::vector<double>& zs) {
                (o.given("zstart") ? "" : "; starts at z = " + digits(o.zstart) + ", as far grown as usual at z = 127");
     };
     say(universe(g3), universe(f6));
-    for (double z : zs) {   // the usual twin's epoch with the same sigma_8
+    for (double z : zs) {   // the usual run's epoch with the same sigma_8
         const double al = lambda_a_of_growth(o.s8 * growth_d(1. / (1. + z), o.om, o.omega_de(), o.de) / d_lambda / kS8 * growth_d(1., kOm, kOl), kOm);
         auto line = [&](const auto& digits) {
-            return "  z = " + f6(z) + (al > 0 ? ": sigma_8 as in the usual twin at z = " + digits(std::round(1e8 * (1. / al - 1.)) / 1e8)
-                                              : std::string(": a larger sigma_8 than the usual twin ever reaches"));
+            return "  z = " + f6(z) + (al > 0 ? ": sigma_8 as in the usual run at z = " + digits(std::round(1e8 * (1. / al - 1.)) / 1e8)
+                                              : std::string(": a larger sigma_8 than the usual run ever reaches"));
         };
         say(o.plan ? line(g3) : "", line(f6));
     }
@@ -1268,7 +1270,7 @@ void say_dark_energy(const Options& o, const std::vector<double>& zs) {
                "; sigma_8 today " + digits(s8_today) + " (" + digits(o.s8) + " in LCDM)";
     };
     say(dark(g3), dark(f6));
-    for (double z : zs) {   // the Lambda twin's epoch with the same linear growth, to compare at equal clustering
+    for (double z : zs) {   // the Lambda run's epoch with the same linear growth, to compare at equal clustering
         const double al = lambda_a_of_growth(growth_d(1. / (1. + z), o.om, o.omega_de(), o.de), o.om);
         auto line = [&](const auto& digits) {
             return "  z = " + f6(z) + (al > 0 ? ": growth as in LCDM at z = " + digits(1. / al - 1.)
@@ -1278,54 +1280,54 @@ void say_dark_energy(const Options& o, const std::vector<double>& zs) {
     }
 }
 
-void say_warnings(const Options& o, const Twin& tw, const Needs& n) {
-    if (o.code == "pm" && tw.zs.back() < -0.67)
+void say_warnings(const Options& o, const DmoRun& dmo, const Needs& n) {
+    if (o.code == "pm" && dmo.zs.back() < -0.67)
         say("  NOTE: below z = -0.67 the halos dissolve: use only the voids");      // (they shrink below the mesh, whose cells grow with the box)
     if (o.code == "gadget4")
         say("  Gadget-4: " + std::to_string(o.ranks) + " MPI ranks" + (o.nodes > 1 ? " on " + std::to_string(o.nodes) + " nodes" : "") +
-            (tw.listeners ? " (" + std::to_string(tw.listeners) + " listener ranks a node)" : "") + ", started with '" +
-            shell_join(tw.launch) + "'");
-    const bool ics_too_large = n.ics_gb > 0.9 * tw.ram / o.nodes, too_large = tw.ram > 0 && (ics_too_large || n.run_gb > 0.9 * tw.ram);
+            (dmo.listeners ? " (" + std::to_string(dmo.listeners) + " listener ranks a node)" : "") + ", started with '" +
+            shell_join(dmo.launch) + "'");
+    const bool ics_too_large = n.ics_gb > 0.9 * dmo.ram / o.nodes, too_large = dmo.ram > 0 && (ics_too_large || n.run_gb > 0.9 * dmo.ram);
     if (too_large)
-        say(std::string("  WARNING: more than ") + tw.ram_whose + "memory: lower --particles" + (ics_too_large ? "" : " or --pm-factor") +
+        say(std::string("  WARNING: more than ") + dmo.ram_whose + "memory: lower --particles" + (ics_too_large ? "" : " or --pm-factor") +
             (batch_job::in_slurm() && o.memory_arg <= 0 ? ", or ask for more memory (--mem)" : ""));
     else if (const std::string w = o.nodes == 1 && o.memory_arg <= 0 ? plan_lines::little_free(n.most_gb()) : ""; !w.empty())
         say(w);
     if (o.code == "pm" && o.pm_factor < 2 && !o.ics_only && !too_large && (o.plan || o.pm_arg == "auto")) say(plan_lines::kCoarse);
-    const double free_gb = disk_free_bytes(nearest_folder(tw.root.string())) / 1e9;
+    const double free_gb = disk_free_bytes(nearest_folder(dmo.root.string())) / 1e9;
     if (free_gb > 0. && n.disk_gb > free_gb && !o.write_only)
         say("  WARNING: only " + g3(free_gb) + " GB free on that disk: " +
             (n.going_on ? "make room" : o.ics_only ? "fewer --particles or another folder" : "fewer --redshifts or another folder"));
-    if (o.code == "gadget4" && o.ranks > tw.cpus * o.nodes)
-        say("  WARNING: " + std::to_string(o.ranks) + " ranks on " + std::to_string(tw.cpus * o.nodes) +
+    if (o.code == "gadget4" && o.ranks > dmo.cpus * o.nodes)
+        say("  WARNING: " + std::to_string(o.ranks) + " ranks on " + std::to_string(dmo.cpus * o.nodes) +
             " CPUs: Gadget-4 slows down a lot when ranks share CPUs");
     if (o.code == "gadget4" && batch_job::tasks() > 0 && o.ranks > batch_job::tasks())
         say("  WARNING: this job has " + std::to_string(batch_job::tasks()) + " MPI tasks (--ntasks): srun starts no more");
 }
 
-void say_plan(const Options& o, const Twin& tw, const Needs& n, const times::Timing& work) {
+void say_plan(const Options& o, const DmoRun& dmo, const Needs& n, const times::Timing& work) {
     if (!o.plan) say(version_line());
-    const std::string twin_of = "lamina twin: " + std::string(o.invert ? "the mirror universe of " : "") + o.sim + " (box " + f6(o.box) +
+    const std::string dmo_of = "lamina dmo: " + std::string(o.invert ? "the mirror universe of " : "") + o.sim + " (box " + f6(o.box) +
                                 " Mpc/h, seed " + std::to_string(o.seed) + ")",
-                      outputs = std::to_string(tw.zs.size()) + (tw.zs.size() == 1 ? " output at z = " + f6(tw.zs.back())
-                                                                : " outputs from z = " + f6(tw.zs.front()) + " to " + f6(tw.zs.back())),
+                      outputs = std::to_string(dmo.zs.size()) + (dmo.zs.size() == 1 ? " output at z = " + f6(dmo.zs.back())
+                                                                : " outputs from z = " + f6(dmo.zs.front()) + " to " + f6(dmo.zs.back())),
                       steps = o.code == "pm" ? std::to_string(o.pm_steps) + " steps" : o.accuracy + " accuracy";
-    say(twin_of + ", " + std::to_string(o.particles) + "^3 particles, " + outputs + "; " + o.code + ", " + steps +
-            (o.plan ? std::string() : "; in " + tw.root.string()),
-        twin_of + " on a " + std::to_string(o.particles) + "^3 lattice, spacing " + f6(o.spacing()) + " Mpc/h, " + outputs + "; from " +
-            (tw.last.number >= 0 ? tw.last.file.filename().string() + " (z = " + f6(1. / tw.last.a - 1.) + "), "
+    say(dmo_of + ", " + std::to_string(o.particles) + "^3 particles, " + outputs + "; " + o.code + ", " + steps +
+            (o.plan ? std::string() : "; in " + dmo.root.string()),
+        dmo_of + " on a " + std::to_string(o.particles) + "^3 lattice, spacing " + f6(o.spacing()) + " Mpc/h, " + outputs + "; from " +
+            (dmo.last.number >= 0 ? dmo.last.file.filename().string() + " (z = " + f6(1. / dmo.last.a - 1.) + "), "
                                  : "z = " + f6(o.zstart) + " (LPT order " + std::to_string(o.lpt) + "), ") +
-            o.code + ", " + steps + (o.plan ? std::string() : "; settings in " + tw.root.string()));
+            o.code + ", " + steps + (o.plan ? std::string() : "; settings in " + dmo.root.string()));
     if (!o.ics_only || n.ics_there.empty())
-        say(plan_lines::memory(n.most_gb(), tw.ram, tw.ram_whose) + "; disk: " + g3(n.disk_gb) +
+        say(plan_lines::memory(n.most_gb(), dmo.ram, dmo.ram_whose) + "; disk: " + g3(n.disk_gb) +
             (n.going_on ? " GB still to be written" : " GB in all") + (o.ics_only ? "" : ", " + g3(n.snap_gb) + " GB a snapshot"));
     if (!o.resume && !o.ics_only)
         if (const auto t = times::expect(work)) say("  time: " + times::about(*t));
-    if (!o.ics_only) say(plan_lines::mesh(tw.pm, o.pm_factor));
+    if (!o.ics_only) say(plan_lines::mesh(dmo.pm, o.pm_factor));
     if (!n.ics_there.empty()) say("  initial conditions: made earlier");
-    if (o.own_universe()) say_universe(o, tw.zs);
-    if (!o.lambda_twin()) say_dark_energy(o, tw.zs);
-    say_warnings(o, tw, n);
+    if (o.own_universe()) say_universe(o, dmo.zs);
+    if (!o.lambda_run()) say_dark_energy(o, dmo.zs);
+    say_warnings(o, dmo, n);
 }
 
 // ------------------------------------------------------------------ the run
@@ -1386,7 +1388,7 @@ std::string swift_program(const std::string& swift) {
     return exe;
 }
 
-// the initial conditions against what is asked (--reuse-ics can find another twin's)
+// the initial conditions against what is asked (--reuse-ics can find another DMO run's)
 void check_ics(const Options& o, const fs::path& ics) {
     if (const auto inv = ics_inverted(ics.string()); inv && *inv != o.invert)
         throw std::runtime_error(ics.string() + " holds the " + (*inv ? "inverted" : "uninverted") + " field: run without --reuse-ics" +
@@ -1400,55 +1402,55 @@ void check_ics(const Options& o, const fs::path& ics) {
 }
 
 // the initial conditions, made or kept, checked, and in the form the code reads
-void make_ics(const Options& o, const Twin& tw, const Needs& n, const json::object& asked) {
-    bool fresh_ics = false;   // made by this run (kept ones, --reuse-ics, may be another twin's by a link: left alone)
+void make_ics(const Options& o, const DmoRun& dmo, const Needs& n, const json::object& asked) {
+    bool fresh_ics = false;   // made by this run (kept ones, --reuse-ics, may be another DMO run's by a link: left alone)
     if (o.resume) {
-        const fs::path from = o.code == "tree" ? tw.tree_restart : o.code != "pm" ? tw.root / "output" / "restartfiles"
-                              : tw.stopped ? tw.pm_restart : tw.last.file;
+        const fs::path from = o.code == "tree" ? dmo.tree_restart : o.code != "pm" ? dmo.root / "output" / "restartfiles"
+                              : dmo.stopped ? dmo.pm_restart : dmo.last.file;
         say("  continuing from " + from.string());
-    } else if (o.reuse_ics && fs::exists(tw.ics)) {
-        say("  keeping " + tw.ics.string());
+    } else if (o.reuse_ics && fs::exists(dmo.ics)) {
+        say("  keeping " + dmo.ics.string());
     } else if (n.ics_there.empty()) {
-        fs::remove(twin_ics::mark_of(tw.root));
-        run_logged({o.monofonic, (tw.root / "ics" / "monofonic.conf").string()}, tw.root / "ics" / "monofonic.log", "monofonIC");
+        fs::remove(dmo_ics::mark_of(dmo.root));
+        run_logged({o.monofonic, (dmo.root / "ics" / "monofonic.conf").string()}, dmo.root / "ics" / "monofonic.log", "monofonIC");
         fresh_ics = true;
     }
-    if (!o.resume && !fs::exists(tw.ics)) throw std::runtime_error("monofonIC wrote no " + tw.ics.string());
-    if (!o.resume) check_ics(o, tw.ics);
+    if (!o.resume && !fs::exists(dmo.ics)) throw std::runtime_error("monofonIC wrote no " + dmo.ics.string());
+    if (!o.resume) check_ics(o, dmo.ics);
     const bool own_ics = fresh_ics || !n.ics_there.empty();
-    if (o.code == "pm" && !o.full_snapshots && (fresh_ics || n.ics_there == twin_ics::kPlain)) compact_ics(tw.ics, say);
-    if (own_ics) twin_ics::mark(tw.root, asked, o.code == "swift" ? twin_ics::kPlain : n.ics_form);
-    if (!o.resume && !o.check.empty() && seed_check(tw.ics.string(), o.check, o.ng, o.invert) <= 0.9)
-        throw std::runtime_error("the twin's initial field does not match TNG's: the N-body run not started");
-    if (o.code == "swift" && !o.resume) add_swift_fields(tw.ics.string());
-    if (o.code == "swift" && own_ics) twin_ics::mark(tw.root, asked, n.ics_form);
+    if (o.code == "pm" && !o.full_snapshots && (fresh_ics || n.ics_there == dmo_ics::kPlain)) compact_ics(dmo.ics, say);
+    if (own_ics) dmo_ics::mark(dmo.root, asked, o.code == "swift" ? dmo_ics::kPlain : n.ics_form);
+    if (!o.resume && !o.check.empty() && seed_check(dmo.ics.string(), o.check, o.ng, o.invert) <= 0.9)
+        throw std::runtime_error("the run's initial field does not match TNG's: the N-body run not started");
+    if (o.code == "swift" && !o.resume) add_swift_fields(dmo.ics.string());
+    if (o.code == "swift" && own_ics) dmo_ics::mark(dmo.root, asked, n.ics_form);
 }
 
 // what a run that stopped at a time limit goes on with
-std::string continue_with(const Options& o, const std::string& code = "") { return "'lamina twin " + o.folder + code + " --continue'"; }
+std::string continue_with(const Options& o, const std::string& code = "") { return "'lamina dmo " + o.folder + code + " --continue'"; }
 
 // false: stopped at the time limit
-bool run_gadget(const Options& o, const Twin& tw) {
+bool run_gadget(const Options& o, const DmoRun& dmo) {
     // stop with restart files before the batch job's time limit (Gadget-4 re-reads TimeLimitCPU on a restart)
     const double left = batch_job::seconds_left();
     const double limit = time_limit_cpu(left, 60. * o.time_reserve);
     char lim[32];
     std::snprintf(lim, sizeof lim, "%.0f", limit);
-    set_param(tw.root / "gadget4" / "param.txt", "TimeLimitCPU", lim);
+    set_param(dmo.root / "gadget4" / "param.txt", "TimeLimitCPU", lim);
     if (left > 0)
         say("  the job ends in " + g3(left / 3600.) + " h: Gadget-4 stops after " + g3(0.85 * limit / 3600.) +
             " h with restart files (" + continue_with(o) + " resumes it)");
     std::error_code ec;
-    const fs::path cont = tw.root / "output" / "cont";   // Gadget-4's mark of a stop at the time limit
+    const fs::path cont = dmo.root / "output" / "cont";   // Gadget-4's mark of a stop at the time limit
     fs::remove(cont, ec);
-    write_file(tw.ranks_file, std::to_string(o.ranks) + "\n");
-    std::vector<std::string> cmd = tw.launch;
+    write_file(dmo.ranks_file, std::to_string(o.ranks) + "\n");
+    std::vector<std::string> cmd = dmo.launch;
     cmd.push_back(o.gadget);
-    cmd.push_back((tw.root / "gadget4" / "param.txt").string());
+    cmd.push_back((dmo.root / "gadget4" / "param.txt").string());
     if (o.resume) cmd.push_back("1");
-    fs::path log = tw.root / "gadget4" / "run.log";
+    fs::path log = dmo.root / "gadget4" / "run.log";
     for (int k = 1; o.resume; ++k)   // each continuation its own log: run-continue-1.log, -2, ...
-        if (!fs::exists(log = tw.root / "gadget4" / ("run-continue-" + std::to_string(k) + ".log"))) break;
+        if (!fs::exists(log = dmo.root / "gadget4" / ("run-continue-" + std::to_string(k) + ".log"))) break;
     try {
         run_logged(cmd, log, "Gadget-4");
     } catch (const std::runtime_error& e) {
@@ -1460,7 +1462,7 @@ bool run_gadget(const Options& o, const Twin& tw) {
                                  "run with OMPI_MCA_shmem=mmap");
     }
     if (!fs::exists(cont)) return true;
-    say("lamina twin: Gadget-4 stopped at the time limit with restart files; continue with " + continue_with(o) + " (same options)");
+    say("lamina dmo: Gadget-4 stopped at the time limit with restart files; continue with " + continue_with(o) + " (same options)");
     return false;
 }
 
@@ -1474,119 +1476,119 @@ double seconds_to_run(const Options& o, const std::string& code) {
 }
 
 bool stopped_early(const Options& o, const std::string& code) {
-    say("lamina twin: stopped at the time limit with a restart file; continue with " + continue_with(o, code) + " (same options)");
+    say("lamina dmo: stopped at the time limit with a restart file; continue with " + continue_with(o, code) + " (same options)");
     return false;
 }
 
-bool run_pm_code(const Options& o, Twin& tw) {
+bool run_pm_code(const Options& o, DmoRun& dmo) {
     PmRun pr;
-    pr.ics = tw.ics;
-    pr.outdir = tw.root / "output";
+    pr.ics = dmo.ics;
+    pr.outdir = dmo.root / "output";
     pr.compact = !o.full_snapshots;
     pr.omega_m = o.om, pr.omega_l = o.omega_de();
     pr.de = o.de;
-    if (!o.lambda_twin() || o.own_universe()) pr.sigma8 = o.s8_today();
-    pr.mesh = tw.pm;
+    if (!o.lambda_run() || o.own_universe()) pr.sigma8 = o.s8_today();
+    pr.mesh = dmo.pm;
     pr.steps = o.pm_steps;
     pr.a_lin = o.pm_a_lin;
     pr.a_filter = o.pm_filter_a;
     pr.offset = o.pm_offset;
-    for (double z : tw.zs) pr.out_a.push_back(1. / (1. + z));
+    for (double z : dmo.zs) pr.out_a.push_back(1. / (1. + z));
     std::sort(pr.out_a.begin(), pr.out_a.end());
-    if (tw.stopped) pr.out_a = tw.at.out_a;
+    if (dmo.stopped) pr.out_a = dmo.at.out_a;
     pr.threads = o.threads;
     pr.memory_gb = std::max(0., o.memory_arg);
-    if (tw.last.number >= 0) {
-        pr.start = tw.last.file;
+    if (dmo.last.number >= 0) {
+        pr.start = dmo.last.file;
         pr.a_ics = 1. / (1. + o.zstart);
-        pr.first_output = tw.last.number + 1;
-        if (json::object* t = tw.twin_json ? tw.twin_json->if_object() : nullptr) {   // the outputs of both runs
-            std::vector<double> all_z = tw.zs;
+        pr.first_output = dmo.last.number + 1;
+        if (json::object* t = dmo.dmo_json ? dmo.dmo_json->if_object() : nullptr) {   // the outputs of both runs
+            std::vector<double> all_z = dmo.zs;
             if (const json::value* v = t->if_contains("redshifts"); v && v->is_array())
                 for (const json::value& z : v->as_array())
-                    if (1. / (1. + z.to_number<double>()) <= tw.last.a * (1. + kSameOutput)) all_z.push_back(z.to_number<double>());
+                    if (1. / (1. + z.to_number<double>()) <= dmo.last.a * (1. + kSameOutput)) all_z.push_back(z.to_number<double>());
             std::sort(all_z.begin(), all_z.end(), std::greater<double>());
             (*t)["redshifts"] = json::array(all_z.begin(), all_z.end());
             if (const json::value* v = t->if_contains("code"); v && *v != "pm") (*t)["continued_with"] = "pm";
-            write_file(tw.root / "twin.json", py_json_dumps(*tw.twin_json, 2) + "\n");
+            write_file(dmo_settings(dmo.root), py_json_dumps(*dmo.dmo_json, 2) + "\n");
         }
     }
-    pr.restart_file = tw.pm_restart;
+    pr.restart_file = dmo.pm_restart;
     pr.restart_every = 60. * o.restart_minutes;
-    pr.resume = tw.stopped;
+    pr.resume = dmo.stopped;
     pr.stop_after = seconds_to_run(o, "");
-    std::ofstream log(tw.root / "pm" / "run.log", std::ios::app);
+    std::ofstream log(dmo.root / "pm" / "run.log", std::ios::app);
     return run_pm(pr, RunLines{&log}) || stopped_early(o, " --code pm");
 }
 
-bool run_tree_code(const Options& o, const Twin& tw, bool& on_gpu) {
+bool run_tree_code(const Options& o, const DmoRun& dmo, bool& on_gpu) {
     TreeRun tr;
-    tr.ics = tw.ics;
-    tr.outdir = tw.root / "output";
+    tr.ics = dmo.ics;
+    tr.outdir = dmo.root / "output";
     tr.omega_m = o.om, tr.omega_l = o.omega_de();
     tr.de = o.de;
-    if (!o.lambda_twin() || o.own_universe()) tr.sigma8 = o.s8_today();
-    tr.force.mesh = tw.pm;
-    tr.force.alpha = tw.tol->force_acc;
-    tr.softening = o.soft, tr.eta = tw.tol->int_acc, tr.max_step = tw.tol->max_step;
-    if (o.resume) tr.force.alpha = tw.tree_at.alpha, tr.eta = tw.tree_at.eta, tr.max_step = tw.tree_at.max_step;
-    for (double z : tw.zs) tr.out_a.push_back(1. / (1. + z));
+    if (!o.lambda_run() || o.own_universe()) tr.sigma8 = o.s8_today();
+    tr.force.mesh = dmo.pm;
+    tr.force.alpha = dmo.tol->force_acc;
+    tr.softening = o.soft, tr.eta = dmo.tol->int_acc, tr.max_step = dmo.tol->max_step;
+    if (o.resume) tr.force.alpha = dmo.tree_at.alpha, tr.eta = dmo.tree_at.eta, tr.max_step = dmo.tree_at.max_step;
+    for (double z : dmo.zs) tr.out_a.push_back(1. / (1. + z));
     std::sort(tr.out_a.begin(), tr.out_a.end());
-    if (o.resume) tr.out_a = tw.tree_at.out_a;
+    if (o.resume) tr.out_a = dmo.tree_at.out_a;
     tr.threads = o.threads;
     tr.double_coords = false;
-    tr.restart_file = tw.tree_restart;
+    tr.restart_file = dmo.tree_restart;
     tr.restart_every = o.restart_minutes > 0 ? 60. * o.restart_minutes : 1e18;
     tr.resume = o.resume;
     tr.stop_after = seconds_to_run(o, " --code tree");
-    std::ofstream log(tw.root / "tree" / "run.log", std::ios::app);
+    std::ofstream log(dmo.root / "tree" / "run.log", std::ios::app);
     tr.on_gpu = &on_gpu;
     return run_treepm(tr, RunLines{&log}) || stopped_early(o, " --code tree");
 }
 
-int make_twin(Options& o, int argc, char** argv) {
-    Twin tw;
-    settle(o, tw);
-    const json::object asked = json::parse(write_settings(o, tw, argc, argv)).as_object();
-    const Needs needs = needs_of(o, tw, asked);
+int make_dmo(Options& o, int argc, char** argv) {
+    DmoRun dmo;
+    settle(o, dmo);
+    const json::object asked = json::parse(write_settings(o, dmo, argc, argv)).as_object();
+    const Needs needs = needs_of(o, dmo, asked);
     const std::string how = o.code == "pm" ? "pm, " + std::to_string(o.pm_steps) + " steps" : o.code + ", " + o.accuracy + " accuracy";
-    times::Timing work = times::simulation(how, o.n3(), o.built_in() ? tw.pm : 0, tw.zs.back());
-    say_plan(o, tw, needs, work);
+    times::Timing work = times::simulation(how, o.n3(), o.built_in() ? dmo.pm : 0, dmo.zs.back());
+    say_plan(o, dmo, needs, work);
     if (o.write_only || o.plan) return 0;
     if (!o.ics_only) mind_the_power(say);
-    if (o.code == "gadget4" && !o.ics_only) choose_shared_memory(o.ranks, tw.mem.likely);
+    if (o.code == "gadget4" && !o.ics_only) choose_shared_memory(o.ranks, dmo.mem.likely);
     const std::string swift_exe = o.code == "swift" && !o.ics_only ? swift_program(o.swift) : "";
     const auto t0 = std::chrono::steady_clock::now();
     work.engine = "CPU";
-    fs::current_path(tw.root);
-    make_ics(o, tw, needs, asked);
+    fs::current_path(dmo.root);
+    make_ics(o, dmo, needs, asked);
     if (o.ics_only) return 0;
-    if (!o.resume) set_aside(tw.root / "output", say);
+    if (!o.resume) set_aside(dmo.root / "output", say);
     bool finished = true, on_gpu = false;
     if (o.code == "gadget4") {
-        finished = run_gadget(o, tw);
+        finished = run_gadget(o, dmo);
     } else if (o.code == "pm") {
-        finished = run_pm_code(o, tw);
+        finished = run_pm_code(o, dmo);
     } else if (o.code == "tree") {
-        finished = run_tree_code(o, tw, on_gpu);
+        finished = run_tree_code(o, dmo, on_gpu);
         if (on_gpu) work.engine = "CPU + GPU";
     } else {
-        fs::current_path(tw.root / "swift");
+        fs::current_path(dmo.root / "swift");
         run_logged({swift_exe, "--cosmology", "--self-gravity", "--threads=" + std::to_string(o.threads), "params.yml"},
-                   tw.root / "swift" / "run.log", "SWIFT");
+                   dmo.root / "swift" / "run.log", "SWIFT");
     }
     if (!finished) return kExitTimeLimit;
-    drop_earlier(tw.root / "output");
+    drop_earlier(dmo.root / "output");
     if (!o.resume && o.nodes == 1) {
         work.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         work.peak_gb = std::max(times::own_peak_gb(), times::own_peak_gb(true));
         times::record(work);
     }
-    say("lamina twin: done; snapshots in " + (tw.root / "output").string() + (o.code == "gadget4" ? "" : peak_memory()));   // (a rank's alone says little)
+    say("lamina dmo: done; snapshots in " + (dmo.root / "output").string() + (o.code == "gadget4" ? "" : peak_memory()));   // (a rank's alone says little)
     return 0;
 }
 }  // namespace
-int run_twin(int argc, char** argv) {
+int run_dmo(int argc, char** argv) {
     if (argc > 3 && std::string(argv[2]) == "--hold") return run_held(argv[1], argv + 3);
     Options o;
     const po::options_description opts = options_of(o);
@@ -1594,24 +1596,24 @@ int run_twin(int argc, char** argv) {
     pos.add("path", 1);
     po::options_description all;
     all.add(opts).add(hidden_options_of(o));
-    if (!cli_parse("twin", argc, argv, all, pos, o.vm)) return 2;
+    if (!cli_parse("dmo", argc, argv, all, pos, o.vm)) return 2;
     if (o.given("help")) {
         std::cout << opts << std::endl;
         return 0;
     }
     if (o.given("verbose")) verbose_output() = true;
-    if (o.swift_ics.empty() && o.folder.empty()) return say("lamina twin: give the folder to make the twin in ('lamina twin --help')"), 2;
+    if (o.swift_ics.empty() && o.folder.empty()) return say("lamina dmo: give the folder to make the run in ('lamina dmo --help')"), 2;
     if (o.sim == "Gpc" && !o.given("code")) {   // (its particles are far too many for a tree code on one machine)
         const fs::path f = o.folder;                // (... unless it is one that goes on)
         o.code = o.resume && fs::exists(f / "tree" / "restart.hdf5") && !fs::exists(f / "pm" / "restart.hdf5") ? "tree" : "pm";
     }
     h5::quiet();
     try {
-        if (o.swift_ics.empty()) return make_twin(o, argc, argv);
+        if (o.swift_ics.empty()) return make_dmo(o, argc, argv);
         add_swift_fields(o.swift_ics);
         return 0;
     } catch (const std::exception& e) {
-        say(std::string("lamina twin: ") + e.what());
+        say(std::string("lamina dmo: ") + e.what());
         return 1;
     }
 }

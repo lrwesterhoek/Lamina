@@ -1,4 +1,4 @@
-// Explore's Simulation menus, grouped by kind of simulation: a heading per kind (TNG, twins, 1 Gpc boxes, ...), its runs
+// Explore's Simulation menus, grouped by kind of simulation: a heading per kind (TNG, DMO, 1 Gpc boxes, ...), its runs
 // below it by box and particles, finest first.
 #pragma once
 #include <memory>

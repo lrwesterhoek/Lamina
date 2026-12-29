@@ -1511,7 +1511,7 @@ std::vector<RunRecord> scan_runs(const std::string& root_in, const std::vector<s
     std::map<std::string, std::shared_ptr<runs::Run>> known;
     // the logs of simulations: the one a folder belongs to and its snapshot (snapdir_NNN)
     auto simulation = [&](const runs::Found& f) {
-        if (f.dir == f.run) return;              // (the solver's own log: twin.runlog, zoom.runlog)
+        if (f.dir == f.run) return;              // (the solver's own log: dmo.runlog, zoom.runlog)
         auto& run = known[f.run];
         if (!run) run = runs::read_run(f.run);
         std::optional<int64_t> snap;

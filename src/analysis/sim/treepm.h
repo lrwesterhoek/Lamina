@@ -1,11 +1,11 @@
-// A TreePM N-body solver for lamina twin --code tree and lamina zoom: dark matter particles of any masses in a periodic
+// A TreePM N-body solver for lamina dmo --code tree and lamina zoom: dark matter particles of any masses in a periodic
 // comoving box. The force is split at r_s (Bagla 2002): the smooth part on one periodic mesh, the rest, exp-cut at a few
 // r_s, from an octree with monopoles and quadrupoles, evaluated for groups of neighbouring particles at once so that the
 // compiler's vector instructions do the sums. Every particle has its own time step, a power of two below the mesh
 // force's (kick-drift-kick, as Gadget-2: Springel 2005). Shared memory only (OpenMP). Given a GPU, that makes the tree's
 // moments and forces (treepm_gpu_tree.h, treepm_gpu.h).
 //
-// Units as twin_pm.cc: comoving x in Mpc/h, time in 1/H0, momentum p = a^2 dx/dt in 100 km/s. A mass is the volume it
+// Units as dmo_pm.cc: comoving x in Mpc/h, time in 1/H0, momentum p = a^2 dx/dt in 100 km/s. A mass is the volume it
 // has at the mean matter density, (Mpc/h)^3, so G = 1.5 Omega_m / (4 pi) and dp/dt = g / a with g = G sum m r / r^3.
 #pragma once
 

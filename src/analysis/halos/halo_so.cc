@@ -174,7 +174,7 @@ constexpr double kOverFof = 1.3;     // a group's m200 stays below this many tim
 
 std::vector<SoHalo> find_clusters(const SoSnapshot& s, size_t most, int64_t min_particles, double down_to) {
     const int64_t n = s.first[2];
-    if (s.count() != n) throw std::runtime_error(s.file.string() + " holds several kinds of particles: clusters to refine come from a plain twin");
+    if (s.count() != n) throw std::runtime_error(s.file.string() + " holds several kinds of particles: clusters to refine come from a plain run");
     const double spacing = s.box / std::cbrt(double(n));
     const FofGroups g = fof_groups(s.x, s.box, 0.2 * spacing, min_particles);
     // the order by m200 is not the groups' own: measure until no group left can be heavier than the last one listed

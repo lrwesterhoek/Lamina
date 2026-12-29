@@ -31,7 +31,7 @@
 #include "new_methods_ui.h"
 #include "quijote_dialog.h"
 #include "setup_dialog.h"
-#include "twin_dialog.h"
+#include "dmo_dialog.h"
 #include "widgets.h"
 #include "wrap_row.h"
 
@@ -192,7 +192,7 @@ QWidget* JobTabs::build_data_tab() {
     });
     auto* fresh = new QPushButton(qs(kNewSimText));
     connect(fresh, &QPushButton::clicked, this, [this](bool) {
-        if (run_twin) run_twin();
+        if (run_dmo) run_dmo();
     });
     auto* zoom = new QPushButton("Zoom in on a cluster…");
     connect(zoom, &QPushButton::clicked, this, [this](bool) {

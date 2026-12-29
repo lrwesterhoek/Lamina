@@ -4,8 +4,8 @@ evolves, how much every measure of the same void differs, and one void in both. 
 and measures the voids (src/analysis/tools/tool_convergence.cc); this script draws its tables, one thing per figure, each as a
 PNG and a PDF, and keeps the tables beside them.
 
-  plot_void_pairs.py --sim twin300 --snaps 4 6 8 --other-prefix ps_curved --labels "standard cells" "curved cells"
-  plot_void_pairs.py --sim twin300 --snaps 8 --other twin300-no-dark-energy --other-snaps 1 --smooth-mpc 5.9
+  plot_void_pairs.py --sim dmo300 --snaps 4 6 8 --other-prefix ps_curved --labels "standard cells" "curved cells"
+  plot_void_pairs.py --sim dmo300 --snaps 8 --other dmo300-no-dark-energy --other-snaps 1 --smooth-mpc 5.9
   plot_void_pairs.py --ref del_099 del_050 --with quad_099 quad_050 --labels standard curved --out DIR"""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)

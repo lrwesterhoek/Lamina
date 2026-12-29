@@ -265,7 +265,7 @@ int run_runs_list(int argc, char** argv) {
         if (kind != last_kind) head = kind + "\n";
         if (kind != last_kind || sim != last_sim) {
             const std::string size = o->run ? o->run->size_text() : "", var = o->run ? o->run->variant : "";
-            if (sim != kind) head += "  " + sim + (size.empty() ? "" : "  (" + size + (var.empty() ? "" : ", " + var) + ")") + "\n";
+            if (sim != kind || !size.empty()) head += "  " + sim + (size.empty() ? "" : "  (" + size + (var.empty() ? "" : ", " + var) + ")") + "\n";
         }
         last_kind = kind, last_sim = sim;
         heads.push_back(head);
@@ -298,8 +298,8 @@ int run_runs_place(int argc, char** argv) {
         const std::string dir = runs::grids_folder_of(a.target);
         const std::string folder = runs::marked_folder(a.target);
         if (dir.empty() || folder.empty())
-            return complain("place", a.target + " is not a snapshot of a run 'lamina twin', 'lamina zoom' or 'lamina box-set' made "
-                                                "(<run>/output/snapshot_NNN.hdf5 beside its twin.json or zoom.json)");
+            return complain("place", a.target + " is not a snapshot of a run 'lamina dmo', 'lamina zoom' or 'lamina box-set' made "
+                                                "(<run>/output/snapshot_NNN.hdf5 beside its dmo.json or zoom.json)");
         const auto run = runs::read_run(folder);
         const std::string root = dir + "/" + a.name, name = file_name(lamina_slashes(a.target));
         if (!a.dry) fs::create_directories(dir);
@@ -325,7 +325,7 @@ int run_runs_grids(int argc, char** argv) {
         const std::string folder = runs::marked_folder(a.target, a.target);
         const auto run = folder.empty() ? nullptr : runs::read_run(folder);
         if (!run || run->flags.empty())
-            return complain("grids", a.target + " has no twin.json or zoom.json with PS-DTFE options: use 'lamina run ps' for a TNG or Quijote simulation");
+            return complain("grids", a.target + " has no dmo.json or zoom.json with PS-DTFE options: use 'lamina run ps' for a TNG or Quijote simulation");
         std::vector<int> todo = runs::snapshots_there(*run);
         if (todo.empty()) return complain("grids", "no snapshots in " + folder + "/output");
         for (const int n : a.snapshots)

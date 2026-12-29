@@ -205,12 +205,12 @@ def t_longer_prefixes():
 
 def t_kinds():
     """The warning on missing tetrahedron masses is for TNG's own boxes (their start is no lattice of equal masses), not
-    for a twin of one, whatever its folder is called."""
+    for a DMO run of one, whatever its folder is called."""
     need_lamina()
     root = TMP / "kinds"
     cmd = "./PS-DTFE in ps_output --grid 64 --exact --field density_a"
     logs = {}
-    for sim, marker in (("TNG300-3-Dark", None), ("TNG300-twin-624", "twin.json"), ("TNG100-1", "twin.json")):
+    for sim, marker in (("TNG300-3-Dark", None), ("TNG300-DMO-624", "dmo.json"), ("TNG100-1", "dmo.json")):
         d = root / "TNG" / sim / "snapdir_099"
         write(d / "ps_output.runlog", PS_HEAD.format(binary="PS-DTFE", cmd=cmd, mode="balanced", avg="EXACT (...)", nsub=1, grad="x",
                                                      dev="CPU") + PS_TAIL)
@@ -220,7 +220,7 @@ def t_kinds():
     said = {r["sim"]: [m for _, m in r["stale_reasons"]] for r in lamina_json("scan", "--root", str(root))}
     assert len(said["TNG300-3-Dark"]) == 1, said
     words.say("lamina runs: the note on tetrahedron masses", said["TNG300-3-Dark"])
-    assert said["TNG300-twin-624"] == said["TNG100-1"] == [], said
+    assert said["TNG300-DMO-624"] == said["TNG100-1"] == [], said
     for sim, log in logs.items():
         assert [m for _, m in lamina_json("log", str(log), "--sim", sim)["stale_reasons"]] == said[sim], sim
 
@@ -546,7 +546,7 @@ try:
     answers.check("lamina runs scan: every field of every record", t_scan, windows="the made-up runs carry POSIX process ids")
     answers.check("lamina runs log: one log read alone", t_log)
     check("lamina runs: a run's files without those of a longer prefix ('ps_output' beside 'ps_output.v2')", t_longer_prefixes)
-    words.check("lamina runs: the note on tetrahedron masses for TNG's boxes, not for a twin's run", t_kinds, windows=None)
+    words.check("lamina runs: the note on tetrahedron masses for TNG's boxes, not for a DMO run", t_kinds, windows=None)
     answers.check("lamina runs diagnose: what to do (log tails, exit codes)", t_diagnose)
     words.check("what lamina runs diagnose says of them", t_diagnose_words)
     check("lamina runs: the table", t_table)

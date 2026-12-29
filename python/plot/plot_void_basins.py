@@ -3,7 +3,7 @@ their walls are, and by how dense their surroundings are), and the same slab of 
 cuts each snapshot into basins and follows the voids' matter (src/analysis/tools/tool_basins.cc); this script draws its table, one
 thing per figure, each as a PNG and a PDF, and keeps the table beside them.
 
-  plot_void_basins.py --sim twin300 --snaps 8 9 10 11 [--smooth-mpc 5.9] [--beside TNG300-3-Dark]
+  plot_void_basins.py --sim dmo300 --snaps 8 9 10 11 [--smooth-mpc 5.9] [--beside TNG300-3-Dark]
   plot_void_basins.py FOLDER/snapdir_008 FOLDER/snapdir_011 --out DIR
   plot_void_basins.py --table basins.h5 [--beside-table other.h5] --out DIR"""
 

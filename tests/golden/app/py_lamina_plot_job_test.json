@@ -47,7 +47,7 @@
   "hint: Tick the snapshots (for Hi-res slice for publication; The same voids in two runs; Build void catalogues; Power spectrum)   (4x)",
   "warning: Satellite orbits; Void tracking: merger trees missing, see the Data tab   (3x)",
   "warning: Void profile evolution; Void tracking; Void environment: no grids yet   (2x)",
-  "error: Voids as inverted halos: choose the inverted twin's folder   (6x)",
+  "error: Voids as inverted halos: choose the inverted run's folder   (6x)",
   "error: Void convergence: grid factors are whole numbers from 2 up   (3x)",
   "hint: Voids of several simulations: tick the simulations   (2x)",
   "hint: Tick the snapshots (for Field maps, standard DTFE; Caustic skeleton; Cosmic web (NEXUS+); Eigenvalues, shapes and correlations)   (1x)",

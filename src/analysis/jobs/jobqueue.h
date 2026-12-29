@@ -16,7 +16,7 @@ namespace json = boost::json;
 
 inline const char* const kKinds[] = {"data", "grids", "pipeline", "plots", "custom"};   // the run tabs' jobs
 bool known_kind(const std::string& kind);         // kKinds, and the app's own: voids, columns, ..., the simulations (sim_jobs.h)
-bool heavy_kind(const std::string& kind);         // grids, pipeline, custom, twin, zoom: never started next to another DTFE run
+bool heavy_kind(const std::string& kind);         // grids, pipeline, custom, dmo, zoom: never started next to another DTFE run
 
 // The Runs tab's 'Make missing files…' (the Qt app only): lamina voids on one run's density grid, its catalogue in the
 // analysis cache's lamina folder, where Explore reads it.
@@ -143,7 +143,7 @@ public:
     const MeanFieldJob* meanfield() const { return meanfield_ ? &*meanfield_ : nullptr; }
     const CopiesJob* copies() const { return copies_ ? &*copies_ : nullptr; }
     const TablesJob* tables() const { return tables_ ? &*tables_ : nullptr; }
-    const simjobs::SimJob* sim() const { return sim_.get(); }             // twin, zoom, quijote
+    const simjobs::SimJob* sim() const { return sim_.get(); }             // dmo, zoom, quijote
 
 private:
     std::string kind_;

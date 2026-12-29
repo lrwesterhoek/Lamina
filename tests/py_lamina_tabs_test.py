@@ -1604,15 +1604,15 @@ def t_load_extra_grids(tmp):
 
 
 def t_load_own_runs(tmp):
-    """Load settings of the runs that lie in a simulation's folder but are of a snapshot file of one's own (a twin's, a
-    zoom's): everything onto the file's page, from the settings beside the run and, where 'lamina runs grids' wrote only
-    what Explore reads, from its log; without a settings file it says so and changes nothing."""
+    """Load settings of the runs that lie in a simulation's folder but are of a snapshot file of one's own (a DMO
+    run's, a zoom's): everything onto the file's page, from the settings beside the run and, where 'lamina runs grids'
+    wrote only what Explore reads, from its log; without a settings file it says so and changes nothing."""
     root, own = tab_root(tmp)
     base = tab_cases(root, own)[1][1]
-    twin = root / "TNG300" / "TNG300-twin-624"
-    zoom = twin / "zoom_halo1_2x"
+    dmo = root / "TNG300" / "TNG300-DMO-624"
+    zoom = dmo / "zoom_halo1_2x"
     ics = zoom / "ics" / "ics.hdf5"
-    for folder, name, extra in ((twin, "twin.json", {}), (zoom, "zoom.json", {"refine": 2, "parent": {"particles": 624}})):
+    for folder, name, extra in ((dmo, "dmo.json", {}), (zoom, "zoom.json", {"refine": 2, "parent": {"particles": 624}})):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / name).write_text(json.dumps({"sim": "TNG300", "box_mpc_h": 205, "particles": 624, "redshifts": [0.0],
                                                "cosmology": {"h": 0.6774}, **extra}))
@@ -1626,22 +1626,22 @@ def t_load_own_runs(tmp):
         if side is not None:
             (d / f"{name}.gui.json").write_text(json.dumps(side))
         return str(d / f"{name}.runlog")
-    snap = str(twin / "output" / "snapshot_000.hdf5")
+    snap = str(dmo / "output" / "snapshot_000.hdf5")
     whole = {**base["custom"], "input_file": snap, "mpc_unit": 0.6774, "grid": 384, "elements": "quadratic", "lattice_sites": "ids",
              "subdivide": 4, "window": [1, 60, 2, 61, 3, 62], "cell_streams": 12, "fields": ["density_a", "velocity_a"],
-             "sample_points": "", "output_dir": str(twin / "snapdir_099"), "output_name": "ps_output"}
+             "sample_points": "", "output_dir": str(dmo / "snapdir_099"), "output_name": "ps_output"}
     part = {"input_file": str(zoom / "output" / "snapshot_000.hdf5"), "input_type": 105, "mpc_unit": 0.6774, "dim": 3, "periodic": True,
             "estimator": "ps", "redshift": 0.0, "grid": 768, "window": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]}
     said = {}
     other = tmp / "other root" / "TNG100" / "TNG100-3-Dark"
     for name, path, want in (
-            ("a twin's", run(twin, "ps_output", "--grid 384", whole), {**whole, "stream_twins": "divergence gradient shear vorticity"}),
+            ("a DMO run's", run(dmo, "ps_output", "--grid 384", whole), {**whole, "stream_twins": "divergence gradient shear vorticity"}),
             ("a zoom's by lamina runs grids", run(zoom, "ps_z", f"--grid 768 --exact --field density_a --ps-lagrangian-input '{ics}' "
                                                   "--ps-cell-streams 9 --ps-halo-release 300 --ps-flat-tets --ps-stream-twins shear", part),
              {**{k: v for k, v in part.items() if k != "redshift"}, "lagrangian": "separate", "lagrangian_file": str(ics), "quality": "exact",
               "fields": ["density_a"], "cell_streams": 9, "halo_release": 300.0, "flat_tets": True, "output_dir": str(zoom / "snapdir_099"),
               "output_name": "ps_z", "vertex_mass": False, "stream_twins": "shear"}),
-            ("a twin's without a settings file", run(twin, "bare", "--grid 64", None), None)):
+            ("a DMO run's without a settings file", run(dmo, "bare", "--grid 64", None), None)):
         jobs = json.loads(json.dumps(base))
         got = app_tabs(jobs, [], tmp, load_run={"root": str(root), "path": path})
         said[name] = got["loaded"]
@@ -2099,7 +2099,7 @@ def app_part():
     words.check("the Runs tab's Load settings: what the status line says", lambda: t_load_words(tmp), required=True)
     check("the Runs tab's Load settings and back: density-weighted grids, stream averages, double precision", lambda: t_load_extra_grids(tmp),
           required=True)
-    words.check("the Runs tab's Load settings of a twin's and a zoom's run: all of it on the page for a file of one's own; another "
+    words.check("the Runs tab's Load settings of a DMO run's and a zoom's run: all of it on the page for a file of one's own; another "
                 "data folder: its runs at once", lambda: t_load_own_runs(tmp), windows=None, required=True)
     check("the Figures tab after a run: what it wrote under the figures roots, a filter, all figures, nothing new", lambda: t_figures(tmp),
           required=True)

@@ -1,4 +1,4 @@
-"""lamina anti-halos (src/analysis/tools/tool_antihalos.cc, fof.cc): a lattice twin against its mirror universe, on a mock
+"""lamina anti-halos (src/analysis/tools/tool_antihalos.cc, fof.cc): a DMO run against its mirror universe, on a mock
 pair (one displacement field added to and taken from a 32^3 lattice) with NumPy and scipy's k-d tree as the reference.
   * halos: the friends-of-friends groups of the mirror (sizes, members through centres and masses) == the connected
     pairs of a periodic k-d tree, with a group across the box edge; particle order in the file does not matter.
@@ -6,13 +6,14 @@ pair (one displacement field added to and taken from a 32^3 lattice) with NumPy 
     Lagrangian patch's axes and the alignments from second moments.
   * the cross-correlation (-1 on large scales), the spherical model's constants, the volume above each mass.
   * voids: spheres put on anti-halos match them, ones elsewhere do not; the overlaps by counting grid points.
-  * history: two twin folders, the same particles in an earlier snapshot.
+  * history: two run folders, the same particles in an earlier snapshot.
   * the same table with 1 and 4 threads, with other first IDs and from the snapshots of the other codes; refusals (not a
     mirror, another time or box, no lattice, a catalogue of another redshift or of the mirror).
   * plot_anti_halos.py draws the table.
 Usage:  python3 tests/py_lamina_anti_halos_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy, scipy)"""
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -97,7 +98,7 @@ xa = {a: np.mod(SITES + s * psi, BOX).astype(np.float32) for a, s in ((1.0, 1.9)
 xb = {a: np.mod(SITES - s * psi, BOX).astype(np.float32) for a, s in ((1.0, 1.9), (0.5, 0.95))}
 for d in (*xa.values(), *xb.values()):
     d[d >= BOX] = 0
-A, B = TMP / "twin", TMP / "mirror"
+A, B = TMP / "dmo", TMP / "mirror"
 for i, a in enumerate((0.5, 1.0)):
     write(A / f"output/snapshot_{i:03d}.hdf5", xa[a], a, shuffle=1 + i)
     write(B / f"output/snapshot_{i:03d}.hdf5", xb[a], a, shuffle=7 + i)
@@ -167,7 +168,7 @@ with h5py.File(VOIDS, "w") as f:
 
 args = ("--link", LINK, "--min-particles", MIN_PART, "--shape-particles", SHAPE_PART, "--min-count", 2, "--voids", VOIDS, "--n-random", 4)
 rc, log = run(A, B, "-o", TMP / "t.h5", *args, "--labels", TMP / "labels.i32")
-check("two twin folders: exit 0", rc == 0, log[-600:])
+check("two run folders: exit 0", rc == 0, log[-600:])
 if rc != 0:
     sys.exit(summary())
 t = table(TMP / "t.h5")
@@ -283,7 +284,7 @@ check("the catalogue moved at random: 4 x its voids", t["voids/random_jaccard"].
 lab5 = region_labels(xa[0.5])
 vol5 = np.bincount(lab5[lab5 >= 0], minlength=nh) * (BOX * mpc / N) ** 3
 h5 = np.array([ellipsoid(xb[0.5][q].astype(float))[1] for q in members]) * mpc
-check("history: the same particles at z = 1 (volume in the twin, axes in the mirror), then the last snapshot",
+check("history: the same particles at z = 1 (volume in the DMO run, axes in the mirror), then the last snapshot",
       np.allclose(t["history_redshift"], [1, 0]) and np.allclose(t["history_anti_volume_mpc3"][0], vol5, rtol=1e-6)
       and np.allclose(t["history_halo_axes_mpc"][0], h5, atol=5e-4)
       and np.allclose(t["history_anti_volume_mpc3"][1], t["anti_volume_mpc3"], rtol=1e-6))
@@ -298,7 +299,7 @@ label, outline = t["map_label"], t["map_outline"]
 check(f"the map's outlines: the labels without crumbs and holes ({(label == outline).mean():.2f} the same)",
       label.shape == outline.shape and (label == outline).mean() > 0.8 and set(np.unique(outline)) <= {-1, *np.unique(label)})
 
-# ---- a twin continued past z = 0: the pairing stops where the mirror does ----
+# ---- a DMO run continued past z = 0: the pairing stops where the mirror does ----
 later = A / "output/snapshot_002.hdf5"
 write(later, xa[1.0], 1.5, shuffle=5)
 rc, log = run(A, B, "-o", TMP / "later.h5", *args)
@@ -306,18 +307,18 @@ rc1, log1 = run(B, A, "-o", TMP / "later1.h5", *args[:8])
 later.unlink()
 tl = table(TMP / "later.h5") if rc == 0 else {}
 bad = [k for k in t if k not in tl or not np.array_equal(t[k], tl[k], equal_nan=np.asarray(t[k]).dtype.kind == "f")]
-check("a twin with a later snapshot (z < 0) than its mirror: the same table as without it, in either order",
+check("a DMO run with a later snapshot (z < 0) than its mirror: the same table as without it, in either order",
       rc == rc1 == 0 and not bad and np.allclose(table(TMP / "later1.h5")["history_redshift"], [1, 0]), f"{bad} {(log + log1)[-300:]}")
 
 # ---- a lattice that has hardly moved: the regions fill their share of it (cell centres would favour what expands) ----
 early = {}
-for d, sign in (("early-twin", 1), ("early-mirror", -1)):
+for d, sign in (("early-dmo", 1), ("early-mirror", -1)):
     x0 = np.mod(SITES + sign * 0.02 * psi, BOX).astype(np.float32)
     x0[x0 >= BOX] = 0
     early[sign] = x0
     write(TMP / d / "output/snapshot_000.hdf5", x0, 0.1, shuffle=3)
     write(TMP / d / "output/snapshot_001.hdf5", (xa if sign > 0 else xb)[1.0], 1.0, shuffle=4)
-rc, log = run(TMP / "early-twin", TMP / "early-mirror", "-o", TMP / "early.h5", *args[:8])
+rc, log = run(TMP / "early-dmo", TMP / "early-mirror", "-o", TMP / "early.h5", *args[:8])
 v0 = table(TMP / "early.h5")["history_anti_volume_mpc3"][0].sum() / (size[groups].sum() * (BOX * mpc / N) ** 3) if rc == 0 else np.nan
 rnd = np.random.default_rng(5).random((200000, 3)) * BOX
 want = (halo_of[cKDTree(early[1].astype(float), boxsize=BOX).query(rnd)[1]] >= 0).mean() * N ** 3 / size[groups].sum()
@@ -355,12 +356,12 @@ for first in (0, 70000):                            # IDs from another first one
     e = table(TMP / "first.h5") if rc == 0 else {}
     bad = [k for k in e if k[0] != "@" and "strain" not in k and not np.array_equal(e[k], t1[k], equal_nan=np.asarray(e[k]).dtype.kind == "f")]
     check(f"IDs from {first}: the same table", bool(e) and not bad, f"{bad} {log[-300:]}")
-# the snapshots of the other codes: Gadget-4's cosmology in its Parameters, or only in the twin's initial conditions or
-# twin.json; SWIFT's in its Cosmology, its scale factor beside a cosmic Time
+# the snapshots of the other codes: Gadget-4's cosmology in its Parameters, or only in the DMO run's initial conditions
+# or dmo.json; SWIFT's in its Cosmology, its scale factor beside a cosmic Time
 rc, _ = run(A, B, "-o", TMP / "pm.h5", *args[:8])
 pm = table(TMP / "pm.h5") if rc == 0 else {}
-for layout in ("Parameters", "ics.hdf5", "twin.json", "SWIFT"):
-    for name, x in (("twin", xa), ("mirror", xb)):
+for layout in ("Parameters", "ics.hdf5", "dmo.json", "SWIFT"):
+    for name, x in (("dmo", xa), ("mirror", xb)):
         for i, a in enumerate((0.5, 1.0)):
             with h5py.File(write(TMP / layout / name / f"output/snapshot_{i:03d}.hdf5", x[a], a, shuffle=3), "r+") as f:
                 own = f["Header"].attrs
@@ -372,10 +373,10 @@ for layout in ("Parameters", "ics.hdf5", "twin.json", "SWIFT"):
                     own.update({"BoxSize": [BOX] * 3, "Time": [0.01 * a], "Scale-factor": [a]})
         if layout == "ics.hdf5":
             write(TMP / layout / name / "ics/ics.hdf5", SITES, 0.02)
-        (TMP / layout / name / "twin.json").write_text(json.dumps({"cosmology": {"Omega_m": OM if layout == "twin.json" else 0.9, "h": H}}))
-    rc, log = run(TMP / layout / "twin", TMP / layout / "mirror", "-o", TMP / "codes.h5", *args[:8])
+        (TMP / layout / name / "dmo.json").write_text(json.dumps({"cosmology": {"Omega_m": OM if layout == "dmo.json" else 0.9, "h": H}}))
+    rc, log = run(TMP / layout / "dmo", TMP / layout / "mirror", "-o", TMP / "codes.h5", *args[:8])
     e = table(TMP / "codes.h5") if rc == 0 else {}
-    bad = [k for k in pm if k not in ("@twin", "@mirror") and not str(pm[k]).startswith(str(TMP)) and not (k in e and np.array_equal(e[k], pm[k], equal_nan=np.asarray(pm[k]).dtype.kind == "f"))]
+    bad = [k for k in pm if k not in ("@dmo", "@mirror") and not str(pm[k]).startswith(str(TMP)) and not (k in e and np.array_equal(e[k], pm[k], equal_nan=np.asarray(pm[k]).dtype.kind == "f"))]
     check(f"the cosmology in {layout}: the same table", bool(e) and len(pm) > 20 and not bad, f"{bad} {log[-300:]}")
 rc, log = run(A, A, "-o", TMP / "bad.h5")
 check("a run against itself is refused as no mirror", rc == 1 and "mirror" in log and not (TMP / "bad.h5").exists(), log[-300:])
@@ -405,8 +406,8 @@ def catalogue(folder, snapshot, z, moved=False):
     return d / "ps_output.voids.h5"
 
 
-for label, cat, said in (("of the twin's snapshot", catalogue(A, A / "output/snapshot_001.hdf5", 0.0), None),
-                         ("of the twin's snapshot, in a run that was moved", catalogue(A, A / "output/snapshot_001.hdf5", 0.0, moved=True), None),
+for label, cat, said in (("of the DMO run's snapshot", catalogue(A, A / "output/snapshot_001.hdf5", 0.0), None),
+                         ("of the DMO run's snapshot, in a run that was moved", catalogue(A, A / "output/snapshot_001.hdf5", 0.0, moved=True), None),
                          ("that says nothing of its grid", VOIDS, "could not check the redshift and the run")):
     rc, log = run(A, B, "-o", TMP / "cat.h5", *args[:8], "--voids", cat)
     check(f"a catalogue {label} is taken" + (", with a word" if said else ""), rc == 0 and (said in log if said else "could not check" not in log), log[-300:])
@@ -425,5 +426,14 @@ p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_anti_halos.py")
                    capture_output=True, text=True, env=dict(os.environ, MPLBACKEND="Agg"))
 drawn = sorted(f.name for f in (TMP / "figs").rglob("*.png"))
 check("plot_anti_halos.py draws the table", p.returncode == 0 and len(drawn) >= 5, p.stderr[-600:] + str(drawn))
+shutil.copy(TMP / "t.h5", TMP / "old.h5")
+with h5py.File(TMP / "old.h5", "a") as f:
+    f.move("map_dmo", "map_twin")
+p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_anti_halos.py"), "--table", str(TMP / "old.h5"), "--out", str(TMP / "old")],
+                   capture_output=True, text=True, env=dict(os.environ, MPLBACKEND="Agg"))
+check("... and one made before 2027 (map_twin)", p.returncode == 0 and sorted(f.name for f in (TMP / "old").rglob("*.png")) == drawn, p.stderr[-600:])
+p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_anti_halos.py"), "--twin", str(TMP / "none"), "--mirror", str(TMP / "none"), "--out", str(TMP / "old")],
+                   capture_output=True, text=True, env=dict(os.environ, MPLBACKEND="Agg", LAMINA_BIN=str(LAMINA)))
+check("... --twin is --dmo", p.returncode != 0 and "unrecognized" not in p.stderr and str(TMP / "none") in p.stderr + p.stdout, p.stderr[-600:])
 
 sys.exit(summary())

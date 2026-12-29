@@ -1,5 +1,5 @@
-// lamina zoom: a cluster (or any other place) of a lattice twin simulated again with 2, 4 or 8 times its particles per
-// axis, the rest of the box in ever larger particles. The parent is a twin folder ('lamina twin'): its initial
+// lamina zoom: a cluster (or any other place) of a DMO run simulated again with 2, 4 or 8 times its particles per
+// axis, the rest of the box in ever larger particles. The parent is a run folder ('lamina dmo'): its initial
 // conditions, its last snapshot and nothing else. Everything is built in: the region is traced back to the parent's
 // lattice, refined (zoom_ics.h) and evolved with the tree solver (treepm.h); Gadget-4's settings on request.
 //
@@ -91,7 +91,7 @@ double time_of(const fs::path& file) {
 // the parent's snapshot of a number, or (-1) the one closest to today
 fs::path pick_snapshot(const fs::path& parent, int number) {
     const auto all = snapshots_in(parent / "output");
-    if (all.empty()) throw std::runtime_error("no snapshot_NNN.hdf5 in " + (parent / "output").string() + ": the parent is a finished 'lamina twin' folder");
+    if (all.empty()) throw std::runtime_error("no snapshot_NNN.hdf5 in " + (parent / "output").string() + ": the parent is a finished 'lamina dmo' folder");
     fs::path best;
     double off = 1e300;
     for (const fs::path& f : all) {
@@ -127,7 +127,7 @@ SoHalo halo_from(const json::object& o, double hubble) {
 }
 
 // The clusters of a parent's snapshot, at least 'most' and all above a mass (1e10 Msun/h) if it has them: found once,
-// kept in a small file beside the twin's settings.
+// kept in a small file beside the parent run's settings.
 std::vector<SoHalo> clusters_of(const fs::path& parent, const fs::path& snapshot, size_t most, double hubble, double down_to = 0.) {
     const auto cut = [&](std::vector<SoHalo> l) {
         size_t k = std::min(most, l.size());
@@ -150,7 +150,7 @@ std::vector<SoHalo> clusters_of(const fs::path& parent, const fs::path& snapshot
         }
     }
     say("lamina zoom: looking for clusters in " + snapshot.string());
-    const SoSnapshot s = read_so_snapshot(snapshot, theory::twin_cosmology(snapshot.string(), (parent / "ics" / "ics.hdf5").string()));
+    const SoSnapshot s = read_so_snapshot(snapshot, theory::dmo_cosmology(snapshot.string(), (parent / "ics" / "ics.hdf5").string()));
     const std::vector<SoHalo> found = find_clusters(s, most, kMinParticles, down_to);
     json::object o;
     o["made_by"] = "lamina zoom --list";
@@ -204,7 +204,7 @@ std::vector<int64_t> traced_sites(const fs::path& snapshot, const ZoomParent& p,
 // the parent's linear power (its shape is all that is used: the amplitude is measured in the parent's own waves)
 std::function<double(double)> linear_power(const ZoomParent& p) {
     theory::Cosmo c;
-    c.h = p.h, c.omega_m = p.omega_m, c.omega_l = p.omega_l, c.omega_b = kTngOmegaB, c.n_s = kTngNs;     // (lamina twin's: they shape the power beyond the parent's)
+    c.h = p.h, c.omega_m = p.omega_m, c.omega_l = p.omega_l, c.omega_b = kTngOmegaB, c.n_s = kTngNs;     // (lamina dmo's: they shape the power beyond the parent's)
     return [c](double k) {
         const double t = theory::transfer(k * c.h, c);
         return std::pow(k, c.n_s) * t * t;
@@ -311,7 +311,7 @@ void report(const fs::path& root, int number, bool as_json) {
     for (size_t d = 0; d < 3; ++d) c[d] = json_num(target.at("x_mpc_h").as_array().at(d));
     const double r = json_num(target.at("radius_mpc_h"));
     const fs::path ics = root / "ics" / "ics.hdf5";
-    const SoSnapshot s = read_so_snapshot(file, theory::twin_cosmology(file.string(), ics.string()));
+    const SoSnapshot s = read_so_snapshot(file, theory::dmo_cosmology(file.string(), ics.string()));
     json::object out;
     out["snapshot"] = file.filename().string();
     out["redshift"] = 1. / s.a - 1.;
@@ -358,7 +358,7 @@ void report(const fs::path& root, int number, bool as_json) {
             for (const fs::path& f : snapshots_in(from.parent_path()))
                 if (const double d = std::abs(time_of(f) / s.a - 1.); d < (f == from ? 0.01 : best)) at = f, best = f == from ? -1. : d;
             if (!at.empty()) {
-                const SoSnapshot ps = read_so_snapshot(at, theory::twin_cosmology(at.string(), pics.string()));
+                const SoSnapshot ps = read_so_snapshot(at, theory::dmo_cosmology(at.string(), pics.string()));
                 if (at == from) {
                     parent = chosen;
                 } else {
@@ -539,25 +539,25 @@ int evolve(const fs::path& root, const json::object& z, const Options& o, bool r
 
 po::options_description options_of(Options& o) {
     po::options_description opts(
-        "lamina zoom <twin folder> --list\n"
-        "lamina zoom <twin folder> --halo N [--refine 4] [-o FOLDER] [--redshifts LIST]\n"
+        "lamina zoom <parent folder> --list\n"
+        "lamina zoom <parent folder> --halo N [--refine 4] [-o FOLDER] [--redshifts LIST]\n"
         "lamina zoom <zoom folder> --continue | --report\n\n"
-        "A cluster of a twin ('lamina twin') simulated again with 2, 4 or 8 times the particles per axis, in the same "
-        "surroundings.\n\n"
+        "A cluster of a dark-matter-only (DMO) run ('lamina dmo'), its parent, simulated again with 2, 4 or 8 times the "
+        "particles per axis, in the same surroundings.\n\n"
         "Options");
     opts.add_options()("help,h", "this help")
-        ("list", po::bool_switch(&o.list), "the twin's most massive clusters: number, mass, radius, place")
+        ("list", po::bool_switch(&o.list), "the parent run's most massive clusters: number, mass, radius, place")
         ("number", po::value(&o.number), "how many clusters to list (default 20)")
-        ("snapshot", po::value(&o.snapshot), "find clusters in this snapshot of the twin (default: closest to z = 0); --report: "
+        ("snapshot", po::value(&o.snapshot), "find clusters in this snapshot of the parent run (default: closest to z = 0); --report: "
                                              "of the zoom")
         ("halo", po::value(&o.halo), "zoom in on this cluster of the list (1: the most massive)")
         ("mass", po::value(&o.mass), "zoom in on the cluster whose M200c in Msun is closest to this")
         ("at", po::value(&o.at), "zoom in on a place, x,y,z in Mpc/h, with --radius")
         ("radius", po::value(&o.radius), "refine all matter that ends within this distance, in Mpc/h (default: --trace)")
         ("trace", po::value(&o.trace), "the same in R200c of the cluster (default 5)")
-        ("refine", po::value(&o.refine), "times the twin's particles per axis: 2, 4 (default) or 8")
+        ("refine", po::value(&o.refine), "times the parent run's particles per axis: 2, 4 (default) or 8")
         ("redshifts", po::value(&o.redshifts), "output redshifts, comma separated (default 0)")
-        ("out,o", po::value(&o.out), "the zoom's folder (default beside the twin: <twin folder>-zoom-halo<N>-<refine>x)")
+        ("out,o", po::value(&o.out), "the zoom's folder (default beside the parent run: <parent folder>-zoom-halo<N>-<refine>x)")
         ("softening", po::value(&o.soft), "comoving softening in mean spacings of each kind of particle (default 1/60)")
         ("mesh", po::value(&o.mesh), "the gravity mesh's cells a side (default: by size)")
         ("zoom-seed", po::value(&o.seed), "the seed of the added small-scale waves (default 1)")
@@ -592,7 +592,7 @@ fs::path folder_of(const std::string& p) { return fs::path(lamina_folder(fs::abs
 // a zoom's own folder: its cluster described, or its run gone on with
 int go_on(const fs::path& root, const Options& o) {
     if (o.list || o.halo || o.mass > 0. || !o.at.empty())
-        throw std::runtime_error(root.string() + " is a zoom: a new one starts from a twin's folder");
+        throw std::runtime_error(root.string() + " is a zoom: a new one starts from a DMO run's folder");
     const auto j = read_json_file((root / "zoom.json").string());
     if (!j || !j->is_object()) throw std::runtime_error((root / "zoom.json").string() + " cannot be read");
     if (o.report) {
@@ -860,12 +860,12 @@ void write_gadget_run(const fs::path& dir, const Plan& plan, const Target& t, co
 
 int make_zoom(const fs::path& root, const Options& o) {
     const fs::path parent_ics = root / "ics" / "ics.hdf5";
-    if (!fs::exists(parent_ics)) throw std::runtime_error("no ics/ics.hdf5 in " + root.string() + ": the parent is a 'lamina twin' folder with its initial conditions");
+    if (!fs::exists(parent_ics)) throw std::runtime_error("no ics/ics.hdf5 in " + root.string() + ": the parent is a 'lamina dmo' folder with its initial conditions");
     const std::vector<double> zs = redshift_list(o.redshifts);
     check_options(o, parent_ics, zs);
     const fs::path snapshot = pick_snapshot(root, o.snapshot);
-    // the parent's own expansion: a twin with other dark energy starts from the Lambda twin's initial conditions
-    const theory::Cosmo universe = theory::twin_cosmology(snapshot.string(), parent_ics.string());
+    // the parent's own expansion: a DMO run with other dark energy starts from the Lambda run's initial conditions
+    const theory::Cosmo universe = theory::dmo_cosmology(snapshot.string(), parent_ics.string());
     const double hubble = universe.h;
     if (o.list) {
         list_clusters(root, snapshot, o, hubble);
@@ -938,7 +938,7 @@ int run_zoom(int argc, char** argv) {
     }
     if (vm.count("verbose")) verbose_output() = true;
     if (o.folder.empty()) {
-        std::cerr << "lamina zoom: error: give a twin's folder (or a zoom's, with --continue or --report)" << std::endl;
+        std::cerr << "lamina zoom: error: give a DMO run's folder (or a zoom's, with --continue or --report)" << std::endl;
         return 2;
     }
     try {

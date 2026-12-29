@@ -30,7 +30,7 @@ class QTimer;
 class QWidget;
 
 namespace lamina::explore {
-struct GrowthTwin;
+struct GrowthMatch;
 }
 
 namespace lamina::app {
@@ -185,7 +185,7 @@ private:
 
     std::string divergence_reach();
     std::string void_share(const explore::OutputSet& o, const std::string& field);     // "87% void" ('': not known yet)
-    const explore::GrowthTwin* growth_twin();     // of the output shown (null: looked for)
+    const explore::GrowthMatch* growth_match();     // of the output shown (null: looked for)
     void preset_page(const std::string& layout, const boost::json::array& rows);
 
     ViewPreset::Placed phase_place();

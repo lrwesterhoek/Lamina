@@ -449,8 +449,8 @@
   "empty; Queue (paused); Queue paused",
   "waiting; Queue (1 waiting, paused); Queue paused: 1 job waiting"
  ],
- "a twin made in a terminal": [
-  "waiting; Queue (1 waiting); Waiting for lamina twin (pid <n>)",
+ "a DMO run made in a terminal": [
+  "waiting; Queue (1 waiting); Waiting for lamina dmo (pid <n>)",
   "skipped; Queue; 'Grids · TNG50-4-Dark · 004 · PS-DTFE 16³, Exact' could not start: No initial positions for TNG50-4-Dark 004: download the initial conditions"
  ],
  "a batch of grids in a terminal": [

@@ -5,7 +5,7 @@
     the whole one in the log file beside the grids, of a run that fails too; --verbose and LAMINA_VERBOSE ask for one in both;
   * what a user must know is in the short log too: cells the tessellation does not cover, a method, a store or a file asked for
     and not used, a checkpoint replaced; LAMINA_VERBOSE never takes the header and the summary out of it;
-  * lamina stack, twin and box-set: steps on the screen, the details in the run's own log file;
+  * lamina stack, dmo and box-set: steps on the screen, the details in the run's own log file;
   * lines that several partitions' threads write at once stay whole, in both logs;
   * -h of both programs: one line per option.
 Usage:  python3 tests/py_lamina_short_log_test.py      (exit 0 = pass; needs ./lamina ./PS-DTFE ./DTFE, h5py, numpy)"""
@@ -288,18 +288,18 @@ def stack():
         assert (TMP / "s1" / f).read_bytes() == (TMP / "s2" / f).read_bytes(), f
 
 
-def twin():
+def dmo():
     snapshot()
     args = ("--sim", "custom", "--box", 20, "--particles", 16, "--seed", 5, "--code", "pm", "--pm-steps", 3, "--redshifts", 0,
             "--monofonic", stand_in(TMP / "monofonIC"))
-    short, whole = run(LAMINA, "twin", "t1", *args), run(LAMINA, "twin", "t2", *args, "--verbose")
+    short, whole = run(LAMINA, "dmo", "t1", *args), run(LAMINA, "dmo", "t2", *args, "--verbose")
     file = (TMP / "t1/pm/run.log").read_text()
     assert len(re.findall(r"^  pm: step \d of \d, a = ", short, re.M)) >= 3 and re.search(r"done; snapshots in \S+, peak memory [\d.]+ GB$", short, re.M), short
     for inner in ("transforms", "ICs read in"):
         assert inner not in short and inner in whole and inner in file, (inner, short, file)
     assert (TMP / "t1/output/snapshot_000.hdf5").exists()
-    plan = run(LAMINA, "twin", "t3", *args, "--w0", -0.7, "--plan")
-    assert plan.startswith("lamina twin: custom ") and "growth as in LCDM" in plan and not (TMP / "t3").exists(), plan
+    plan = run(LAMINA, "dmo", "t3", *args, "--w0", -0.7, "--plan")
+    assert plan.startswith("lamina dmo: custom ") and "growth as in LCDM" in plan and not (TMP / "t3").exists(), plan
 
 
 def box_set():
@@ -378,6 +378,6 @@ check("a snapshot that is not there: the error names it", errors)
 check("lines of several threads at once stay whole, in both logs", threads_lines)
 check("-h: one line per option", short_help)
 check("lamina stack: the slices on the screen, the details in stack.log", stack)
-check("lamina twin: the steps on the screen, the details in pm/run.log", twin)
+check("lamina dmo: the steps on the screen, the details in pm/run.log", dmo)
 check("lamina box-set: the steps on the screen, its programs' whole logs in the box's folder", box_set)
 raise SystemExit(summary())
