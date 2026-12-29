@@ -2541,9 +2541,13 @@ def t_rescan_vanished():
     for f in CUSTOM.glob("plane.*"):
         shutil.copy(f, gone / f.name.replace("plane", "trash"))
     root = str(gone / "trash")
-    files = [str(f) for f in gone.glob("trash.*")]
+    # (the step removes what is in the temporary folder: also what is named by way of a link, as macOS's temporary folder is)
+    link = TMP / "linked"
+    link.symlink_to(gone, target_is_directory=True)
+    files = [str(link / f.name) for f in gone.glob("trash.*")]
     d = steps({"tab": 5}, {"select": root}, {"dump": True}, {"remove": files}, {"rescan": True}, {"dump": True},
-              dirs=(CUSTOM, gone))
+              dirs=(CUSTOM, gone), env={"TMPDIR": gone})
+    link.unlink()
     before, after = [x for x in d if "outputs" in x]
     removed = next(x for x in d if "removed" in x)
     assert before["output"] == root, before["output"]

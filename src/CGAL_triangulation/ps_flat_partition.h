@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "flat_delaunay.h"
 #include "mesh_deposit.h"
 #include "ps_deposit_params.h"
 
@@ -59,6 +60,7 @@ struct PSFlatPartition
     size_t nDegenerate = 0, nFlatDropped = 0, nExact = 0, nLeftFlat = 0, nLeftWrapped = 0;
     double selectSec = 0., delaunaySec = 0., cellSec = 0., ownSec = 0., filterSec = 0.;   // (cellSec: with the two after it)
     size_t cells = 0;
+    flatDelaunay::Signs signs;           // the tessellation's, and those of the tries with a smaller margin
 };
 
 // Tessellates the points and reduces the result to what the deposit reads. False, with why: "margin" when the padded box is too
@@ -68,8 +70,10 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
 // A tetrahedron's four points in the canonical vertex order (ps_vertex_order.h), as every cell of CGAL's has them
 void psFlatCanonical(PSFlatPartition const &F, uint32_t const *c, uint32_t *out);
 
-// Whether the run's options leave the flat path every partition (its grid pass must then be psMeshEligible's)
+// Whether the run's options leave the flat path every partition (its grid pass must then be psMeshEligible's); what of them does not,
+// in words ("": it does)
 bool psFlatWanted(User_options &userOptions);
+std::string psFlatRefuses(User_options &userOptions);
 // The settings that alone keep a run off that several times faster path, comma-separated
 std::string psSlowerBecause(User_options &userOptions);
 

@@ -36,12 +36,12 @@ more=()
 if [ -d "$folder/output/restartfiles" ] && [ -f "$folder/gadget4/ranks" ]; then
     more+=(--continue)                                  # a later job: from Gadget-4's restart files
 else
-    "$REPO/lamina" dmo "$folder" "$@" --write-only --reuse-ics || exit 1   # (over the snapshots of a job without restart files)
+    "$REPO/lamina" dmo "$folder" --code gadget4 "$@" --write-only --reuse-ics || exit 1   # (over the snapshots of a job without restart files)
     [ -f "$folder/ics/ics.hdf5" ] && more+=(--reuse-ics)   # (made by an earlier job that stopped before Gadget-4)
 fi
 "$REPO/scripts/cluster/build.sh" gadget4 "$folder/gadget4/Config.sh" || exit 1
 
-"$REPO/lamina" dmo "$folder" "$@" --monofonic "$TOOLS/bin/monofonIC" --gadget4 "$folder/gadget4/Gadget4" ${more[@]+"${more[@]}"}
+"$REPO/lamina" dmo "$folder" --code gadget4 "$@" --monofonic "$TOOLS/bin/monofonIC" --gadget4 "$folder/gadget4/Gadget4" ${more[@]+"${more[@]}"}
 rc=$?
 # shellcheck disable=SC1091
 [ "$rc" -eq 75 ] && . "$REPO/scripts/cluster/next_job.sh" && next_job "$0" "$folder" "$@"

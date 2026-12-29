@@ -25,7 +25,6 @@
 #include "figure_text.h"
 #include "quiver.h"
 #include "text.h"
-#include "../env_knobs.h"
 
 namespace lamina::app::save::drawing {
 
@@ -772,11 +771,10 @@ QImage overlay_picture(const Scene& sc, const QRectF& axes, double ppt, const QP
     to_device.translate(-where.left() + origin.x(), -where.top() + origin.y());
     to_device.scale(ppt, ppt);
     const QRect clip = painter_clip(to_device, axes);
-    static const bool qt_strokes = Env::flag("LAMINA_QT_STROKES");        // (to compare the two)
     for (const Layer* l : order) {
-        if (l->strokes && !qt_strokes) {
+        if (l->strokes) {
             const std::vector<StrokeSet> sets = l->strokes(ppt);
-            if (std::all_of(sets.begin(), sets.end(), [&](const StrokeSet& s) { return fills_strokes(layer, to_device, s.pen, true); })) {
+            if (std::all_of(sets.begin(), sets.end(), [&](const StrokeSet& s) { return fills_strokes(layer, to_device, s.pen); })) {
                 paint();
                 fill_strokes(layer, to_device, clip, sets, n_threads());
                 continue;

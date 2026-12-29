@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # PS-DTFE '--serve --flat-mesh': point values from the partitions' flat meshes (ps_flat_mesh.h) instead of their cached tessellations.
+# Bit-identical to those as long as there are any, and by F30 to F33 near the answers that CGAL's tessellations gave, which are
+# stored (tests/golden/grids/ps_flat_mesh_check.npz: _grids.py; how near: limits() and zoomed() below).
 #   F1 the first session writes one flat mesh per partition and answers bit-identically to the cached composite (every output:
 #      per-stream records, IDs, gradients, caustics, scalars, Lagrangian positions), for a walk, an image plane (the mesh's cell
 #      index) and a small request
@@ -40,7 +42,11 @@
 #   F28 --ps-flat-tets with a sheet pressed flat onto the border of the cell index's buckets: small grids of points on it, at the
 #      first request and later ones, have the streams that they have among many others in CGAL's tessellations
 #   F29 small grids of points in a halo of many streams: bit-identical, and in less time than as single points
-# Usage: tests/ps_flat_mesh_check.sh [--no-build]   (needs numpy and h5py)
+#   F30 the stored answers: folded waves with a scalar, with and without --ps-vertex-mass, from flat meshes
+#   F31 ... the snapshot with haloes, in them and elsewhere: from a grid run's meshes, from meshes in memory, and at the points of a grid run
+#   F32 ... an exact zoom on the meshes alone, on a halo inside the box and across the box's corner; the dispersion without a gradient too
+#   F33 ... a box that a server splits by itself
+# Usage: tests/ps_flat_mesh_check.sh [--no-build] [--write [KEY ...]]   (needs numpy and h5py; --write: with a program that has CGAL's way)
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -70,9 +76,10 @@ with h5py.File(sys.argv[1], "r+") as f:     # a scalar per particle, for --pts-s
     f["PartType1"].create_dataset("Potential", data=(np.sin(x[:, 0] / 7) + np.cos(x[:, 1] / 5) * x[:, 2] / 50).astype(np.float32))
 PY
 
-PYTHONPATH="${ROOT}/python${PYTHONPATH:+:${PYTHONPATH}}" "${PY}" - "${SNAP}" "${WORK}" "${PS_BIN}" "${DTFE_BIN}" "${LAMINA_TEST_PRECISION}" <<'PY'
+PYTHONPATH="${ROOT}/python:${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" "${PY}" - "${SNAP}" "${WORK}" "${PS_BIN}" "${DTFE_BIN}" "${LAMINA_TEST_PRECISION}" "$@" <<'PY'
 import glob, os, shutil, subprocess, sys
 import numpy as np
+from _grids import Stored, close
 from dtfelib import Estimator as _Estimator
 snap, work, psbin, dtbin, prec = sys.argv[1:6]
 class Estimator(_Estimator):
@@ -101,6 +108,25 @@ def same(a, b):
     return fa.keys() == fb.keys() and all(np.array_equal(fa[k], fb[k], equal_nan=True) for k in fa)
 def ask(est):
     return est(P), est(plane), est(P[:30])
+stored = Stored("ps_flat_mesh_check")
+def limits(name):       # (the program's numbers are 64 bits, a stored one is off by 5e-7 of itself or 4e-6 of the rms)
+    if name in ("streams", "stream_ids", "offsets", "caustic", "a_hidden_streams", "causticClass"):
+        return "count", 0, 0
+    if "density" in name and "gradient" not in name or name in ("a_den", "a_streams"):
+        return "own", 1e-5, 2e-6
+    return "rms", 2e-5, 1e-5
+def zoomed(name):       # (beside a gradient the dispersion of a zoom is up to 3e-2 off the brute force in a cell, another number from each compiler; alone 1e-5)
+    if "Disp" in name:
+        return "rms", 1e-1, 5e-3
+    return ("rms", 2e-2, 3e-3) if name == "a_massFluxDiv" else ("rms", 1e-4, 2e-5) if limits(name)[0] == "rms" else limits(name)
+def as_stored(key, mine, theirs, limits=limits):     # arrays by their names against the stored ones; 'theirs()' has CGAL's way make those
+    def grids(found):
+        return {k: np.asarray(a).reshape(len(a), 1, 1, -1) for k, a in found.items() if np.size(a)}
+    if stored.writing(key):
+        found = grids(theirs())
+        stored.keep(key, found, own=[k for k in found if limits(k)[0] != "rms"], fine=found)
+    why = stored.missing(key)
+    return (False, why) if why else close(stored.whole(key), grids(mine), limits)
 def all_same(x, y):
     return all(same(a, b) for a, b in zip(x, y))
 def files(d):
@@ -274,9 +300,9 @@ check("F9", all_same(cgal, own) and kinds(alone) == ((8, 0, 0) if single else (8
 
 ZOOM = ["--periodic", "--mpc-unit", "1", "--grid", "64", "--exact", "--field", "density_a", "velocity_a", "dispersion_a", "gradient_a",
         "--ps-caustics", "--partition", "2", "2", "2"]
-def zoom(name, source, d, window, *more, env=None, fail=False):
+def zoom(name, source, d, window, *more, options=ZOOM, env=None, fail=False):
     out = f"{work}/{name}"
-    p = subprocess.run([psbin, source, out, *ZOOM, "--tessellation-cache", d, "--grid-window", *map(str, window), *more],
+    p = subprocess.run([psbin, source, out, *options, "--tessellation-cache", d, "--grid-window", *map(str, window), *more],
                        capture_output=True, text=True,
                        env=dict(os.environ, OMP_NUM_THREADS="2", LAMINA_WINDOW_LOAD_PROFILE="1", **(env or {})))
     if (p.returncode != 0) != fail:
@@ -520,15 +546,17 @@ few24 = dict(per_stream=False, per_stream_ids=False, lagrangian_positions=False,
 theirs = requests(large, sides, ref24, resident=1, **few24)
 with Estimator(large, partition=2, tessellation_cache=own24, flat_mesh=True, **{**kw, **few24}) as est:
     mine = [est(p) for p in sides]
-    for p in sides:
+    single24 = []
+    for p, f in zip(sides, mine):
         both24 = [[], []]
         for _ in range(7):
             for k, points in enumerate((p, np.concatenate([p, rng.uniform(0, 100, (1, 3))]))):
                 t0 = time.perf_counter()
-                est(points)
+                g = est(points)
                 both24[k].append(time.perf_counter() - t0)
+        single24.append(all(np.array_equal(a, arrays(g)[name][:len(a)], equal_nan=True) for name, a in arrays(f).items()))      # (one more point: each by itself)
         slow.append(np.median(both24[0]) / np.median(both24[1]))
-check("F24", all(map(same, theirs, mine)) and max(slow) < 6, "grids of 4 to 13 points a side, and two of 8 over 2 Mpc, one of them across the box's corner: "
+check("F24", all(map(same, theirs, mine)) and all(single24) and max(slow) < 6, "grids of 4 to 13 points a side, and two of 8 over 2 Mpc, one of them across the box's corner: "
       f"bit-identical, {' '.join(f'{s:.1f}' for s in slow)} times as long as with one more point, off the grid")
 
 five = np.array([[1, 1, 1], [9, 1, 1], [1, 9, 1], [1, 1, 9], [9, 9, 9]], float)
@@ -592,7 +620,7 @@ write_snap(folded, np.mod(q6, 100), np.mod(x7, 100), np.zeros_like(q6))
 v = lambda c, w: (np.arange(c) + 0.5) / c * w - w / 2
 zooms = [centre + np.stack(np.meshgrid(*a, indexing="ij"), -1).reshape(-1, 3) for a in ((v(60, 0.4), v(60, 0.4), [0.]), [v(12, 0.4)] * 3, [v(6, 0.3)] * 3)]
 theirs, slow = requests(folded, zooms, cache("folded_ref"), resident=1, **few24), []
-mine, own29 = [], cache("folded")
+mine, single29, own29 = [], [], cache("folded")
 for held29 in (True, False) if single else (False,):        # trees of the cells from the start, or the files' own index
     for p in zooms:
         with Estimator(folded, partition=2, tessellation_cache=None if held29 else own29, flat_mesh=not held29, **{**kw, **few24}) as est:
@@ -606,10 +634,50 @@ for held29 in (True, False) if single else (False,):        # trees of the cells
                     took[k].append(time.perf_counter() - t0)
                     if k == 0 and i in (0, 7):
                         mine.append(f)
+                    if k:
+                        single29.append(all(np.array_equal(a, arrays(f)[name][:len(a)], equal_nan=True) for name, a in arrays(mine[-1]).items()))
         if len(p) > 1000:                   # (few points take no longer one by one)
             slow.append(np.median(took[0]) / np.median(took[1]))
-check("F29", all(same(theirs[i // 2 % 3], f) for i, f in enumerate(mine)) and max(slow) < 0.7, f"grids of {', '.join(str(len(p)) for p in zooms)} points in a halo of "
+check("F29", all(same(theirs[i // 2 % 3], f) for i, f in enumerate(mine)) and all(single29) and max(slow) < 0.7, f"grids of {', '.join(str(len(p)) for p in zooms)} points in a halo of "
       f"{max(f.streams.max() for f in theirs):.0f} streams: bit-identical, {' '.join(f'{s:.2f}' for s in slow)} times as long as as single points")
+# ---------------------------------------------------------------- against the stored answers
+def ask_one(source, points, d=None, **more):
+    return arrays(requests(source, [points], d, scalar_dataset=more.pop("scalar_dataset", None), **more)[0])
+if single:
+    some30, told30 = np.concatenate([P[:200], plane[::400]]), []
+    for i, options in enumerate(([], ["--ps-vertex-mass"])):
+        told30.append(as_stored("waves" + " vertex mass" * i, ask_one(snap, some30, tess, flat_mesh=True, options=options, scalar_dataset="Potential"),
+                                lambda: ask_one(snap, some30, cache(f"theirs30{i}"), resident=1, options=options, scalar_dataset="Potential")))
+    check("F30", all(ok for ok, _ in told30), "the stored answers, folded waves: " + "; --ps-vertex-mass: ".join(line for _, line in told30))
+    told31 = []
+    for name, points in (("elsewhere", np.concatenate([asked[0][:200], edge[::60], plane[::400]])), ("haloes", inner[:200])):
+        def theirs31():
+            return ask_one(halo, points, ref, resident=1)
+        for d in (kept, None):
+            told31.append(as_stored(name, ask_one(halo, points, d, **({"flat_mesh": True} if d else {})), theirs31))
+        points.astype(np.float64).tofile(f"{work}/thin.bin")
+        made = run_points(PLAIN + EXTRA, f"{work}/thin.bin", {}, 2)
+        n31, files31 = len(points), {"density": ("den", "<f8"), "velocity": ("vel", "<f8"), "dispersion": ("velDisp", "<f8"), "streams": ("streams", "<i4"), "density_gradient": ("denGrad", "<f8")}
+        whole31 = stored.whole(name) if not stored.missing(name) else {}
+        told31.append(close({k: whole31[k] for k in files31 if k in whole31}, {k: np.frombuffer(made[".pts_" + s], kind).reshape(n31, 1, 1, -1) for k, (s, kind) in files31.items()}, limits))
+    check("F31", all(ok for ok, _ in told31), "the stored answers, haloes and elsewhere, from a run's meshes, in memory, at a run's points: " + "; ".join([line for ok, line in told31 if not ok] or [told31[0][1]]))
+    told32 = []
+    for i, window in enumerate(((44, 56, 44, 56, 48, 52), (96, 104, 95, 105, 25, 35))):
+        def cells(d, *more, options=ZOOM, only=""):
+            made, _ = zoom(f"zs{i}", halo, d, window, "--ps-vertex-mass", *more, options=options)
+            n32 = len(made[".a_den"]) // 4
+            return {s[1:]: np.frombuffer(b, "<f4").reshape(n32, -1) for s, b in made.items() if len(b) % (4 * n32) == 0 and not s.endswith(".json") and only in s}
+        told32.append(as_stored(f"zoom {i}", cells(kept, "--face-gradient"), lambda: cells(ref, "--face-gradient"), zoomed))
+        single32 = dict(options=[a for a in ZOOM if a != "gradient_a"], only="Disp")
+        told32.append(as_stored(f"zoom {i} dispersion", cells(kept, **single32), lambda: cells(ref, **single32)))
+    check("F32", all(ok for ok, _ in told32), "the stored grids of zooms: " + "; ".join(line for _, line in told32))
+    def alone33():
+        with setenv(LAMINA_FLAT_PARTITION="0"):
+            return ask_one(large, P[:200], partition=side)
+    ok, line = as_stored("split by itself", ask_one(large, P[:200], partition=None), alone33)
+    check("F33", ok, "the stored answers of a box that a server splits by itself: " + line)
+    left = stored.finish()
+    check("F34", not left, left or "every stored answer was asked for")
 print("-" * 60)
 print("RESULT:", "FAIL " + " ".join(fails) if fails else "PASS  (flat meshes answer bit-identically to the cached tessellations)")
 sys.exit(1 if fails else 0)

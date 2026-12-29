@@ -96,7 +96,7 @@ def t_grids():
         "grids", grids(), grids(advanced={"smooth_sites": 1.5}), grids(quality="exact", output_prefix="ps_smooth"),
         grids(output_prefix="mine", stream_twins="velocity"), grids(slice_plane=str(crossed())), grids(caustics=True, caustic_cusps=True),
         grids(density_weighted="velocity"), grids(estimator="dtfe"), grids(output="stack"),
-        grids(advanced={"partition": 2, "max_concurrent": 1, "nsub": 3}))
+        grids(advanced={"partition": 2, "max_concurrent": 1, "nsub": 3, "parallel_triangulation": True, "ordered_merge": False}))
     env = plain["command"]["env"]
     assert env["PS_ELEMENTS"] == "smooth" and "PS_SMOOTH_SITES" not in env and env["OUTPUT_PREFIX"] == "ps_smooth", env
     assert env.get("PS_CAUSTIC_CUSPS", "0") == "0" and not env.get("FACE_GRADIENT") and "PARTITION" not in env, env
@@ -110,8 +110,8 @@ def t_grids():
     assert env["OUTPUT_PREFIX"] == "mine" and not env.get("PS_STREAM_TWINS"), env
     for name, x in (("a slice", slab), ("cusps", cusps), ("density-weighted", weighted), ("standard DTFE", dtfe), ("a stack", stack)):
         assert errors(x), (name, x["problems"])
-    assert {k for k, _ in less["advanced_refused"]} == {"partition", "max_concurrent", "nsub"} and not errors(less), less["advanced_refused"]
-    assert not {"PARTITION", "MAX_CONCURRENT", "LAMINA_PARTITION"} & set(less["command"]["env"]), less["command"]["env"]
+    assert [k for k, _ in less["advanced_refused"]] == ["nsub", "parallel_triangulation", "ordered_merge"] and not errors(less), less["advanced_refused"]
+    assert less["command"] == plain["command"], less["command"]["env"]
     pipe = {k: v for k, v in grids().items() if k not in ("sim",)}
     many, sliced = jobs("pipeline", {**pipe, "sims": [SIM], "slice": False}, {**pipe, "sims": [SIM], "slice": True, "nu": 64})
     env = many["command"]["env"]
@@ -135,7 +135,7 @@ def t_custom():
              custom(lagrangian="separate", lagrangian_file=str(ics), vertex_mass=True),
              custom(lagrangian="separate", lagrangian_file=str(ics), extra_args="--ps-starts-as-given"),
              custom(estimator="dtfe"), custom(periodic=False), custom(sample_points=str(ics)), custom(caustics=True, caustic_cusps=True), custom(halo_release=200),
-             custom(advanced={"partition": 2}), custom(elements="quadratic", lattice_sites="ids", subdivide=3), custom(cell_streams=8),
+             custom(advanced={"partition": 2, "nsub": 3}), custom(elements="quadratic", lattice_sites="ids", subdivide=3), custom(cell_streams=8),
              custom(quality="exact", advanced={"smooth_sites": 3}), custom(output_name="ps_output"), custom(quality="exact", output_name="ps_smooth"),
              custom(input_type=101), custom(lagrangian="separate", lagrangian_file=__file__), custom(box=[0, 100, 0, 100, 0, 50]), custom(input_file=str(zoom)))
     c = [x["command"] for x in r]
@@ -151,7 +151,7 @@ def t_custom():
     assert [Path(c[k][2]).name for k in (13, 14)] == ["ps_smooth", "ps_output"], (c[13], c[14])
     for k in (4, 5, 6, 7, 8, 15, 16, 17, 18):
         assert errors(r[k]), (k, r[k]["problems"])
-    assert "--ps-elements" not in c[4] and "--partition" not in c[9], (c[4], c[9])
+    assert "--ps-elements" not in c[4] and c[9] == a, (c[4], c[9])
     assert c[10] == a, "Smooth takes the lattice cells' settings"
     assert value(c[11], "--ps-cell-streams") == "8" and not errors(r[11]), (c[11], r[11]["problems"])
     assert "--ps-smooth-sites" not in c[12], c[12]
@@ -253,8 +253,7 @@ def t_tabs():
         assert d["jobs"]["spec"]["quality"] == q and d["jobs"]["custom"]["quality"] == q, (q, d["jobs"]["spec"], d["jobs"]["custom"])
         assert d["jobs"]["spec"]["output_prefix"] == ("ps_smooth" if q == "smooth" else "ps_output"), d["jobs"]["spec"]["output_prefix"]
         seen[q] = [set(shown(t["page"])) for t in d["tabs"]]
-    for page, gone in ((0, ("cusps and swallowtails too (slower)", "Density-weighted", "Partitions per axis", "Tessellations at once")),
-                       (1, ("cusps and swallowtails too (slower)", "Sample points file", "Partitions per axis"))):
+    for page, gone in ((0, ("cusps and swallowtails too (slower)", "Density-weighted")), (1, ("cusps and swallowtails too (slower)", "Sample points file"))):
         for text in gone:
             assert text in seen["exact"][page], (page, text, "is not there with Exact", sorted(seen["exact"][page]))
             assert text not in seen["smooth"][page], (page, text, "is there with Smooth")

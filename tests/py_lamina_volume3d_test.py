@@ -2,7 +2,7 @@
 sums numpy makes of the grid (means, components, the curl, the exact fold flag, the dispersion over the block's mass; whole box,
 periodic windows across a face, uneven blocks); the levels, their counts and range, the coarse copy, level slopes and
 percentiles, the default range, the transfer function with contour shells, the basin flood, the GPU's empty-space blocks and
-half cube, and the slice plan of the QPainter fallback: their definitions where one is a line of numpy, all of it as stored.
+half cube, and the camera in its cells: their definitions where one is a line of numpy, all of it as stored.
 Then the ray-march: the CPU's reference (raymarch_cpu) gives every ray the opacity of its own path through the cube,
 at any detail, angle and perspective, and keeps cells without a value out of the colours; the GPU's picture (lamina-app
 --volume-check: Metal on macOS, Vulkan here under Xvfb) matches the reference.
@@ -266,7 +266,7 @@ def t_levels():
 
 
 def t_transfer():
-    """the transfer function (log and linear, symmetric, gamma, exponent, shells) and its clear run."""
+    """the transfer function (log and linear, symmetric, gamma, shells) and its clear run."""
     rng = random.Random(9)
     reqs = []
     for _ in range(60):
@@ -276,15 +276,15 @@ def t_transfer():
         lo, hi = sorted([rng.uniform(qlo, qhi), rng.uniform(qlo, qhi)])
         sym = rng.random() < 0.3
         cols = [[rng.randrange(256) for _ in range(3)] for _ in range(256)]
-        op, ex, gm = rng.uniform(0.003, 1), rng.uniform(0.2, 4), rng.choice([1.0, 1.6, 2.5])
+        op, gm = rng.uniform(0.003, 1), rng.choice([1.0, 1.6, 2.5])
         shells = None
         if rng.random() < 0.5:
             shells = [[rng.uniform(qlo, qhi), rng.randrange(256), rng.randrange(256), rng.randrange(256),
                        rng.uniform(0.01, 0.3), rng.uniform(0.01, 0.2)] for _ in range(rng.randint(1, 4))]
-        reqs.append({"op": "transfer", "levels": enc(levels), "lo": lo, "hi": hi, "opacity": op, "exponent": ex,
-                     "colours": cols, "symmetric": sym, "gamma": gm, "shells": shells})
+        reqs.append({"op": "table", "levels": enc(levels), "lo": lo, "hi": hi, "opacity": op, "colours": cols,
+                     "symmetric": sym, "gamma": gm, "shells": shells})
     for i, (r, g) in enumerate(zip(reqs, tool(reqs))):
-        lut = np.array(g["lut"])
+        lut = np.array(g["rgba"])
         no, runs, start = lut[:, 3] == 0, [], None
         for j in range(1, 257):                                     # the longest run of levels without a colour, the first of equals
             if j < 256 and no[j]:
@@ -293,9 +293,9 @@ def t_transfer():
                 runs.append((start, j - 1))
                 start = None
         assert tuple(g["clear"]) == max(runs, key=lambda x: (x[1] - x[0], -x[0]), default=(256, 256)), (i, g["clear"], runs)
-        if not r["shells"] and not r["symmetric"]:                  # a sample's opacity: none below the range, all of it above
-            assert np.all(no[1:][np.array(r["levels"][1:]) < r["lo"]]) and abs(lut[-1, 3] - 65535 * (1 - (1 - r["opacity"]) ** r["exponent"])) <= 1, (i, lut[-1])
-        answers.hold(f"transfer {i}", {"clear": g["clear"], "table": checks(lut)}, 1e-7)
+        if not r["shells"] and not r["symmetric"]:                  # a cell's opacity: none below the range, all of it above
+            assert np.all(no[1:][np.array(r["levels"][1:]) < r["lo"]]) and abs(lut[-1, 3] - r["opacity"]) < 1e-6, (i, lut[-1])
+        answers.hold(f"table {i}", {"clear": g["clear"], "table": checks(lut)}, 1e-7)
     return f"{len(reqs)} tables"
 
 
@@ -338,10 +338,10 @@ def t_gpu_side():
     return f"{len(cs)} cubes, {basins} basins"
 
 
-def t_plan():
-    """slice_plan (orthographic and perspective parts, orders, transforms, first slices) and part_ids."""
+def t_geometry():
+    """the camera in the cube's cells: a pixel's place on the target plane, the eye and the direction of view."""
     rng = random.Random(4)
-    plans, moves = [], []
+    views, moves = [], []
     for _ in range(40):
         lo = np.array([rng.uniform(-10, 10) for _ in range(3)])
         hi = lo + np.array([rng.uniform(5, 50) for _ in range(3)])
@@ -352,29 +352,13 @@ def t_plan():
         if c["perspective"] and rng.random() < 0.5:
             steps += [{"do": "zoom", "factor": 2.0, "x": rng.uniform(0, c["width"]), "y": rng.uniform(0, c["height"])} for _ in range(rng.randint(1, 6))]
         moves.append({"op": "moves", "cam": c, "steps": steps})
-        plans.append({"op": "plan", "cam": c, "lo": enc(lo), "hi": enc(hi), "shape": shape, "ids": [37, 23]})
+        views.append({"op": "geometry", "cam": c, "lo": enc(lo), "hi": enc(hi), "shape": shape})
     p = subprocess.run([str(LAMINA), "explore", "view3d"], input=json.dumps(moves), capture_output=True, text=True, timeout=60)
-    for r, g in zip(plans, json.loads(p.stdout)):               # (the camera's own moves: py_lamina_view3d_test.py)
+    for r, g in zip(views, json.loads(p.stdout)):               # (the camera's own moves: py_lamina_view3d_test.py)
         r["cam"] = {k: v for k, v in dict(r["cam"], **g[-1]).items() if k != "bounds"}
-    for i, (r, g) in enumerate(zip(plans, tool(plans))):
-        for part in g["parts"]:
-            step = np.diff(part["order"])                       # its slices back to front: up the axis, or down it
-            assert np.all(step == 1) or np.all(step == -1), (i, part["order"])
-        geo = g["geometry"]
-        if r["cam"]["perspective"]:                             # a pixel's part: the axis its ray crosses most cells along, up or down it
-            y, x = np.mgrid[0:23, 0:37] + 0.5
-            D = np.array(dec(geo["q0"]))[:, None, None] - dec(geo["eye"])[:, None, None] + x * r["cam"]["width"] / 37 * \
-                dec(geo["qx"])[:, None, None] + y * r["cam"]["height"] / 23 * dec(geo["qy"])[:, None, None]
-            axis = np.abs(D).argmax(axis=0)
-            assert np.array_equal(np.reshape(g["ids"], (23, 37)), 2 * axis + (np.take_along_axis(D, axis[None], 0)[0] < 0)), i
-        else:
-            assert g["ids"] == [], i
-        first = [[-1, -1] if p["first"] is None else p["first"] for p in g["parts"]]
-        answers.hold(f"plan {i}", {"axis": g["axis"], "exponent": g["exponent"], "ids": checks(g["ids"]) if g["ids"] else [],
-                                   "geometry": digest([dec(geo[k]) for k in ("q0", "qx", "qy", "eye", "dir")]),
-                                   "parts": [[p["axis"], p["sign"], p["order"][0], p["size"], f, digest(dec(p["transforms"]))]
-                                             for p, f in zip(g["parts"], first)]}, 1e-8)
-    return f"{len(plans)} plans"
+    for i, geo in enumerate(tool(views)):
+        answers.hold(f"geometry {i}", digest([dec(geo[k]) for k in ("q0", "qx", "qy", "eye", "dir")]), 1e-8)
+    return f"{len(views)} cameras"
 
 
 def t_edges():
@@ -424,7 +408,7 @@ check("a small window of a 4096^3 grid", t_large_window, windows="a file of 275 
 answers.check("levels, counts, range, coarse copy, slopes, default range", t_levels)
 answers.check("transfer function and its clear run", t_transfer)
 answers.check("basin, empty-space blocks, half cube", t_gpu_side)
-answers.check("slice plan and part ids (QPainter fallback), GPU geometry", t_plan)
+answers.check("the camera in the cube's cells", t_geometry)
 
 # ---------------------------------------------------------------------------------------------- the ray-march (46)
 def smooth_colours():
@@ -469,9 +453,9 @@ def march(q, lo, hi, cam, w, h, opacity=0.02, rng=(0.0, 1.0), **kw):
 
 
 def ref_alpha(level, opacity=0.02):
-    t = tool([{"op": "transfer", "levels": enc(march_levels()), "lo": 0.0, "hi": 1.0, "opacity": opacity,
-               "exponent": 1.0, "colours": smooth_colours()}])[0]
-    return t["lut"][level][3] / 65535.0
+    t = tool([{"op": "table", "levels": enc(march_levels()), "lo": 0.0, "hi": 1.0, "opacity": opacity,
+               "colours": smooth_colours()}])[0]
+    return t["rgba"][level][3]
 
 
 def t_march():
@@ -489,7 +473,7 @@ def t_march():
                 cam = {"target": [20.0, 15.0, 10.0], "scale": 6.0, "yaw": yaw, "pitch": pitch, "width": 320,
                        "height": 240, "perspective": persp}
                 img, meta = march(q, lo, hi, cam, 160, 120)
-                g = tool([{"op": "plan", "cam": cam, "lo": lo, "hi": hi, "shape": list(m)}])[0]["geometry"]
+                g = tool([{"op": "geometry", "cam": cam, "lo": lo, "hi": hi, "shape": list(m)}])[0]
                 O, D, t0, t1 = rays(g, m, cam, 160, 120)
                 path = (t1 - t0) * np.linalg.norm(D * cell, axis=-1)
                 inside = np.isfinite(path) & (t1 > t0) & (path > 3 * meta["step"])
@@ -520,7 +504,7 @@ def t_surfaces():
     for yaw, pitch, persp in ((0.4, 0.3, False), (2.1, -0.6, False), (0.9, 0.5, True)):
         cam = {"target": [24.0, 24.0, 24.0], "scale": 4.0, "yaw": yaw, "pitch": pitch, "width": 240, "height": 240,
                "perspective": persp}
-        g = tool([{"op": "plan", "cam": cam, "lo": lo, "hi": hi, "shape": [m] * 3}])[0]["geometry"]
+        g = tool([{"op": "geometry", "cam": cam, "lo": lo, "hi": hi, "shape": [m] * 3}])[0]
         O, D, t0, t1 = rays(g, [m] * 3, cam, 120, 120)
         for radii, region in (((12.0,), None), ((8.0, 12.0), None), ((12.0,), half)):
             kw = {"surfaces": [{"level": lev(rad), "rgb": [0.5, 0.7, 1.0], "alpha": a} for rad in radii]}

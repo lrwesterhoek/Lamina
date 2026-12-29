@@ -36,8 +36,8 @@ inline const char* const kQualities[] = {"exact", "smooth", "fast"};
 inline constexpr const char* kQualityDefault = "exact";
 inline const char* const kOutputs[] = {"grids", "stack"};
 inline const char* const kRunModes[] = {"gentle", "balanced", "performance"};
-inline const char* const kAdvancedKeys[] = {"nsub", "smooth_sites", "face_gradient", "partition", "max_concurrent", "mem_budget_gb",
-                                            "parallel_triangulation", "ordered_merge", "precision"};
+inline const char* const kAdvancedKeys[] = {"nsub", "smooth_sites", "face_gradient", "mem_budget_gb", "parallel_triangulation",
+                                            "ordered_merge", "precision"};
 inline constexpr const char* kAutomatic = "automatic";
 extern const std::vector<std::string> kDefaultFields;          // both drivers' FIELDS default
 extern const std::vector<std::string> kDtfeAllowedFields;      // what the standard binary computes
@@ -162,20 +162,17 @@ Advanced job_advanced(const JobSpec& s);
 json::object advanced_object(const Advanced& a);
 
 std::string refusal(const JobSpec& s, const std::string& key, const json::value& value, const std::string& deposit);
-bool one_run_stack(const JobSpec& s);   // a slice stack one run makes
 QualityMode apply_advanced(QualityMode mode, const JobSpec& s);
 std::string job_precision(const JobSpec& s);
 double job_smooth_sites(const JobSpec& s);        // '--ps-smooth-sites' (0: the program's own)
 void prefix_of_quality(std::string& prefix, const JobSpec& s);     // the default prefix is the quality's: 'ps_output' or 'ps_smooth'
-int64_t job_partition(const JobSpec& s);
-int64_t job_concurrency(const JobSpec& s);
 double job_memory_budget(const JobSpec& s);
 std::vector<std::pair<std::string, std::string>> advanced_refused(const JobSpec& s);
 std::string advanced_value_text(const std::string& key, const json::value& v);
 std::vector<std::pair<json::value, std::string>> advanced_choices(const JobSpec& s, const std::string& key);
 std::vector<std::string> advanced_rows(const JobSpec& s);
 std::string advanced_text(const JobSpec& s);
-std::string automatic_text(const JobSpec& s, const std::string& key, const json::object* checks = nullptr);
+std::string automatic_text(const JobSpec& s, const std::string& key);
 Problems advanced_problems(const JobSpec& s);
 void keep_run_count(JobSpec& s, const runlog::RunRecord& rec);
 
@@ -368,6 +365,7 @@ inline const char* const kPipelineOnlyKeys[] = {"SIMS",       "SNAPS",       "NU
                                                 "CENTER",     "PLANES",      "THICKNESS",    "SUPERSAMPLE",
                                                 "PLANE_WINDOW", "GRID_SIZE", "FORCE",        "DRY_RUN", "PYTHON"};
 std::string figures_root();                        // dtfelib.cli.FIGURES_ROOT: $LAMINA_FIGURES_ROOT, else python/figures
+bool is_programs_figures(const std::string& folder);       // the repository's python/figures, also by way of a link
 std::string analysis_python();                     // the Python the commands name (python_place, else python3)
 using runlog::words;
 Env plot_env(const std::string& data_root, const std::string& sim);

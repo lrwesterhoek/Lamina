@@ -55,6 +55,7 @@ static void dtfeServeComposite(DTFE_State &state, User_options &userOptions, int
 static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples, User_options &userOptions,
                                Quantities *uQuantities, Quantities *aQuantities)
 {
+    sweepOnly::left( __func__, "the box is in partitions" );
     int totalPartitions = 1;
     for (int d=0; d<NO_DIM; ++d)
         totalPartitions *= state.options.partition[d];

@@ -104,8 +104,8 @@ def check_dispersion(disp, vel, streams, grid=GRID, box=BOX, amp=AMP):
     ic = grid // 2
     sig_analytic = norm ** 2 * sigA[ic]
     ratio = sig_code[ic] / (sig_analytic + 1e-30)
-    void = streams == 1
-    slab = streams > 1
+    void = streams < 1.001
+    slab = streams > 1.001
     void_med = float(np.median(disp[void])) if void.any() else 0.0
     slab_med = float(np.median(disp[slab])) if slab.any() else 0.0
     print("  dispersion: slab-centre sigma^2=%.3e  analytic=%.3e  ratio=%.3f   "
@@ -354,8 +354,8 @@ def main():
          "--amplitude-factor", str(AMP), "--jitter-frac", str(JITTER),
          "--seed", str(SEED)])
 
-    for ext in (".den", ".streams", ".vel", ".a_den", ".velDisp", ".velDispTensor",
-                ".pts_den", ".pts_vel", ".pts_velDisp", ".pts_streams"):
+    for ext in (".a_den", ".a_streams", ".a_vel", ".a_velDisp", ".a_velDispTensor", "_sampled.streams", ".pts_den",
+                ".pts_vel", ".pts_velDisp", ".pts_streams"):
         try:
             os.remove(out_root + ext)
         except OSError:
@@ -368,20 +368,20 @@ def main():
     gx, gy, gz = np.meshgrid(c, c, c, indexing="ij")
     np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1).astype(np.float64).tofile(pts_file)
 
-    # the sampled deposit (an '_a' field would select the exact one), 3 points per cell axis for '.a_den': the
-    # baseline's metrics and the nSub=1 '.streams' parity in analyze() are the sampled deposit's
-    run([binary, snap, out_root, "--grid", str(GRID), "--periodic", "--sampled", "--subsamples", "3",
-         "--field", "density", "velocity", "density_a", "dispersion",
-         "--sample-points", pts_file,
-         "--input-format", "105", "--mpc-unit", "1", "--verbose", "1"], log=out_root + ".log")
+    common = ["--grid", str(GRID), "--periodic", "--input-format", "105", "--mpc-unit", "1", "--verbose", "1"]
+    run([binary, snap, out_root, *common, "--exact", "--field", "density_a", "velocity_a", "dispersion_a",
+         "--sample-points", pts_file], log=out_root + ".log")
+    # one sample at each cell's centre: its count of streams is the point's there (analyze())
+    run([binary, snap, out_root + "_sampled", *common, "--sampled", "--field", "density"], log=out_root + "_sampled.log")
 
-    den = load_field(out_root + ".den", GRID)
-    streams = load_field(out_root + ".streams", GRID)
-    vel = load_vec(out_root + ".vel", GRID)
-    disp = load_field(out_root + ".velDisp", GRID)
+    den = load_field(out_root + ".a_den", GRID)
+    streams = load_field(out_root + ".a_streams", GRID)
+    sampled = load_field(out_root + "_sampled.streams", GRID)
+    vel = load_vec(out_root + ".a_vel", GRID)
+    disp = load_field(out_root + ".a_velDisp", GRID)
     pts_streams = np.fromfile(out_root + ".pts_streams", dtype=np.int32).reshape(GRID, GRID, GRID)
 
-    slab_mask = streams > 1
+    slab_mask = streams > 1.001
     extra_metrics = {
         "max_vx": round(float(np.abs(vel[..., 0]).max()), 1),
         "slab_dispersion": round(float(np.median(disp[slab_mask])) if slab_mask.any() else 0.0, 2),
@@ -389,7 +389,7 @@ def main():
     extra_tol = {"max_vx": 0.05 * abs(extra_metrics["max_vx"]) + 1.0,
                  "slab_dispersion": 0.10 * abs(extra_metrics["slab_dispersion"]) + 1.0}
 
-    code, _metrics, failures = analyze(den, streams, update_baseline=args.update_baseline,
+    code, _metrics, failures = analyze(den, sampled, update_baseline=args.update_baseline,
                                        extra_metrics=extra_metrics, extra_tol=extra_tol,
                                        pts_streams=pts_streams)
 

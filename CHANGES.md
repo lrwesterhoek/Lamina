@@ -48,6 +48,15 @@ the results as they were, but for the last digits of single precision. New comma
 - **Text output** (`--output-format 111` to `114`): 9 digits (17 from the `-double` programs), which read back exactly, no longer
   6. In the 2D programs a scalar field on a redshift cone (`114`) has x and y before each value, as the vector fields had, no
   longer r and θ. *Redo* 2D cones whose first two columns are read.
+- **`lamina stack` without `--method`** makes the exact averages over the pixels' cells; it took the values at the pixel
+  centres. A stack that was begun goes on with its own method. *Redo* nothing; `--method point` still makes the other kind.
+- **`lamina dmo` without `--code`** runs the particle-mesh code; it took Gadget-4. Its halos are softer: the power at the
+  smallest scales is 23 to 63% lower ([docs/tng.md](docs/tng.md#fast-dmo-runs---code-pm)). A folder that holds a DMO run goes on with
+  that run's code. *Redo* nothing; `--code gadget4` or `tree` resolves the halos.
+- **The app's preset Quick look** makes exact averages; it took Sampled with one point a cell. On a mock box of 128³ particles
+  and cells the sampled density is off by 20% of its rms and the velocity by 21%, in 1.7 times the processor time. Sampled is
+  still a choice of *Quality*, and a job, preset or queue entry saved with it keeps it. *Redo* the quick looks that a number was
+  read from.
 
 ## de155a2 (25 December 2026)
 

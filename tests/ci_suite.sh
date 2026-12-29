@@ -84,7 +84,7 @@ stage_build() {
 }
 
 # the suites that run the programs (also the double pass, but for face_sweep_check, interlacing_check, pm_force_check,
-# view_kernels_check, app_parts_check, smooth3d_check, flat_delaunay_check, dtfe_sweep_test and dtfe_particle_store_test, which read no precision)
+# view_kernels_check, app_parts_check, smooth3d_check, flat_delaunay_check, the suites with stored grids and dtfe_particle_store_test, which read no precision)
 run_program_suites() {
     step "standard DTFE regression (stored reference)"; env -u LAMINA_TEST_REFERENCE_DIR "$PY" tests/run_tests.py
     step "standard DTFE Monte-Carlo average (unbiased, split-invariant)"; tests/dtfe_mc_average_check.sh --no-build
@@ -98,11 +98,15 @@ run_program_suites() {
     step "standard DTFE split independence (run-wide units)"; tests/split_bytes_check.sh --no-build
     if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then
         step "the programs' own tessellation == CGAL's, the sweep's tetrahedra close up"; tests/flat_delaunay_check.sh --no-build
+        step "a comparison of grids turns red for a cell's mass in the next cell, a tile left out, a plane twice"; "$PY" tests/compare_grids_test.py
+        step "every field and option of standard DTFE == stored grids and a brute force"; "$PY" tests/dtfe_fields_test.py --no-build
+        step "every field and option of PS-DTFE == stored grids and a brute force"; "$PY" tests/ps_fields_test.py --no-build
         step "standard DTFE in one sweep == partition by partition"; "$PY" tests/dtfe_sweep_test.py --no-build
         step "standard DTFE's particles on disk (--particle-store) == in memory"; "$PY" tests/dtfe_particle_store_test.py --no-build
         step "PS-DTFE: its own tessellation and shared faces == CGAL, tetrahedron by tetrahedron"; "$PY" tests/ps_flat_partition_test.py
         step "PS-DTFE: the fields at the cell centres (--point-values) == a search at each"; "$PY" tests/ps_point_values_test.py --no-build
         step "PS-DTFE: the exact averages in one sweep == partition by partition"; "$PY" tests/ps_grid_sweep_test.py --no-build
+        step "what keeps a run off the sweep of the box, and a killed sweep"; "$PY" tests/sweep_only_test.py --no-build
     fi
     step "PS-DTFE --face-gradient (the mean flow: conservative, pancake folds, splits, window, dtfelib)"; tests/ps_face_gradient_check.sh --no-build
     # method 2, the redshift cone and the grid's point values: closed forms, other code paths and stored
@@ -284,6 +288,7 @@ stage_analysis() {
     step "critical points from lamina (lamina critical: minima, saddles, maxima of a field, Euler sum, persistence == a plain sweep, thesis rule == lamina fields)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_critical_test.py
     step "the run panel from lamina (lamina job progress; the Qt app's run panel: log, bar, banner, run-log files; the run queue, the demo's settings sidecar; its texts == tests/golden/app)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobrun_test.py
     step "the job tabs from lamina-app (lamina job presets; the Qt app's Data, Grids and Plots tabs, the page for a file of one's own, More, the links in the checks, memory check, Dry run, Load settings and Figures tab: jobs, commands, texts and menus == tests/golden; the figures' export)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tabs_test.py
+    step "what an earlier version left on disk (kept tessellations, a run's log, a stopped stack, the app's settings) opens again"; "$PY" tests/old_files_test.py --no-build
     step "the Setup dialog from lamina-app (every page, build and cache-move commands, the demo job, the analysis Python)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_setup_test.py
     step "the newer PS-DTFE methods in the app (curved cells, lattice sites, per-stream values and their maps, flat tetrahedra: job commands and checks, Grids tab rows, a run through the job's call, Explore drawing the maps, the New simulation and Zoom windows, their runs in the run panel and the queue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_new_methods_app_test.py
     step "the app's quality Smooth (the smooth sheet: job commands and checks, the settings kept, a run through the job's call, the Grids tab's rows)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_smooth_app_test.py
@@ -349,6 +354,54 @@ stage_oldpy() {
 # (it fetches packages from PyPI: no part of core)
 stage_wheel() {
     step "dtfelib's wheel in an empty environment ('pip install ./python', not the editable install)"; tests/wheel_check.sh
+}
+
+# The suites once more with LAMINA_SWEEP_ONLY=1 (src/sweep_only.h), which ends every run that leaves the sweep of the box: which of
+# them still do, by reason. It fails no build. LAMINA_SWEEP_ONLY=0 lets the runs go on: the suites pass, and the list is whole.
+# Without those that hold nothing but the partitions, in single precision and three dimensions.
+PARTITIONS_ALONE="dtfe_mc_average_check face_sweep_check dtfe_face_gradient_check split_bytes_check dtfe_sampling_check ps_halo_release_check
+    ps_flat_tets_check ps_map_test ps_cell_streams_check ps_parallel_check ps_partition_padding_check ps_split_merge_check
+    ps_slab_deposit_check ps_mass_exact_check ps_fixed_moments_check ps_tessellation_cache_check dtfe_point_eval_check
+    ps_nonperiodic_test ps_resume_check dtfe_resume_check ps_resume_points_check dtfe_auto_tune_check"
+stage_strict() {
+    local out="${STRICT_OUT:-$(mktemp -d)}" only="${LAMINA_SWEEP_ONLY:-1}" command name rc t0 limit=()
+    mkdir -p "$out"; out="$(cd "$out" && pwd)"                               # (a suite may start its runs in a folder of its own)
+    if command -v timeout > /dev/null; then limit=( timeout 3000 ); fi       # (a suite may wait for a run that the switch has ended)
+    step "the suites with LAMINA_SWEEP_ONLY=$only (each one's log and list: $out)"
+    # (the commands of the steps above, in their order)
+    awk '/^(run_program_suites|stage_programs|stage_analysis)\(\)/, /^}/' "$SCRIPT_DIR/ci_suite.sh" \
+        | sed -n 's/^.*step "[^"]*"; *\(.*tests\/[a-z0-9_]*\.[a-z]*.*\)$/\1/p' | sed 's/; }$//' | awk '!seen[$0]++' > "$out/commands"
+    : > "$out/suites"
+    while read -r command; do
+        name="${command##*tests/}"; name="${name%%.*}"
+        case " $(echo $PARTITIONS_ALONE) " in *" $name "*) continue ;; esac
+        [ -z "${STRICT_SUITES:-}" ] || case " $STRICT_SUITES " in *" $name "*) ;; *) continue ;; esac
+        rm -f "$out/$name.list"
+        t0=$SECONDS; rc=0
+        # (set for this command alone: another stage may follow)
+        PY="$PY" LAMINA_SWEEP_ONLY="$only" LAMINA_SWEEP_ONLY_LIST="$out/$name.list" ${limit[@]+"${limit[@]}"} bash -c "$command" > "$out/$name.log" 2>&1 < /dev/null || rc=$?
+        [ -e "$out/$name.list" ] || : > "$out/$name.list"
+        printf '%s\t%s\n' "$name" "$rc" >> "$out/suites"
+        printf '%6d s  %s  %s: %d run(s) leave the sweep\n' $((SECONDS - t0)) "$([ $rc = 0 ] && echo pass || echo FAIL)" "$name" "$(wc -l < "$out/$name.list")"
+    done < "$out/commands"
+    "$PY" - "$out" <<'PY'
+import collections, re, sys
+out = sys.argv[1]
+suites = dict(line.split() for line in open(f"{out}/suites"))
+why = collections.defaultdict(collections.Counter)
+for suite in suites:
+    for line in open(f"{out}/{suite}.list", errors="replace"):
+        place, reason = line.split("\t")[:2]
+        reason = re.sub(r"[0-9][0-9.]*(?= GB)", "N", reason.split(" (", 1)[0] if "memory budget (" in reason else reason)
+        why[reason + ("" if place == "DTFE" else f" [{place}()]")][suite] += 1
+print("\nRuns that leave the sweep, by reason (the suites that start them, and how many each)")
+for reason, by in sorted(why.items(), key=lambda x: (-sum(x[1].values()), x[0])):
+    print(f"{sum(by.values()):6d}  {reason}\n          " + ", ".join(f"{s} {n}" for s, n in by.most_common()))
+red = [s for s, rc in suites.items() if rc != "0"]
+clean = [s for s in red if not any(s in by for by in why.values())]
+print(f"\n{len(suites)} suites, {len(suites) - len(red)} pass; {sum(sum(by.values()) for by in why.values())} runs of {len({s for by in why.values() for s in by})} suites leave the sweep")
+print("fail: " + (" ".join(red) or "none") + "\nfail without such a run (their logs say why): " + (" ".join(clean) or "none"))
+PY
 }
 
 # Compile-only checks of the configurations the main job does not build. Run in a fresh checkout:
@@ -419,9 +472,9 @@ for s in "$@"; do
     STAGE="$s"
     case "$s" in
         build) stage_build ;;
-        core|programs|analysis|double|2d|oldpy|wheel|variants|sanitizers) win_names make; "stage_$s" ;;
+        core|programs|analysis|double|2d|oldpy|wheel|strict|variants|sanitizers) win_names make; "stage_$s" ;;
         all) STAGE=build; stage_build; win_names make; STAGE=core; stage_core; STAGE=double; stage_double; STAGE=2d; stage_2d ;;
-        *) echo "unknown stage '$s' (build core programs analysis double 2d oldpy wheel variants sanitizers all)"; exit 2 ;;
+        *) echo "unknown stage '$s' (build core programs analysis double 2d oldpy wheel strict variants sanitizers all)"; exit 2 ;;
     esac
 done
 if [ -n "${STEP_FAILED[*]-}" ]; then

@@ -356,6 +356,30 @@ if rc == 0:
     check("  empty voids: the walls against a centre of 1e-6 at least, as 'lamina void-tree' has them", rc == p.returncode == 0
           and (tree["delta"] < -0.99).sum() > 100 and np.allclose(t["wall_height"][ok], tree["ratio"][ok] - 1, rtol=1e-6, atol=1e-6), log[-300:])
 
+    # 16 cells of a finer grid in the smoothing length: blocks of 2 cells are enough, and a coarse copy has them
+    fine = []
+    for q in paths[2:]:
+        d = TMP / "fine" / Path(q).name
+        shutil.copytree(q, d)
+        rho = np.fromfile(d / "ps_output.a_den", np.float32).reshape((G,) * 3)
+        rho.repeat(4, 0).repeat(4, 1).repeat(4, 2).tofile(d / "ps_output.a_den")
+        fine.append(str(d))
+    rc, log = run(fine, TMP / "whole.h5", "--ref-snap", "040", "--no-map")            # (the map reads the grid itself)
+    for d in fine:
+        den = Path(d) / "ps_output.a_den"
+        rc += subprocess.run([str(LAMINA), "coarse", str(den.with_name("ps_output")), "--levels", str(2 * G)], capture_output=True).returncode
+        at = os.stat(den).st_mtime_ns
+        np.fromfile(den, np.float32)[::-1].tofile(den)    # (other values, unseen by the copy's stamp: who reads them is told)
+        os.utime(den, ns=(at, at))
+    rc2, log2 = run(fine, TMP / "copies.h5", "--ref-snap", "040", "--no-map")
+    (whole, _), (off, _) = table(TMP / "whole.h5"), table(TMP / "copies.h5")
+    check(f"  the densities are read off their coarse copies where those have cells enough: the same table ({len(whole['delta'])} voids)",
+          rc == rc2 == 0 and len(whole["delta"]) == 8 and whole.keys() == off.keys()
+          and all(whole[k].shape == off[k].shape and np.allclose(whole[k], off[k], rtol=1e-4, atol=1e-5, equal_nan=True) if whole[k].dtype.kind == "f"
+                  else np.array_equal(whole[k], off[k]) for k in whole),
+          (log + log2)[-300:])
+    shutil.rmtree(TMP / "fine")
+
     def same(a, b):
         x, y = table(a)[0], table(b)[0]
         return x.keys() == y.keys() and all(np.array_equal(x[k], y[k], equal_nan=x[k].dtype.kind == "f") for k in x)

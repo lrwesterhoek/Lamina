@@ -17,7 +17,7 @@ namespace
 int32_t const EMPTY = 2, SPARE = 3;     // two cells that are none (insert)
 
 // the sign of the orientation of a b c d: the determinant when it exceeds its error (the constant of CGAL's static filter)
-inline int orientation(double const *a, double const *b, double const *c, double const *d)
+inline int orientation(double const *a, double const *b, double const *c, double const *d, Signs &asked)
 {
     double const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
     double const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
@@ -29,7 +29,7 @@ inline int orientation(double const *a, double const *b, double const *c, double
     double const e = 6e-15 * mx * my * mz;
     if ( det > e ) return 1;
     if ( det < -e ) return -1;
-    return exactOrientation( a, b, c, d );
+    return exactOrientation( a, b, c, d, asked );
 }
 
 // the cell of a link (4 x cell + face)
@@ -176,8 +176,7 @@ int Tessellation::unsure(int32_t const c, double const *const p)
     double const top = std::max( m[0], std::max( m[1], m[2] ) ), e = 2e-13 * m[0] * m[1] * m[2] * top * top;
     if ( det > e ) return 1;
     if ( det < -e ) return -1;
-    ++nExact;
-    return exactInSphere( q[0], q[1], q[2], q[3], p );
+    return exactInSphere( q[0], q[1], q[2], q[3], p, signs );
 }
 
 // inside (1), outside (-1), or p is one of the cell's points (0)
@@ -285,7 +284,7 @@ int32_t Tessellation::locate(double const *const p, float const (&at)[4])
             if ( C.n[i] >> 2 == from || C.n[i] < 4 ) continue;
             double const *t[4] = { q[0], q[1], q[2], q[3] };
             t[i] = p;
-            if ( orientation( t[0], t[1], t[2], t[3] ) < 0 ) { next = C.n[i] >> 2; break; }
+            if ( orientation( t[0], t[1], t[2], t[3], signs ) < 0 ) { next = C.n[i] >> 2; break; }
         }
         if ( next < 0 ) return c;   // (inside the cell: inside its sphere)
         from = c;
@@ -535,7 +534,8 @@ void Tessellation::build(double const *const points, size_t const n, double cons
     n_ = n;
     outer_ = int32_t( n );
     freeCells.clear(); left.clear();
-    nExact = nDouble = nWalk = 0;
+    signs = Signs();
+    nDouble = nWalk = 0;
     slotOf.assign( n + 4, -1 );
     stamp = 0;
     if ( rim.size() < 1024 ) { cavity.resize( 1024 ); rim.resize( 1024 ); }
@@ -565,7 +565,7 @@ void Tessellation::build(double const *const points, size_t const n, double cons
     if ( room < 7 * n + 64 ) makeRoom( 7 * n + 64 );
     Cell C = {};
     for (int v = 0; v < 4; ++v) { C.v[v] = int32_t( n ) + v; C.n[v] = v; }
-    if ( exactOrientation( &x[3*n], &x[3*n+3], &x[3*n+6], &x[3*n+9] ) < 0 ) std::swap( C.v[0], C.v[1] );
+    if ( exactOrientation( &x[3*n], &x[3*n+3], &x[3*n+6], &x[3*n+9], signs ) < 0 ) std::swap( C.v[0], C.v[1] );
     // cell 0 stands for the outside: no point lies in its sphere. The empty one is its own neighbour, and every point lies in its
     // sphere; the spare one is written to and never read. Cell 1's sphere, the outer tetrahedron's, holds every point
     float const all = std::numeric_limits<float>::infinity();

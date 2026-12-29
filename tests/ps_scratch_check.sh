@@ -41,7 +41,7 @@ FAILS=0
 # check_ok <label> <1 = ok> (it counts a failure in FAILS): tests/lib.sh
 
 BASEARGS=(--grid 128 --field density_a velocity_a dispersion_a --input-format 105 --mpc-unit 1
-          --verbose 2 --periodic --subsamples 1)
+          --verbose 2 --periodic --exact)
 
 compare_outputs() {  # $1 = ref root, $2 = scratch root, $3 = label
     local allsame=1

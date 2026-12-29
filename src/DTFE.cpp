@@ -64,6 +64,7 @@
 #include "fixed_units.h"
 #include "run_progress.h"
 #include "engine_note.h"
+#include "sweep_only.h"
 #include "incomplete_cells.h"
 #include "partition_checkpoint.h"
 #include "output_plan.h"
@@ -220,13 +221,19 @@ void DTFE(vector<Particle_data> *allParticles,
           Quantities *uQuantities,
           Quantities *aQuantities)
 {
-#if NO_DIM==3 && !defined(PHASE_SPACE)
-    if ( userOptions.sweepOptions() and samples.empty()
-         and stdSweepFits( userOptions, userOptions.tunePlanOnly or userOptions.stdParticleStore ? userOptions.psPresetN : allParticles->size() ) )   // the whole box in one sweep, no partitions
-    {
+    sweepOnly::begins( userOptions.programOptions );
+    std::string noSweep;                                       // why the run leaves the sweep of the box
+#if NO_DIM==2
+    noSweep = "the sweep is three-dimensional";
+#elif !defined(PHASE_SPACE)
+    noSweep = samples.empty() ? userOptions.sweepRefuses() : "the values are asked for at given points";
+    if ( not noSweep.empty() )
+        MESSAGE::Message( userOptions.verboseLevel ) << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " not in one sweep of the box (" << noSweep << ").\n" << MESSAGE::Flush;
+    else if ( stdSweepFits( userOptions, userOptions.tunePlanOnly or userOptions.stdParticleStore ? userOptions.psPresetN : allParticles->size(), noSweep ) )
+    {   // the whole box in one sweep, no partitions
         userOptions.stdSweep = true;
         DTFE_State sweep = DTFE_setup( allParticles, samples, userOptions );
-        bool const made = stdSweepRun( sweep, userOptions, aQuantities );
+        bool const made = stdSweepRun( sweep, userOptions, aQuantities, noSweep );
         userOptions.stdSweep = false;
         if ( made )
         {
@@ -247,7 +254,7 @@ void DTFE(vector<Particle_data> *allParticles,
     bool sampled = false;                                      // the particles are the '--particle-fraction' already
 #if defined(PHASE_SPACE) && NO_DIM==3
     bool const atCentres = userOptions.psPointValues and userOptions.psElements == "delaunay";
-    std::string noSweep;                                       // why the run goes in partitions
+    if ( not samples.empty() ) noSweep = "the values are asked for at given points";
     if ( atCentres or ( samples.empty() and psGridSweepTakes( userOptions, noSweep ) ) )   // a whole grid in one sweep, no partitions
     {
         User_options const asGiven = userOptions;
@@ -292,9 +299,10 @@ void DTFE(vector<Particle_data> *allParticles,
     else if ( not noSweep.empty() )
     {
         MESSAGE::Message message( userOptions.verboseLevel );
-        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " not in one sweep of the box (" << noSweep << "): in partitions.\n" << MESSAGE::Flush;
+        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " not in one sweep of the box (" << noSweep << ( userOptions.DTFE ? "): in partitions.\n" : ").\n" ) << MESSAGE::Flush;
     }
 #endif
+    sweepOnly::chosen( noSweep );
     Real const fraction = userOptions.randomSample;
     if ( sampled ) userOptions.randomSample = Real(-1.);
     DTFE_State state = DTFE_setup( allParticles, samples, userOptions );

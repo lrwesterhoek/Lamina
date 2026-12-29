@@ -416,12 +416,6 @@ std::vector<std::string> CustomSpec::own_command() const {
         a.push_back(m.deposit == "exact" ? "--exact" : "--sampled");
         a.insert(a.end(), {"--padding", g_text(kStandardPadding)});
     }
-    const int64_t part = lattice() ? 0 : job_partition(*this), conc = job_concurrency(*this);   // (the lattice: no partitions)
-    if (part > 0) {
-        a.push_back("--partition");
-        for (int64_t k = 0; k < dim_; k++) a.push_back(std::to_string(part));
-    }
-    if (conc > 0) a.insert(a.end(), {"--max-concurrent", std::to_string(conc)});
     if (!scratch_dir.empty()) a.insert(a.end(), {"--scratch-dir", expanded(scratch_dir)});
     if (!sample_points.empty()) {
         a.insert(a.end(), {"--sample-points", expanded(sample_points)});
@@ -517,7 +511,7 @@ std::vector<Step> CustomSpec::steps() const {
             const std::string name = option_name(a);
             return name == "--coarse-copies" || name == "--fast-read-copies" || name == "--keep-free-gb";
         })) {
-        const auto made = copies_args(estimator_ == "ps", brick_grids ? "1" : "0");
+        const auto made = copies_args(true, brick_grids ? "1" : "0");
         argv.insert(argv.end(), made.begin(), made.end());
     }
     out.push_back(Step{label + ": grids", argv, run_env(), root + ".runlog", ""});
@@ -772,7 +766,7 @@ runlog::EstimateQuery earlier_runs_query(const JobSpec& s, const std::string& si
     std::vector<std::string> cells;
     if (s.smooth()) cells = {"--ps-elements", "smooth"};
     if (const double sites = job_smooth_sites(s); sites > 0) cells.insert(cells.end(), {"--ps-smooth-sites", g_text(sites)});
-    q.method = runlog::method_text(job_partition(s), !s.tess_cache.empty() && !s.smooth(), cells);
+    q.method = runlog::method_text(0, !s.tess_cache.empty() && !s.smooth(), cells);
     q.fields = s.run_fields();
     return q;
 }
@@ -846,7 +840,7 @@ std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vecto
     // (the run makes the copies of its grids with them, and the steps after it those of the grids that they add, if any; the older
     // times are of steps that made them all)
     const auto like = [&](const char* coarse, const char* bricks) {
-        return s.estimator() + ": " + times::steps_after(ps && s.mean_field_grids, s.mean_field_extra, ps && grid >= 512 ? coarse : "0",
+        return s.estimator() + ": " + times::steps_after(ps && s.mean_field_grids, s.mean_field_extra, grid >= 512 ? coarse : "0",
                                                          s.brick_grids && grid >= 512 ? bricks : "0", true, s.tng_fields,
                                                          explore::needs::without(s.tables, explore::needs::kFates));
     };
@@ -861,7 +855,7 @@ std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vecto
     if (s.keep_tess && !s.smooth()) {               // (the smooth sheet: kept by the run itself)
         // (a PS-DTFE run in partitions writes it itself, as it goes: tool_run.cc keep_flat_args; exact averages go in
         // partitions from kFlatMinN particles on, the others where the memory asks for it)
-        const bool writes = ps && q.precision == "single" && s.tess_cache.empty() && job_partition(s) != 1;
+        const bool writes = ps && q.precision == "single" && s.tess_cache.empty();
         const bool splits = q.exact && q.particles >= memory_budget::kFlatMinN;
         // (each while it leaves the disk its free space)
         size_t fresh = 0;
@@ -873,7 +867,7 @@ std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vecto
             const Keeps k = tessellation_to_keep(sim_dir(sim, data_root), data_root, n, ps, s.tess_folder.empty() ? s.tess_cache : s.tess_folder, scratch);
             if (!(k.bytes > 0) || disk_free_bytes(nearest_folder(k.cache)) - taken - k.bytes < keep_free_bytes(nearest_folder(k.cache))) continue;
             taken += k.bytes;
-            if (!writes || !(splits || k.split || job_partition(s) > 1)) fresh++;
+            if (!writes || !(splits || k.split)) fresh++;
         }
         tess.like = s.estimator(), tess.particles = q.particles;
         if (fresh) add(tess, "tessellation", fresh);

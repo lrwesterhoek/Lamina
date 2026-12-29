@@ -42,9 +42,10 @@ void set_manifest_section(const std::string& root, const std::string& key, const
 // or has another size.
 enum class RunRecord { recorded, no_plan, mismatch };
 RunRecord record_run(const std::vector<std::string>& cmd, std::string& why, double timeout = 30.0);
-// Does the run record of 'root' still hold for 'cmd': the same arguments and binary (size, mtime), the same input files
-// (every argument naming a file: size, mtime) and every file it lists as it was left, and would 'cmd' take the same velocity
-// gradient and make no file that run left out (the variables the binary reads)? 'why' says what changed when not.
+// Does the run record of 'root' still hold for 'cmd': the same arguments (but for the split into partitions and the paddings,
+// which move a grid's last digits at most) and binary (size, mtime), the same input files (every argument naming a file: size,
+// mtime) and every file it lists as it was left, and would 'cmd' take the same velocity gradient and make no file that run
+// left out (the variables the binary reads)? 'why' says what changed when not.
 bool run_record_holds(const std::vector<std::string>& cmd, std::string& why);
 // The same, but the exact extras 'lamina run' adds for MEAN_FIELD_EXTRA ('momentum_a', 'densityGradient_a' with
 // '--exact-extras-cpu-only', the flag marking them as the driver's) left out of either side's arguments: a run that

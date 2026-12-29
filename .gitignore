@@ -97,6 +97,7 @@ tests/tmp/
 #  Generated data & media
 *.hdf5
 *.npz
+!/tests/golden/grids/*.npz
 *.mp4
 
 #  Generated analysis-figure directories (tracked PNGs at figures/ top level stay)

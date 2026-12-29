@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PS-DTFE's Exact runs on their own tessellation, each face between two tetrahedra cut once (src/CGAL_triangulation:
-flat_delaunay.h, mesh_deposit.h), against CGAL's tessellation cut tetrahedron by tetrahedron
-(LAMINA_FLAT_PARTITION=0 LAMINA_MESH_DEPOSIT=0): two ways that share no geometry.
+flat_delaunay.h, mesh_deposit.h), against stored grids (tests/golden/grids/ps_flat_partition_test.npz: _grids.py) of CGAL's
+tessellation cut tetrahedron by tetrahedron (LAMINA_FLAT_PARTITION=0 LAMINA_MESH_DEPOSIT=0), which shares no geometry with it.
 
   F1  folded sheets, a jittered lattice moved by crossed waves: every field, the streams' own gradients and the mean flow's, the
       stream counts and the caustic classes; the same in one sweep of the box (elsewhere here LAMINA_PS_SWEEP=0: ps_grid_sweep_test.py has the sweep's own tests)
@@ -19,10 +19,10 @@ flat_delaunay.h, mesh_deposit.h), against CGAL's tessellation cut tetrahedron by
       km/s of dispersion, in the same columns as a halo core of 1e-4 cells with 1000 km/s of its own
   F12 ... in a uniform flow, with a velocity that is not a number, and with tetrahedra wider than half the box
   F13 ... without the dispersion, beside a hot core of 2e-6 cells
-  F14 velocities of next to nothing: sums without a fixed-point unit go to the loop
-  F15 cells that no tetrahedron reaches: no velocity there
+  F14 velocities of next to nothing: sums without a fixed-point unit go to the loop (as long as there is one)
+  F15 cells that no tetrahedron reaches (which, is stored: CGAL's way leaves them at 0): no velocity there
 
-Usage: tests/ps_flat_partition_test.py [--no-build]
+Usage: tests/ps_flat_partition_test.py [--no-build] [--write [KEY ...]] (--write: with a program that has CGAL's way)
 """
 import os
 import re
@@ -34,7 +34,9 @@ import h5py
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _engine_boxes
 import _ps_moments_ref
+from _grids import Stored, close
 
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(os.environ.get("LAMINA_TEST_TMP", "/tmp/dtfe-tests")) / "ps_flat_partition"
@@ -51,9 +53,13 @@ WEIGHTED = ["momentum_a", "dispersion_a", "densityGradient_a", "velocityRho_a", 
 WEIGHTED_SUFFIX = {"momentum_a": ["a_momentum"], "dispersion_a": ["a_velDisp", "a_velDispTensor"], "densityGradient_a": ["a_denGrad"],
                    "velocityRho_a": ["a_velRho"], "divergenceRho_a": ["a_velDivRho"], "shearRho_a": ["a_velShearRho"], "vorticityRho_a": ["a_velVortRho"]}
 ALL_WEIGHTED = [s for f in WEIGHTED for s in WEIGHTED_SUFFIX[f]]
+DIFFERENCES = ["a_velDivRho", "a_velShearRho", "a_velVortRho"]       # (of single-precision velocities: an even flow leaves them less digits)
 OWN = "flat tessellations:"
 ENGINE = re.compile(r"engine +: (.*)")
 SIDE = 100.0
+PARTS = {"a_vel": 3, "a_velGrad": 9, "a_velGradStreams": 9, "a_velShear": 5, "a_velShearStreams": 5, "a_velVort": 3, "a_velVortStreams": 3,
+         "a_momentum": 3, "a_velDispTensor": 6, "a_denGrad": 3, "a_velRho": 3, "a_velShearRho": 5, "a_velVortRho": 3}       # (the others have one)
+stored = Stored("ps_flat_partition_test")
 failed = 0
 
 
@@ -98,31 +104,32 @@ def grid_of(out, name):
     return np.fromfile(TMP / f"{out}.{name}", "<f4").astype(float)
 
 
-def close(label, a, b, tol, relative):
-    """Every field of b within 'tol' of a's rms in every cell, the density and the stream count within 'relative' of themselves, the
-    caustic flags the same but for a cell in a hundred thousand"""
-    note, ok = [], True
-    for f, s in SUFFIX.items():
-        u, v = grid_of(a, s), grid_of(b, s)
-        rms = np.sqrt(np.mean(u * u))
-        w = np.abs(u - v).max() / rms if rms > 1e-6 else np.abs(u - v).max()
-        ok &= w < tol
-        note.append(f"{f.removesuffix('_a')} {w:.1e}")
-        if f in ("density_a", "streams"):
-            r = (np.abs(u - v) / np.maximum(u, 1e-30)).max()
-            ok &= r < relative
-            note.append(f"(of itself {r:.1e})")
-    for s in ("caustic", "causticClass"):
-        pa, pb = TMP / f"{a}.{s}", TMP / f"{b}.{s}"
-        if pa.exists() != pb.exists():
-            ok = False
-            note.append(f"{s} in one only")
-        elif pa.exists():
-            u, v = np.fromfile(pa, "<f4"), np.fromfile(pb, "<f4")
-            k = int((u != v).sum()) if u.shape == v.shape else u.size
-            ok &= k <= max(1, u.size // 100000)
-            note.append(f"{s}: {k} of {u.size} cells differ, {int((u > 0).sum())} set")
-    check(label, ok, ", ".join(note))
+def grids(out, grid, files=None):
+    """A run's grids by their files' endings ('files': of these), [x][y][z][part]"""
+    here = {f.suffix[1:]: f for f in TMP.glob(out + ".*") if f.suffix[1:] in {*SUFFIX.values(), *ALL_WEIGHTED, "caustic", "causticClass"}}
+    return {s: np.fromfile(f, "<f4").reshape(grid, grid, grid, PARTS.get(s, 1)) for s, f in here.items() if files is None or s in files}
+
+
+def within(tol, relative=1e-5):
+    """The limits of a comparison: every number within 'tol' of the field's rms, the density and the stream count within 'relative' of
+    themselves, the caustic flags the same"""
+    def limits(name):
+        if name in ("caustic", "causticClass"):
+            return "count", 0, 0
+        return ("own", relative, relative) if name in ("a_den", "a_streams") else ("rms", 10 * tol if name == "a_velDivRho" else tol, tol)   # (differences of single-precision velocities)
+    return limits
+
+
+def as_stored(label, key, out, snap, grid, tol, relative=1e-5, fields=FIELDS, files=None, sums=1e-4):
+    """A run's grids against those of CGAL's tetrahedra one by one that are stored under a key (the sums of all planes, and one plane
+    whole; --write makes them)"""
+    limits = within(tol, relative)
+    if stored.writing(key):
+        run(snap, "old", grid, old=True, fields=fields)
+        old = grids("old", grid, files)
+        stored.keep(key, old, planes=(0,), own=("a_den", "a_streams"), fine=old)
+    why = stored.missing(key)
+    check(label, *((False, why) if why else stored.hold(key, grids(out, grid, files), limits, sums=sums)))
 
 
 def same_bytes(a, b, grids=tuple(SUFFIX.values())):
@@ -135,9 +142,9 @@ def weighted(label, a, b, tol):
     for s in ALL_WEIGHTED:
         if not isinstance(a, str) and s not in a:
             continue
-        u, v = (grid_of(a, s) if isinstance(a, str) else a[s].ravel()), grid_of(b, s)
+        u, v = (grid_of(a, s) if isinstance(a, str) else a[s]), grid_of(b, s)
         w = np.abs(u - v).max() / np.sqrt(np.mean(u * u))
-        ok &= w < (10 * tol if s == "a_velDivRho" else tol)   # (differences of single-precision velocities)
+        ok &= w < (10 * tol if s in (["a_velDivRho"] if isinstance(a, str) else DIFFERENCES) else tol)
         note.append(f"{s[2:]} {w:.1e}")
     check(label, ok, ", ".join(note))
 
@@ -160,21 +167,21 @@ def main():
     lattice = (np.stack(np.meshgrid(*[np.arange(n)] * 3, indexing="ij"), -1).reshape(-1, 3) + 0.5) * SIDE / n
     k = 2 * np.pi / SIDE
 
-    q = lattice + rng.uniform(-0.3, 0.3, lattice.shape) * SIDE / n
-    psi = 1.7 / k * np.sin(k * q) + 0.8 / (2 * k) * np.cos(2 * k * q[:, [1, 2, 0]])
-    folds = write("folds.hdf5", q, q + psi, 100 * psi)
-    run(folds, "f0", 48, old=True)
+    box = _engine_boxes.sheet("folds", n)
+    q = box["q"].astype(float)
+    psi = box["x"] - q
+    psi -= SIDE * np.round(psi / SIDE)
+    folds = write("folds.hdf5", q, q + psi, box["v"])
     run(folds, "f1", 48)
-    streams = grid_of("f0", "a_streams")
-    close(f"F1 folded sheets (up to {streams.max():.0f} streams)", "f0", "f1", 1e-4, 1e-5)
+    as_stored(f"F1 folded sheets (up to {grid_of('f1', 'a_streams').max():.0f} streams)", "folds", "f1", folds, 48, 1e-4)
     d = grid_of("f1", "a_den")
-    check("F1 the mass adds up", abs(d.mean() / grid_of("f0", "a_den").mean() - 1) < 1e-7, f"mean density {d.mean():.8f}")
+    check("F1 the mass adds up", abs(d.mean() - 1) < 1e-7, f"mean density 1 {d.mean() - 1:+.1e}")
 
     os.environ["LAMINA_PS_SWEEP"] = "1"
     log = run(folds, "w1", 48, flat=False)
     os.environ["LAMINA_PS_SWEEP"] = "0"
     check("F1 in one sweep of the box", "the exact averages in one sweep of the box" in log)
-    close("F1 ... the same grids", "f0", "w1", 1e-4, 1e-5)
+    as_stored("F1 ... the same grids", "folds", "w1", folds, 48, 1e-4)
 
     run(folds, "g1", 48, more=["--ps-no-stream-average"])
     check("F1 the same bytes of the other grids without the streams' own gradients",
@@ -182,26 +189,17 @@ def main():
 
     split = ["--partition", "2", "2", "2"]
     run(folds, "s1", 48, more=split)
-    close("F2 in 2 x 2 x 2 partitions", "f0", "s1", 1e-4, 1e-5)
+    as_stored("F2 in 2 x 2 x 2 partitions", "folds", "s1", folds, 48, 1e-4)
     for t in (1, 3):
         run(folds, "t1", 48, threads=t)
         check(f"F2 the same bytes with {t} thread(s)", same_bytes("f1", "t1"))
         run(folds, "t2", 48, more=split, threads=t)
         check(f"F2 ... and in partitions with {t}", same_bytes("s1", "t2"))
 
-    c = rng.uniform(0, SIDE, (30, 3))
-    away = q[:, None, :] - c[None, :, :]
-    away -= SIDE * np.round(away / SIDE)
-    near = np.argmin((away ** 2).sum(-1), 1)
-    a = away[np.arange(len(q)), near]
-    r = np.sqrt((a ** 2).sum(1, keepdims=True))
-    inside = r < 9
-    x = np.where(inside, c[near] + a * 0.02 * rng.uniform(0.2, 1, r.shape) + rng.normal(0, 0.05, q.shape), q)
-    clumps = write("clumps.hdf5", q, x, 100 * (x - q))
-    run(clumps, "c0", 48, old=True)
+    clumps = _engine_boxes.write(TMP / "clumps.hdf5", _engine_boxes.sheet("clumps", n)).name
     run(clumps, "c1", 48)
-    d = grid_of("c0", "a_den")
-    close(f"F3 dense clumps (densities {d.min():.2g} to {d.max():.2g})", "c0", "c1", 1e-4, 1e-4)
+    d = grid_of("c1", "a_den")
+    as_stored(f"F3 dense clumps (densities {d.min():.2g} to {d.max():.2g})", "clumps", "c1", clumps, 48, 1e-4, 1e-4)
 
     before = None                                          # (the mean density of the lattice before this one)
     for label, grid, shift in (("one cell a spacing", 32, 0), ("two cells a spacing", 64, 0), ("moved by whole cells in x", 32, 1)):
@@ -227,20 +225,16 @@ def main():
     d = grid_of("p1", "a_den").mean() / grid_of("f1", "a_den").mean()
     check("F5 particles at one place: no mass lost", abs(d - 1) < 1e-6, f"mean density {d - 1:+.1e} from the first run's")
 
-    v = 100 * psi
+    v = box["v"].copy()
     v[12345, 0] = np.nan
     nan = write("nan.hdf5", q, q + psi, v)
-    out = [re.search(r"(\d+) share\(s\)", run(nan, name, 32, old=way, flat=None)) for name, way in (("n0", True), ("n1", False))]
-    check("F6 a velocity that is not a number: as many shares left out", all(out) and out[0][1] == out[1][1], f"{out[0] and out[0][1]} and {out[1] and out[1][1]}")
-    close("F6 ... and the grids", "n0", "n1", 1e-4, 1e-5)
+    left = re.search(r"(\d+) share\(s\)", run(nan, "n1", 32, flat=None))
+    check("F6 a velocity that is not a number: as many shares left out as in CGAL's way (1400)", bool(left) and left[1] == "1400", left[1] if left else "")
+    as_stored("F6 ... and the grids", "nan", "n1", nan, 32, 1e-4)
 
     stream = write("stream.hdf5", q, q + psi, 1e-3 * psi + [1000.0, 1000.0, 1000.0])
-    run(stream, "s0", 32, old=True)
     run(stream, "s1", 32)
-    for s in ("a_velGradStreams", "a_velDivStreams"):
-        u, w = grid_of("s0", s), grid_of("s1", s)
-        rms = np.sqrt(np.mean(u * u))
-        check(f"F7 a stream of 1000 km/s with a scatter of {1e-3 * psi.std():.1g}: {s}", np.abs(u - w).max() < 1e-3 * rms, f"{np.abs(u - w).max() / rms:.1e}")
+    as_stored(f"F7 a stream of 1000 km/s with a scatter of {1e-3 * psi.std():.1g}", "stream", "s1", stream, 32, 1e-3, files=["a_velGradStreams", "a_velDivStreams"], sums=1e-3)
 
     mixed = rng.permutation(len(q))
     mixed = write("mixed.hdf5", q[mixed], (q + psi)[mixed], 100 * psi[mixed])
@@ -251,18 +245,16 @@ def main():
 
     few = rng.uniform(0, SIDE, (80, 3))
     few = write("few.hdf5", few, few, 100 * np.sin(k * few))
-    run(few, "w0", 16, old=True)
     run(few, "w1", 16, more=["--partition", "2", "2", "2"], flat=None)
-    u, w = grid_of("w0", "a_den"), grid_of("w1", "a_den")
-    check("F9 80 particles in 2 x 2 x 2 partitions: the density of one domain", np.abs(u - w).max() < 1e-5 * u.max(), f"{np.abs(u - w).max():.1e}")
+    as_stored("F9 80 particles in 2 x 2 x 2 partitions: the density of one domain", "few", "w1", few, 16, 1e-4, 2e-5, files=["a_den", "a_streams"])
 
     both = FIELDS + WEIGHTED
-    run(folds, "e0", 48, old=True, fields=both)
     log = run(folds, "e1", 48, fields=both)
     engine = ENGINE.search(log)
     check("F10 the density-weighted fields: made by the shared faces", bool(engine) and "flat Delaunay, shared faces" in engine[1], engine[1] if engine else "")
-    weighted("F10 ... as the tetrahedra one by one", "e0", "e1", 3e-3)
-    close("F10 ... the other fields beside them", "f1", "e1", 1e-5, 1e-5)
+    as_stored("F10 ... as the tetrahedra one by one", "folds weighted", "e1", folds, 48, 3e-3, fields=both, files=ALL_WEIGHTED, sums=1e-3)
+    as_stored("F10 ... the other fields beside them", "folds", "e1", folds, 48, 1e-4, files=[*SUFFIX.values(), "caustic", "causticClass"])
+    check("F10 ... and as without them", *close(grids("f1", 48), grids("e1", 48), within(1e-5)))
     for t in (1, 3):
         run(folds, "t1", 48, threads=t, fields=both)
         check(f"F10 ... the same bytes with {t} thread(s)", same_bytes("e1", "t1", [*SUFFIX.values(), *ALL_WEIGHTED]))
@@ -291,7 +283,7 @@ def main():
     v[core] += rng.normal(0, 1000, v.shape)[core]
     v = v.astype("f4").astype(float)
     cold = write("cold.hdf5", small, x, v)
-    truth = _ps_moments_ref.averages(np.mod(small, SIDE), np.mod(x, SIDE), v, SIDE, grid)
+    truth = {s: a.ravel() for s, a in _ps_moments_ref.averages(np.mod(small, SIDE), np.mod(x, SIDE), v, SIDE, grid).items()}
     for label, more in (("one domain", ["--partition", "1", "1", "1"]), ("2 x 2 x 2 partitions", ["--partition", "2", "2", "2"])):
         log = run(cold, "h1", grid, more=more, fields=both, flat=None)
         check(f"F11 a cold flow and a hot core of {int(core.sum())} particles, {label}: made by the shared faces", "Delaunay, shared faces" in log)
@@ -309,20 +301,19 @@ def main():
     check("F12 a uniform flow: its momentum", w < 1e-6, f"{w:.1e}")
     w = np.abs(grid_of("h2", "a_velDispTensor")).max()
     check("F12 ... no dispersion", w < 1e-4, f"{w:.1e} (km/s)^2 of the million")
-    out = [re.search(r"(\d+) share\(s\)", run(nan, name, 32, old=way, flat=None, fields=both)) for name, way in (("n0", True), ("n1", False))]
-    check("F12 a velocity that is not a number: as many shares left out", all(out) and out[0][1] == out[1][1], f"{out[0] and out[0][1]} and {out[1] and out[1][1]}")
-    weighted("F12 ... and the grids", "n0", "n1", 3e-3)
-    run(few, "w0", 16, old=True, fields=both)
+    left = re.search(r"(\d+) share\(s\)", run(nan, "n1", 32, flat=None, fields=both))
+    check("F12 a velocity that is not a number: as many shares left out as in CGAL's way (2770)", bool(left) and left[1] == "2770", left[1] if left else "")
+    as_stored("F12 ... and the grids", "nan weighted", "n1", nan, 32, 3e-3, fields=both, files=ALL_WEIGHTED)
     run(few, "w1", 16, more=["--partition", "2", "2", "2"], flat=None, fields=both)
-    weighted("F12 80 particles in 2 x 2 x 2 partitions", "w0", "w1", 1e-3)
+    as_stored("F12 80 particles in 2 x 2 x 2 partitions", "few weighted", "w1", few, 16, 1e-3, fields=both, files=ALL_WEIGHTED)
 
     # the same hot core pressed twenty times tighter: its drawn-out tetrahedra must not leave their rounding in the cells around
     x[core] = c + rng.normal(0, 2e-5, x.shape)[core]
     cold = write("cold.hdf5", small, x, v)
-    truth = _ps_moments_ref.averages(np.mod(small, SIDE), np.mod(x, SIDE), v, SIDE, grid)
+    truth = {s: a.ravel() for s, a in _ps_moments_ref.averages(np.mod(small, SIDE), np.mod(x, SIDE), v, SIDE, grid).items()}
     for label, fields in (("the momentum", ["density_a", "momentum_a"]), ("the weighted fields but the dispersion", [f for f in WEIGHTED if f != "dispersion_a"])):
         log = run(cold, "k1", grid, fields=fields, flat=None)
-        u, w = truth["a_momentum"].ravel(), grid_of("k1", "a_momentum")
+        u, w = truth["a_momentum"], grid_of("k1", "a_momentum")
         e = np.abs(u - w).max() / np.sqrt(np.mean(u * u))
         check(f"F13 {label}, without the dispersion, beside a core of 2e-6 cells", "Delaunay, shared faces" in log and e < 1e-5, f"{e:.1e} of its rms from the brute force")
     u, w = truth["a_velDivRho"], grid_of("k1", "a_velDivRho")
@@ -334,19 +325,28 @@ def main():
     check("F14 velocities too small for a fixed-point unit: made cell by cell, and the log says why",
           "cell by cell" in log and "sums too small for fixed point" in log and same_bytes("j0", "j1", ["a_den", "a_momentum", "a_velDisp"]))
 
-    shown = []
+    shown, cells = [], []
     for seed, number in ((106, 150), (114, 60)):      # (too few particles for their tessellation to cover the box)
         few = np.random.default_rng(seed)
         at = few.uniform(0, SIDE, (number, 3))
-        moved = at + few.normal(0, 8, at.shape)
-        some = write("some.hdf5", at, moved, few.normal(0, 60, at.shape))
-        for name, old in (("y0", True), ("y1", False)):
-            run(some, name, 16, old=old, more=["--partition", "2", "2", "2"], flat=None, fields=["density_a", "velocity_a", "dispersion_a", "momentum_a"])
-        empty = grid_of("y0", "a_den") == 0
+        moved, v = at + 8 * _engine_boxes.bell(few, at.shape), 60 * _engine_boxes.bell(few, at.shape)
+        some, mark = write("some.hdf5", at, moved, v), _engine_boxes.mark(dict(at=at, moved=moved))
+        key, way = f"empty cells of {number}", dict(more=["--partition", "2", "2", "2"], flat=None, fields=["density_a", "velocity_a", "dispersion_a", "momentum_a"])
+        if stored.writing(key):
+            run(some, "y0", 16, old=True, **way)
+            stored.keep(key, {"empty": (grid_of("y0", "a_den") == 0).reshape(16, 16, 16)}, mark)
+        run(some, "y1", 16, **way)
+        why = stored.missing(key, mark)
+        if why:
+            check("F15", False, why)
+            continue
+        empty = stored.whole(key)["empty"].ravel() == 1          # (not by this run's own streams: rounding left in a cell would count as one)
         shown += [np.abs(grid_of("y1", s).reshape(empty.size, -1)[empty]).max() for s in ("a_vel", "a_velDispTensor", "a_momentum")]
-        shown += [0.0 if empty.sum() > 20 else 1.0]
-    check("F15 cells that nothing reaches: no velocity, dispersion or momentum", max(shown) == 0, f"at most {max(shown):.3g}")
+        cells.append(int(empty.sum()))
+    check(f"F15 the {' and '.join(map(str, cells))} cells that no tetrahedron of CGAL's reaches: no velocity, dispersion or momentum", max(shown, default=1) == 0 and min(cells) > 20, f"at most {max(shown, default=1):.3g}")
 
+    left = stored.finish()
+    check("every stored grid was asked for", not left, left)
     print(f"RESULT: {'FAIL' if failed else 'OK'}")
     return 1 if failed else 0
 

@@ -322,12 +322,13 @@ if rc == 0:
     at, kept = os.stat(den).st_mtime_ns, den.read_bytes()
     fine[::-1].astype(np.float32).tofile(den)             # (other values, unseen by the copy's stamp: who reads them is told)
     os.utime(den, ns=(at, at))
-    rc, log = run(TMP / "fine/snapdir_099", TMP / "copy.h5", "--copies", "--no-map", sigma=8.0)
-    rc2, log2 = run(TMP / "fine/snapdir_099", TMP / "whole.h5", sigma=8.0)
+    rc, log = run(TMP / "fine/snapdir_099", TMP / "copy.h5", "--no-map", sigma=8.0)
+    os.utime(den)                                         # (a copy of an earlier grid)
+    rc2, log2 = run(TMP / "fine/snapdir_099", TMP / "whole.h5", "--copies", sigma=8.0)
     den.write_bytes(kept)
     os.utime(den, ns=(at, at))
     co, wh = table(TMP / "copy.h5")[0], table(TMP / "whole.h5")[0]
-    check("  --copies: off the coarse copy of those blocks, the same table; else the whole grid is read; --no-map: no map",
+    check("  off the coarse copy of those blocks, the same table; the whole grid where the copy is an earlier one's (also with an older script's --copies); --no-map: no map",
           p.returncode == rc == rc2 == 0 and not np.array_equal(wh["pos_mpc"], fi["pos_mpc"]) and set(fi) - set(co) == {"map", "map_basin"}
           and all(co[k].shape == fi[k].shape and np.allclose(co[k], fi[k], rtol=1e-4, atol=1e-6, equal_nan=True) for k in co),
           (p.stderr + log + log2)[-500:])

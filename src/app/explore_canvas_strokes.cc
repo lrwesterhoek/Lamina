@@ -1,11 +1,9 @@
 #include "explore_canvas_strokes.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <thread>
 #include <utility>
 
 #include <QColor>
@@ -28,7 +26,6 @@
 #include "quiver.h"
 #include "stroke_fill.h"
 #include "vector_arrows.h"
-#include "../env_knobs.h"
 
 namespace lamina::app {
 
@@ -173,35 +170,10 @@ QImage stroke_arrows(const ArrowLayer& a, const ContourKey& key) {
             sets.back().pts.push_back(lines[k].p2());
             sets.back().end_line();
         }
-    if (std::all_of(sets.begin(), sets.end(), [&](const StrokeSet& q) { return fills_strokes(pic, to_device, q.pen); })) {
-        fill_strokes(pic, to_device, painter_clip(to_device, key.t), sets);
-        pic.setDevicePixelRatio(key.dpr);
-    } else {
-        pic.setDevicePixelRatio(key.dpr);
-        QPainter q(&pic);
-        q.setClipRect(key.t);
-        q.setRenderHint(QPainter::Antialiasing, true);
-        for (const QPen& pen : arrow_pens()) q.setPen(pen), q.drawLines(lines.data(), int(lines.size()));
-    }
+    fill_strokes(pic, to_device, painter_clip(to_device, key.t), sets);
+    pic.setDevicePixelRatio(key.dpr);
     return pic;
 }
-
-namespace {
-
-struct StrokeLine {
-    std::vector<QPointF> pts;           // logical canvas pixels (tr.map of the level's path: the same numbers)
-    bool closed = false;                 // its last point is its first (the stroker joins them)
-    double x0 = 0, x1 = 0, y0 = 0, y1 = 0;   // its bounding box in device pixels
-};
-
-struct StrokeLevel {
-    QPen pen;
-    bool dashed = false;
-    double reach = 0;                    // device pixels a stroke reaches past its line: half its width and a margin
-    std::vector<StrokeLine> lines;
-};
-
-}  // namespace
 
 ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect) {
     const CanvasLayout L = canvas_layout(g, w, h, aspect);
@@ -219,172 +191,30 @@ QImage clear_layer(QSize size) {
     return layer;
 }
 
-// The contour layer: per level one QPainter::drawPath of its lines, stroked opaque and
-// antialiased. Qt fills a stroke as one outline, and an outline of many thousand lines crossing the whole picture costs
-// it seconds (its rasterizer sorts the cells of every pixel row, and a row of a crowded map holds thousands), so the
-// layer is drawn in tiles of the picture instead, on several threads, with the same pixels:
-//  - a tile is clipped to itself; a line that never comes near it adds nothing to its pixels, so only the lines whose
-//    stroke can reach the tile are drawn there (all of them in one path per level, as before);
-//  - a solid line is cut to the runs of its segments that come within reach of the tile (each run ends at a point well
-//    outside it, so the outline inside the tile is the same); a dashed line is drawn whole (its dashes start at its
-//    beginning);
-//  - the levels are drawn in their order in every tile, so where lines of two levels meet they lie as before.
-QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads, const QRect& part) {
-    // the same pixels from the outlines' cells (stroke_fill.h): no walk of a tile's lines per pool of cells
-    static const bool qt_only = Env::flag("LAMINA_QT_STROKES");      // (checks: the tiles below)
-    if (!qt_only && !layers.empty() && !key.dev.isEmpty()) {
-        const QRect of = part.isNull() ? QRect(QPoint(0, 0), key.dev) : part & QRect(QPoint(0, 0), key.dev);
-        QImage layer = clear_layer(of.size());
-        QTransform to_canvas, to_device;
-        to_canvas.translate(key.f.left(), key.f.top());
-        to_canvas.scale(key.f.width() / std::max(1, key.w), key.f.height() / std::max(1, key.h));
-        to_device.scale(key.dpr, key.dpr);
-        std::vector<StrokeSet> sets(layers.size());
-        bool all = true;
-#pragma omp parallel for schedule(dynamic, 1) reduction(&& : all)
-        for (size_t k = 0; k < layers.size(); k++) {
-            const ContourLayer& c = layers[k];
-            StrokeSet& s = sets[k];
-            s.pen = QPen(c.colour, std::max(0.6, c.width_pt * key.pt), c.dashed ? look::kScreenDash : Qt::SolidLine,
-                         Qt::RoundCap, Qt::RoundJoin);
-            all = all && fills_strokes(layer, to_device, s.pen);
-            s.pts.reserve(size_t(c.path.elementCount()));
-            for (int i = 0; i < c.path.elementCount(); i++) {
-                const QPainterPath::Element e = c.path.elementAt(i);
-                if (e.isMoveTo()) s.end_line();
-                s.pts.push_back(to_canvas.map(QPointF(e.x, e.y)));
-            }
-            s.end_line();
-        }
-        if (all) {
-            fill_strokes(layer, to_device, painter_clip(to_device, key.t), sets, threads, of.topLeft());
-            layer.setDevicePixelRatio(key.dpr);
-            return layer;
-        }
-    }
-    if (!part.isNull()) return stroke_contours(layers, key, threads).copy(part & QRect(QPoint(0, 0), key.dev));
-    const QSize size = key.dev;
-    const double dpr = key.dpr, pt = key.pt;
-    const QRectF clip = key.t;
-    QTransform tr;
-    tr.translate(key.f.left(), key.f.top());
-    tr.scale(key.f.width() / std::max(1, key.w), key.f.height() / std::max(1, key.h));
-    int tile = 128;
-    QImage layer(size, QImage::Format_ARGB32_Premultiplied);
-    layer.setDevicePixelRatio(dpr);
-    layer.fill(Qt::transparent);
-    if (layers.empty() || size.isEmpty()) return layer;
-    std::vector<StrokeLevel> levels;
-    for (const auto& c : layers) {
-        StrokeLevel L;
-        L.pen = QPen(c.colour, std::max(0.6, c.width_pt * pt), c.dashed ? look::kScreenDash : Qt::SolidLine, Qt::RoundCap,
+QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, const QRect& part) {
+    const QRect of = part.isNull() ? QRect(QPoint(0, 0), key.dev) : part & QRect(QPoint(0, 0), key.dev);
+    QImage layer = clear_layer(of.size());
+    QTransform to_canvas, to_device;
+    to_canvas.translate(key.f.left(), key.f.top());
+    to_canvas.scale(key.f.width() / std::max(1, key.w), key.f.height() / std::max(1, key.h));
+    to_device.scale(key.dpr, key.dpr);
+    std::vector<StrokeSet> sets(layers.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t k = 0; k < layers.size(); k++) {
+        const ContourLayer& c = layers[k];
+        StrokeSet& s = sets[k];
+        s.pen = QPen(c.colour, std::max(0.6, c.width_pt * key.pt), c.dashed ? look::kScreenDash : Qt::SolidLine, Qt::RoundCap,
                      Qt::RoundJoin);
-        L.dashed = c.dashed;
-        L.reach = 0.5 * L.pen.widthF() * dpr + 3.0;
-        const QPainterPath p = tr.map(c.path);
-        StrokeLine cur;
-        auto flush = [&] {
-            if (cur.pts.empty()) return;
-            cur.closed = cur.pts.size() > 2 && cur.pts.front() == cur.pts.back();
-            double x0 = cur.pts[0].x(), x1 = x0, y0 = cur.pts[0].y(), y1 = y0;
-            for (const QPointF& q : cur.pts) {
-                x0 = std::min(x0, q.x()), x1 = std::max(x1, q.x());
-                y0 = std::min(y0, q.y()), y1 = std::max(y1, q.y());
-            }
-            cur.x0 = x0 * dpr, cur.x1 = x1 * dpr, cur.y0 = y0 * dpr, cur.y1 = y1 * dpr;
-            L.lines.push_back(std::move(cur));
-            cur = StrokeLine{};
-        };
-        for (int i = 0; i < p.elementCount(); i++) {
-            const QPainterPath::Element e = p.elementAt(i);
-            if (e.isMoveTo()) flush();
-            cur.pts.emplace_back(e.x, e.y);
+        s.pts.reserve(size_t(c.path.elementCount()));
+        for (int i = 0; i < c.path.elementCount(); i++) {
+            const QPainterPath::Element e = c.path.elementAt(i);
+            if (e.isMoveTo()) s.end_line();
+            s.pts.push_back(to_canvas.map(QPointF(e.x, e.y)));
         }
-        flush();
-        levels.push_back(std::move(L));
+        s.end_line();
     }
-    tile = std::max(16, tile);
-    const int tw = (size.width() + tile - 1) / tile, th = (size.height() + tile - 1) / tile;
-    std::atomic<int> next{0};
-    uchar* bits = layer.bits();                  // (detached once here: the threads' pictures share these bytes)
-    const qsizetype bpl = layer.bytesPerLine();
-    auto work = [&] {
-        // a thread takes one tile at a time (a row at a time left the crowded rows to a few threads: the Mac's
-        // scroll bench, 187 -> 152 ms), each tile a painter on its own picture over the shared bytes
-        for (int idx; (idx = next++) < tw * th;) {
-            const int row = idx / tw, col = idx % tw;
-            const QRect dev(col * tile, row * tile, tile, tile);
-            const QRect part = dev.intersected(QRect(QPoint(0, 0), size));
-            QImage view(bits, size.width(), size.height(), bpl, QImage::Format_ARGB32_Premultiplied);
-            view.setDevicePixelRatio(dpr);
-            QPainter q(&view);
-            q.setRenderHint(QPainter::Antialiasing, true);
-            q.setClipRect(clip);
-            q.setClipRect(QRectF(part.x() / dpr, part.y() / dpr, part.width() / dpr, part.height() / dpr),
-                          Qt::IntersectClip);
-            for (const StrokeLevel& L : levels) {
-                // the device pixels a stroke may touch to change one of the tile's
-                const double nx0 = part.left() - L.reach, nx1 = part.left() + part.width() + L.reach;
-                const double ny0 = part.top() - L.reach, ny1 = part.top() + part.height() + L.reach;
-                auto near = [&](double x0, double x1, double y0, double y1) {
-                    return x1 >= nx0 && x0 <= nx1 && y1 >= ny0 && y0 <= ny1;
-                };
-                QPainterPath path;
-                for (const StrokeLine& ln : L.lines) {
-                    if (!near(ln.x0, ln.x1, ln.y0, ln.y1)) continue;
-                    const size_t n = ln.pts.size();
-                    auto seg_near = [&](size_t i) {        // segment i: points i, i + 1
-                        const QPointF& a = ln.pts[i];
-                        const QPointF& b = ln.pts[i + 1];
-                        return near(std::min(a.x(), b.x()) * dpr, std::max(a.x(), b.x()) * dpr,
-                                    std::min(a.y(), b.y()) * dpr, std::max(a.y(), b.y()) * dpr);
-                    };
-                    bool whole = L.dashed || n < 3;
-                    if (!whole) {
-                        whole = true;
-                        for (size_t i = 0; i + 1 < n && whole; i++) whole = seg_near(i);
-                    }
-                    if (whole) {
-                        path.moveTo(ln.pts[0]);
-                        for (size_t i = 1; i < n; i++) path.lineTo(ln.pts[i]);
-                        continue;
-                    }
-                    // the runs of segments within reach; a closed line starts after a segment out of reach, so that no
-                    // run is cut at its first point
-                    size_t start = 0;
-                    if (ln.closed)
-                        while (seg_near(start)) start++;
-                    const size_t segs = n - 1;
-                    bool open = false;
-                    for (size_t s = 0; s < segs; s++) {
-                        const size_t i = ln.closed ? (start + s) % segs : s;
-                        if (!seg_near(i)) {
-                            open = false;
-                            continue;
-                        }
-                        if (!open) path.moveTo(ln.pts[i]);
-                        path.lineTo(ln.pts[i + 1]);
-                        open = true;
-                    }
-                }
-                if (path.isEmpty()) continue;
-                // a pen of its own: a QPen's private part is shared by its copies and fills its dash pattern on
-                // first use, unguarded, so threads drawing with copies of one dashed pen raced on it
-                q.setPen(QPen(L.pen.color(), L.pen.widthF(), L.pen.style(), Qt::RoundCap, Qt::RoundJoin));
-                q.setBrush(Qt::NoBrush);
-                q.drawPath(path);
-            }
-        }
-    };
-    if (threads <= 0) threads = int(std::max(1u, std::min(16u, std::thread::hardware_concurrency())));
-    threads = std::min(threads, tw * th);   // (a tile each: capped at the rows, a crowded row kept a few threads busy)
-    if (threads <= 1) {
-        work();
-    } else {
-        std::vector<std::thread> pool;
-        for (int i = 0; i < threads; i++) pool.emplace_back(work);
-        for (auto& t : pool) t.join();
-    }
+    fill_strokes(layer, to_device, painter_clip(to_device, key.t), sets, 0, of.topLeft());
+    layer.setDevicePixelRatio(key.dpr);
     return layer;
 }
 

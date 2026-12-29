@@ -38,7 +38,7 @@ std::shared_ptr<const CubeBytes> mapped_grid(const std::string& path, int64_t nb
 std::shared_ptr<const CubeBytes> unread_grid(const std::string& path, int64_t nbytes);
 // a grid file whose bytes are all in memory: the cube cache's grid, or the file's pages in the system's file cache.
 // Those are copied out in pieces where a pass over a new mapping costs more (macOS takes the page faults of a mapping
-// one at a time for all threads together, some microseconds each; LAMINA_CACHED_READ=0 or 1: never or always)
+// one at a time for all threads together, some microseconds each)
 class CachedGrid {
 public:
     static std::shared_ptr<const CachedGrid> of(const std::string& path, int64_t nbytes);     // null: not all in memory

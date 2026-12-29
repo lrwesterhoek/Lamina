@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Standard DTFE's sweep of the whole periodic box (src/CGAL_triangulation/std_sweep.h: its own tessellation, the
-tetrahedra cut by their shared faces, the grids written plane by plane) against the partitioned way it replaces
-(LAMINA_STD_SWEEP=0: CGAL's tessellation, every tetrahedron cut by the cells), which shares none of that code.
+tetrahedra cut by their shared faces, the grids written plane by plane) against stored grids (tests/golden/grids/dtfe_sweep_test.npz:
+_grids.py) that the partitioned way made (LAMINA_STD_SWEEP=0: CGAL's tessellation, every tetrahedron cut by the cells), which shares
+none of that code. (dtfe_fields_test.py has every field, and the brute force.)
 
   W1  Poisson points of unequal mass: every field, to float rounding
   W2  a perfect lattice whose planes are the grid's own, and one between them: every face lies along a grid line
   W3  dense clumps in an almost empty box: the empty cells beside them too
-  W4  particles at one place: their masses together, none lost; the partitioned way too, however it inserts them
+  W4  particles at one place: their masses together, none lost; the partitioned way too, however it inserts them (as long as there is one)
   W5  a box and a grid of three different sides
   W6  a scalar, the density alone, the velocity alone: the same bytes as in the run of all
   W7  the bytes do not depend on the threads, nor on the memory, nor on whether the grids are written as they are made
   W8  tasks of other sizes: to float rounding
   W9  a run killed half way leaves no output under its name; the next one takes the leftovers away
-  W10 what the sweep does not make goes the partitioned way, over the memory budget only what partitions make with less; the summary
-      says which way it went
+  W10 what the sweep does not make goes the partitioned way (as long as there is one), over the memory budget only what partitions make
+      with less; the summary says which way it went
   W11 tetrahedra that reach over the box's face past the planes that wait for them: a void there, an empty half of the box, a
-      lattice off the face, a dense cube in a sparse box; against the old way or the same particles moved by whole cells
-  W12 '--interlace' (two passes that need their grids), as the old way
+      lattice off the face, a dense cube in a sparse box; against the stored grids or the same particles moved by whole cells
+  W12 '--interlace' (two passes that need their grids)
   W13 an output folder that goes away in the meantime, or was never there: the grids are in the rescue folder
   W14 very uneven particles: the memory stays near the plan
   W15 halos with cores far smaller than a cell: a coarse grid is the average of a fine one
@@ -24,7 +25,7 @@ tetrahedra cut by their shared faces, the grids written plane by plane) against 
   W17 most of the particles in one sphere and memory for no task of the usual size there: smaller tasks, the same grids to rounding
   W18 half of two million particles spread evenly in one cell of a very coarse grid: that cell too has its density
 
-Usage: tests/dtfe_sweep_test.py [--no-build] [--edges]
+Usage: tests/dtfe_sweep_test.py [--no-build] [--edges] [--write [KEY ...]] (--write: with a program that has the partitioned way)
 """
 import os
 import re
@@ -36,8 +37,10 @@ import sys
 import time
 from pathlib import Path
 
-import h5py
 import numpy as np
+
+import _engine_boxes
+from _grids import Stored
 
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(os.environ.get("LAMINA_TEST_TMP", "/tmp/dtfe-tests")) / "dtfe_sweep"
@@ -46,8 +49,10 @@ BIN = ROOT / "DTFE"
 ALL = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"]
 SUFFIX = {"density_a": "a_den", "velocity_a": "a_vel", "gradient_a": "a_velGrad", "divergence_a": "a_velDiv",
           "shear_a": "a_velShear", "vorticity_a": "a_velVort", "scalar_a": "a_scalar"}
+PARTS = {"density_a": 1, "velocity_a": 3, "gradient_a": 9, "divergence_a": 1, "shear_a": 5, "vorticity_a": 3, "scalar_a": 1}
 SWEPT = "in one sweep along x"
 WAY = "partitions        : "
+stored = Stored("dtfe_sweep_test")
 failed = 0
 
 
@@ -58,7 +63,7 @@ def check(label, ok, note=""):
 
 
 def velocity(x, side):
-    return 100 * np.sin(2 * np.pi * (x / side)[:, [1, 2, 0]]) + 30 * np.cos(4 * np.pi * x / side)
+    return 100 * _engine_boxes.wave(x[:, [1, 2, 0]], side[[1, 2, 0]]) + 30 * _engine_boxes.wave(2 * x + side / 4, side)
 
 
 def write(name, x, side, mass=None, of=None):
@@ -118,6 +123,27 @@ def close(label, a, b, tol, fields=ALL, relative=None):
     check(label, ok, note)
 
 
+def limits(name):
+    """In units of the field's rms; the density in those of the cell itself. A stored number is off by 4e-6 of the rms, or 5e-7 of itself"""
+    return ("own", 1.2e-5, 3e-6) if name == "a_den" else ("rms", 1.5e-5, 6e-6)
+
+
+def as_stored(label, key, out, snap, grid, fields=ALL, planes=(0,), own_sums=3e-6, **how):
+    """A run's grids against those of the partitioned way that are stored under a key (the sums of all planes, and some whole); --write
+    makes them, how: with these options"""
+    cells = (grid,) * 3 if np.isscalar(grid) else tuple(grid)
+
+    def grids(of):
+        return {SUFFIX[f]: grid_of(of, f).reshape(*cells, PARTS[f]) for f in fields}
+    if stored.writing(key):
+        log = run(snap, "old", grid, fields, sweep=False, **how)
+        if SWEPT in log:
+            return check(label, False, "this program has no partitioned way to make them")
+        stored.keep(key, grids("old"), planes=planes, own=("a_den",), fine=[SUFFIX[f] for f in fields])
+    why = stored.missing(key)
+    check(label, *((False, why) if why else stored.hold(key, grids(out), limits, own_sums=own_sums)))
+
+
 def edges():
     """W11 to W14 (alone with '--edges')."""
     rng = np.random.default_rng(6)
@@ -151,12 +177,11 @@ def edges():
     for size in ("200000", "4000"):
         moved(f"a void across the face, tasks of {size}", hole, 64, 32, 1e-4, env={"LAMINA_SWEEP_TASK": size})
     write("hole.bin", hole, side)
-    run("hole.bin", "h0", 64, sweep=False, padding=40)     # (at 15 the old way's partition misses particles across the void)
     for threads in ("1", "2", "4"):
         for size in ("200000", "4000"):
             run("hole.bin", "h" + threads + size, 64, env={"OMP_NUM_THREADS": threads, "LAMINA_SWEEP_TASK": size})
             check(f"W11 ... the same bytes with {threads} thread(s), tasks of {size}", same_bytes("h1" + size, "h" + threads + size))
-        close(f"W11 ... against the old way, {threads} thread(s)", "h0", "h" + threads + "4000", 1e-5, relative=1e-5)
+        as_stored(f"W11 ... as the stored grids, {threads} thread(s)", "hole", "h" + threads + "4000", "hole.bin", 64, own_sums=3e-7, padding=40)     # (cells of 0.002 in the void; at a padding of 15 the partitioned way misses particles across it)
     half = rng.uniform(0, 1, (40000, 3)) * [16, side, side] + [42, 0, 0]
     moved("particles in a sixth of the box only", half, 50, 25, 1e-4)
     moved("... in tasks of 4000", half, 50, 25, 1e-4, env={"LAMINA_SWEEP_TASK": "4000"})
@@ -170,9 +195,8 @@ def edges():
     moved("a dense cube in a sparse box", cube, 50, 25, 1e-4, mass=weight)
     moved("... in tasks of 4000", cube, 50, 25, 1e-4, env={"LAMINA_SWEEP_TASK": "4000"}, mass=weight)
 
-    run(poisson, "i0", 40, ["density_a"], sweep=False, more=["--interlace"])
     check("W12 --interlace in sweeps", SWEPT in run(poisson, "i1", 40, ["density_a"], more=["--interlace"]))
-    close("W12 --interlace", "i0", "i1", 1e-5, ["density_a"], 1e-5)
+    as_stored("W12 --interlace", "interlace", "i1", poisson, 40, ["density_a"], more=["--interlace"])
 
     away, gone, rescue = TMP / "away", TMP / "gone", TMP / "tmp"
     for folder in (away, gone, rescue):
@@ -232,33 +256,27 @@ def main():
     rng = np.random.default_rng(5)
     side = 100.0
 
-    x = rng.uniform(0, side, (60000, 3))
-    m = rng.uniform(0.5, 2, len(x))
+    box = _engine_boxes.points("poisson", 40000)
+    x, m = box["x"].astype(float), box["m"]
     poisson = write("poisson.bin", x, side, m)
     log = run(poisson, "p1", 40)
     check("W1 the run is one sweep", SWEPT in log)
-    check("W1 (the old way is not)", SWEPT not in run(poisson, "p0", 40, sweep=False))
-    close("W1 Poisson points, unequal masses", "p0", "p1", 1e-5, relative=1e-5)
+    as_stored("W1 Poisson points, unequal masses", "poisson", "p1", poisson, 40)
     mean = grid_of("p1", "density_a").mean()
     check("W1 the mass adds up", abs(mean - 1) < 1e-7, f"mean density 1 {mean - 1:+.1e}")
 
     lattice = np.stack(np.meshgrid(*[np.arange(24)] * 3, indexing="ij"), -1).reshape(-1, 3) * side / 24
     write("lattice.bin", lattice, side)
     for grid in (24, 48, 32):
-        run("lattice.bin", "l0", grid, sweep=False)
         run("lattice.bin", "l1", grid)
-        close(f"W2 a 24^3 lattice on a {grid}^3 grid", "l0", "l1", 1e-5, relative=1e-5)
+        as_stored(f"W2 a 24^3 lattice on a {grid}^3 grid", f"lattice {grid}", "l1", "lattice.bin", grid)
         d = grid_of("l1", "density_a")
         check(f"W2 ... whose density is 1 everywhere on {grid}^3", np.abs(d - 1).max() < 2e-6, f"{np.abs(d - 1).max():.1e}")
 
-    c = rng.uniform(0, side, (12, 3))
-    clumps = np.concatenate([c[rng.integers(0, 12, 40000)] + rng.standard_t(1.5, (40000, 3)) * 0.05,
-                             rng.uniform(0, side, (4000, 3))])
-    write("clumps.bin", clumps, side)
-    run("clumps.bin", "c0", 48, sweep=False)
+    write("clumps.bin", _engine_boxes.points("clumps", 44000)["x"], side)
     run("clumps.bin", "c1", 48)
-    d = grid_of("c0", "density_a")
-    close(f"W3 dense clumps (densities {d.min():.2g} to {d.max():.2g})", "c0", "c1", 1e-4, relative=1e-5)
+    d = grid_of("c1", "density_a")
+    as_stored(f"W3 dense clumps (densities {d.min():.2g} to {d.max():.2g})", "clumps", "c1", "clumps.bin", 48)
 
     y = x.copy()
     y[1000:1400] = y[:400]
@@ -268,32 +286,22 @@ def main():
     mean = grid_of("d1", "density_a").mean()
     check("W4 particles at one place: no mass lost", abs(mean - 1) < 1e-7, f"mean density 1 {mean - 1:+.1e}")
     check("W4 ... and the run says how many", "at another one's place" in log)
+    as_stored("W4 ... the grids", "doubles", "d1", "doubles.bin", 40)
     for what, more in (("partitioned way", ()), ("2 x 2 x 2 parts", ("--partition", "2", "2", "2")), ("parallel insert", ("--parallel-triangulation",))):
         log = run("doubles.bin", "d0", 40, sweep=False, more=more)
         close(f"W4 the {what} as the sweep", "d1", "d0", 3e-5, relative=1e-5)
         check("W4 ... and says so", "at another one's place" in log)
 
     sides = np.array([100.0, 60.0, 37.0])
-    write("slab.bin", rng.uniform(0, 1, (50000, 3)) * sides, sides)
-    run("slab.bin", "s0", [48, 30, 20], sweep=False)
+    write("slab.bin", _engine_boxes.points("slab", 50000)["x"], sides)
     check("W5 (one sweep)", SWEPT in run("slab.bin", "s1", [48, 30, 20]))
-    close("W5 a box of 100 x 60 x 37 on 48 x 30 x 20 cells", "s0", "s1", 1e-5, relative=1e-5)
+    as_stored("W5 a box of 100 x 60 x 37 on 48 x 30 x 20 cells", "slab", "s1", "slab.bin", [48, 30, 20])
 
-    with h5py.File(TMP / "scalar.hdf5", "w") as f:
-        h = f.create_group("Header").attrs
-        n = np.array([0, len(x), 0, 0, 0, 0])
-        for k, v in dict(NumPart_ThisFile=n, NumPart_Total=n, NumPart_Total_HighWord=0 * n, MassTable=0.0 * n, Time=1.0, Redshift=0.0,
-                         BoxSize=side, NumFilesPerSnapshot=1, Omega0=0.3, OmegaLambda=0.7, HubbleParam=0.7).items():
-            h[k] = v
-        g = f.create_group("PartType1")
-        g["Coordinates"], g["Velocities"] = x, velocity(x, side).astype("f4")
-        g["ParticleIDs"], g["Masses"] = np.arange(1, len(x) + 1), m.astype("f4")
-        g["Tracer"] = (3 + np.sin(2 * np.pi * x[:, 0] / side)).astype("f4")
+    _engine_boxes.write(TMP / "scalar.hdf5", box)
     scalar = ["--scalar-dataset", "Tracer"]
     both = ["density_a", "scalar_a"]
-    run("scalar.hdf5", "k0", 40, both, sweep=False, more=scalar)
     check("W6 a scalar in one sweep", SWEPT in run("scalar.hdf5", "k1", 40, both, more=scalar))
-    close("W6 a scalar", "k0", "k1", 1e-5, both)
+    as_stored("W6 a scalar", "scalar", "k1", "scalar.hdf5", 40, both, more=scalar)
     run(poisson, "pd", 40, ["density_a"])
     run(poisson, "pv", 40, ["velocity_a"])
     run(poisson, "pw", 40, ["density_a", "velocity_a"])
@@ -387,6 +395,8 @@ def main():
         held.append(int(re.search(r"at most (\d+) planes", log).group(1)) if SWEPT in log else 999)
     check("W16 with less memory the box's slabs are made one after the other", held[1] < 0.8 * held[0], f"{held[0]} and {held[1]} planes at once")
     close("W16 ... the same grids", "s1", "s2", 1e-5)
+    left = stored.finish()
+    check("every stored grid was asked for", not left, left)
     print(f"RESULT: {'FAIL' if failed else 'OK'}")
     return 1 if failed else 0
 

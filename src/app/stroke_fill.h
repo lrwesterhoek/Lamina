@@ -39,10 +39,10 @@ struct StrokeSet {
 // rounded, so an edge on half a device pixel falls as the painter has it
 QRect painter_clip(const QTransform& to_device, const QRectF& r);
 
-// true when fill_strokes makes QPainter's pixels: a picture of 32 bits (premultiplied or without alpha), a plain colour,
-// a pen of more than a device pixel (Qt draws thinner ones another way; 'thin': the caller wants those filled as their
-// outlines too, as fillPath of QPainterPathStroker's stroke does), no rotation
-bool fills_strokes(const QImage& img, const QTransform& to_device, const QPen& pen, bool thin = false);
+// true when fill_strokes can draw them: a picture of 32 bits (premultiplied or without alpha), a plain colour, no rotation.
+// The pixels are QPainter's for a pen of more than a device pixel; a thinner one, which Qt draws another way, is filled as
+// its outline too, as fillPath of QPainterPathStroker's stroke does
+bool fills_strokes(const QImage& img, const QTransform& to_device, const QPen& pen);
 
 // the sets drawn on 'img' in their order, inside 'clip' (device pixels), on 'threads' threads (0: all of the cores).
 // 'at': the device pixel that the image's first one is (an image of a part of the canvas gets that part's pixels)

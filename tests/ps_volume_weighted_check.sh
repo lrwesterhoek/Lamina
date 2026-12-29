@@ -38,8 +38,8 @@ run() {  # $1 = output root, rest = extra flags
     local log="${out}.log"
     set +e
     "${BIN}" "${SNAP_PAN}" "${out}" --grid "${GRID}" \
-        --field density velocity dispersion divergence shear --input-format 105 --mpc-unit 1 \
-        --verbose 1 --subsamples 1 --periodic "$@" > "$log" 2>&1
+        --field density_a velocity_a --exact --input-format 105 --mpc-unit 1 \
+        --verbose 1 --periodic "$@" > "$log" 2>&1
     local rc=$?
     set -e
     die_on_failed_run "$rc" "$log"
@@ -51,8 +51,8 @@ run "${TMP}/pvw_def"
 echo ">> H: the header line at the verbosities 0 to 3, and a standard-DTFE run"
 for v in 0 1 2 3; do
     rm -f "${TMP}/pvw_v${v}".*
-    "${BIN}" "${SNAP_PAN}" "${TMP}/pvw_v${v}" --grid 16 --field density --input-format 105 --mpc-unit 1 \
-        --subsamples 1 --periodic --verbose "${v}" > "${TMP}/pvw_v${v}.log" 2>&1 \
+    "${BIN}" "${SNAP_PAN}" "${TMP}/pvw_v${v}" --grid 16 --field density_a --exact --input-format 105 --mpc-unit 1 \
+        --periodic --verbose "${v}" > "${TMP}/pvw_v${v}.log" 2>&1 \
         || die_on_failed_run 1 "${TMP}/pvw_v${v}.log"
 done
 H_LOW=""                    # the lowest verbosity whose log holds the 'RUNNING:' line
@@ -100,7 +100,7 @@ def load(root, ext, ncomp=1):
     assert d.size == ncell * ncomp, (root + ext, d.size)
     return d
 
-streams = load(f"{tmp}/pvw_def", ".streams")
+streams = load(f"{tmp}/pvw_def", ".a_streams")
 multi = streams > 1.001                      # float contract: never compare == 1 exactly
 check("pancake actually multi-streams", 0.05 < float(multi.mean()) < 0.5,
       f"{100*multi.mean():.1f}% multi-stream cells")

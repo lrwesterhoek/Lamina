@@ -69,10 +69,10 @@ words = AppGolden("py_lamina_plot_job_test", TMP, alike=[s["title"] for s in TAB
 SETS = [s["key"] for s in TABLE["sets"]]
 
 
-def lamina_job(specs, env=ENV):
+def lamina_job(specs, env=ENV, kind="plots"):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
-    pr = subprocess.run([str(LAMINA), "job", "plots", "--python", "/opt/python/bin/python3", "--now", NOW],
+    pr = subprocess.run([str(LAMINA), "job", kind, "--python", "/opt/python/bin/python3", "--now", NOW],
                         input=json.dumps(specs), capture_output=True, text=True, timeout=120, env=env)
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
@@ -221,5 +221,21 @@ def t_folder():
 
 
 check("the figures folder reaches every step of every set", t_folder)
+
+
+def t_linked_folder():
+    """The programs' own figures folder, which older versions saved written out, reads as today's by any way to it: the programs' folder may
+    be reached through a link (macOS: /var, /tmp), as may the saved folder. Another folder stays."""
+    link, today = TMP / "linked", TMP / "today's figures"
+    link.symlink_to(ENV["LAMINA_REPO"], target_is_directory=True)
+    env = {**ENV, "LAMINA_FIGURES_ROOT": str(today)}
+    for repo, saved in ((ENV["LAMINA_REPO"], ENV["LAMINA_REPO"]), (ENV["LAMINA_REPO"], link), (link, link), (link, ENV["LAMINA_REPO"])):
+        for kind in ("plots", "pipeline"):
+            own, other = lamina_job([{"figures_root": f"{saved}/python/figures"}, {"figures_root": f"{saved}/python/plots"}], {**env, "LAMINA_REPO": str(repo)}, kind)
+            assert own["dict"]["figures_root"] == str(today), (kind, str(repo), str(saved), own["dict"]["figures_root"])
+            assert other["dict"]["figures_root"] == f"{saved}/python/plots", (kind, other["dict"]["figures_root"])
+
+
+check("the programs' own figures folder is the usual one, also through a link", t_linked_folder, windows="a folder's link needs a right of its own there")
 
 raise SystemExit(summary())

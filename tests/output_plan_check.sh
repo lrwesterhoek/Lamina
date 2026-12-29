@@ -134,6 +134,7 @@ precision_double || case_ ps_map "${PS_BIN}" --field density_a --ps-map
 precision_double || case_ ps_annihilation "${PS_BIN}" --ps-annihilation
 case_ ps_diagnostics "${PS_BIN}" --field density_a velocity_a --exact --ps-diagnostics
 case_ ps_window "${PS_BIN}" --field density_a velocity_a --exact --ps-caustics --grid-window 0 25 0 25 0 25
+case_ ps_window_over_edge "${PS_BIN}" --field density_a --grid-window -6.25 18.75 -6.25 18.75 -6.25 18.75
 case_ ps_dispersion "${PS_BIN}" --field density_a dispersion_a dispersion
 case_ ps_scalar "${PS_BIN}" --field density_a scalar_a scalarGradient_a --scalar-dataset Potential
 case_ ps_points "${PS_BIN}" --field density_a --sample-points "${PTS}" --pts-den-grad --pts-vel-grad --ps-caustics \

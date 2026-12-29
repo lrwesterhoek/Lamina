@@ -69,6 +69,7 @@ python3 -m pip install -e python
 
 | Option | Effect |
 | --- | --- |
+| `make` | The three programs above |
 | `make deps-check` | Checks every required header and prints the install command for anything missing |
 | `DOUBLE=1` | The double-precision pair, `./DTFE-double` and `./PS-DTFE-double` |
 | `DIM=2` | The 2D pair, `./DTFE-2d` and `./PS-DTFE-2d` |

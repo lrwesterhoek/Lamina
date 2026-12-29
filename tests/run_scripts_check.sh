@@ -83,9 +83,7 @@ PYEOF
 cp "${TMP}/HASIC/snapdir_099/combined_099.hdf5" "${TMP}/PARTIAL/snapdir_099/combined_099.hdf5"
 
 export LAMINA_DATA_ROOT="${TMP}"
-# keep every run tiny and quiet: one field, no averaging sub-samples worth mentioning (a count alone selects the
-# sampled deposit: these runs pass '--sampled --subsamples 1')
-COMMON_ENV=(FIELDS=density_a SUBSAMPLES=1)
+COMMON_ENV=(FIELDS=density_a)       # keep every run tiny and quiet
 
 # Runs the driver with the given env assignments, capturing stdout+stderr and the exit code.
 # Echoes the exit code; the log path is "$2".
@@ -275,7 +273,7 @@ if [ -f "${FAMROOT}/FAM/FAM-1-Dark/hires_plane_z8.json" ]; then
     touch -t 203001010000 "${FAMROOT}/FAM/FAM-1-Dark/snapdir_099/ps_output.pts_den" \
                           "${FAMROOT}/FAM/FAM-1-Dark/snapdir_099/ps_output.pts_velGrad"
     # the settings of the (A)-style run that made these grids: the pipeline compares them too (P)
-    rc6=0; DRY_RUN=1 NU=8 GRID_SIZE=24 FIELDS=density_a SUBSAMPLES=1 PTS_VEL_GRAD=0 \
+    rc6=0; DRY_RUN=1 NU=8 GRID_SIZE=24 FIELDS=density_a PTS_VEL_GRAD=0 \
         SIMS=all LAMINA_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipeline6.log" 2>&1 || rc6=$?
     check_rc "$([ "${rc6}" = "0" ] && echo 0 || echo 1)" "every snapshot up to date still exits 0 (${rc6})"
     check_rc "$(has01 "${TMP}/g_pipeline6.log" 'FAM-1-Dark: all snapshots up to date')" "... with nothing to recompute"
@@ -1734,19 +1732,20 @@ check_rc "$([ -n "${rs_s_new}" ] && [ "${rs_s_old}" = "${rs_s_n3}" ] && [ "${rs_
          && [ "${rs_x}" != "${rs_s_old}" ] && printf '%s\n' "${rs_s_new}" | grep -qx -e '--subsamples 1' \
          && ! printf '%s\n' "${rs_s_new}" | grep -qE -e '^--(exact|sampled)$' && echo 0 || echo 1)" \
       "run_settings: a sampled log (a count, no flag) is '--sampled' with that count (3), not '--sampled' alone (the binary's 1), not '--sampled --subsamples 2', not '--exact'"
-# the options run_settings compares beside the deposit: the count, the Lagrangian padding, the face gradient, the
-# alpha shape and the halo release, each read as written; each one alone makes a command differ
+# the options run_settings compares beside the deposit: the count, the face gradient, the alpha shape and the halo
+# release, each read as written; each one alone makes a command differ, and the paddings do not
 rs7="$(run_settings './PS-DTFE in.hdf5 out --input-format 105 --mpc-unit 1000 --grid 64 --subsamples 3 --field density_a --ps-lagrangian-padding 8 --ps-lagrangian-input ics.hdf5 --sample-points p.txt --ps-merge index-order --face-gradient --ps-alpha-shape 2.5 --ps-halo-release 500 --grid-window 0 1 0 1 0 1')"
 rs7_ok=0
-for o in '--subsamples 3' '--ps-lagrangian-padding 8' '--face-gradient' '--ps-alpha-shape 2.5' '--ps-halo-release 500'; do
+for o in '--subsamples 3' '--face-gradient' '--ps-alpha-shape 2.5' '--ps-halo-release 500'; do
     printf '%s\n' "${rs7}" | grep -qx -e "${o}" || rs7_ok=1
 done
-for o in 'face-gradient' 'per-tet-gradient' 'ps-lagrangian-padding 9' 'ps-alpha-shape 3' 'ps-halo-release 400' \
-         'subsamples 2'; do   # each one differs alone
+for o in 'face-gradient' 'per-tet-gradient' 'ps-alpha-shape 3' 'ps-halo-release 400' 'subsamples 2'; do   # each one differs alone
     [ "$(run_settings "./PS-DTFE in out --grid 64 --${o}")" != "$(run_settings './PS-DTFE in out --grid 64')" ] || rs7_ok=1
 done
+[ "$(run_settings './PS-DTFE in out --padding 50 --grid 64 --ps-lagrangian-padding 9 --periodic')" \
+  = "$(run_settings './PS-DTFE in out --grid 64 --periodic')" ] || rs7_ok=1
 check_rc "$([ -n "${rs7}" ] && [ "${rs7_ok}" = 0 ] && echo 0 || echo 1)" \
-      "run_settings compares the count, the Lagrangian padding, the face gradient, the alpha shape and the halo release, each read as written; each one alone differs"
+      "run_settings compares the count, the face gradient, the alpha shape and the halo release, each read as written; each one alone differs; the paddings do not count"
 # the log as a sampled run writes it (a count, no deposit flag), made from the exact run's log: current for SUBSAMPLES=3,
 # stale for the exact default, another count and LAMINA_EXACT_AVERAGE=0 without a count (the binary's 1)
 head -c 512 /dev/zero > "${SD}/ps_output.pts_den"; touch -t 203001010000 "${SD}/ps_output.pts_den" "${SD}/ps_output.pts_velGrad"
@@ -2137,16 +2136,20 @@ for pair in "run_dtfe.sh output" "run_ps_dtfe.sh ps_output"; do
     rc=$(VGRID=512 vdrive "${scr}" "${lg}_bricks_off.log" FAKE_MODE=write SPACE_CHECK=0 BRICK_GRIDS=0)
     check_rc "$([ "${rc}" = "0" ] && [ "$(lacks "${lg}_bricks_off.log" 'lamina: bricks')" = 0 ] && echo 0 || echo 1)" \
           "... BRICK_GRIDS=0: not asked (exit ${rc})"
+    rc=$(VGRID=512 vdrive "${scr}" "${lg}_coarse_off.log" FAKE_MODE=write SPACE_CHECK=0 COARSE_GRIDS=no)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_bricks.log" "^fake lamina: coarse ${nroot}\$")" = 0 ] && [ "$(lacks "${lg}_on.log" 'lamina: coarse')" = 0 ] \
+             && [ "$(lacks "${lg}_coarse_off.log" 'lamina: coarse')" = 0 ] && echo 0 || echo 1)" \
+          "... './lamina coarse <snapdir>/${pfx}' makes the coarse copies of a 512^3 run, not of a 16^3 one, nor with COARSE_GRIDS=no (exit ${rc})"
     rc=$(VGRID=512 vdrive "${scr}" "${lg}_bricks_fail.log" FAKE_MODE=write SPACE_CHECK=0 FAKE_LAMINA_RC=1)
     check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${lg}_bricks_fail.log" "WARNING: the fast-read copies were not written")" = 0 ] && echo 0 || echo 1)" \
           "... ./lamina failing: a WARNING line, and the run still exits 0 (exit ${rc})"
     # the copies are made by the program itself where it knows the options (its plan is asked with them); the steps after it stay (FORCE=1: with a plan, these runs are recorded)
-    copies="--fast-read-copies main --keep-free-gb 100"; [ "${pfx}" = "ps_output" ] && copies="--coarse-copies 512 256 ${copies}"
+    copies="--coarse-copies 512 256 --fast-read-copies main --keep-free-gb 100"
     rc=$(VGRID=512 vdrive "${scr}" "${lg}_copies.log" FAKE_MODE=write FORCE=1 SPACE_CHECK=0 FAKE_COPIES=1)
     check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_copies.log" "^RUNNING: .* ${copies}\$")" = 0 ] \
              && [ "$(has01s "${lg}_copies.log" "^fake lamina: bricks ${nroot} ")" = 0 ] && echo 0 || echo 1)" \
           "... a 512^3 run makes the copies with its grids: '${copies}' (exit ${rc})"
-    [ "${pfx}" = "ps_output" ] && copies="--coarse-copies 512 256 --fast-read-copies all --keep-free-gb 100" || copies="--fast-read-copies all --keep-free-gb 100"
+    copies="--coarse-copies 512 256 --fast-read-copies all --keep-free-gb 100"
     rc=$(VGRID=512 vdrive "${scr}" "${lg}_copies_all.log" FAKE_MODE=write FORCE=1 SPACE_CHECK=0 FAKE_COPIES=1 BRICK_GRIDS=all)
     check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_copies_all.log" "^RUNNING: .* ${copies}\$")" = 0 ] && echo 0 || echo 1)" "... BRICK_GRIDS=all: '--fast-read-copies all' (exit ${rc})"
     rc=$(VGRID=512 vdrive "${scr}" "${lg}_copies_none.log" FAKE_MODE=write FORCE=1 SPACE_CHECK=0 FAKE_COPIES=1 BRICK_GRIDS=0 COARSE_GRIDS=0)

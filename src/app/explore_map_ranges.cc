@@ -153,7 +153,7 @@ private:
     static constexpr const char* kRangeCode = "range-code-1";
     static std::string identity(const MapRequest& q) {
         const std::string files = files_key(q);
-        return files.empty() ? "" : kRangeCode + std::string(Env::flag("LAMINA_NO_RANGE_FFT") ? ";nofft" : "") + files;
+        return files.empty() ? "" : kRangeCode + files;
     }
     // the kept ranges, once a session; a file grown past 4 MB keeps its last 20000 lines
     void read_locked() {
@@ -455,7 +455,7 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
         const std::shared_ptr<double[]> to(new double[all.n]);
         // the planes smoothed side by side (one a thread), each into its place: a whole periodic plane above a few cells
         // by FFT (its cost does not grow with the width; the range differs at rounding level from the direct sums')
-        const bool fft = sigma > ex::kRangeFftAbove && o.wraps() && !Env::flag("LAMINA_NO_RANGE_FFT");
+        const bool fft = sigma > ex::kRangeFftAbove && o.wraps();
 #pragma omp parallel for schedule(dynamic)
         for (size_t k = 0; k < got->size(); k++) {
             const ex::Plane& src = (*got)[k];

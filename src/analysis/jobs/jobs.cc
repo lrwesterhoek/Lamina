@@ -146,7 +146,6 @@ std::string quality_name(const std::string& q) { return q == "fast" ? "Sampled" 
 std::string advanced_row(const std::string& key) {
     static const std::map<std::string, std::string> m = {
         {"nsub", "Samples per cell axis"}, {"smooth_sites", "Sites per spacing"}, {"face_gradient", "Velocity derivatives"},
-        {"partition", "Partitions per axis"}, {"max_concurrent", "Tessellations at once"},
         {"mem_budget_gb", "Memory budget (GB)"}, {"parallel_triangulation", "Parallel tessellation"},
         {"ordered_merge", "Merge order"}, {"precision", "Precision"}};
     return m.at(key);
@@ -154,7 +153,6 @@ std::string advanced_row(const std::string& key) {
 std::string advanced_name(const std::string& key) {
     static const std::map<std::string, std::string> m = {
         {"nsub", "Samples"}, {"smooth_sites", "Sites per spacing"}, {"face_gradient", "Velocity derivatives"},
-        {"partition", "Partitions"}, {"max_concurrent", "Tessellations at once"},
         {"mem_budget_gb", "Memory budget"}, {"parallel_triangulation", "Parallel tessellation"},
         {"ordered_merge", "Merge order"}, {"precision", "Precision"}};
     return m.at(key);
@@ -237,8 +235,6 @@ std::optional<json::value> advanced_value(const std::string& key, const json::va
     if (v.is_bool() || !(v.is_int64() || v.is_uint64() || v.is_double())) return std::nullopt;
     double lo = 0, hi = 0;
     if (key == "nsub") lo = 1, hi = 6;
-    else if (key == "partition") lo = 1, hi = 8;
-    else if (key == "max_concurrent") lo = 1, hi = 16;
     else if (key == "mem_budget_gb") lo = 1, hi = 4096;
     else if (key != "smooth_sites") return std::nullopt;
     const double x = *runlog::py_float(v);
@@ -272,11 +268,6 @@ const json::value* adv_get(const Advanced& a, const std::string& k) {
 
 std::string job_precision(const JobSpec& s);
 
-bool one_run_stack(const JobSpec& s) {
-    const auto* r = dynamic_cast<const RunSpec*>(&s);
-    return r && r->is_stack() && r->stack_sweeps();
-}
-
 std::string refusal(const JobSpec& s, const std::string& key, const json::value& value, const std::string& deposit) {
     static const std::map<std::string, std::string> stack_refused = {
         {"nsub", "not for slice stacks"},
@@ -286,8 +277,6 @@ std::string refusal(const JobSpec& s, const std::string& key, const json::value&
         {"precision", "slice stacks are single precision"}};
     static const std::map<std::string, std::string> smooth_refused = {
         {"nsub", "Smooth uses no samples"},
-        {"partition", "not with Smooth"},
-        {"max_concurrent", "not with Smooth"},
         {"face_gradient", "not with Smooth"},
         {"parallel_triangulation", "not with Smooth"},
         {"ordered_merge", "not with Smooth"}};
@@ -297,7 +286,6 @@ std::string refusal(const JobSpec& s, const std::string& key, const json::value&
     if (s.smooth() && smooth_refused.count(key)) return smooth_refused.at(key);
     if (key == "smooth_sites" && !s.smooth()) return "Smooth only";
     if (stack_refused.count(key) && s.output() == "stack") return stack_refused.at(key);
-    if (key == "max_concurrent" && one_run_stack(s)) return "the stack is made in one run";
     if (key == "nsub") {
         if (!ps) return "PS-DTFE only";
         return deposit == "exact" ? "Exact uses no samples" : "";
@@ -345,7 +333,7 @@ QualityMode apply_advanced(QualityMode mode, const JobSpec& s) {
 }
 
 namespace {
-// the value of one of the four overrides QualityMode does not hold, where the job passes it
+// the value of an override that QualityMode does not hold, where the job passes it
 std::optional<json::value> passed(const JobSpec& s, const std::string& key) {
     const Advanced adv = job_advanced(s);
     const json::value* v = adv_get(adv, key);
@@ -366,14 +354,6 @@ double job_smooth_sites(const JobSpec& s) {
 void prefix_of_quality(std::string& prefix, const JobSpec& s) {
     if (prefix == "ps_output" && s.smooth()) prefix = "ps_smooth";
     else if (prefix == "ps_smooth" && !s.smooth()) prefix = "ps_output";
-}
-int64_t job_partition(const JobSpec& s) {
-    const auto v = passed(s, "partition");
-    return v ? *runlog::py_int(*v) : 0;
-}
-int64_t job_concurrency(const JobSpec& s) {
-    const auto v = passed(s, "max_concurrent");
-    return v ? *runlog::py_int(*v) : 0;
 }
 double job_memory_budget(const JobSpec& s) {
     const auto v = passed(s, "mem_budget_gb");
@@ -441,7 +421,7 @@ std::vector<std::string> advanced_rows(const JobSpec& s) {
 
 namespace {
 bool in_range_key(const std::string& k) {
-    return k == "nsub" || k == "smooth_sites" || k == "partition" || k == "max_concurrent" || k == "mem_budget_gb";
+    return k == "nsub" || k == "smooth_sites" || k == "mem_budget_gb";
 }
 std::string value_words(const std::string& key, const json::value& v) {
     const std::string text = advanced_value_text(key, v);
@@ -457,20 +437,7 @@ std::string advanced_text(const JobSpec& s) {
     return out;
 }
 
-namespace {
-// what the memory checks of these settings planned, where they agree ('' otherwise)
-std::string planned_count(const JobSpec& s, const char* what, const json::object* checks) {
-    const json::value* recs = checks ? checks->if_contains(s.memory_key()) : nullptr;
-    if (!recs || !recs->is_object()) return "";
-    std::set<int64_t> found;
-    for (const auto& kv : recs->as_object())
-        if (const json::value* n = kv.value().is_object() ? kv.value().as_object().if_contains(what) : nullptr)
-            if (const auto i = runlog::py_int(*n)) found.insert(*i);
-    return found.size() == 1 ? std::to_string(*found.begin()) : "";
-}
-}  // namespace
-
-std::string automatic_text(const JobSpec& s, const std::string& key, const json::object* checks) {
+std::string automatic_text(const JobSpec& s, const std::string& key) {
     auto other = s.clone();
     json::object rest;
     for (const auto& [k, v] : job_advanced(s))
@@ -480,11 +447,6 @@ std::string automatic_text(const JobSpec& s, const std::string& key, const json:
     const std::string a = "Automatic: ";
     if (key == "nsub") return m.deposit == "exact" ? "Exact uses no samples" : a + std::to_string(m.nsub);
     if (key == "smooth_sites") return a + "2";
-    if (key == "max_concurrent" && one_run_stack(*other)) return refusal(*other, key, nullptr, m.deposit);
-    if (key == "partition" || (key == "max_concurrent" && s.estimator() == "ps")) {
-        const std::string n = planned_count(*other, key == "partition" ? "partition" : "mc", checks);
-        return n.empty() ? "" : a + n;
-    }
     if (key == "mem_budget_gb") {
         const auto* run = dynamic_cast<const RunSpec*>(&s);
         // (a simulated computer has no other programs: auto_tune.h)
@@ -1120,9 +1082,8 @@ bool writes_stack(const std::string& args, const std::string& sim, int64_t snap,
     const bool snap_ok = flag_word(args, "--snap", zeros_then);
     const bool grid_ok =
         flag_word(args, "--grid", [&](const std::string& s, size_t v) { return literal(s, v, std::to_string(grid)); });
-    bool method_ok = true;
-    if (method == "exact" || option_given(args, "--method"))
-        method_ok = flag_word(args, "--method", [&](const std::string& s, size_t v) { return literal(s, v, method); });
+    const bool method_ok =          // (without the option the folder's stack decides: it may be either)
+        !option_given(args, "--method") || flag_word(args, "--method", [&](const std::string& s, size_t v) { return literal(s, v, method); });
     // --axis(?:\s+|=)[xy]\b
     bool axis_xy = false;
     for (size_t k = args.find("--axis"); k != std::string::npos && !axis_xy; k = args.find("--axis", k + 1)) {
@@ -1261,10 +1222,7 @@ std::pair<std::vector<std::string>, Env> RunSpec::command() const {
     const QualityMode m = mode();
     Env env;
     env.set("LAMINA_DATA_ROOT", data_root);
-    const int64_t part = job_partition(*this), conc = job_concurrency(*this);
     if (job_precision(*this) == "double") env.set("LAMINA_PRECISION", "double");
-    if (part > 0) env.set("PARTITION", std::to_string(part) + " " + std::to_string(part) + " " + std::to_string(part));
-    if (conc > 0) env.set("MAX_CONCURRENT", std::to_string(conc));
     if (!scratch_dir.empty()) env.set("SCRATCH_DIR", expanded(scratch_dir));
     env.update(run_option_env(*this));
     env.set("SCALAR_DATASET", "");
@@ -1392,7 +1350,7 @@ int64_t RunSpec::stack_bytes() const {
 
 bool RunSpec::stack_sweeps() const {
     // ('lamina stack' sweep_wanted, with the options stack_command gives it)
-    if (stack_method != "exact" || job_partition(*this) > 0) return false;
+    if (stack_method != "exact") return false;
     for (const auto& n : stack_fields)
         if (n != "density" && n != "streams" && n != "caustic") return false;
     return ::Env::tristate("LAMINA_STACK_SWEEP") != 0 &&
@@ -1492,8 +1450,6 @@ std::vector<std::string> RunSpec::stack_fields_of(int64_t snap) const {
 }
 
 std::pair<std::vector<std::string>, Env> RunSpec::stack_command(int64_t snap) const {
-    const QualityMode m = mode();
-    const bool exact = stack_method == "exact";
     const std::string& cache = tess_cache.empty() ? tess_folder : tess_cache;
     Env env;
     env.set("LAMINA_DATA_ROOT", data_root);
@@ -1504,24 +1460,6 @@ std::pair<std::vector<std::string>, Env> RunSpec::stack_command(int64_t snap) co
     for (const auto& f : stack_fields_of(snap)) argv.push_back(f);
     argv.push_back("--run-mode");
     argv.push_back(run_mode);
-    if (!exact) {
-        const int64_t part = job_partition(*this);
-        if (part > 0) {
-            argv.push_back("--partition");
-            argv.push_back(std::to_string(part));
-        }
-        if (!cache.empty()) argv.insert(argv.end(), {"--cache", expanded(cache)});
-        return {argv, env};
-    }
-    const int64_t part = job_partition(*this), conc = job_concurrency(*this);
-    if (part > 0) {
-        argv.push_back("--partition");
-        argv.push_back(std::to_string(part));
-    }
-    if (conc > 0) {
-        argv.push_back("--max-concurrent");
-        argv.push_back(std::to_string(conc));
-    }
     if (!cache.empty()) argv.insert(argv.end(), {"--cache", expanded(cache)});
     return {argv, env};
 }

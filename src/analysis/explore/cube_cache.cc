@@ -500,12 +500,8 @@ std::shared_ptr<const CachedGrid> CachedGrid::of(const std::string& path, int64_
     g->map_ = cached_map(path, nbytes);
     if (!g->map_) return nullptr;
 #ifdef __APPLE__
-    bool copies = true;
-#else
-    bool copies = false;
+    g->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);       // (not to be had: off the mapping)
 #endif
-    copies = Env::flag("LAMINA_CACHED_READ", copies);
-    if (copies) g->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);       // (not to be had: off the mapping)
     return g;
 }
 CachedGrid::~CachedGrid() {

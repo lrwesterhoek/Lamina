@@ -89,8 +89,6 @@
   "Velocity derivatives: exact face integrals   (15x)",
   "Memory budget: 64 GB   (25x)",
   "Merge order: completion order   (20x)",
-  "Partitions: 8   (25x)",
-  "Tessellations at once: 1   (40x)",
   "Velocity derivatives: stream average   (11x)",
   "Precision: double   (16x)",
   "Parallel tessellation: on   (20x)"
@@ -183,8 +181,6 @@
   "    echo 'skipped: : column copy, snapshot 004: '\\'': slice stack of point values, snapshot 004'\\'' failed' >&2; failed=$((failed + 1))   (9x)"
  ],
  "slice stacks: Advanced settings": [
-  "Partitions: 3   (8x)",
-  "Tessellations at once: 4   (10x)",
   "Parallel tessellation: on   (8x)",
   "Memory budget: 1 GB   (8x)",
   "Velocity derivatives: exact face integrals   (7x)",
@@ -214,8 +210,7 @@
   "face_gradient: not for slice stacks   (14x)",
   "nsub: not for slice stacks   (11x)",
   "ordered_merge: not for slice stacks   (2x)",
-  "precision: slice stacks are single precision   (5x)",
-  "max_concurrent: the stack is made in one run   (1x)"
+  "precision: slice stacks are single precision   (5x)"
  ],
  "initial positions missing": [
   "later: No initial positions for own 098 099: download the initial conditions",

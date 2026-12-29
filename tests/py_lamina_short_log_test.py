@@ -145,13 +145,14 @@ def full_disk():
 def peak():
     """The driver's line of the peak memory calls a split set by hand only where it was."""
     snapshot()
-    folder = TMP / "peak" / "SIM" / "snapdir_099"
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "combined_099.hdf5").write_bytes((TMP / "demo.hdf5").read_bytes())
     for by_hand in ({}, {"PARTITION": "2 2 1", "MAX_CONCURRENT": "1"}):
+        sim = TMP / ("peak split" if by_hand else "peak") / "SIM"  # a folder each: another split is no reason to run again
+        folder = sim / "snapdir_099"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "combined_099.hdf5").write_bytes((TMP / "demo.hdf5").read_bytes())
         ENV.update(by_hand, VOIDS="0")
         try:
-            said = run(LAMINA, "run", "ps", "-d", TMP / "peak" / "SIM", "-s", "SIM", "-g", 16, 99)
+            said = run(LAMINA, "run", "ps", "-d", sim, "-s", "SIM", "-g", 16, 99)
         finally:
             for k in ("PARTITION", "MAX_CONCURRENT", "VOIDS"):
                 ENV.pop(k, None)

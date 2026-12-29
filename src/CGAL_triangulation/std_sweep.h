@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "flat_delaunay.h"
 #include "mesh_deposit.h"
 
 namespace stdSweep
@@ -122,6 +123,7 @@ struct Report
     size_t taskPoints = 0;                      // the size of the tasks that it took
     double wanted = 0.;                         // bytes: it says no for want of so much memory for one task
     size_t tasks = 0, points = 0, cells = 0, tets = 0, looked = 0, rounds = 0, merged = 0, flat = 0;   // points: every task's, its shell's too
+    flatDelaunay::Signs signs;                  // of all tessellations
     size_t tried = 0;                           // particles that the 'looked' searches around spheres held against them
     double selectSec = 0., delaunaySec = 0., certifySec = 0., densitySec = 0., depositSec = 0., rowSec = 0., planSec = 0.;
     double volumeError = 0., massError = 0.;   // relative (header: the two sums)

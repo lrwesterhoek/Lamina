@@ -68,6 +68,7 @@ void dtfeReleaseTessellationMemory()
 #include "tessellation_cache.h"
 #include "../env_knobs.h"
 #include "../engine_note.h"
+#include "../sweep_only.h"
 #ifdef PHASE_SPACE
 #include "ps_vertex_order.h"
 #include "ps_cell_filter.h"
@@ -163,6 +164,7 @@ bool buildTessellation(vector<Particle_data> *p,
 #endif
     if ( not tessellationLoaded )
     {
+    sweepOnly::left( __func__, "the tessellation is CGAL's" );
     t.start();
     engineNote::tessellation( "CGAL Delaunay" );
     delaunayTriangulation( &dt, p, userOptions.verboseLevel,
@@ -228,6 +230,7 @@ bool buildTessellation(vector<Particle_data> *p,
 // names or all of them.
 double psKeptLagrangianVolume(vector<Particle_data> *p, User_options &userOptions)
 {
+    sweepOnly::left( __func__, "the mass of an open cloud is that of its tetrahedra, by CGAL" );
     DT dt;
     delaunayTriangulation( &dt, p, userOptions.verboseLevel,
                            userOptions.psParallelTriangulation || Env::isSet( "LAMINA_TRIANGULATION_THREADS" ),
@@ -1050,6 +1053,7 @@ void computeVelocitySpaceDensity(vector<Particle_data> &particles,
         message << "[" << vMin[d] << ", " << vMax[d] << "] ";
     message << "\n  Average velocity-space density: " << avgVelDensity << "\n" << MESSAGE::Flush;
 
+    sweepOnly::left( __func__, "the tessellation of the velocities is CGAL's" );
     // Build the Delaunay tessellation in velocity space.
     DT velDT;
     std::vector<Vertex_handle> velVertices(N);

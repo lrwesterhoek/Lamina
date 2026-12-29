@@ -130,8 +130,8 @@ such a run its own `OUTPUT_PREFIX` (for PS-DTFE starting with `ps_`).
 
 `scripts/run_ps_pipeline.sh` runs `run_ps_dtfe.sh` over every snapshot of every simulation in
 `SIMS` and evaluates a full-box hi-res slice per snapshot. It skips a snapshot whose outputs are newer than its inputs,
-whose run log shows the same settings, and whose grids are still as the run's record says, made with the initial
-positions that are there now; `FORCE=1` recomputes everything.
+whose run log shows the same settings (the padding is not compared), and whose grids are still as the run's record says,
+made with the initial positions that are there now; `FORCE=1` recomputes everything.
 
 ```bash
 SIMS=all scripts/run_ps_pipeline.sh
@@ -148,14 +148,15 @@ slice is made again at another place. A driver holds `<prefix>.runlog.lock` whil
 second driver on it. A run that finished and wrote every file it planned is recorded in `<prefix>.manifest.json` (its
 program, arguments, the stamps of its input files and each file's size and time;
 [output-files.md](output-files.md#the-manifest)), beside the records of the mean-field grids and coarse copies. A
-snapshot whose manifest records the very run a driver would start (the same build of the program, the same arguments,
-its input files unchanged, every file as the run left them, the velocity gradient of the same kind, and no field left
-out that this run would make) is not run again: the driver says *Up to date* and runs only the steps after it, each of
-which makes only what is missing (the mean-field grids, the coarse copies, the void catalogue, the kept tessellation; a
-smooth sheet that is not there is left to Explore's first exact zoom). The program makes the coarse and the fast-read
-copies itself, with its grids; the void search runs beside what is left. `FORCE=1` runs it again (the app's *Make
-everything again* tick sets it, with `LAMINA_RESUME=0`); a killed run's checkpoint is always taken up; a dry run counts
-such snapshots as up to date.
+snapshot whose manifest records the very run a driver would start (the same build of the program, the same arguments but
+for the split into partitions (`--partition`, `--max-concurrent`) and the paddings (`--padding`,
+`--ps-lagrangian-padding`), its input files unchanged, every file as the run left them, the velocity gradient of the
+same kind, and no field left out that this run would make) is not run again: the driver says *Up to date* and runs only
+the steps after it, each of which makes only what is missing (the mean-field grids, the coarse copies, the void
+catalogue, the kept tessellation; a smooth sheet that is not there is left to Explore's first exact zoom). The program
+makes the coarse and the fast-read copies itself, with its grids; the void search runs beside what is left. `FORCE=1`
+runs it again (the app's *Make everything again* tick sets it, with `LAMINA_RESUME=0`); a killed run's checkpoint is
+always taken up; a dry run counts such snapshots as up to date.
 
 Before a snapshot starts, a driver checks that its files fit. The program lists every file the run will write, at
 its size (`--list-outputs`); `./lamina diskplan` adds what the steps after the run write: the mean-field grids, the
@@ -212,7 +213,7 @@ The drivers read these environment variables; the command-line options win where
 | `MEAN_FIELD_EXTRA` | both drivers: the [optional fields](output-files.md#mean-field-grids) written after a run, space- or comma-separated, or `all`. `FIELDS` gains `momentum_a` and `densityGradient_a` where the run can write them itself; a snapshot that is up to date without them is not run again | (none) |
 | `TNG_FIELDS` | both drivers: those of [TNG's own fields](#tngs-own-fields) written after a run, space- or comma-separated, or `all` for those whose columns are there; beside a snapshot that is up to date too. A -Dark simulation is not asked for gas | (none) |
 | `EXPLORE_TABLES` | both drivers: the [tables for Explore's presets](output-files.md#tables-for-explores-presets) made after a run, any of `tree skeleton fold_class nexus_class fates`, or `all`; beside a snapshot that is up to date too. The fates come after the last snapshot | (none) |
-| `COARSE_GRIDS` | PS-DTFE: for a run of 512³ or more, the [coarse copies](output-files.md#copies-for-explore); `0` = not | 1 |
+| `COARSE_GRIDS` | both drivers: for a run of 512³ or more, the [coarse copies](output-files.md#copies-for-explore); `0` = not | 1 |
 | `BRICK_GRIDS` | both drivers: for a run of 512³ or more, the [fast-read copies](output-files.md#copies-for-explore) of the density and velocity grids, not where they would leave less than 100 GB of their disk free; `all` = every grid file, `0` = not | 1 |
 | `VOIDS` | after a run that wrote the density, its [void catalogue](output-files.md#the-void-catalogue); `0` = not | 1 |
 | `KEEP_TESSELLATION` | `1`: keep the tessellation Explore's point values load (the Grids tab's *Keep a tessellation for zooms*). A split PS-DTFE run writes it itself, `./lamina explore keep-tessellation` builds what is missing; not when that would leave less than 100 GB of its disk free | 0 |
@@ -249,12 +250,13 @@ The pipeline adds its own knobs and hands the others on to `run_ps_dtfe.sh`:
 TNG starts from a glass, so its snapshots keep PS-DTFE's Delaunay cells. `./lamina dmo <folder>` makes a
 dark-matter-only (DMO) run of the same box from a cubic lattice, which `--ps-elements quadratic` can read. monofonIC
 rebuilds TNG's initial perturbations from the box's GenIC seed (TNG300 2695896, TNG100 5463, TNG50 8458657; `--sim`),
-and Gadget-4 evolves them (or SWIFT, `--code swift`, or lamina's own codes: particle-mesh, `--code pm`, much faster with
-softer halo centres, [below](#fast-dmo-runs---code-pm); or tree and mesh, `--code tree`, halos resolved,
-[below](#halos-resolved---code-tree)). monofonIC, Gadget-4 and SWIFT are separate programs, found in PATH or given with
-`--monofonic`, `--gadget4` and `--swift`. Without them, the command still writes their settings (`ics/monofonic.conf`,
-`gadget4/param.txt`, `gadget4/outputs.txt` and the `gadget4/Config.sh` to build Gadget-4 with, or `swift/params.yml`),
-`run_dmo.sh` and `dmo.json`, and prints the run's memory and disk estimate.
+and one of lamina's own codes evolves them: particle-mesh, `--code pm`, the default, fast and with soft halo centres
+([below](#fast-dmo-runs---code-pm)), or tree and mesh, `--code tree`, halos resolved
+([below](#halos-resolved---code-tree)); or else Gadget-4 (`--code gadget4`) or SWIFT (`--code swift`). In a folder that
+holds a DMO run the default is that run's code. monofonIC, Gadget-4 and SWIFT are separate programs, found in PATH or
+given with `--monofonic`, `--gadget4` and `--swift`. Without them, the command still writes their settings
+(`ics/monofonic.conf`, `gadget4/param.txt`, `gadget4/outputs.txt` and the `gadget4/Config.sh` to build Gadget-4 with, or
+`swift/params.yml`), `run_dmo.sh` and `dmo.json`, and prints the run's memory and disk estimate.
 
 ```
 ./lamina dmo /path/to/dmo300 --sim TNG300 --redshifts-of /path/to/data/TNG300/TNG300-3-Dark --snaps 33,50,99 \
@@ -300,10 +302,10 @@ softer halo centres, [below](#fast-dmo-runs---code-pm); or tree and mesh, `--cod
 
 ### Speed settings
 
-The defaults are the fastest settings that keep the run close to a high-accuracy run (`--accuracy high`), measured on
-64^3 and 128^3 runs whose particles lie 0.33 Mpc/h apart, as in one of TNG300. Distance is the rms relative difference
-of the PS-DTFE density (curved cells) smoothed over 1 Mpc/h at z = 0; two runs that differ only in rounding land 0.0012
-to 0.0019 apart. Times are relative to the high-accuracy run of the same size on the same cores.
+With `--code gadget4` the defaults are the fastest settings that keep the run close to a high-accuracy run (`--accuracy
+high`), measured on 64^3 and 128^3 runs whose particles lie 0.33 Mpc/h apart, as in one of TNG300. Distance is the rms
+relative difference of the PS-DTFE density (curved cells) smoothed over 1 Mpc/h at z = 0; two runs that differ only in
+rounding land 0.0012 to 0.0019 apart. Times are relative to the high-accuracy run of the same size on the same cores.
 
 | Option | Default |
 | --- | --- |
@@ -422,8 +424,7 @@ and more; the time of the 128^3 run as in the tables above, for pm an upper limi
 #### A gigaparsec box: `--sim Gpc`
 
 TNG-Cluster takes its 352 clusters from a box of 680 Mpc/h, 1 Gpc across. `--sim Gpc` is a box of that size with a seed
-of its own (680910; `--seed` gives another), run with `--code pm` unless another code is given. TNG-Cluster's seed is
-not public, so its clusters are not in it.
+of its own (680910; `--seed` gives another). TNG-Cluster's seed is not public, so its clusters are not in it.
 
 | `--particles` | A particle | Mesh on a 64 GB Mac |
 | --- | --- | --- |
@@ -535,8 +536,8 @@ voids stand out from the particles' noise:
   still in a simulation begun from a lattice or a glass, whose particles are more even than random points. So a void with
   `noise_chance` times `noise_basins` well below 1 is no accident. The deepest void of the box has no wall: `network_density` stands in for it.
 - The particles are counted from the snapshot's header (`--particles` sets another number).
-- `--copies` reads the density off its coarse copy (`lamina coarse`) where that has cells enough, as `lamina basins --copies`
-  does: far less to read of a large grid, the numbers equal to the copy's rounding. `--no-map` leaves the map's slab out.
+- The density is read off its coarse copy (`lamina coarse`) where that has cells enough, as in `lamina basins`: far less to
+  read of a large grid, the numbers equal to the copy's rounding. `--no-map` leaves the map's slab out.
 - Volumes and masses come for the void alone and with the voids inside it (`*_all_*`). Places are in the box's own
   coordinates; the map counts from the box's edge, as the other maps do. `--cells` is that of `lamina basins`.
 - `python3 python/plot/plot_void_tree.py --table void_tree.h5 --out figures` draws the voids inside voids on a map, one void's
@@ -795,19 +796,21 @@ larger ones, 10,400 substeps. The two runs' M200c (1.53e15 Msun, 2.7 million par
 
 ## Slice stacks
 
-`./lamina stack` evaluates the pipeline's hi-res slice at many positions along an axis: `--slices` planes of `--nu`
-pixels across the box (or a `--range` and `--window` of it), one request per slice to the query server (the composite
-server with its tessellation cache and compact copies, the TNG runs' `--ps-vertex-mass`, initial positions and
-`--padding 50`). It writes float32 stacks (`density`, `streams`, `caustic` by default; `velocity`, `dispTrace`, `velDiv`
-on request) to `<snapdir>/pointeval_stack_<axis><nu>x<slices>/` and marks each slice in `done.u8` once it is on the
-disk, so a stopped run continues where it was; it refuses to when another snapshot or other initial positions are at
-their paths by then. `--estimate` prints the points, disk and memory first; `--max-slices 3` times a few
+`./lamina stack` makes many slices along an axis: `--slices` planes of `--nu` pixels across the box (or a `--range` and
+`--window` of it), with the TNG runs' `--ps-vertex-mass`, initial positions and `--padding 50`. It writes float32 stacks
+(`density`, `streams`, `caustic` by default; `velocity`, `dispTrace`, `velDiv` on request) to a folder beside the snapshot
+and marks each slice in `done.u8` once it is on the disk, so a stopped run continues where it was; it refuses to when
+another snapshot or other initial positions are at their paths by then. `--estimate` prints the points, disk and memory first; `--max-slices 3` times a few
 slices and prints the time left. `dtfelib.pointstack.PointStack` reads a stack (slices, the plane across them,
 thick-slab means) and `python/plot/plot_pointeval_stack.py` draws them or a fly-through movie. A finished stack with a
 density gets its void catalogue at the end (`voids_gatenone.h5` in the stack folder, `./lamina voids`; `--no-voids`
 skips it).
 
-`--method exact` stores each pixel's exact cell average instead (the Exact deposit of the `_a` grids over a virtual
+There are two methods; without `--method` a stack goes on with its own, and a new one is exact. `--method point` takes
+the fields at the pixel centres, as the pipeline's hi-res slice, one request per slice to the query server (the composite
+server with its tessellation cache and compact copies), into `<snapdir>/pointeval_stack_<axis><nu>x<slices>/`.
+
+`--method exact` stores each pixel's exact cell average (the Exact deposit of the `_a` grids over a virtual
 `nu x nv x slices` grid, so the slabs tile the volume), into `<snapdir>/exact_stack_<axis><nu>x<slices>/`. The density,
 the stream counts and the caustic classes come from one PS-DTFE run (`--ps-stack`) that sweeps the box along the axis: it
 holds 32 to 96 planes in memory, tessellates each partition when the sweep reaches it, cuts every tetrahedron once and
@@ -828,9 +831,9 @@ reads one value of every row of every slice; `./lamina columns <stack folder>` w
 (`<file>.cols`, as big as the field) so those planes are one contiguous read.
 
 ```bash
-LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --nu 4096 --slices 512
-LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --method exact --nu 4096 --slices 1024
-LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --method exact --grid 2048
+LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --nu 4096 --slices 1024
+LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --grid 2048
+LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --method point --nu 4096 --slices 512
 python3 python/plot/plot_pointeval_stack.py '<data folder>/TNG100/TNG100-3-Dark/snapdir_099/pointeval_stack_z4096x512' --slice 255
 ./lamina columns '<data folder>/TNG100/TNG100-3-Dark/snapdir_099/exact_stack_z4096x1024'
 ```

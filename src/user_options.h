@@ -373,7 +373,8 @@ struct User_options
     double keepFreeGb = 0.;            // --keep-free-gb: no fast-read copies where they would leave less than this of the disk free
     bool   outputsAsMade = false;      // main: only the output files are wanted, so a run may write them as it makes them and return no grids
     bool   outputsWritten = false;     // ... and it did: the outputs are in their (staged) files, main only puts them in place
-    bool   sweepOptions() const;       // standard DTFE: whether these options are ones for the sweep of the whole box (dtfe/std_sweep_run.cc)
+    std::string sweepRefuses() const;  // standard DTFE: what of these options keeps the run off the sweep of the whole box (dtfe/std_sweep_run.cc); "": nothing
+    std::string gridMethodOption() const;      // the option of the grid method that takes DTFE's place, '--cic' say; "": none does
     bool   stdSweep = false;           // ... the run goes in one sweep, so nothing plans partitions
     Real   averageDensity;// density normalization (computed as the box average if not given)
     // The same mean density in double (total mass / box volume, from the particles or the globals record), -1 when only

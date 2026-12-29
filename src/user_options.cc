@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <cctype>
 #include <cerrno>
 #include "posix_compat.h"
 #ifdef __APPLE__
@@ -1209,6 +1210,19 @@ void User_options::printShortOptions()
 
 
 
+// A negative number is a value ("--grid-window -5 20 -5 20 -5 20"): boost would take the second one for an option.
+static std::vector<po::option> negativeNumber(std::vector<std::string> &words)
+{
+    char *end = nullptr;
+    if ( words.empty() or words[0].size()<2 or words[0][0]!='-' or std::isalpha( (unsigned char)words[0][1] ) or
+         ( std::strtod( words[0].c_str(), &end ), *end!='\0' ) )
+        return {};
+    po::option number;
+    number.value = number.original_tokens = { words[0] };
+    words.erase( words.begin() );
+    return { number };
+}
+
 // Parses the command line and, with '--config', the configuration file into 'vm' (the command line wins: boost keeps
 // the value stored first), and only then notifies: every bound member is written from its key.
 void User_options::parseOptions(int argc, char *argv[], po::options_description &allOptions,
@@ -1217,7 +1231,7 @@ void User_options::parseOptions(int argc, char *argv[], po::options_description 
 {
     try
     {
-        po::store( po::command_line_parser(argc, argv).options(allOptions).positional(p).run(), vm );
+        po::store( po::command_line_parser(argc, argv).options(allOptions).positional(p).extra_style_parser(negativeNumber).run(), vm );
     }
     catch (exception& e)
     {
@@ -1636,26 +1650,49 @@ std::string User_options::faceGradientBlocker(po::variables_map const &vm) const
 }
 
 
+std::string User_options::gridMethodOption() const
+{
+    return this->NGP ? "--ngp" : this->CIC ? "--cic" : this->TSC ? "--tsc" : this->PCS ? "--pcs" : this->SPH ? "--sph" : "";
+}
+
+
 // The sweep makes the exact averages of the density, the velocity and its face gradient, or of a scalar, over the whole periodic
 // box: nothing asked for may need the partitions or CGAL's tessellation. LAMINA_STD_SWEEP=0: never.
-bool User_options::sweepOptions() const
+std::string User_options::sweepRefuses() const
 {
 #if NO_DIM==3 && !defined(PHASE_SPACE)
-    if ( not std::is_same<Real, float>::value or Env::integer( "LAMINA_STD_SWEEP", 1 ) == 0 ) return false;
+    if ( not std::is_same<Real, float>::value ) return "the double-precision build has no sweep";
+    if ( Env::integer( "LAMINA_STD_SWEEP", 1 ) == 0 ) return "LAMINA_STD_SWEEP=0";
     Field a = this->aField, u = this->uField;
-    if ( not this->DTFE or this->method != 1 or not this->exactAverage or not this->periodic or this->regionOn
-         or this->redshiftConeOn or this->userDefinedSampling or u.selected() or this->partitionGiven or this->partNo >= 0
-         or this->psServe or this->psResume or not this->psSamplePointsFile.empty() or not this->tessellationCacheDir.empty()
-         or this->Voronoi or this->approxPSD or this->poisson != 0 or this->randomSample >= Real(0.) )
-        return false;
+    if ( not this->DTFE ) return "'" + this->gridMethodOption() + "' puts the particles on the grid without a tessellation";
+    if ( this->approxPSD ) return "'--approx-phase-space-density' tessellates the velocities too";
+    if ( this->Voronoi ) return "'--voronoi' takes the volumes of Voronoi cells";
+    if ( this->userDefinedSampling ) return "the values are asked for at given points";
+    if ( not this->psSamplePointsFile.empty() ) return "'--sample-points' asks for values at points";
+    if ( this->psServe ) return "'--serve' keeps the tessellation for the requests to come";
+    if ( this->redshiftConeOn ) return "the cells of '--redshift-cone' are no boxes";
+    if ( u.selected() ) return "a field without '_a' is the value at the cell centre, not the average over the cell";
+    if ( this->method != 1 or not this->exactAverage )
+        return "the averages are sampled" + ( this->averageModeSource.empty() ? "" : ": " + this->averageModeSource );
+    if ( not this->periodic ) return "the box is not periodic";
+    if ( this->regionOn ) return "'--region' cuts a part out of the box";
+    if ( this->partNo >= 0 ) return "'--partition-index' computes one partition";
+    if ( this->partitionGiven ) return "'--partition' splits the box";
+    if ( this->psResume ) return "'--resume' continues a run in partitions";
+    if ( not this->tessellationCacheDir.empty() ) return "'--tessellation-cache' keeps the tessellation";
+    if ( this->poisson != 0 ) return "'--poisson' draws its particles after the choice of engine";
+    if ( this->randomSample >= Real(0.) ) return "'--particle-fraction' draws its particles after the choice of engine";
+    if ( a.scalar_gradient ) return "it does not make 'scalarGradient_a'";
+    if ( a.selectedExactExtras() ) return "it does not make " + a.exactExtrasWords();
     bool const gradient = a.velocity_gradient or a.selectedVelocityDerivatives();
-    if ( not ( a.density or a.velocity or gradient or a.scalar ) or a.triangulation or a.velocity_std or a.velocity_dispersion
-         or a.scalar_gradient or a.selectedExactExtras() )
-        return false;
-    if ( gradient and not this->faceGradient ) return false;
-    return not ( a.scalar and ( a.velocity or gradient ) );   // (one linear field beside the density)
+    if ( a.triangulation or a.velocity_std or a.velocity_dispersion or not ( a.density or a.velocity or gradient or a.scalar ) )
+        return "it makes the density, the velocity, the velocity's gradients and a scalar alone";
+    if ( gradient and not this->faceGradient ) return "the velocity gradient is added up tetrahedron by tetrahedron, not from the cells' faces";
+    if ( a.scalar and ( a.velocity or gradient ) ) return "it carries one field beside the density: the scalar or the velocity";
+    if ( a.scalar and noScalarComp > 3 ) return "the scalar has more than 3 components";
+    return "";
 #else
-    return false;
+    return "it is standard DTFE's, in three dimensions";
 #endif
 }
 

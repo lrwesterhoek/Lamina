@@ -189,7 +189,7 @@ const std::vector<std::pair<std::string, Preset>>& builtin_presets() {
                                     {"caustic_cusps", start.caustic_cusps},
                                     {"slice_plane", ""}};
         json::object quick = standard, publication = standard;
-        quick["grid"] = 128, quick["quality"] = "fast", quick["fields"] = json::array{"density_a", "velocity_a"};
+        quick["grid"] = 128, quick["fields"] = json::array{"density_a", "velocity_a"};
         quick["caustics"] = false;
         publication["slice_plane"] = "largest", publication["slice_vel_grad"] = true;
         // (what the presets of Explore and the 3D view read, for all of them)

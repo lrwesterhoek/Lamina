@@ -129,7 +129,7 @@ struct Options {
     std::string out, estimator, ref_snap;
     double smooth_mpc = 0, core = 1., box_mpc = 0;
     int64_t chunk = 8'000'000, most_cells = 0;
-    bool copies = false, no_map = false;
+    bool no_map = false;
     int threads = 0;
 };
 
@@ -150,8 +150,6 @@ po::options_description options_of(Options& o) {
         ("box-mpc", po::value(&o.box_mpc), "the box side in Mpc, when the output does not say it")
         ("cells", po::value(&o.most_cells), "also the voids' basins and the smoothed contrast, on a grid of at most this many cells a side")
         ("chunk", po::value(&o.chunk), "particles read at a time (default 8000000)")
-        ("copies", po::bool_switch(&o.copies), "read the densities off their coarse copies where those are enough (the numbers change by "
-                                                "their rounding)")
         ("no-map", po::bool_switch(&o.no_map), "leave out the slabs for the maps (a table for Explore)")
         ("threads", po::value(&o.threads), "threads (default: all cores)");
     return opts;
@@ -222,14 +220,14 @@ Snaps read_snaps(const Options& o) {
 // smoothing length. around: also the contrast smoothed over kSurroundings of those lengths, at the minima. r08: the
 // radius (Mpc) about each minimum out to which the matter inside, not smoothed, is under a fifth of the mean density, as
 // the void catalogue's (NaN: never so empty).
-Basins basins_of(const Snaps& sn, const Snap& s, bool copies, std::vector<double>& r08, std::vector<double>* around = nullptr) {
+Basins basins_of(const Snaps& sn, const Snap& s, std::vector<double>& r08, std::vector<double>* around = nullptr) {
     bool same = std::fabs(s.in.frame.box_mpc() / sn.box - 1.) <= 1e-5;
     for (size_t d = 0; d < 3; d++) same = same && std::fabs(s.in.frame.lo_mpc[d] - sn.corner[d]) <= 1e-5 * sn.box;
     if (!same)
         throw std::runtime_error(s.in.root + ": another box than " + sn.reference().in.root + "'s");
     int k = 1;
     while (s.in.n % (2 * k) == 0 && sn.sigma / (s.in.frame.cell_mpc * 2 * k) >= 8.) k *= 2;
-    Grid<float> g = read_density(s.in, k, copies);
+    Grid<float> g = read_density(s.in, k, true);
     density_contrast_inplace(g);
     Frame fr = s.in.frame;
     fr.n = g.n0, fr.cell_mpc *= k;
@@ -395,9 +393,9 @@ struct Voids {
     size_t size() const { return b.size(); }
 };
 
-Voids voids_of(const Snaps& sn, bool copies) {
+Voids voids_of(const Snaps& sn) {
     Voids v;
-    v.b = basins_of(sn, sn.reference(), copies, v.r08, &v.around);
+    v.b = basins_of(sn, sn.reference(), v.r08, &v.around);
     v.centre = centres_of(v.b);
     const double cell_vol = std::pow(sn.box / double(v.b.n), 3.);
     for (size_t i = 0; i < v.size(); i++) {
@@ -691,7 +689,7 @@ std::vector<int64_t> write_snapshots(TableWriter& tw, const Options& o, const Sn
         const double t1 = omp_get_wtime();
         Basins other;
         std::vector<double> r08;
-        if (s != sn.ref) other = basins_of(sn, sn.all[s], o.copies, r08);
+        if (s != sn.ref) other = basins_of(sn, sn.all[s], r08);
         const Basins& b = s == sn.ref ? voids.b : other;
         const Fates f = fates_of(sn, s, voids, b, mt, share_matter(sn, s, voids, b, mt, rows), det_ref);
         const std::string pre = "snap" + std::to_string(s) + "_";
@@ -737,7 +735,7 @@ void measure_and_write(const Options& o) {
     const Snaps sn = read_snaps(o);
     const Snap& ref = sn.reference();
     const double t0 = omp_get_wtime();
-    const Voids voids = voids_of(sn, o.copies);
+    const Voids voids = voids_of(sn);
     say("lamina basins: snapshot " + ref.in.snap + " (a = " + fmt_g(ref.a, 4) + "): " + std::to_string(voids.size()) + " basins at " +
         fmt_g(sn.sigma, 4) + " Mpc smoothing on " + std::to_string(voids.b.n) + "^3 cells");
     Rows rows(o.chunk);
@@ -759,7 +757,7 @@ int run_basins(int argc, char** argv) {
     Options o;
     const po::options_description opts = options_of(o);
     po::options_description hidden;
-    hidden.add_options()("paths", po::value(&o.paths)->multitoken());
+    hidden.add_options()("paths", po::value(&o.paths)->multitoken())("copies", "no effect (older scripts may give it)");
     po::positional_options_description pos;
     pos.add("paths", -1);
     po::options_description all;

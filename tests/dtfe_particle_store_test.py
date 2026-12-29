@@ -66,7 +66,7 @@ def snapshot(name, side, species, files=1):
 
 
 def run(snap, out, grid, fields=ALL, store=None, more=(), env=None, fails=False, before=None, unit="1"):
-    e = {k: v for k, v in os.environ.items() if not k.startswith("LAMINA_") or k == "LAMINA_LIB"}
+    e = {k: v for k, v in os.environ.items() if not k.startswith("LAMINA_") or k == "LAMINA_LIB" or k.startswith("LAMINA_SWEEP_ONLY")}
     e.update({"LAMINA_VERBOSE": "3", "LAMINA_PARTICLE_STORE_KEEP_GB": "0", "OMP_NUM_THREADS": "3", "LAMINA_FREE_GB": "64", "LAMINA_RAM_GB": "64"}, **(env or {}))
     for f in TMP.glob(out + ".*"):
         f.unlink()

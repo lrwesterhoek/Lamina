@@ -52,7 +52,6 @@ std::optional<uint64_t> disk_of(int fd) {
 // mount point on macOS, else its device number -- the readers its probe chose and its last measured read rate), so a
 // new session neither probes a known disk again nor preloads more than a slow one wants before it has measured it
 // (the Mac: reopened with the velocity in the file cache, the T7 gave no rate and one more 4.3 GB grid was preloaded).
-// LAMINA_NO_DISK_MEMORY=1: neither read nor kept
 struct DiskMemo {
     int readers = 0;
     double rate = 0;
@@ -66,14 +65,12 @@ std::string disk_name(int fd) {
     return d ? "dev:" + std::to_string(*d) : std::string();
 }
 std::string disk_memo_path() {
-    if (Env::flag("LAMINA_NO_DISK_MEMORY")) return "";
     return cache_root() + "/explore/disks-v2.tsv";     // (v1: chosen by the probe's earlier rule, 1 for the T7)
 }
 std::map<std::string, DiskMemo>& disk_memo_locked() {     // (read once, under disks().lock)
     static auto* m = [] {
         auto* r = new std::map<std::string, DiskMemo>();
         const std::string p = disk_memo_path();
-        if (p.empty()) return r;
         std::ifstream in(p);
         std::string line;
         while (std::getline(in, line)) {
@@ -90,7 +87,6 @@ std::map<std::string, DiskMemo>& disk_memo_locked() {     // (read once, under d
 }
 void save_disk_memo_locked() {
     const std::string p = disk_memo_path();
-    if (p.empty()) return;
     std::error_code ec;
     fs::create_directories(fs::path(p).parent_path(), ec);
     const std::string tmp = p + ".tmp" + std::to_string(::getpid());

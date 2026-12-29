@@ -191,7 +191,7 @@ def fake_log():
 
 tw = TMP / "dmo"
 write(tw / "ics/ics.hdf5", "stand-in: --reuse-ics keeps it\n")
-rc, out = dmo(tw, "--reuse-ics", env={"FAKE_G4_STOP": "1"})
+rc, out = dmo(tw, "--code", "gadget4", "--reuse-ics", env={"FAKE_G4_STOP": "1"})
 fl = fake_log()
 check("DMO run in a job: Gadget-4 started with 'srun -n 6' (the job's tasks)", "srun -n 6 " in fl and "Gadget4 " in fl,
       fl + out[-600:])
@@ -222,57 +222,57 @@ check("--continue again: run-continue-2.log", rc == 0 and (tw / "gadget4/run-con
 fake_log()
 rc, out = dmo(tw, "--continue", "--ranks", "8")
 check("--continue refuses another rank count", rc == 1 and "same number" in out, out[-300:])
-rc, out = dmo(TMP / "fresh", "--continue")
+rc, out = dmo(TMP / "fresh", "--code", "gadget4", "--continue")
 check("--continue refuses a folder without restart files", rc == 1 and "no restart files" in out, out[-300:])
 rc, out = dmo(TMP / "pmc", "--continue", "--code", "pm")
 check("--continue is for Gadget-4", rc == 1, out[-300:])
 
 # outside a job: mpirun, TimeLimitCPU 1e9
 rc, out = run(["dmo", str(TMP / "local"), "--sim", "custom", "--box", "50", "--seed", "1", "--particles", "16",
-               "--ranks", "3", "--write-only"], {**NO_CG, "PATH": f"{bindir}:{BASE.get('PATH', '')}"})
+               "--code", "gadget4", "--ranks", "3", "--write-only"], {**NO_CG, "PATH": f"{bindir}:{BASE.get('PATH', '')}"})
 sh = (TMP / "local/run_dmo.sh").read_text() if rc == 0 else out
 check("outside a job: mpirun -np 3, TimeLimitCPU 1e9", "mpirun -np 3 " in sh
       and "TimeLimitCPU 1e9\n" in (TMP / "local/gadget4/param.txt").read_text(), sh)
 
 # several nodes: memory of all nodes, listener ranks above 64 a node
 many = {"SLURM_NTASKS": "256", "SLURM_JOB_NUM_NODES": "2", "SLURM_CPUS_ON_NODE": "128"}
-rc, out = dmo(TMP / "n2", "--write-only", env=many)
+rc, out = dmo(TMP / "n2", "--code", "gadget4", "--write-only", env=many)
 cfg = (TMP / "n2/gadget4/Config.sh").read_text() if rc == 0 else out
 check("2 nodes x 128 ranks: NUMBER_OF_MPI_LISTENERS_PER_NODE=2 (islands of 64)",
       "NUMBER_OF_MPI_LISTENERS_PER_NODE=2\n" in cfg and "256 MPI ranks on 2 nodes" in out, cfg + out[-500:])
 check("2 nodes: memory planned from both nodes (8 GB)", "of this job's nodes' 8 GB" in out, out[-500:])
-rc, out = dmo(TMP / "n1", "--write-only", env={**many, "SLURM_NTASKS": "128", "SLURM_JOB_NUM_NODES": "1"})
+rc, out = dmo(TMP / "n1", "--code", "gadget4", "--write-only", env={**many, "SLURM_NTASKS": "128", "SLURM_JOB_NUM_NODES": "1"})
 cfg = (TMP / "n1/gadget4/Config.sh").read_text() if rc == 0 else out
 check("1 node x 128 ranks: no listener ranks (one shared-memory island)", rc == 0 and "LISTENERS" not in cfg, cfg)
-rc, out = dmo(TMP / "n3", "--write-only", "--nodes", "3", "--ranks", "390", env={"SLURM_NTASKS": "390"})
+rc, out = dmo(TMP / "n3", "--code", "gadget4", "--write-only", "--nodes", "3", "--ranks", "390", env={"SLURM_NTASKS": "390"})
 cfg = (TMP / "n3/gadget4/Config.sh").read_text() if rc == 0 else out
 check("--nodes 3 --ranks 390: 130 a node -> 3 listeners", "NUMBER_OF_MPI_LISTENERS_PER_NODE=3\n" in cfg, cfg + out)
 check("more ranks than the job's CPUs: a warning", "Gadget-4 slows down a lot" in out, out[-500:])
 
 # --memory-gb: settings for a big DMO run written on a login node
-rc, out = run(["dmo", str(TMP / "big"), "--sim", "TNG300", "--memory-gb", "500", "--ranks", "128", "--write-only"],
+rc, out = run(["dmo", str(TMP / "big"), "--sim", "TNG300", "--code", "gadget4", "--memory-gb", "500", "--ranks", "128", "--write-only"],
               {**NO_CG})
 js = json.loads((TMP / "big/dmo.json").read_text()) if rc == 0 else {}
 check("--memory-gb 500: the 624^3 DMO run gets the 2x mesh (PMGRID 1248)", js.get("pm_mesh") == 1248
       and "of the 500 GB" in out, out[-500:])
-rc, out = run(["dmo", str(TMP / "small"), "--sim", "TNG300", "--memory-gb", "40", "--ranks", "8", "--write-only"],
+rc, out = run(["dmo", str(TMP / "small"), "--sim", "TNG300", "--code", "gadget4", "--memory-gb", "40", "--ranks", "8", "--write-only"],
               {**NO_CG})
 js = json.loads((TMP / "small/dmo.json").read_text()) if rc == 0 else {}
 check("--memory-gb 40: 1x mesh and the 'more than ... memory' warning", js.get("pm_mesh") == 624
       and "WARNING: more than the memory" in out, out[-500:])
 
 # --launcher
-rc, out = dmo(TMP / "l1", "--write-only", "--launcher", "mpiexec --bind-to core")
+rc, out = dmo(TMP / "l1", "--code", "gadget4", "--write-only", "--launcher", "mpiexec --bind-to core")
 sh = (TMP / "l1/run_dmo.sh").read_text() if rc == 0 else out
 check("--launcher 'mpiexec --bind-to core': '-n 6' added", "mpiexec --bind-to core -n 6 " in sh, sh)
-rc, out = dmo(TMP / "l2", "--write-only", "--launcher", "srun --mpi=pmix -n {ranks} --cpu-bind=cores")
+rc, out = dmo(TMP / "l2", "--code", "gadget4", "--write-only", "--launcher", "srun --mpi=pmix -n {ranks} --cpu-bind=cores")
 sh = (TMP / "l2/run_dmo.sh").read_text() if rc == 0 else out
 check("--launcher with {ranks}", "srun --mpi=pmix -n 6 --cpu-bind=cores " in sh, sh)
 write(TMP / "l3/ics/ics.hdf5", "stand-in\n")
-rc, out = dmo(TMP / "l3", "--reuse-ics", "--launcher", "mpiexec --bind-to core")
+rc, out = dmo(TMP / "l3", "--code", "gadget4", "--reuse-ics", "--launcher", "mpiexec --bind-to core")
 fl = fake_log()
 check("--launcher runs through the given command", rc == 0 and "mpiexec --bind-to core -n 6 " in fl, fl + out[-300:])
-rc, out = dmo(TMP / "l4", "--write-only", env={"PATH": "/usr/bin:/bin"})
+rc, out = dmo(TMP / "l4", "--code", "gadget4", "--write-only", env={"PATH": "/usr/bin:/bin"})
 sh = (TMP / "l4/run_dmo.sh").read_text() if rc == 0 else out
 check("in a job without srun: mpirun", "mpirun -np 6 " in sh, sh)
 
@@ -289,11 +289,11 @@ else:
         for name in taken:
             os.close(_posixshmem.shm_open(name, os.O_CREAT | os.O_RDWR, 0o600))
         write(TMP / "shm/ics/ics.hdf5", "stand-in\n")
-        rc, out = dmo(TMP / "shm", "--reuse-ics")
+        rc, out = dmo(TMP / "shm", "--code", "gadget4", "--reuse-ics")
         fl = fake_log()
         check("125 of Open MPI's 128 shared-memory names taken: Gadget-4 with OMPI_MCA_shmem=mmap, and why",
               rc == 0 and "shmem=mmap\n" in fl and "only 3 of its 128 shared-memory names free" in out, fl + out[-600:])
-        rc, out = dmo(TMP / "shm", "--reuse-ics", env={"OMPI_MCA_shmem": "sysv"})
+        rc, out = dmo(TMP / "shm", "--code", "gadget4", "--reuse-ics", env={"OMPI_MCA_shmem": "sysv"})
         fl = fake_log()
         check("a set OMPI_MCA_shmem is kept", rc == 0 and "shmem=sysv\n" in fl and "names free" not in out, fl + out)
     finally:
@@ -302,7 +302,7 @@ else:
                 _posixshmem.shm_unlink(name)
             except OSError:
                 pass
-rc, out = dmo(TMP / "shm", "--reuse-ics", env={"FAKE_G4_SHM_FAIL": "1"})
+rc, out = dmo(TMP / "shm", "--code", "gadget4", "--reuse-ics", env={"FAKE_G4_SHM_FAIL": "1"})
 fake_log()
 check("Open MPI out of shared-memory names: the failure says to restart or use OMPI_MCA_shmem=mmap",
       rc == 1 and "restart it, or run with OMPI_MCA_shmem=mmap" in out, out[-500:])
@@ -455,7 +455,7 @@ else:
 # refusals
 for label, args in (("--nodes 0", ("--nodes", "0")), ("--nodes with --code pm", ("--code", "pm", "--nodes", "2")),
                     ("--memory-gb 0", ("--memory-gb", "0"))):
-    rc, out = dmo(TMP / "r", "--write-only", *args)
+    rc, out = dmo(TMP / "r", "--code", "gadget4", "--write-only", *args)
     check(f"refused: {label}", rc != 0, out[-200:])
 
 sys.exit(summary())

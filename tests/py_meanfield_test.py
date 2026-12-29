@@ -683,14 +683,17 @@ def t_binary_ps():
     shutil.rmtree(d.parent, ignore_errors=True)
     d.mkdir(parents=True)
     _zeldovich_snapshot(d / "combined_050.hdf5", amp=1.2, rot=0.0)           # shell-crossed: ~4% multi-stream cells
-    common = ["--grid", 64, "--periodic", "--input-format", 105, "--padding", 15, "--verbose", 1]
-    _run_bin([ps_bin, d / "combined_050.hdf5", d / "ps_output", *common, "--subsamples", 3,
-              "--field", "density_a", "velocity_a", "divergence_a"], d / "ps_output.runlog")
-    _run_bin([dtfe_bin, d / "combined_050.hdf5", d / "output", *common, "--exact",
+    common = ["--grid", 64, "--periodic", "--input-format", 105, "--padding", 15, "--verbose", 1, "--exact"]
+    _run_bin([ps_bin, d / "combined_050.hdf5", d / "ps_output", *common, "--field", "density_a", "velocity_a"], d / "ps_output.runlog")
+    of = d.parent / "streams" / "snapdir_050"                                 # (the streams' own divergence, averaged: a run of its own)
+    of.mkdir(parents=True)
+    shutil.copy(d / "combined_050.hdf5", of)
+    _run_bin([ps_bin, of / "combined_050.hdf5", of / "ps_output", *common, "--field", "density_a", "divergence_a"], of / "ps_output.runlog")
+    _run_bin([dtfe_bin, d / "combined_050.hdf5", d / "output", *common,
               "--field", "density_a", "velocity_a", "divergence_a"], d / "output.runlog")
     ps, dt = FieldSet(d, method="ps"), FieldSet(d, method="dtfe")
     multi = float(np.mean(ps.load("streams") > 1.001))
-    stored, mf = ps.load("divergence"), ps.load("divergence", mean_field=True)
+    stored, mf = FieldSet(of, method="ps").load("divergence", stream_average=True), ps.load("divergence", mean_field=True)
     assert np.array_equal(mf, ps.mean_field("divergence")) and mf.dtype == real
     assert multi > 0.01 and float(stored.mean()) > 0.1 * float(stored.std()), (multi, stored.mean(), stored.std())
     assert abs(float(mf.mean())) < 1e-4 * float(mf.std()), (mf.mean(), mf.std())

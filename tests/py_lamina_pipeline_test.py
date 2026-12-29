@@ -213,6 +213,14 @@ def four_field_logs():          # grids made before the gradient and vorticity j
         run_log(n, exact_cmd(n, fields="density_a velocity_a divergence_a shear_a"))
 
 
+def padded_logs():              # the padding changes no value of a finished grid
+    base_state()
+    for n in (99, 50):
+        run_log(n, exact_cmd(n, more=" --ps-lagrangian-padding 8").replace(" --padding 50", " --padding 30"))
+
+
+same({**D, "SIMS": "PL"}, "grids of other paddings: up to date", rc=0, prep=padded_logs,
+     must=["up to date (same settings)", "all snapshots up to date"])
 same({**D, "SIMS": "PL"}, "grids without the gradient and vorticity: up to date", rc=0, prep=four_field_logs,
      must=["up to date (same settings)", "all snapshots up to date"])
 same({**D, "SIMS": "PL", "FIELDS": "density_a dispersion_a"}, "... but a field missing that the mean field does not "

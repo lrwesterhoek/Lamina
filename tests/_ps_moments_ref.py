@@ -1,38 +1,73 @@
-"""PS-DTFE's cell averages by brute force, for tests/ps_flat_partition_test.py: scipy's Delaunay tessellation of the periodic sheet, every
-tetrahedron cut into tetrahedra of one cell each (numpy, double precision), and plain sums over those. Shares nothing with the program
-but its rule for flat tetrahedra."""
+"""PS-DTFE's cell averages by brute force, for tests/ps_flat_partition_test.py, tests/ps_fields_test.py and others: scipy's Delaunay
+tessellation of the periodic sheet, every tetrahedron cut into tetrahedra of one cell each (numpy, double precision), and plain sums over
+those. Shares nothing with the program but its rule for flat tetrahedra. (Standard DTFE's: _std_moments_ref.py.)"""
 import numpy as np
 from scipy.spatial import Delaunay
+
+from _grids import parts
 
 PAIRS = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
 
 
-def tetrahedra(q, x, v, side, pad=5.0):
-    """The tetrahedra of the sheet (centroid in the box): corners' positions, velocities, masses (each particle's mass 1, shared evenly
-    by its tetrahedra). Those flatter than 1e-6 of their size cubed are left out, as the program does"""
-    n = len(q)
-    h = pad * side / round(n ** (1 / 3))
-    x = x + side * np.round((q - x) / side)
+def together(q, m, *values):
+    """Particles with one start made one: their masses added, everything else weighted by mass. (q, m, *values) of what is left"""
+    _, first, of = np.unique(q, axis=0, return_index=True, return_inverse=True)
+    if len(first) == len(q):
+        return (q, m, *values)
+    order = np.argsort(first)                       # (in the order of the first ones)
+    rank = np.empty(len(first), int)
+    rank[order] = np.arange(len(first))
+    of = rank[of.ravel()]
+    mass = np.bincount(of, m)
+
+    def mean(a):
+        flat = a.reshape(len(a), -1)
+        return np.stack([np.bincount(of, m * column) / mass for column in flat.T], 1).reshape(len(first), *a.shape[1:])
+    return (q[first[order]], mass, *(mean(a) for a in values))
+
+
+def particles(q, x, v, side, m=None, s=None):
+    """(q, m, x, v, s), in double precision, x beside its start, those with one start made one"""
+    q, x, v = (np.asarray(a, float) for a in (q, x, v))
+    m = np.ones(len(q)) if m is None else np.asarray(m, float)
+    s = np.zeros(len(q)) if s is None else np.asarray(s, float)
+    return together(q, m, x + side * np.round((q - x) / side), v, s)
+
+
+def images(p, side, h):
+    """The points with their copies up to h beyond the box's faces, and whose each one is"""
     points, who = [], []
     for s in np.ndindex(3, 3, 3):
-        p = q + (np.array(s) - 1) * side
-        k = ((p > -h) & (p < side + h)).all(1)
-        points.append(p[k])
+        there = p + (np.array(s) - 1) * side
+        k = ((there > -h) & (there < side + h)).all(1)
+        points.append(there[k])
         who.append(np.flatnonzero(k))
-    points, who = np.concatenate(points), np.concatenate(who)
+    return np.concatenate(points), np.concatenate(who)
+
+
+def volumes(P):
+    return np.abs(np.linalg.det(P[:, 1:] - P[:, :1])) / 6
+
+
+def tetrahedra(q, x, side, m, pad=5.0, by_volume=False):
+    """The tetrahedra of the sheet (centroid in the box): corners' places, whose corners they are, masses, and volumes at the start.
+    Each particle's mass is shared evenly by its tetrahedra, or (by_volume) the box's by their volume at the start. Those flatter than
+    1e-6 of their size cubed get none, as in the program"""
+    h = pad * side / round(len(q) ** (1 / 3))
+    points, who = images(q, side, h)
     t = Delaunay(points).simplices
     c = points[t].mean(1)
     t = t[((c >= 0) & (c < side)).all(1)]
-    p = (x[who] + points - q[who])[t]
+    p, start, t = (x[who] + points - q[who])[t], volumes(points[t]), who[t]
     size = ((p[:, :, None] - p[:, None, :]) ** 2).sum(-1).sum(2).max(1) / 3
-    keep = np.abs(np.linalg.det(p[:, 1:] - p[:, :1])) >= 1e-6 * size ** 1.5
-    t, p = t[keep], p[keep]
-    share = 1.0 / np.bincount(who[t].ravel(), minlength=n)
-    return p, v[who][t], share[who[t]].sum(1)
+    keep = 6 * volumes(p) >= 1e-6 * size ** 1.5
+    share = m / np.bincount(t[keep].ravel(), minlength=len(q))
+    return p, t, np.where(keep, m.sum() * start / side ** 3 if by_volume else share[t].sum(1), 0.0), start
 
 
 def cut(P, V, m, r, C, axis):
-    """All of them cut at the planes of an axis until each lies in one cell (C); m the masses, r carried along"""
+    """All of them cut at the planes of an axis until each lies in one cell (C); V: values at the corners, linear between them; m the masses,
+    r carried along"""
     done = []
     while len(m):
         rows, o = np.arange(len(m))[:, None], np.argsort(P[:, :, axis], 1, kind="stable")
@@ -82,54 +117,131 @@ def cut(P, V, m, r, C, axis):
     return [np.concatenate([d[i] for d in done]) for i in range(5)]
 
 
-def averages(q, x, v, side, grid, step=2000):
-    """The program's grids by their file names: density, momentum, density-weighted velocity and its divergence, dispersion, density
-    gradient. The dispersion is summed about each cell's own mean velocity, found in a pass before"""
-    P, V, m = tetrahedra(q, x, v, side)
-    P = P * grid / side
-    rho = m / (np.abs(np.linalg.det(P[:, 1:] - P[:, :1])) / 6)
-    cells = grid ** 3
+def pieces(P, V, m, grid, wrap=True, step=500):
+    """Every tetrahedron (P in cells) in tetrahedra of one cell each, some thousands at a time: corners, the values there, masses, whose
+    piece it is, the cell on each axis and its number (round the box, or without wrap -1 for a cell outside)"""
+    for a in range(0, len(m), step):
+        s = slice(a, a + step)
+        d = (P[s], V[s], m[s], np.arange(a, min(a + step, len(m))), np.zeros((len(m[s]), 3)))
+        for axis in range(3):
+            d = cut(*d, axis)
+        p, u, w, k, c = d
+        out = ((c < 0) | (c >= grid)).any(1)
+        c = np.mod(c, grid).astype(np.int64)
+        i = (c[:, 0] * grid[1] + c[:, 1]) * grid[2] + c[:, 2]
+        yield p, u, w, k, c, i if wrap else np.where(out, -1, i)
+
+
+def slopes(P, V):
+    """The gradient of each value in each tetrahedron: [tetrahedron][value][axis]"""
+    return np.swapaxes(np.linalg.solve(P[:, 1:] - P[:, :1], V[:, 1:] - V[:, :1]), 1, 2)
+
+
+def gradients(names, g):
+    """A velocity gradient with its parts, under the names given for the gradient, divergence, shear and vorticity"""
+    return dict(zip(names, (g.reshape(len(g), 9), *parts(g))))
+
+
+def averages(q, x, v, side, grid, m=None, s=None, by_volume=False):
+    """The program's grids by their file names. m: the particles' masses (all 1); s: a scalar; by_volume: masses as without
+    '--ps-vertex-mass'. The dispersion is summed about each cell's own mean velocity, found in a pass before"""
+    q, m, x, v, s = particles(q, x, v, side, m, s)
+    P, t, w0, _ = tetrahedra(q, x, side, m, by_volume=by_volume)
+    P, t, w0 = P[w0 > 0] * grid / side, t[w0 > 0], w0[w0 > 0]
+    V = np.concatenate([v, s[:, None]], 1)[t]
+    rho, own = w0 / volumes(P), slopes(P, V)
+    cells, shape = grid ** 3, (grid,) * 3
     M, MV, MM = np.zeros(cells), np.zeros((cells, 3)), np.zeros((cells, 6))
-    R, RV = np.zeros((cells, 3)), np.zeros((cells, 3, 3))   # the density and the momentum through each cell's three lower faces
-    mean = None
-    for second in (False, True):
-        for a in range(0, len(m), step):
-            s = slice(a, a + step)
-            d = (P[s], V[s], m[s], rho[s], np.zeros((len(m[s]), 3)))
+    W, WV, WG = np.zeros(cells), np.zeros((cells, 4)), np.zeros((cells, 4, 3))    # volume; volume x velocity and scalar; x their gradients
+    # through each cell's three lower faces, summed over the streams: area and area x velocity, the same times the density
+    A, AV, R, RV = np.zeros((cells, 3)), np.zeros((cells, 3, 3)), np.zeros((cells, 3)), np.zeros((cells, 3, 3))
+    for p, u, w, k, c, i in pieces(P, V, w0, (grid,) * 3):
+        volume, mean = w / rho[k], u.mean(1)
+        M += np.bincount(i, w, cells)
+        W += np.bincount(i, volume, cells)
+        for j in range(4):
+            WV[:, j] += np.bincount(i, volume * mean[:, j], cells)
             for axis in range(3):
-                d = cut(*d, axis)
-            p, u, w, r, c = d
-            c = np.mod(c, grid).astype(np.int64)
-            i = (c[:, 0] * grid + c[:, 1]) * grid + c[:, 2]
-            if second:
-                u = u - mean[i][:, None, :]
-                total = u.sum(1)
-                for k, (e, f) in enumerate(PAIRS):
-                    MM[:, k] += np.bincount(i, w / 20 * (total[:, e] * total[:, f] + (u[:, :, e] * u[:, :, f]).sum(1)), cells)
-                continue
-            M += np.bincount(i, w, cells)
-            for j in range(3):
-                MV[:, j] += np.bincount(i, w * u[:, :, j].mean(1), cells)
-            for axis in range(3):
-                on = p[:, :, axis] == np.floor(p[:, :, axis].min(1))[:, None]
-                k = np.flatnonzero(on.sum(1) == 3)
-                o, rows = np.argsort(~on[k], 1, kind="stable")[:, :3], np.arange(len(k))[:, None]
-                t, tu = p[k][rows, o], u[k][rows, o]
-                e, f = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
-                b, g = (axis + 1) % 3, (axis + 2) % 3
-                area = 0.5 * np.abs(e[:, b] * f[:, g] - e[:, g] * f[:, b]) * r[k]
-                R[:, axis] += np.bincount(i[k], area, cells)
+                WG[:, j, axis] += np.bincount(i, volume * own[k, j, axis], cells)
+        for j in range(3):
+            MV[:, j] += np.bincount(i, w * mean[:, j], cells)
+        for axis in range(3):
+            on = p[:, :, axis] == np.floor(p[:, :, axis].min(1))[:, None]
+            f = np.flatnonzero(on.sum(1) == 3)
+            o, rows = np.argsort(~on[f], 1, kind="stable")[:, :3], np.arange(len(f))[:, None]
+            t, tu = p[f][rows, o], u[f][rows, o].mean(1)
+            e, h = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+            b, g = (axis + 1) % 3, (axis + 2) % 3
+            area = 0.5 * np.abs(e[:, b] * h[:, g] - e[:, g] * h[:, b])
+            for S, SV, a in ((A, AV, area), (R, RV, area * rho[k[f]])):
+                S[:, axis] += np.bincount(i[f], a, cells)
                 for j in range(3):
-                    RV[:, axis, j] += np.bincount(i[k], area * tu[:, :, j].mean(1), cells)
-        if mean is None:
-            mean = MV / np.maximum(M, 1e-300)[:, None]
-    unit, dx = cells / len(q), side / grid
-    gradient, divergence = np.empty((cells, 3)), np.zeros(cells)
+                    SV[:, axis, j] += np.bincount(i[f], a * tu[:, j], cells)
+    mean = MV / np.maximum(M, 1e-300)[:, None]
+    for _, u, w, _, _, i in pieces(P, V, w0, (grid,) * 3):
+        u = u[:, :, :3] - mean[i][:, None, :]
+        total = u.sum(1)
+        for k, (e, f) in enumerate(PAIRS):
+            MM[:, k] += np.bincount(i, w / 20 * (total[:, e] * total[:, f] + (u[:, :, e] * u[:, :, f]).sum(1)), cells)
+    unit, dx = cells / m.sum(), side / grid
+
+    def above(a, axis):
+        return np.roll(a.reshape(*shape, -1), -1, axis).reshape(a.shape)
+    flow, heavy, density, flux = np.empty((cells, 3, 3)), np.empty((cells, 3, 3)), np.empty((cells, 3)), np.zeros(cells)
     for axis in range(3):
-        f, fv = R[:, axis].reshape(grid, grid, grid), RV[:, axis, axis].reshape(grid, grid, grid)
-        above, abovev = np.roll(f, -1, axis), np.roll(fv, -1, axis)
-        gradient[:, axis] = ((above - f) * unit / dx).ravel()
-        divergence += ((abovev / above - fv / f) / dx).ravel()
-    sigma = MM / np.maximum(M, 1e-300)[:, None]
-    return {"a_den": M * unit, "a_momentum": MV * unit, "a_velRho": mean, "a_velDispTensor": sigma, "a_velDisp": sigma[:, 0] + sigma[:, 3] + sigma[:, 5],
-            "a_denGrad": gradient, "a_velDivRho": divergence}
+        for S, SV, out in ((A, AV, flow), (R, RV, heavy)):
+            n = S[:, axis, None]
+            out[:, :, axis] = (above(SV[:, axis], axis) / above(n, axis) - SV[:, axis] / n) / dx
+        density[:, axis] = (above(R[:, axis], axis) - R[:, axis]) * unit / dx
+        flux += (above(RV[:, axis, axis], axis) - RV[:, axis, axis]) * unit / dx
+    sigma, thick = MM / np.maximum(M, 1e-300)[:, None], np.maximum(W, 1e-300)[:, None]
+    WG = WG / thick[:, :, None] / dx
+    out = {"a_den": M * unit, "a_streams": W, "a_vel": WV[:, :3] / thick, "a_scalar": WV[:, 3:] / thick, "a_scalarGrad": WG[:, 3], "a_momentum": MV * unit,
+           "a_velRho": mean, "a_velDispTensor": sigma, "a_velDisp": sigma[:, 0] + sigma[:, 3] + sigma[:, 5], "a_denGrad": density, "a_massFluxDiv": flux,
+           **gradients(("a_velGrad", "a_velDiv", "a_velShear", "a_velVort"), flow),
+           **gradients(("a_velGradStreams", "a_velDivStreams", "a_velShearStreams", "a_velVortStreams"), WG[:, :3]),
+           **gradients(("a_velGradRho", "a_velDivRho", "a_velShearRho", "a_velVortRho"), heavy)}
+    return {name: a.reshape(*shape, -1) for name, a in out.items()}
+
+
+def middles(P, grid, wrap=True):
+    """The middles of cells that lie in each tetrahedron (P in cells; without wrap, those of the box alone): whose each one is, its
+    barycentric weights there, and the cell's number. One on a face comes with both its tetrahedra"""
+    lo, hi = np.ceil(P.min(1) - 0.5).astype(int), np.floor(P.max(1) - 0.5).astype(int)
+    if not wrap:
+        lo, hi = np.maximum(lo, 0), np.minimum(hi, grid - 1)
+    n = np.maximum(hi - lo + 1, 0)
+    many = n.prod(1)
+    k = np.repeat(np.arange(len(P)), many)
+    j = np.arange(len(k)) - np.repeat(np.cumsum(many) - many, many)
+    c = np.stack([j // (n[k, 1] * n[k, 2]), j // n[k, 2] % n[k, 1], j % n[k, 2]], 1) + lo[k]
+    inverse = np.linalg.inv(np.swapaxes(P[:, 1:] - P[:, :1], 1, 2))
+    b = np.einsum("nij,nj->ni", inverse[k], c + 0.5 - P[k, 0])
+    b = np.concatenate([1 - b.sum(1)[:, None], b], 1)
+    here = b.min(1) > -1e-9
+    c = c[here] % grid
+    return k[here], b[here], (c[:, 0] * grid[1] + c[:, 1]) * grid[2] + c[:, 2]
+
+
+def at_centres(q, x, v, side, grid, m=None, s=None, by_volume=False):
+    """The values at the cells' middles, by the endings of '--sample-points'. The density is linear between the particles and summed over
+    the streams there. At a particle it is the volume of its tetrahedra at the start over that now, times the mean of their mass over
+    their volume at the start (of the flat ones, which have no mass, neither). Velocity, scalar and velocity gradient are the streams'
+    plain mean, the dispersion is about the mean weighted by density"""
+    q, m, x, v, s = particles(q, x, v, side, m, s)
+    P, t, w, start = tetrahedra(q, x, side, m, by_volume=by_volume)
+    before, now, mass, volume = (np.bincount(t.ravel(), np.repeat(a, 4), len(q)) for a in (start, volumes(P), w, start * (w > 0)))
+    P, t = P[w > 0], t[w > 0]
+    V = np.concatenate([(before / now * mass / volume * side ** 3 / m.sum())[:, None], v, s[:, None]], 1)[t]
+    G, cells = slopes(P, V), grid ** 3
+    k, b, i = middles(P * grid / side, np.full(3, grid))
+    at = np.einsum("nc,ncj->nj", b, V[k])
+
+    def total(a):
+        return np.stack([np.bincount(i, column, cells) for column in a.reshape(len(a), -1).T], 1)
+    streams, den, u = total(np.ones(len(i))), total(at[:, 0]), at[:, 1:4]
+    mean = total(at[:, :1] * u) / den
+    sigma = np.stack([at[:, 0] * (u[:, e] - mean[i, e]) * (u[:, f] - mean[i, f]) for e, f in PAIRS], 1)
+    out = {"streams": streams, "den": den, "vel": total(u) / streams, "velRho": mean, "scalar": total(at[:, 4]) / streams, "velDisp": total(sigma) / den,
+           "denGrad": total(G[k, 0]), "velGrad": total(G[k, 1:4]) / streams}
+    return {name: a.reshape(grid, grid, grid, -1) for name, a in out.items()}

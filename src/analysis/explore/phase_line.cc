@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <tuple>
 
 #include "coarse_preview.h"
 #include "explore_server.h"
@@ -106,8 +107,13 @@ std::optional<Wall> find_wall(const std::shared_ptr<const OutputSet>& full, cons
         for (const Stretch& r : found)
             if (r.inner >= 0.4 * strict * radius && r.outer >= strict * std::max(r.thick, 0.2 * radius) && r.three > 0) good.push_back(r);
         const size_t most = std::min<size_t>(good.size(), 400);
+        // (through a flat wall many are equally good: the nearest to the void's middle first, in whole cells)
+        const auto order = [&](const Stretch& r) {
+            const double x = r.i - c[r.along == 0 ? 1 : 0], y = r.j - c[2];
+            return std::tuple(-r.thick * r.three, int64_t(x * x + y * y), r.along, r.i, r.j, r.mid);
+        };
         std::partial_sort(good.begin(), good.begin() + std::ptrdiff_t(most), good.end(),
-                          [](const Stretch& p, const Stretch& q) { return p.thick * p.three > q.thick * q.three; });
+                          [&](const Stretch& p, const Stretch& q) { return order(p) < order(q); });
         double best = 0;
         std::optional<Wall> wall;
         for (size_t k = 0; k < most; k++) {
@@ -142,7 +148,7 @@ std::optional<Wall> find_wall(const std::shared_ptr<const OutputSet>& full, cons
             const double square = std::fabs(sheet.normal[size_t(d)]);
             const double score = std::min(r.thick, 0.45 * radius) * r.three * std::pow(square, 4) * sheet.flat *
                                  (0.2 + 0.8 * std::min(1.0, r.outer / (1.5 * r.thick)));
-            if (!(score > best)) continue;
+            if (!(score > best * (1 + 1e-9))) continue;                              // (nor may the last digits choose)
             best = score;
             Wall out;
             out.along = d;

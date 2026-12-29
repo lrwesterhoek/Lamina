@@ -31,6 +31,10 @@ std::string figures_root() {
     const char* e = ::Env::value("LAMINA_FIGURES_ROOT");
     return py_path(e && *e ? std::string(e) : places().repo + "/python/figures");
 }
+bool is_programs_figures(const std::string& folder) {
+    const std::string real = folder.empty() ? "" : real_path(expanded(folder));
+    return !real.empty() && real == real_path(places().repo + "/python/figures");
+}
 
 std::string analysis_python() {
     if (const std::string found = python_place(true); !found.empty()) return found;
@@ -240,9 +244,9 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     PipelineSpec s = read_options<PipelineSpec>(d);
     if (!s.maps.is_object()) s.maps = nullptr;
     // a saved figures folder that is the old default (python/figures, saved verbatim) reads as today's default
-    if (!s.figures_root_.empty() && py_path(s.figures_root_) == py_path(places().repo + "/python/figures"))
-        s.figures_root_ = figures_root();
-    // (a key saved while jobs still had a 'favor' or a device: the runs are those of its default, on the CPU)
+    if (is_programs_figures(s.figures_root_)) s.figures_root_ = figures_root();
+    // (a key saved while jobs still had a 'favor', a device or partitions of their own: the runs are those of its default, on
+    // the CPU, and each splits itself to fit)
     boost::system::error_code ec;
     if (json::value key = parse_json(s.plan_key, ec); !ec && key.is_object()) {
         json::object& o = key.as_object();
@@ -253,12 +257,12 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
             else o.erase("keep_tess");
             old = true;
         }
-        if (json::value* v = o.if_contains("advanced"); v && v->is_object())
-            if (json::object& adv = v->as_object(); adv.contains("gpu") && is_false(adv["gpu"])) {
-                adv.erase("gpu");
-                if (adv.empty()) o.erase("advanced");
-                old = true;
-            }
+        if (json::value* v = o.if_contains("advanced"); v && v->is_object()) {
+            json::object& adv = v->as_object();
+            for (const char* k : {"gpu", "partition", "max_concurrent"})
+                if (adv.contains(k) && (std::string(k) != "gpu" || is_false(adv[k]))) adv.erase(k), old = true;
+            if (adv.empty()) o.erase("advanced");
+        }
         if (old) s.plan_key = py_json_dumps(sorted(key));
     }
     if (const json::value* v = d.if_contains("advanced")) s.advanced = *v;
@@ -661,10 +665,7 @@ std::pair<std::vector<std::string>, Env> PipelineSpec::command() const {
     env.update(run_option_env(*this));
     if (fields != kDefaultFields) env.set("FIELDS", joined(fields, " "));
     if (output_prefix != "ps_output") env.set("OUTPUT_PREFIX", output_prefix);
-    const int64_t part = job_partition(*this), conc = job_concurrency(*this);
     if (job_precision(*this) == "double") env.set("LAMINA_PRECISION", "double");
-    if (part > 0) env.set("PARTITION", std::to_string(part) + " " + std::to_string(part) + " " + std::to_string(part));
-    if (conc > 0) env.set("MAX_CONCURRENT", std::to_string(conc));
     if (!scratch_dir.empty()) env.set("SCRATCH_DIR", expanded(scratch_dir));
     if (force) env.set("FORCE", "1");
     if (plan_only) env.set("DRY_RUN", "1");

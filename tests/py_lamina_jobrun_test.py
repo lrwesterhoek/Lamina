@@ -418,7 +418,7 @@ def t_queue_kept(tmp):
     tessellations kept, an own file's run alone and with every stream average."""
     base = {"grid": 256, "fields": ["density_a"], "quality": "fast", "run_mode": "gentle", "caustic_cusps": True, "start_over": True,
             "scratch_dir": "/s", "tess_folder": "/t", "keep_tess": True, "brick_grids": False, "mean_field_extra": "potential",
-            "stream_twins": "shear", "density_weighted": "velocity", "output_prefix": "p", "advanced": {"partition": 2, "nsub": 3}}
+            "stream_twins": "shear", "density_weighted": "velocity", "output_prefix": "p", "advanced": {"mem_budget_gb": 2, "nsub": 3}}
     tng = {"tng_fields": "tng_potential gas_density"}
     full = {"grids": {**base, **tng, "sim": "A", "snapshots": [4], "slice_plane": "/x/p.bin"},
             "pipeline": {**base, **tng, "sims": ["A", "B"], "snapshots": [4, 50], "slice": True, "nu": 1024, "axis": "x", "center": "3", "planes": 3,
@@ -447,14 +447,16 @@ def t_queue_kept(tmp):
 
 
 def t_queue_device(tmp):
-    """A job queued with a Device: the setting goes, and a waiting one that asked for the GPU says that it runs on the CPU."""
+    """A job queued with a Device: the setting goes, and a waiting one that asked for the GPU says that it runs on the CPU. The numbers of
+    partitions and of tessellations at once go without a word: the run splits itself; the samples of a cell stay."""
     said = "the GPU deposit was removed: this runs on the CPU"
     cases = [(False, "waiting", "", ""), (True, "waiting", "", said), ("mixed", "waiting", "", said), (True, "waiting", "own", "own"), (True, "done", "", "")]
-    entries = [{"kind": kind, "spec": {"sim": "A", "snapshots": [4], "advanced": {"gpu": gpu, "partition": 2}}, "title": "x", "state": state, "note": note}
+    entries = [{"kind": kind, "spec": {"sim": "A", "snapshots": [4], "quality": "fast", "advanced": {"gpu": gpu, "partition": 2, "max_concurrent": 3, "nsub": 4}}, "title": "x", "state": state, "note": note}
                for kind in ("grids", "custom") for gpu, state, note, _ in cases]
     for e, got, want in zip(entries, lamina_queue(entries, plain_env(tmp))["entries"], [c[3] for c in cases] * 2):
         d = got["dict"]
-        assert got["ok"] and d["note"] == want and d["spec"]["advanced"] == {"partition": 2}, (e, d)
+        assert got["ok"] and d["note"] == want and d["spec"]["quality"] == "fast" and d["spec"]["advanced"] == {"nsub": 4}, (e, d)
+        assert not re.search("PARTITION|MAX_CONCURRENT|--partition|--max-concurrent", got["detail"]), got["detail"]
 
 
 def t_tng_job(tmp):

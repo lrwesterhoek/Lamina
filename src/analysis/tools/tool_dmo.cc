@@ -1,8 +1,9 @@
 // lamina dmo: a dark-matter-only (DMO) run of a TNG box from a cubic lattice, for PS-DTFE's curved cells (--ps-elements
 // quadratic), which need such a start (TNG starts from a glass). monofonIC's NGENIC generator with TNG's own GenIC
 // seed rebuilds TNG's initial perturbations on a lattice (checked for TNG300: cross-correlation 1.00 on large scales,
-// at an EVEN particle count only: monofonIC's field differs at odd sizes); Gadget-4 evolves it. Both are separate
-// programs (GPL-3) that this command only writes settings for and starts, if they are installed.
+// at an EVEN particle count only: monofonIC's field differs at odd sizes). The built-in codes evolve it (--code pm, the
+// default, or tree), or Gadget-4 or SWIFT. These two and monofonIC are separate programs that this command only writes
+// settings for and starts, if they are installed.
 //
 // <folder>/dmo.json             what the run is (box, seed, particles, cosmology, lattice ID order)
 // <folder>/ics/monofonic.conf   -> <folder>/ics/ics.hdf5 (positions in Mpc/h, IDs = (i n + j) n + k), and made.json: what
@@ -49,6 +50,7 @@
 #include "../base/expansion.h"
 #include "../halos/groupcat.h"
 #include "../base/h5util.h"
+#include "../base/json_get.h"
 #include "../base/keep_awake.h"
 #include "../base/plan_lines.h"
 #include "../base/proc.h"
@@ -246,7 +248,8 @@ constexpr double kZstartDefault = kDmoStart;
 constexpr const char* kZstartHelp = "the starting redshift (default 127, as TNG)";
 constexpr const char* kPmFactorDefault = "auto";
 constexpr const char* kPmFactorHelp =
-    "mesh cells per particle spacing, 0.5 to 4, or auto (default: 2, 1.5 or 1, as fits in memory)";
+    "mesh cells per particle spacing, 0.5 to 4 (pm: 1, 2, 3 or 4), or auto (default, as fits in memory: 3, 2 or 1 with pm; "
+    "2, 1.5 or 1 with the others)";
 constexpr const char* kTimesplitDefault = "on";
 constexpr const char* kTimesplitHelp = "Gadget-4's time split: on (default) or off (the mesh force on every step)";
 constexpr double kRcutDefault = 4.5;
@@ -486,7 +489,7 @@ bool redshift_on_disk(const std::string& sim, const std::string& kind, int64_t s
 // what a person asks for, settled step by step against the box's preset, the machine and the folder's stopped run
 struct Options {
     std::string folder, sim = "TNG300", redshifts = "0", sim_dir, snaps, monofonic = "monofonIC", gadget = "Gadget4",
-                swift = "swift", code = "gadget4", check, transfer = "CLASS", accuracy = kAccuracyDefault,
+                swift = "swift", code, check, transfer = "CLASS", accuracy = kAccuracyDefault,
                 timesplit = kTimesplitDefault, swift_ics, pm_arg = kPmFactorDefault, launcher = "auto";
     double restart_minutes = 30.;
     bool full_snapshots = false;
@@ -537,8 +540,8 @@ po::options_description options_of(Options& o) {
         ("invert", po::bool_switch(&o.invert), "the mirror universe: the random field with its sign flipped ('lamina anti-halos')")
         ("transfer", po::value(&o.transfer), "monofonIC's transfer plugin: CLASS (default) or eisenstein")
         ("softening", po::value(&o.soft), "comoving softening in mean particle spacings (default 1/40; 1/20 with --accuracy loose)")
-        ("code", po::value(&o.code), "gadget4 (default), swift, tree (built in) or pm (built in, a particle-mesh run; the Gpc "
-                                     "box's default)")
+        ("code", po::value(&o.code), "pm (built in, a particle-mesh run), tree (built in), gadget4 or swift (default: that of the "
+                                     "folder's DMO run; pm for a new one)")
         ("omega-m", po::value(&o.om), "Omega_m today, in a flat universe (default 0.3089)")
         ("sigma-8", po::value(&o.s8), "sigma_8 today, as with a cosmological constant (default 0.8159)")
         ("w0", po::value(&o.de.w0), "w(a) = w0 + wa (1 - a) (default -1); with pm, tree or swift, from the same initial conditions")
@@ -625,24 +628,24 @@ void settle_universe(Options& o) {
 
 // the options that do not go with the N-body code or the dark energy
 void check_code(const Options& o) {
-    if (o.code != "gadget4" && o.code != "swift" && o.code != "pm" && o.code != "tree") throw std::runtime_error("--code takes gadget4, swift, tree or pm");
+    if (o.code != "gadget4" && o.code != "swift" && o.code != "pm" && o.code != "tree") throw std::runtime_error("--code takes pm, tree, gadget4 or swift");
+    // (an old command without --code may carry another code's options)
+    const std::string chosen = o.given("code") ? "" : "; without --code this run is made with " + o.code;
+    for (const auto& [name, codes] : {std::pair{"gadget4", "gadget4"}, {"launcher", "gadget4"}, {"ranks", "gadget4"}, {"nodes", "gadget4"},
+                                      {"timesplit", "gadget4"}, {"swift", "swift"}, {"rcut", "gadget4 or swift"},
+                                      {"accuracy", "tree, gadget4 or swift"}, {"softening", "tree, gadget4 or swift"},
+                                      {"pm-steps", "pm"}, {"restart-minutes", "pm or tree"}})
+        if (o.given(name) && std::string(codes).find(o.code) == std::string::npos)
+            throw std::runtime_error(std::string("--") + name + " goes with --code " + codes + chosen);
     if (o.code == "pm") {
-        for (const char* name : {"timesplit", "rcut", "ranks", "accuracy"})
-            if (o.given(name)) throw std::runtime_error(std::string("--") + name + " is not for --code pm (its accuracy: --pm-steps, --pm-factor)");
         if (o.pm_steps < 2 || o.pm_steps > 10000) throw std::runtime_error("--pm-steps takes 2 to 10000");
         if (!(o.pm_a_lin > 0. && o.pm_a_lin <= 1.)) throw std::runtime_error("--pm-a-lin takes a scale factor in (0, 1]");
-        if (!(o.restart_minutes >= 0.)) throw std::runtime_error("--restart-minutes takes 0 or more");
-    } else {
-        if (o.given("pm-steps")) throw std::runtime_error("--pm-steps goes with --code pm");
-        if (o.given("restart-minutes") && o.code != "tree") throw std::runtime_error("--restart-minutes goes with --code pm or tree");
-        if (o.full_snapshots) throw std::runtime_error("--full-snapshots goes with --code pm");
+    } else if (o.full_snapshots) {
+        throw std::runtime_error("--full-snapshots goes with --code pm" + chosen);
     }
+    if (!(o.restart_minutes >= 0.)) throw std::runtime_error("--restart-minutes takes 0 or more");
     if (o.code == "tree") {
-        for (const char* name : {"timesplit", "rcut", "ranks"})
-            if (o.given(name))
-                throw std::runtime_error(std::string("--") + name + " is not for --code tree (its accuracy: --accuracy, --softening, --pm-factor)");
         if (o.accuracy == "loose") throw std::runtime_error("--accuracy loose is for Gadget-4 (not measured with --code tree)");
-        if (!(o.restart_minutes >= 0.)) throw std::runtime_error("--restart-minutes takes 0 or more");
         if (!(o.soft > 0. && o.soft < 1.)) throw std::runtime_error("--softening with --code tree takes a fraction of the particle spacing between 0 and 1");
     }
     if (o.no_dark_energy && !o.de.lambda()) throw std::runtime_error("--no-dark-energy goes without --w0 and --wa");
@@ -678,14 +681,11 @@ const Tolerances* settle_forces(Options& o) {
         if (o.code == "swift") throw std::runtime_error("--accuracy loose is for Gadget-4 (not measured with SWIFT)");
         if (!o.given("softening")) o.soft = kSoftLoose;
     }
-    if (o.code == "swift" && o.given("timesplit")) throw std::runtime_error("--timesplit is a Gadget-4 option (SWIFT always splits)");
-    if (o.code == "swift" && o.given("ranks")) throw std::runtime_error("--ranks is for Gadget-4 (MPI); SWIFT takes --threads");
     return tol;
 }
 
 void settle_nodes(Options& o) {
     if (o.given("nodes") && o.nodes < 1) throw std::runtime_error("--nodes takes 1 or more");
-    if (o.code != "gadget4" && o.given("nodes")) throw std::runtime_error("--nodes is for --code gadget4 (MPI)");
     if (!o.nodes) o.nodes = o.code == "gadget4" ? batch_job::nodes() : 1;
     if (o.given("memory-gb") && !(o.memory_arg > 0)) throw std::runtime_error("--memory-gb takes a size in GB");
     if (o.resume && o.code == "swift") throw std::runtime_error("--continue is for --code gadget4, pm and tree (SWIFT: its own --restart)");
@@ -717,6 +717,18 @@ struct DmoRun {
 };
 
 std::optional<json::value> dmo_json_of(const fs::path& root) { return read_json_file(dmo_settings(root).string()); }
+
+// the N-body code where --code names none: that of the folder's dmo.json (what went on from the last snapshot, before what
+// made it), else of a stopped run whose files are there (another code's may have stayed behind); pm for a new run
+std::string code_there(const fs::path& root) {
+    const auto own = dmo_json_of(root);
+    if (const json::object* t = own ? own->if_object() : nullptr)
+        for (const char* key : {"continued_with", "code"})
+            if (const std::string code = jget::str(*t, key); !code.empty()) return code;
+    for (const auto& [code, left] : {std::pair{"pm", "pm/restart.hdf5"}, {"tree", "tree/restart.hdf5"}, {"gadget4", "output/restartfiles"}})
+        if (fs::exists(root / left)) return code;
+    return "pm";
+}
 
 // (the restart files do not hold the seed and sigma_8: dmo.json has them)
 void same_field(const Options& o, const DmoRun& dmo, const fs::path& restart) {
@@ -885,7 +897,7 @@ void go_on_from_snapshot(Options& o, DmoRun& dmo) {
             if (const json::value* v = t->if_contains("compact_snapshots"); v && v->is_bool() && !v->as_bool()) o.full_snapshots = true;
     }
     if (o.resume && o.code == "gadget4" && !fs::is_directory(dmo.root / "output" / "restartfiles"))
-        throw std::runtime_error("no restart files in " + (dmo.root / "output" / "restartfiles").string() + " to continue from");
+        throw std::runtime_error("no restart files in " + (dmo.root / "output" / "restartfiles").string() + " to continue from (--code pm --continue goes on from the last snapshot)");
 }
 
 // a DMO run and its mirror each keep a folder of their own: the second would overwrite the first's ICs and snapshots
@@ -1603,10 +1615,7 @@ int run_dmo(int argc, char** argv) {
     }
     if (o.given("verbose")) verbose_output() = true;
     if (o.swift_ics.empty() && o.folder.empty()) return say("lamina dmo: give the folder to make the run in ('lamina dmo --help')"), 2;
-    if (o.sim == "Gpc" && !o.given("code")) {   // (its particles are far too many for a tree code on one machine)
-        const fs::path f = o.folder;                // (... unless it is one that goes on)
-        o.code = o.resume && fs::exists(f / "tree" / "restart.hdf5") && !fs::exists(f / "pm" / "restart.hdf5") ? "tree" : "pm";
-    }
+    if (!o.given("code")) o.code = code_there(o.folder);
     h5::quiet();
     try {
         if (o.swift_ics.empty()) return make_dmo(o, argc, argv);

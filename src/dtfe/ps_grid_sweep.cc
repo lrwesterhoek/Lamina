@@ -44,7 +44,6 @@ struct PSGridSweep : PSPlaneSweep
     std::unique_ptr<meshDeposit::StackDeposit> deposit;
     struct Rows { std::vector<double> sum, flow, mean, streams, flux; std::vector<uint32_t> bits; };      // a thread's rows of them, as numbers
     std::vector<Rows> rows;
-    long donePlanes = 0;
     std::function<void(long, long)> progress;                 // (planes written, of all)
 
     PSGridSweep(DTFE_State &s, bool const pointValues, PSPartitionPlan &p, PSLagrangianBins const &g, MESSAGE::Message &msg)
@@ -280,10 +279,9 @@ struct PSGridSweep : PSPlaneSweep
         out->plane( size_t( p - a ), S, 0, thread, j0 * nz, n );
     }
 
-    void given(long, long const planes) override
+    void given(long, long) override
     {
-        donePlanes += planes;
-        if ( progress and ( not round or donePlanes == b - a ) ) progress( donePlanes, b - a );
+        if ( progress and ( not round or planesGiven == b - a ) ) progress( planesGiven, b - a );
     }
     void cut(size_t const done) override { if ( progress ) progress( long( done ), long( tasks.size() ) ); }
 };
@@ -299,28 +297,34 @@ static bool psPointValuesFit(User_options const &u, std::string &why)
 }
 
 /* Whether a run of exact averages goes this way by itself: with the fields that the sweep has and nothing asked for that the
-   partitions alone have. Its memory is another matter (psGridSweepRun). 'why': what keeps it off where the run is not of another kind
-   altogether. LAMINA_PS_SWEEP=1: whatever it takes; 0: never */
+   partitions alone have. Its memory is another matter (psGridSweepRun). 'why': what keeps it off ("" for a run whose engine is one of
+   its own). LAMINA_PS_SWEEP=1: whatever it takes; 0: never */
 static bool psGridSweepTakes(User_options &u, std::string &why)
 {
-    if ( not u.DTFE or u.psElements != "delaunay" or u.psAnnihilation or not u.psStackFile.empty() or not u.psSamplePointsFile.empty() ) return false;
-    if ( Env::real( "LAMINA_AUTO_PTS_N", -1. ) > 0. ) return false;  // (a plan for sample points that are not made yet)
-    if ( u.psCellStreams > 0 or u.redshiftConeOn or u.poisson != 0 or not u.periodic or not u.psExactDeposit or u.psServe or not u.aField.selected() ) return false;
-    if ( u.partitionGiven or u.partitionOn or u.partNo >= 0 or u.psResume or ( u.psParticlesDeferred and not u.psParticleStore ) ) return false;
+    if ( u.psElements != "delaunay" or u.psAnnihilation or not u.psStackFile.empty() ) return false;
     Field others = u.aField;
     others.density = others.velocity = others.velocity_gradient = false;
     others.deselectVelocityDerivatives();
     bool const window = u.psWindowOn;
     u.psWindowOn = false;                                      // (the sweep of its planes needs no more than the whole box's)
-    bool const flat = psFlatWanted( u );
+    std::string const flat = psFlatRefuses( u );
     u.psWindowOn = window;
-    if ( Env::tristate( "LAMINA_PS_SWEEP" ) == 0 ) why = "LAMINA_PS_SWEEP=0";
+    if ( not u.DTFE ) why = "'" + u.gridMethodOption() + "' puts the particles on the grid without a tessellation";
+    else if ( not u.psSamplePointsFile.empty() ) why = "'--sample-points' asks for values at points";
+    else if ( Env::real( "LAMINA_AUTO_PTS_N", -1. ) > 0. ) why = "LAMINA_AUTO_PTS_N plans for sample points";       // (that are not made yet)
+    else if ( u.psCellStreams > 0 ) why = "'--ps-cell-streams' lists the streams of each cell";
+    else if ( u.redshiftConeOn ) why = "the cells of '--redshift-cone' are no boxes";
+    else if ( u.poisson != 0 ) why = "'--poisson' draws its particles after the choice of engine";
+    else if ( not u.periodic or u.psServe or not u.aField.selected() or not u.psExactDeposit ) why = flat;
+    else if ( u.psParticlesDeferred and not u.psParticleStore ) why = "the particles are not read: the mean density is a kept one";
+    else if ( u.partitionGiven or u.partitionOn or u.partNo >= 0 ) why = "'--partition', or the first pass of '--interlace', splits the box";
+    else if ( u.psResume ) why = "'--resume' continues a run in partitions";
+    else if ( Env::tristate( "LAMINA_PS_SWEEP" ) == 0 ) why = "LAMINA_PS_SWEEP=0";
     else if ( u.maxConcurrent != 0 ) why = "'--max-concurrent' counts partitions";
     else if ( not u.tessellationCacheDir.empty() ) why = "it keeps no tessellation";
     else if ( others.selected() ) why = "it has the density, the velocity and the velocity's gradients alone";
     else if ( u.psFlatTets ) why = "it has no place for the tetrahedra of '--ps-flat-tets'";
-    else if ( u.psTetTouchOut() ) why = "the '.tetTouch' of '--ps-diagnostics' counts tetrahedra cell by cell";
-    else if ( not flat ) why = "an option needs the partitions' own ways";
+    else why = flat;
     return why.empty();
 }
 
@@ -525,7 +529,7 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
     std::snprintf( line, sizeof line, " the sweep took %.1f s (setup %.1f s): tessellations %.1f, deposits %.1f, writing %.1f, waiting %.1f thread-seconds; "
                    "%.4g tetrahedra in %zu blocks; %zu partitions tessellated twice, tessellations in memory at most %.2f GB. Mean density %.6f of the box's.\n",
                    PSPlaneSweep::now() - t0, setup, S.tessSec, S.depositSec, S.writeSec, S.waitSec, double( S.nTets ), S.nPieces, S.nAgain, S.peakBytes / gb::kMemory, out.mean() );
-    message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << line << MESSAGE::Flush;
+    message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << line << ( userOptions.verboseLevel >= 3 ? S.signs.line() : "" ) << MESSAGE::Flush;
     if ( S.deposit and Env::flag( "LAMINA_CPU_PROFILE" ) )
     {
         meshDeposit::Report const r = S.deposit->report();

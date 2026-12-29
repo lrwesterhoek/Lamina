@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""PS-DTFE convergence test: single-stream density profile vs the analytic Zel'dovich solution. Uses the volume-
-averaged density_a (--subsamples 3), which converges; the plain field carries per-tetrahedron noise."""
+"""PS-DTFE convergence test: single-stream density profile vs the analytic Zel'dovich solution. Uses the cells'
+averages (density_a), which converge; a value at a point carries its tetrahedron's noise."""
 
 import argparse
 import functools
@@ -20,9 +20,8 @@ BOX = 100.0
 AMP = 1.8
 SEED = 42
 JITTER = 0.02
-NSUB = 3
 N_SERIES = [16, 24, 32, 48]
-FINEST_TOL = 0.008
+FINEST_TOL = 0.005
 
 
 from ps_test_helpers import make_cmd, binary as test_binary, require, REAL, PRECISION
@@ -76,8 +75,7 @@ def main():
         run([sys.executable, os.path.join(HERE, "generate_ps_test_data.py"),
              "--out", snap, "--n", str(n), "--box", str(BOX), "--amplitude-factor", str(AMP),
              "--jitter-frac", str(JITTER), "--seed", str(SEED)])
-        run([binary, snap, out, "--grid", str(GRID), "--periodic",
-             "--subsamples", str(NSUB), "--field", "density_a",
+        run([binary, snap, out, "--grid", str(GRID), "--periodic", "--exact", "--field", "density_a",
              "--input-format", "105", "--mpc-unit", "1", "--verbose", "0"], log=out + ".log")
         err = single_stream_error(out + ".a_den", GRID, AMP)
         errors.append(err)

@@ -294,6 +294,7 @@ static void signs()
     char const *const what[4] = { "lattice points", "points all but on a sphere", "numbers of the full width", "a box's corners, one moved by next to nothing" };
     int const corner[5] = { 1, 2, 4, 7, 0 };
     size_t asked[4] = { 0, 0, 0, 0 }, wrong[4] = { 0, 0, 0, 0 };
+    flatDelaunay::Signs signs[4];
     for (int k = 0; k < 400000; ++k)
     {
         int const kind = k % 4, moved = int( 3. * uniform() );
@@ -314,10 +315,10 @@ static void signs()
         auto const at = [&](int const i) { return K::Point_3( p[i][0], p[i][1], p[i][2] ); };
         int const want = int( CGAL::side_of_oriented_sphere( at( 0 ), at( 1 ), at( 2 ), at( 3 ), at( 4 ) ) );
         // (a tie is the perturbation's to answer, which T1 looks at)
-        if ( want != 0 ) { ++asked[kind]; wrong[kind] += flatDelaunay::exactInSphere( p[0], p[1], p[2], p[3], p[4] ) != want; }
+        if ( want != 0 ) { ++asked[kind]; wrong[kind] += flatDelaunay::exactInSphere( p[0], p[1], p[2], p[3], p[4], signs[kind] ) != want; }
     }
     for (int kind = 0; kind < 4; ++kind)
-        check( asked[kind] > 5000 && wrong[kind] == 0, std::string( "T4 the signs of " ) + what[kind] + " (" + std::to_string( asked[kind] ) + ")" );
+        check( asked[kind] > 5000 && wrong[kind] == 0 && signs[kind].own + signs[kind].cgal >= asked[kind], std::string( "T4 the signs of " ) + what[kind] + " (" + std::to_string( asked[kind] ) + ", " + std::to_string( signs[kind].cgal ) + " by CGAL)" );
 }
 
 // THE SWEEP, its deposit a stand-in that keeps the meshes

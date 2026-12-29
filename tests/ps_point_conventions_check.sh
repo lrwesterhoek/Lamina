@@ -81,10 +81,6 @@ run "${TMP}/b_linear_true" "${TMP}/in_lin.hdf5" --field density_a --exact \
 # the control: the same plane without --ps-vertex-mass (rho_bar*V_lag masses at the points) carries the IC bias
 run "${TMP}/b_linear_nomass" "${TMP}/in_pic.hdf5" --field density_a --exact \
     --sample-points "${TMP}/in_slab.bin"
-# the comparison is the nSub = 3 sampled deposit ('--sampled --subsamples 3': 'density_a' alone selects the exact
-# one, and '--sampled' alone takes 1 point per cell axis)
-run "${TMP}/b_sampled_grid"   "${TMP}/in_pic.hdf5" --field density_a "${VMW[@]}" --sampled --subsamples 3 \
-    --sample-points "${TMP}/in_slab.bin"
 echo ">> C: uniform near-lattice box"
 run "${TMP}/c_linear_full" "${TMP}/in_uni.hdf5" --field density_a "${VMW[@]}" --exact \
     --sample-points "${TMP}/in_full.bin"
@@ -152,11 +148,6 @@ for est in ("linear",):
           f"without --ps-vertex-mass the plane carries the evolved-IC suppression, ~1-alpha = {1. - alpha:.3f} "
           f"(slopes {sl:.3f}, {al:.3f})")
     check(f"B3 {est}", abs(st - 1.) < 0.02, f"the perturbed-IC plane equals the true-IC plane (slope {st:.4f})")
-gs = grid_layer("b_sampled_grid")
-print(f"   (the nSub=3 sampled deposit of this box: plane-vs-grid slope "
-      f"{slope(slab_blocks('b_sampled_grid'), gs):.3f}; "
-      f"that grid against the analytic cells {slope(gs, ana):.3f}, residual rms {np.std(gs - ana):.3f} -- "
-      f"the exact deposit's {np.std(grid_layer('b_linear_grid') - ana):.3f})")
 
 # ---- C
 for est in ("linear",):

@@ -1273,17 +1273,10 @@ void JobTabs::sync_more(const std::string& tab) {
     const bool built = jobs::binary_built(s.estimator(), "double", s.dim()), twice = w.precision->currentData().toString() == "double";
     f->setRowVisible(w.precision, grids && (built || twice));
     w.precision->setItemText(w.precision->findData(QString("double")), built ? "Double" : "Double (not built)");
-    const auto refused = jobs::advanced_refused(s);
     for (auto& [key, row] : w.machine) {
         const bool shown = machine_row(s, key);
         f->setRowVisible(row, shown);
-        if (!shown) continue;
-        const bool set = !row->value().is_null();
-        std::string note = set ? "" : jobs::automatic_text(s, key, &mem_results);
-        for (const auto& [k, why] : refused)
-            if (set && k == key) note = "Ignored: " + why;
-        row->set_note(qs(note));
-        row->setEnabled(set || !(key == "max_concurrent" && jobs::one_run_stack(s)));
+        if (shown) row->set_note(row->value().is_null() ? qs(jobs::automatic_text(s, key)) : QString());
     }
     w.more->update_summary();
 }

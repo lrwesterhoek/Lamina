@@ -773,6 +773,13 @@ def t_folders():
     d = dump_dmo({"folder": g4, "gadget": str(Path(have["PATH"].split(os.pathsep)[0]) / "Gadget4"), "run": True}, env=have)
     a = d["job"]["steps"][1]["argv"]
     assert "--continue" in a and flag_value(a, "--gadget4").endswith("/Gadget4"), a
+    # files of a stopped run of another code than dmo.json names were left by an earlier run: the folder's own code goes on
+    for left, own, on in (("pm", "tree", {}), ("tree", "pm", {}), ("pm", "pm", {"code": "tree", "continued_with": "pm"})):
+        both = run(f"{left} beside {own} {len(on)}", f"{left}/restart.hdf5", f"{own}/restart.hdf5", sim="TNG300", particles=16, **({"code": own} | on))
+        d = dump_dmo({"folder": both, "run": True}, env=have)
+        assert "job" in d, (left, own, d["window"])
+        a = d["job"]["steps"][1]["argv"]
+        assert "--continue" in a and flag_value(a, "--code") == own, a
     # redshifts with spaces between them
     for typed, z in (("1 0.5 0", "1,0.5,0"), (" 1, 0.5 ,0 ", "1,0.5,0"), ("1,,0", None), ("1;0", None), ("1 x", None)):
         d = dump_dmo({"sim": "TNG300", "folder": str(top / "z"), "redshifts": typed}, env=have)

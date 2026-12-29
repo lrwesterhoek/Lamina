@@ -69,7 +69,7 @@ run() {  # $1 = output root, $2 = input snapshot, rest = extra flags
     local log="${out}.log"
     set +e
     "${BIN}" "${snap}" "${out}" --grid "${GRID}" --field density velocity density_a \
-        --input-format 105 --mpc-unit 1 --verbose 1 --subsamples 1 --periodic "$@" > "$log" 2>&1
+        --input-format 105 --mpc-unit 1 --verbose 1 --exact --periodic "$@" > "$log" 2>&1
     local rc=$?
     set -e
     die_on_failed_run "$rc" "$log"
@@ -111,7 +111,7 @@ def load(root, ext, ncomp=1):
 
 # ---------- (A) mass conservation with the flag ----------
 for root, tag in (("pvm_uni_vm", "uniform"), ("pvm_pan_vm", "pancake")):
-    d = load(f"{tmp}/{root}", ".den")
+    d = load(f"{tmp}/{root}", ".a_den")
     check(f"A mass conserved [{tag}]", abs(d.mean() - 1.0) < 1e-4,
           f"mean rho/rho_bar = {d.mean():.6f}")
 
@@ -120,15 +120,15 @@ du = load(f"{tmp}/pvm_pan_vm", ".den")
 da = load(f"{tmp}/pvm_pan_vm", ".a_den")
 check("B a-pass mass conserved too", abs(da.mean() - 1.0) < 1e-4,
       f"mean = {da.mean():.6f} (a non-reset degree pass would double every degree -> halve it)")
-# at nSub=1 the sampled u and a deposits are the same arithmetic on the same triangulation
-check("B .den == .a_den at nSub=1", np.array_equal(du, da),
+# (in an exact run '.den' is the same average)
+check("B .den == .a_den", np.array_equal(du, da),
       "both passes recount degrees on the SHARED dt; any leak between them breaks this")
 
 # ---------- (C) the IC-Lagrangian bias and its removal ----------
 # transfer slope of the perturbed-IC contrast against the true-IC contrast, over covered cells
-dt = load(f"{tmp}/pvm_lin_true", ".den") - 1.0
-dp = load(f"{tmp}/pvm_lin_pic", ".den") - 1.0
-dv = load(f"{tmp}/pvm_lin_picvm", ".den") - 1.0
+dt = load(f"{tmp}/pvm_lin_true", ".a_den") - 1.0
+dp = load(f"{tmp}/pvm_lin_pic", ".a_den") - 1.0
+dv = load(f"{tmp}/pvm_lin_picvm", ".a_den") - 1.0
 m = np.abs(dt) > 0.02                      # regress where there is actual contrast
 slope_bias = float(np.dot(dp[m], dt[m]) / np.dot(dt[m], dt[m]))
 slope_fix  = float(np.dot(dv[m], dt[m]) / np.dot(dt[m], dt[m]))
@@ -148,7 +148,7 @@ check("C perturbed-IC mass conserved (vertex-mass)", abs((dv + 1).mean() - 1.0) 
 
 # ---------- (E) mass survives dropped tets: deg(v) counts only DEPOSITING tets ----------
 # Crossed waves drop a few degenerate cells; their vertex shares renormalize onto the kept tets (the total stays sum(m_v)).
-dc = load(f"{tmp}/pvm_crw_vm", ".den")
+dc = load(f"{tmp}/pvm_crw_vm", ".a_den")
 check("E crossed-waves mass survives dropped tets", abs(dc.mean() - 1.0) < 5e-5,
       f"mean = {dc.mean():.8f} (counting every tet: ~0.99942)")
 

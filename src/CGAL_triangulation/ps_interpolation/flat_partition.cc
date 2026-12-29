@@ -4,45 +4,67 @@
 #if NO_DIM==3
 #include "../flat_vectors.h"
 
-// a run they are made for, whatever it deposits
-static bool psFlatRun(User_options &u)
+// what makes the run none that they are made for, whatever it deposits ("": nothing)
+static std::string psNoFlatRun(User_options &u)
 {
-    if ( Env::tristate( "LAMINA_FLAT_PARTITION" ) == 0 ) return false;
-    if ( !u.periodic || !u.psExactDeposit || u.psWindowOn || u.psServe || u.Voronoi || !u.aField.selected() ) return false;
-    if ( u.psLagAlphaRadius > 0. || u.psMap || u.psTetTouchOut() || u.aField.triangulation ) return false;
+    if ( !u.periodic ) return "the box is not periodic";
+    if ( u.psServe ) return "'--serve' keeps the tessellation for the requests to come";
+    if ( !u.aField.selected() ) return "the fields without '_a' are samples of the deposit, not averages over the cells";
+    if ( !u.psExactDeposit ) return "the averages are sampled" + ( u.averageModeSource.empty() ? "" : ": " + u.averageModeSource );
+    if ( u.psWindowOn ) return "'--grid-window' takes a part of the grid";
+    if ( u.Voronoi ) return "'--voronoi' takes the volumes of Voronoi cells";
+    if ( u.psLagAlphaRadius > 0. ) return "the tetrahedra of an open cloud are dropped by their circumradius";
+    if ( u.psMap ) return "'--ps-map' has a deposit of its own";
+    if ( u.psTetTouchOut() ) return "the '.tetTouch' of '--ps-diagnostics' counts tetrahedra cell by cell";
+    if ( u.aField.triangulation ) return "the triangulation itself is asked for";
     // (the tests' and the debugger's ways into the loop over CGAL's cells)
-    if ( Env::tristate( "LAMINA_MESH_DEPOSIT" ) == 0 || PSMassAudit::on() || fixedShareTestNanEvery() || !PSCpuProfile::projVolumes() ) return false;
-    if ( Env::tristate( "LAMINA_DEPOSIT_SLABS" ) == 1 || Env::flag( "LAMINA_TEST_FX_BOUNDS" ) || Env::flag( "LAMINA_TEST_DEGREES" ) ) return false;
-    return true;
+    if ( Env::tristate( "LAMINA_FLAT_PARTITION" ) == 0 ) return "LAMINA_FLAT_PARTITION=0";
+    if ( Env::tristate( "LAMINA_MESH_DEPOSIT" ) == 0 ) return "LAMINA_MESH_DEPOSIT=0";
+    if ( PSMassAudit::on() ) return "LAMINA_MASS_AUDIT adds up the mass tetrahedron by tetrahedron";
+    if ( fixedShareTestNanEvery() ) return "LAMINA_TEST_NAN_SHARE is set";
+    if ( !PSCpuProfile::projVolumes() ) return "LAMINA_TEST_EXACT_R3D is set";
+    if ( Env::tristate( "LAMINA_DEPOSIT_SLABS" ) == 1 ) return "LAMINA_DEPOSIT_SLABS=1";
+    if ( Env::flag( "LAMINA_TEST_FX_BOUNDS" ) ) return "LAMINA_TEST_FX_BOUNDS is set";
+    if ( Env::flag( "LAMINA_TEST_DEGREES" ) ) return "LAMINA_TEST_DEGREES is set";
+    return "";
 }
 
-// the settings of such a run that need CGAL's structures, by the names of the report's 'slower=' (jobs.cc slower_text)
-static std::vector<char const*> psFlatAgainst(User_options &u)
+// a setting of such a run that needs CGAL's structures, by its name in the report's 'slower=' (jobs.cc slower_text) and in words
+struct PSFlatNo { char const *name, *why; };
+static std::vector<PSFlatNo> psFlatAgainst(User_options &u)
 {
     Field &f = u.aField;
-    std::vector<char const*> out;
-    auto const add = [&](bool const on, char const *const name) { if ( on ) out.push_back( name ); };
-    add( !std::is_same<Real, float>::value, "double" );
+    std::vector<PSFlatNo> out;
+    auto const add = [&](bool const on, char const *const name, char const *const why) { if ( on ) out.push_back( { name, why } ); };
+    add( !std::is_same<Real, float>::value, "double", "the double-precision build has no sweep" );
     // (a cache folder with '--flat-mesh' takes the partitions' flat meshes; without it, CGAL's tessellations)
-    add( !u.tessellationCacheDir.empty() && !u.psServeFlat, "tessellation-cache" );
-    add( u.uField.selected(), "cell-centre-values" );
-    add( u.psHaloRelease > Real(0.), "halo-release" );
-    add( u.psCausticCusps, "cusps" );
-    add( psCellStreams::on(), "per-stream" );
-    add( f.velocity_std, "velocity-std" );
-    add( f.scalar || f.scalar_gradient, "scalar" );
+    add( !u.tessellationCacheDir.empty() && !u.psServeFlat, "tessellation-cache", "'--tessellation-cache' keeps CGAL's tessellations" );
+    add( u.uField.selected(), "cell-centre-values", "a field without '_a' beside the averages is sampled by the partitions" );
+    add( u.psHaloRelease > Real(0.), "halo-release", "'--ps-halo-release' takes tetrahedra apart" );
+    add( u.psCausticCusps, "cusps", "'--ps-caustic-cusps' needs each tetrahedron's neighbours" );
+    add( psCellStreams::on(), "per-stream", "'--ps-cell-streams' lists the streams of each cell" );
+    add( f.velocity_std, "velocity-std", "'velocityStd_a' is sampled" );
+    add( f.scalar || f.scalar_gradient, "scalar", "it has no scalar field" );
     add( ( f.velocity_gradient || f.velocity_divergence || f.velocity_shear || f.velocity_vorticity || f.density_gradient
-           || f.selectedDensityWeightedDerivatives() ) && !u.faceGradient, "per-tet-gradient" );
+           || f.selectedDensityWeightedDerivatives() ) && !u.faceGradient, "per-tet-gradient",
+         "the gradient is added up tetrahedron by tetrahedron (the option '--per-tet-gradient', or LAMINA_FACE_GRADIENT=0)" );
     return out;
 }
 
-bool psFlatWanted(User_options &u) { return psFlatRun( u ) and psFlatAgainst( u ).empty(); }
+std::string psFlatRefuses(User_options &u)
+{
+    std::string const why = psNoFlatRun( u );
+    if ( not why.empty() ) return why;
+    std::vector<PSFlatNo> const against = psFlatAgainst( u );
+    return against.empty() ? "" : against[0].why;
+}
+bool psFlatWanted(User_options &u) { return psFlatRefuses( u ).empty(); }
 
 std::string psSlowerBecause(User_options &u)
 {
     std::string out;
-    if ( psFlatRun( u ) )
-        for (char const *const name : psFlatAgainst( u )) out += ( out.empty() ? "" : "," ) + std::string( name );
+    if ( psNoFlatRun( u ).empty() )
+        for (PSFlatNo const &no : psFlatAgainst( u )) out += ( out.empty() ? "" : "," ) + std::string( no.name );
     return out;
 }
 
@@ -186,6 +208,7 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
         arrange( F.lag ); arrange( F.pos ); arrange( F.vel ); arrange( F.weight ); arrange( F.id ); arrange( F.scalar );
     }
     T.build( F.lag.data(), n, nullptr, true );
+    F.signs += T.signs;
     F.delaunaySec += PSCpuProfile::now() - t0;
     t0 = PSCpuProfile::now();
     if ( !T.left.empty() ) { why = "equal Lagrangian positions"; return false; }

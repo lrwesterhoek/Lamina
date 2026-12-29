@@ -717,9 +717,8 @@ std::vector<Plane> grids::planes_within(const OutputSet& o, const std::string& n
 
 std::shared_ptr<const CompCube> grids::derived_values(const OutputSet& o, const std::string& name, const std::string& component,
                                                       bool make, const std::function<bool()>& go_on) {
-    static const bool off = ::Env::flag("LAMINA_NO_DERIVED_CUBE");
     const FieldFile* vf = o.file("velocity");
-    if (off || !vf || o.dim != 3 || !o.box || o.bytes != 4 || vf->ncomp != 3 || o.n < 16) return nullptr;
+    if (!vf || o.dim != 3 || !o.box || o.bytes != 4 || vf->ncomp != 3 || o.n < 16) return nullptr;
     const auto key = derived_key(o, name, component);
     if (!key) return nullptr;
     if (auto v = kept_comp(*key)) return v;

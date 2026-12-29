@@ -1,7 +1,7 @@
 // The 3D view's volume, its Qt-free part: the map's field
 // over the window averaged down to at most 'detail' cells a side (128^3 .. 1024^3), quantised to 256 levels, a
 // transfer function giving each level a colour and an opacity, the empty-space blocks and the half cube the GPU's
-// ray-march uses, and the slice-stack geometry the QPainter fallback composites.
+// ray-march uses.
 #pragma once
 
 #include <array>
@@ -160,19 +160,11 @@ std::pair<std::vector<double>, std::vector<std::array<double, 3>>> shell_weights
                                                                                  bool symmetric = false);
 std::shared_ptr<const Prepared> shells_within(const std::shared_ptr<const Prepared>& p, const std::vector<uint8_t>& region,
                                               const std::vector<Shell>& shells, bool symmetric = false);
-// each level's premultiplied RGBA, 16 bits a channel (QImage::Format_RGBA64_Premultiplied's order); 'colours' the
-// map's 256 colours (r, g, b 0..255). 'exponent': the opacity raised to the path through a sample over the
-// reference thickness (1: the table holds a reference cell's opacity, the shader corrects each sample)
-std::vector<std::array<uint16_t, 4>> transfer(const std::vector<double>& levels, double lo, double hi, double opacity,
-                                              double exponent, const std::vector<std::array<uint8_t, 3>>& colours,
-                                              bool symmetric = false, double gamma = kDefaultGamma,
-                                              const std::vector<Shell>& shells = {});
 std::pair<double, double> default_range(const Prepared& p, const std::string& name, bool symmetric = false);
 double visible_fraction(const Prepared& p, double lo, bool symmetric = false);
 // the share of the volume's cells with a value above lo (symmetric: |value|), from Prepared::spread; a cell at lo itself,
 // which the transfer function leaves clear, is not above it
 double share_above(const Prepared& p, double lo, bool symmetric = false);
-std::pair<int, int> clear_levels(const std::vector<std::array<uint16_t, 4>>& lut);
 
 // ---- the GPU's side
 // per block of B^3 cells (each widened by a cell along every axis): its levels' max and smallest non-zero (0, 0 when
@@ -271,32 +263,5 @@ uint32_t march_hash(uint32_t x, uint32_t y);
 std::vector<float> raymarch_cpu(const uint8_t* q, const std::vector<uint8_t>& occ, const MarchTable& table,
                                 const MarchParams& p, int width, int height, Progress* progress = nullptr,
                                 const std::vector<uint8_t>* region = nullptr);
-
-// ---- the slices on the screen (the QPainter fallback)
-std::pair<int, V3> slice_axis(const view3d::Camera& cam, const V3& lo, const V3& hi,
-                              const std::optional<std::array<int64_t, 3>>& shape = std::nullopt);
-struct SlicePart {
-    int axis = 0, sign = 1;
-    std::vector<int64_t> order;
-    std::vector<view3d::T9> transforms;      // per slice index
-    std::array<int, 2> size{0, 0};           // the slice image's (width, height)
-    std::optional<std::pair<int64_t, double>> first;
-};
-struct SlicePlan {
-    int axis = 0;
-    bool perspective = false;
-    double exponent = 1;
-    std::vector<SlicePart> parts;
-    std::vector<int64_t> order;
-    std::vector<view3d::T9> transforms;
-    std::array<int, 2> size{0, 0};
-    std::array<V3, 4> view{};                // perspective: (corner, x step, y step, eye) in cell units
-    std::array<int, 2> screen{0, 0};
-};
-SlicePlan slice_plan(const view3d::Camera& cam, const V3& lo, const V3& hi, const std::array<int64_t, 3>& shape);
-std::vector<int8_t> part_ids(const SlicePlan& plan, int width, int height);   // empty: orthographic
-inline int part_id(const SlicePart& p) { return 2 * p.axis + (p.sign < 0 ? 1 : 0); }
-// the slice image k across axis a of a C-order level cube: rows along the first remaining axis
-void slice_image(const uint8_t* q, const std::array<int64_t, 3>& shape, int a, int64_t k, uint8_t* out);
 
 }  // namespace lamina::explore::vol

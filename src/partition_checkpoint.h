@@ -36,7 +36,6 @@
 #include "posix_compat.h"
 #include <fstream>
 #include <functional>
-#include <signal.h>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -49,6 +48,7 @@
 #include "fixed_units.h"
 #include "cache_key_lines.h"
 #include "output_staging.h"
+#include "sweep_only.h"
 #include "ps_point_eval.h"
 #if defined(PHASE_SPACE) && NO_DIM==3
 #include "CGAL_triangulation/ps_cell_streams.h"
@@ -696,15 +696,7 @@ inline void afterMerge(int const pi, bool const skipped, double const secondsLef
             }
         }
     }
-    if ( hookNow )
-    {   // the test hook: die here as a SIGKILL would, the checkpoint just written
-        std::fflush( nullptr );
-#ifdef _WIN32
-        std::_Exit( 128 + SIGKILL );   // (Windows has no SIGKILL to raise)
-#else
-        ::raise( SIGKILL );
-#endif
-    }
+    if ( hookNow ) dieAsKilled();          // (the checkpoint just written)
 }
 
 // reportWrites: after the loop, what the checkpoints cost (nothing when none was written)

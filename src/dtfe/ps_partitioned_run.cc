@@ -118,6 +118,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
                              Quantities *uQuantities, Quantities *aQuantities, Box &lagBoxGlobal,
                              bool &hasLagrangianPeriodicCopies)
 {
+    sweepOnly::left( __func__, "the box is in partitions" );
     int totalPartitions = 1;
     for (int d=0; d<NO_DIM; ++d)
         totalPartitions *= state.options.partition[d];

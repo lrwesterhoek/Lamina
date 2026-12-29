@@ -199,7 +199,7 @@ int prepare_canvas(GridResult& r) {
                                       int(std::ceil(key.f.y() * key.dpr + y1 * sy)) + m))
                              .intersected(QRect(QPoint(0, 0), key.dev));
         auto s = std::make_shared<PanelStrokes>();
-        if (at.isValid()) s->part = stroke_contours(mine, key, 0, at), s->at = at.topLeft();
+        if (at.isValid()) s->part = stroke_contours(mine, key, at), s->at = at.topLeft();
         const size_t bytes = size_t(s->part.sizeInBytes());
         return g_grid_memo.put<PanelStrokes>(sp.strokes_key + canvas, s, bytes);
     };

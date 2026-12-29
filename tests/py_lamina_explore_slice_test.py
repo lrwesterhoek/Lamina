@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -553,9 +554,14 @@ def t_full_load(tmp):
     if sys.platform == "win32":     # (Windows refuses to cut a file short while it is mapped: no such case there)
         return f"cube {cube['plan']['bytes']} B mapped, component of {comp['plan']['bytes']} B, a stopped load, " \
                f"{len(planes)} planes equal (a file cut under its mapping: not on Windows)"
-    # the file cut to a quarter under its mapping: its pages past the end read as zeros, the cube says it is lost
-    lost = run([{"output": cut, "name": "density", "component": "value", "lost_check": str(c2 / "cut.a_den")}])[0]
-    assert lost["mapped"] and not lost["lost_before"] and lost["lost"] and lost["tail_sum"] == 0, lost
+    # the file cut to a quarter under its mapping: its pages past the end read as zeros, the cube says it is lost (only a file in the
+    # temporary folder is cut: also where that one is behind a link, as macOS's)
+    linked = tmp / "linked"
+    linked.symlink_to(tempfile.gettempdir(), target_is_directory=True)
+    ask = {"output": cut, "name": "density", "component": "value", "lost_check": str(c2 / "cut.a_den")}
+    assert "error" in run([ask], {"TMPDIR": str(c1)})[0], "a file outside the temporary folder is cut"
+    lost = run([ask], {"TMPDIR": str(linked)})[0]
+    assert "error" not in lost and lost["mapped"] and not lost["lost_before"] and lost["lost"] and lost["tail_sum"] == 0, lost
     assert lost["read"] != "ok", lost
     return (f"cube {cube['plan']['bytes']} B mapped, component of {comp['plan']['bytes']} B, a stopped load, "
             f"{len(planes)} planes equal, a cut file: '{lost['read']}'")

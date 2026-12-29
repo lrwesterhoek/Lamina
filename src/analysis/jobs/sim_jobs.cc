@@ -103,6 +103,12 @@ std::vector<std::string> continue_argv(const std::string& lamina, const std::str
     return a;
 }
 
+// the code that a run's settings name: of the last one, where another went on with it
+std::string last_code(const json::object& settings) {
+    const std::string on = jget::str(settings, "continued_with");
+    return on.empty() ? jget::str(settings, "code") : on;
+}
+
 void add_redshifts(std::vector<std::string>& a, const std::string& z) {
     if (z[0] == '-') a.push_back("--redshifts=" + z);              // (else read as an option of its own)
     else a.insert(a.end(), {"--redshifts", z});
@@ -139,7 +145,7 @@ RunState run_state(const std::string& folder) {
         if (const auto o = settings_file(marker_file(root, kind))) {
             s.redshifts = numbers_in(*o, "redshifts");
             std::sort(s.redshifts.begin(), s.redshifts.end(), std::greater<double>());
-            s.made_with = jget::str(*o, "code");
+            s.made_with = last_code(*o);
             s.kind = kind;
         }
     s.wanted = int(s.redshifts.size());
@@ -153,8 +159,8 @@ RunState run_state(const std::string& folder) {
         if (s.there) s.what = RunState::stopped;
         return s;
     }
-    for (const char* code : {"pm", "tree"})
-        if (fs::exists(root / code / "restart.hdf5", ec)) {
+    for (const char* code : {"pm", "tree"})  // (one of another code than its settings name was left by an earlier run)
+        if ((s.made_with.empty() || s.made_with == code) && fs::exists(root / code / "restart.hdf5", ec)) {
             s.what = RunState::stopped;
             s.code = code;
             return s;
@@ -272,7 +278,7 @@ std::vector<std::string> DmoSettings::argv(const std::string& lamina) const {
     } else {
         if (!check.empty()) a.insert(a.end(), {"--check", runlog::expand_user(check)});
         if (ics_only) a.push_back("--ics-only");
-        a.insert(a.end(), {"--code", code});                       // (its default is not the same for every box)
+        a.insert(a.end(), {"--code", code});                       // (the default depends on what the folder holds)
     }
     if (!monofonic.empty() && monofonic != "monofonIC") a.insert(a.end(), {"--monofonic", runlog::expand_user(monofonic)});
     if (!set() && code == "gadget4") add_gadget(a);
@@ -458,7 +464,7 @@ std::optional<DmoSettings> settings_in(const std::string& folder) {
         t.grid = int(jget::num(*o, "grid", 0));
         const json::value* v = o->if_contains("seeds");
         t.boxes = std::max(2, v && v->is_array() ? int(v->as_array().size()) : 2);
-    } else if (const std::string c = jget::str(*o, "code"); !c.empty()) {
+    } else if (const std::string c = last_code(*o); !c.empty()) {
         t.code = c;
     }
     return t;

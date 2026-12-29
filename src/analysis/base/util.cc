@@ -155,7 +155,6 @@ void dump(std::string& out, const json::value& v, int indent, int level) {
 
 int lower_thread_qos() {
 #ifdef __APPLE__
-    if (Env::flag("LAMINA_NO_BACKGROUND_QOS")) return -1;
     qos_class_t was = QOS_CLASS_UNSPECIFIED;
     int rel = 0;
     if (pthread_get_qos_class_np(pthread_self(), &was, &rel) != 0) return -1;
@@ -177,7 +176,7 @@ void restore_thread_qos(int before) {
 
 void default_thread_qos() {
 #ifdef __APPLE__
-    if (!Env::flag("LAMINA_NO_BACKGROUND_QOS")) pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
 #endif
 }
 
@@ -206,11 +205,6 @@ std::map<std::string, std::chrono::steady_clock::time_point> g_unread;      // t
 thread_local bool t_remembered_only = false;
 thread_local std::map<std::string, std::function<void()>> t_missed;      // per file and question
 
-std::string value_memo_path() {
-    if (Env::flag("LAMINA_NO_VALUE_MEMORY")) return "";
-    return cache_root() + "/explore/values-v1.tsv";
-}
-
 void load_values_locked(const std::string& memo) {
     g_values_loaded = true;
     std::ifstream in(memo);
@@ -237,8 +231,8 @@ std::optional<double> remembered_value(const std::string& file, const std::strin
                                        const std::function<std::optional<double>()>& read, bool hdf5) {
     const FileStamp st = file_stamp(file);
     if (!st.ok()) return std::nullopt;
-    const std::string memo = value_memo_path();
-    if (memo.empty() || file.find_first_of("\t\n") != std::string::npos || what.find_first_of("\t\n") != std::string::npos) {
+    const std::string memo = cache_root() + "/explore/values-v1.tsv";
+    if (file.find_first_of("\t\n") != std::string::npos || what.find_first_of("\t\n") != std::string::npos) {
         if (hdf5 && RememberedOnly::leaves(file + "|" + what, [file, what, read] { (void)remembered_value(file, what, read); })) return std::nullopt;
         try {
             return read();
@@ -690,6 +684,15 @@ std::string nearest_folder(const std::string& path) {
     std::filesystem::path p = std::filesystem::absolute(path, ec);
     while (!std::filesystem::is_directory(p, ec) && p != p.parent_path()) p = p.parent_path();
     return p.string();
+}
+
+std::string real_path(const std::string& path) {
+    std::error_code ec;
+    const fs::path p = fs::weakly_canonical(path, ec);
+    return ec ? "" : p.generic_string();
+}
+bool in_temp_folder(const std::string& path) {
+    return real_path(path).rfind(real_path(fs::temp_directory_path().string()) + "/", 0) == 0;
 }
 
 // (src/partition_checkpoint.h directoryFor; tests/lib.sh ps_checkpoint_dir)

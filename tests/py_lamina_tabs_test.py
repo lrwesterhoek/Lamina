@@ -776,7 +776,7 @@ def t_own_presets(tmp):
     root, own = tab_root(tmp / "own presets")
     base = json.loads(json.dumps(tab_cases(root, own)[1][1]))
     base["spec"].update(slice_plane="", quality="fast", run_mode="gentle", caustics=True, caustic_cusps=True, keep_tess=True, brick_grids=False, mean_field_extra="potential",
-                        stream_twins="shear", density_weighted="velocity", advanced={"precision": "double", "nsub": 3, "partition": 4, "mem_budget_gb": 8},
+                        stream_twins="shear", density_weighted="velocity", advanced={"precision": "double", "nsub": 3, "mem_budget_gb": 8},
                         start_over=True, output_prefix="mine", stack_fields=["velocity"], stack_columns=True, stack_method="point")
     base["spec"]["tng_fields"] = "tng_potential gas_density"
     base["pipeline"].update(slice=True, nu=4096, adaptive=True, axis="y", center="5", planes=20, thickness=1.5, supersample=3, window="1 2 3 4", render=False)
@@ -795,11 +795,11 @@ def t_own_presets(tmp):
         return {**{k: v for k, v in s.items() if k not in ("start_over",)}, "new": {k: p.get(k) for k in (
             "slice", "nu", "adaptive", "axis", "center", "planes", "thickness", "supersample", "window", "render")}}
     kept = did[1]["presets"]["mine"]
-    assert not {"snapshots", "sim", "output_prefix", "start_over", "advanced", "mem_budget_gb", "partition", "scratch_dir"} & set(kept), kept
+    assert not {"snapshots", "sim", "output_prefix", "start_over", "advanced", "mem_budget_gb", "scratch_dir"} & set(kept), kept
     assert (kept["precision"], kept["nsub"], kept["output"], kept["slice_nu"], kept["run_mode"], kept["keep_tess"]) == ("double", 3, "grids", 4096, "gentle", True), kept
     assert run(4) == run(1) != run(3), {k: (v, run(4)[k]) for k, v in run(1).items() if v != run(4)[k]}
     assert "slice_nu" not in did[3]["presets"]["plain"] and run(5) == run(3), run(5)
-    assert did[4]["jobs"]["spec"]["advanced"]["partition"] == 4 and did[4]["jobs"]["spec"]["start_over"], did[4]["jobs"]["spec"]
+    assert did[4]["jobs"]["spec"]["advanced"]["mem_budget_gb"] == 8 and did[4]["jobs"]["spec"]["start_over"], did[4]["jobs"]["spec"]
     assert run(9)["output"] == "grids" and run(10) == run(7), run(10)              # (a stack, and the quality of its grid files)
     assert run(10)["output"] == "stack" and did[7]["presets"]["stack"]["quality"] == "exact"
     said = [" / ".join(did[i]["asked"][0]) if did[i]["asked"] else "" for i in range(len(did))]
@@ -825,6 +825,37 @@ def t_own_presets(tmp):
     page = json.dumps(did["tabs"][0]["page"], ensure_ascii=False)
     assert "256³ Exact: density" in page, page[:2000]
     words.say("presets: the questions, and what one's own says", [x for x in said if x])
+
+
+def t_earlier_settings(tmp):
+    """Settings written by a version with partitions and tessellations at once (tests/golden/app_settings_partitions.ini): the tabs' jobs, the
+    presets and the queued jobs lose those numbers alone. A job, a preset and a queue entry with sampled averages keep them; Quick
+    look is Exact."""
+    tab_root(tmp)
+    ini = tmp / "earlier.ini"
+    ini.write_text((REPO / "tests/golden/app_settings_partitions.ini").read_text("utf-8").replace("<TMP>", str(tmp)), "utf-8")
+    gone, was = {"partition", "max_concurrent"}, {k: json.loads(v) for k, v in read_settings(ini).items() if k in ("spec", "custom", "queue")}
+    assert gone <= set(was["custom"]["advanced"]) and gone <= set(was["queue"][0]["spec"]["advanced"]), was
+
+    def less(spec):
+        return {k: v for k, v in spec.get("advanced", {}).items() if k not in gone}
+    d = app_tabs(None, [1, 2], tmp, env=plain_env(TMP), app_args=["--settings", str(ini)], do=[
+        {"results": "Queue", "button": "Pause queue"}, {"tab": 1}, {"preset": ["choose", "grids", "mine"]}, {"preset": ["choose", "grids", "Quick look"]},
+        {"tab": 2}, {"preset": ["choose", "custom", "file"]}])
+    jobs = [step["jobs"] for step in d["did"]]
+    assert all(not gone & set(j[k].get("advanced", {})) for j in jobs for k in ("spec", "pipeline", "custom")), jobs
+    for name in ("spec", "custom"):
+        assert (jobs[0][name]["quality"], jobs[0][name].get("advanced", {})) == ("fast", less(was[name])), (name, jobs[0][name])
+    mine, quick, own = jobs[2]["spec"], jobs[3]["spec"], jobs[5]["custom"]
+    assert (mine["grid"], mine["quality"], mine["advanced"]) == (512, "fast", {"nsub": 3, "mem_budget_gb": 8}), mine
+    assert (quick["grid"], quick["quality"], quick["fields"], quick["caustics"]) == (128, "exact", ["density_a", "velocity_a"], False), quick
+    assert (own["quality"], own["advanced"]) == ("fast", {"nsub": 2}), own
+    text = "\n".join(ln for t in d["tabs"] for ln in commands(t["panel"]["commands"]))
+    assert " -e " in text and "--sampled --subsamples 2" in text and not re.search("PARTITION|MAX_CONCURRENT|--partition|--max-concurrent", text), text
+    # the queue: as the app shows it, and as it wrote it (what a queued job runs: py_lamina_jobrun_test.py)
+    left = json.loads(read_settings(ini)["queue"])
+    for old, now, shown in zip(was["queue"], left, d["did"][0]["queue"], strict=True):
+        assert now["title"] == old["title"] == shown and now["note"] == old["note"] and now["spec"] == old["spec"], (old, now)
 
 
 def t_grid_rows(tmp):
@@ -982,6 +1013,13 @@ def t_folders(tmp):
     queued = [e["spec"]["scratch_dir"] for e in json.loads(read_settings(ini)["queue"])]
     assert queued == [str(a), str(b)], queued
     assert made(None, ini, None)[0]["folders"] == {"scratch": str(b), "tessellation": "", "figures": ""}
+    # (the programs' own figures folder, written out in a job, is no choice: by way of a link too)
+    linked = tmp / "linked programs"
+    linked.symlink_to(plain_repo(TMP), target_is_directory=True)
+    for figures, taken in ((linked / "python/figures", ""), (linked / "python/plots", str(linked / "python/plots"))):
+        ini.unlink()
+        write_jobs(ini, {**old, "plots": {**old["plots"], "figures_root": str(figures)}})
+        assert made(None, ini, None)[0]["folders"]["figures"] == taken, figures
 
     for ask, want in (({"click": {"tab": 0, "button": "settings"}}, [0, "data_folder"]), ({"act": ["grids", "scratch"]}, [0, "scratch_folder"]),
                       ({"act": ["grids", "choose_root"]}, [0, "data_folder"]), ({"act": ["grids", "build"]}, [1, ""])):
@@ -1316,11 +1354,11 @@ def t_expected_time(tmp):
     cached = "  >>> Time: 0.1 sec. (tessellation load (--tessellation-cache hit))\n"
     resumed = "PS-DTFE checkpoint: --resume: 11 of 27 partitions are already in the checkpoint 'x'; computing the other 16\n"
 
-    def log(name, fields, wall, line="", when=0, grid=512, folder=None, source=None, more=""):
+    def log(name, fields, wall, line="", when=0, grid=512, folder=None, source=None, more="", program="PS-DTFE"):
         f = (folder or sim / "snapdir_033") / f"{name}.runlog"
         f.write_text(RUN_HEAD.format(
-            binary="PS-DTFE", mode="balanced", avg="EXACT tetrahedron-cell intersection moments (...)", nsub=1,
-            grad="from EXACT FACE sums", dev="CPU", cmd=f"./PS-DTFE {source or sim / 'snapdir_033/combined_033.hdf5'} "
+            binary=program, mode="balanced", avg="EXACT tetrahedron-cell intersection moments (...)", nsub=1,
+            grad="from EXACT FACE sums", dev="CPU", cmd=f"./{program} {source or sim / 'snapdir_033/combined_033.hdf5'} "
             f"{f.with_suffix('')} --grid {grid} --field {fields} --exact --ps-vertex-mass{more}")
             .replace("  total wall time     : 1h 12m 3.5s\n", f"{line}  total wall time     : {wall}\n"))
         os.utime(f, (1.7e9 + when, 1.7e9 + when))
@@ -1361,7 +1399,7 @@ def t_expected_time(tmp):
                 ("tessellation", "ps", 0, 120)):
             f.write(json.dumps({**here, "kind": kind, "like": like, "cells": cells, "seconds": sec, "fields": [],
                                 "what": "TNG50-3-Dark", "particles": 540 ** 3 if kind == "tessellation" else 0}) + "\n")
-    # a run in partitions writes the tessellation it keeps itself; the server writes the one of a run in one partition after it
+    # a run writes the tessellation it keeps itself; the server writes that of a double-precision run after it
     said("two snapshots", 5, 10)                                                # 2 (4 + 1) min
     # a run that made the copies of its grids itself leaves less to the steps after it: such a time counts over the older ones
     older = store.read_text()
@@ -1370,21 +1408,21 @@ def t_expected_time(tmp):
                                              "what": "TNG50-3-Dark"}) + "\n")
         said(f"two snapshots, after steps '{like}'", 4 + minutes, 2 * (4 + minutes))
     store.write_text(older)
-    log("whole box", "density_a velocity_a", "4m 0s", machine(here["machine"]), when=6, more=" --partition 1 1 1")
-    whole = {"advanced": {"partition": 1}}
-    said("two snapshots in one partition", 7, 14, **whole)                       # 2 (4 + 1 + 2) min: no tessellation is there
+    log("double", "density_a velocity_a", "4m 0s", machine(here["machine"]), when=6, program="PS-DTFE-double")
+    double = {"advanced": {"precision": "double"}}
+    said("two snapshots in double precision", 7, 14, **double)                       # 2 (4 + 1 + 2) min: no tessellation is there
     snap33 = sim / "snapdir_033" / "combined_033.hdf5"
     desc = (f"format=3\ninput={os.path.realpath(snap33)} {snap33.stat().st_size}:{int(snap33.stat().st_mtime)}\nperiodic=1\npartition=0 \n"
             "region=box 0,40,0,40,0,40,").encode()
     kept = snap33.parent / ".lamina-tessellation-cache" / "tess_whole.tess"
     kept.parent.mkdir(exist_ok=True)
     kept.write_bytes(b"DTFETESS" + struct.pack("<I", len(desc)) + desc + b"DTFECHK1" + bytes(64))
-    said("two snapshots in one partition, the tessellation of one there", 6, 12, **whole)
+    said("two snapshots in double precision, the tessellation of one there", 6, 12, **double)
     said("one snapshot", 5, snapshots=[33])
-    said("two snapshots in one partition, their tessellations not kept", 5, 10, keep_tess=False, **whole)
+    said("two snapshots in double precision, their tessellations not kept", 5, 10, keep_tess=False, **double)
     said("one snapshot of another size", 26, rough=True, snapshots=[33], grid=1024)                      # 4.5 x 4 + 8 x 1 min
-    # a run made in another way says nothing of the others: of another split, with a tessellation cache, a smaller one by
-    # another engine
+    # a run made in another way says nothing of the others: in partitions set by hand, with a tessellation cache, a smaller one
+    # by another engine
     other = machine(here["machine"]).replace("flat Delaunay, shared faces", "CGAL Delaunay, cell by cell")
     log("usual", "density_a velocity_a", "10m 0s", machine(here["machine"]), when=10, grid=256)
     log("least", "density_a velocity_a", "1m 0s", other, when=11, grid=128, more=" --partition 1 1 1")
@@ -1393,7 +1431,6 @@ def t_expected_time(tmp):
     log("one", "density_a velocity_a", "30m 0s", other, when=13, grid=256, more=" --partition 1 1 1")
     log("cache", "density_a velocity_a", "50m 0s", other, when=14, grid=256, more=f" --tessellation-cache {tmp}")
     said("256\u00b3, after others with other Advanced settings", 10, rough=True, snapshots=[33], grid=256)
-    said("256\u00b3 in one partition", 30, rough=True, snapshots=[33], grid=256, advanced={"partition": 1})
     said("no run of this quality", quality="fast")
     said("no run of this machine use", run_mode="gentle")
     # a slice stack, one's own file and a new hi-res slice the same way
@@ -1433,27 +1470,6 @@ def t_expected_time_extra(tmp):
         log.write_text(text[:said.start(1)] + "7s" + text[said.end(1):])       # (so small a run can say 0s)
         got = app_tabs({"spec": {**spec, "mean_field_extra": "momentum", "start_over": True}}, [1], tmp, root=root, env=env)["tabs"][0]["panel"]["estimate"]
         assert sum(p[0] in "≈~" and " GB" not in p for p in got.split("   ·   ")) == bool(extra), (extra, got)
-
-
-def t_stack_advanced(tmp):
-    """A slice stack made in one run has one tessellation at a time: the row is grey and says so, a number loaded into it is
-    not passed; the runs of a few slices (the velocity too) take it."""
-    tmp = tmp / "stack row"
-    tmp.mkdir(exist_ok=True)
-    root, own = tab_root(tmp)
-    jobs = json.loads(json.dumps(tab_cases(root, own)[1][1]))
-    jobs["spec"].update(slice_plane="", grid=256, output="stack", stack_method="exact", stack_fields=["density"], snapshots=[33])
-    said = []
-    for advanced, fields, want in (({}, ["density"], (False, False)), ({"max_concurrent": 4}, ["density"], (True, False)),
-                                   ({"max_concurrent": 4}, ["density", "velocity"], (True, True))):
-        jobs["spec"].update(advanced=advanced, stack_fields=fields)
-        tab = app_tabs(jobs, [1], tmp, root=root, env=plain_env(TMP, LAMINA_MEM_BUDGET_GB="64"))["tabs"][0]
-        rows = [x for x in _nodes(tab["page"]) if x.get("label", {}).get("text") == "Tessellations at once"]
-        assert len(rows) == 1, rows
-        note = rows[0]["field"]["layout"][1]
-        assert (note["enabled"], "--max-concurrent" in tab["panel"]["commands"]) == want, (advanced, note)
-        said.append(f"{json.dumps(advanced)}, {' and '.join(fields)}: {note['text']}")
-    words.say("More, a slice stack: the row Tessellations at once", said)
 
 
 def memory_key(spec):
@@ -1528,7 +1544,7 @@ def load_cases(tmp):
     older = run("old.runlog", sim / "snapdir_099", f"RUNNING: ./PS-DTFE a {sim}/snapdir_099/old --grid 64\n")
     cdir = tmp / "custom runs"
     side = {"input_file": str(own / "snap.hdf5"), "grid": 128, "estimator": "ps", "run_mode": "gentle",
-            "quality": "fast", "advanced": {"partition": 2}}
+            "quality": "fast", "advanced": {"partition": 2, "mem_budget_gb": 6}}
     (cdir).mkdir(exist_ok=True)
     (cdir / "mine.gui.json").write_text(json.dumps(side))
     custom = run("mine.runlog", cdir, RUN_HEAD.format(
@@ -1538,8 +1554,8 @@ def load_cases(tmp):
                                                    dev="CPU", cmd=f"./PS-DTFE {own}/snap.hdf5 {cdir}/lone --grid 64"))
     base = tab_cases(root, own)[1][1]
     with_adv = json.loads(json.dumps(base))
-    with_adv["spec"]["advanced"] = {"partition": 3}
-    with_adv["custom"]["advanced"] = {"max_concurrent": 4}
+    with_adv["spec"]["advanced"] = {"mem_budget_gb": 3}
+    with_adv["custom"]["advanced"] = {"mem_budget_gb": 4}
     whole = {**base, "spec": {**base["spec"], "slice_plane": ""}}
     return [(name, jobs, {"root": str(root), "dirs": [str(cdir)], "path": path}) for name, jobs, path in (
                              ("Exact PS-DTFE run", whole, exact), ("sampled run, the tab's overrides", with_adv, sampled),
@@ -2065,6 +2081,8 @@ def app_part():
           lambda: t_ticks(tmp), required=True)
     words.check("presets of one's own: every setting of the run, asked for before one is replaced or deleted; an older version's",
                 lambda: t_own_presets(tmp), required=True)
+    words.check("settings of a version with partitions of one's own: the jobs, the presets, the queue; Sampled stays",
+                lambda: t_earlier_settings(tmp), required=True)
     words.check("the Grids page's rows: caustics, a slice stack's quality, the plane window's axes, Map options, More's line", lambda: t_grid_rows(tmp),
                 required=True)
     words.check("Check memory while it runs: Stop ends it", lambda: t_stop_check(tmp), windows=None, required=True)
@@ -2093,7 +2111,6 @@ def app_part():
     words.check("the expected time on the Grids tab, for a stack, a new hi-res slice and one's own file: the last three similar runs; the "
                 "export window's SLURM job", lambda: t_expected_time(tmp), required=True)
     check("the expected time of standard DTFE with an extra mean-field grid", lambda: t_expected_time_extra(tmp), required=True)
-    words.check("a slice stack in one run: More's row Tessellations at once", lambda: t_stack_advanced(tmp), required=True)
     answers.check("the Runs tab's Load settings: TNG runs into the Grids tab, custom runs' sidecars into the Custom tab, the "
                   "Advanced settings and the refusals", lambda: t_load_settings(tmp), required=True, windows=COMMANDS)
     words.check("the Runs tab's Load settings: what the status line says", lambda: t_load_words(tmp), required=True)

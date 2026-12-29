@@ -959,8 +959,7 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
         }
         if (r.contains("lost_check")) {   // a grid file cut short under its mapping: zeros and an error, no crash
             const std::string path = text("lost_check", "");
-            const std::string tmp = std::filesystem::temp_directory_path().generic_string();
-            if (path.rfind(tmp, 0) != 0) return json::object{{"error", "only a file under " + tmp}};
+            if (!in_temp_folder(path)) return json::object{{"error", "only a file in the temporary folder"}};
             const int64_t nb = int64_t(std::filesystem::file_size(path));
             const auto c = ex::read_cube(path, nb);
             if (!c) return json::object{{"error", "not kept"}};

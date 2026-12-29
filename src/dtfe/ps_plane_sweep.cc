@@ -81,7 +81,7 @@ struct PSPlaneSweep
     std::vector<long> open;                   // ... pieces not yet deposited, and tasks not yet cut to pieces
     std::vector<char> written;
     long doneGroups = 0, base = 0;            // groups with nothing open before them; the first plane in the ring
-    long nextWrite = 0;
+    long nextWrite = 0, planesGiven = 0;      // (planesGiven: of all sweeps with this object)
     int writing = 0, cutting = 0, depositing = 0;
     double liveBytes = 0., peakBytes = 0., keptBytes = 0.;    // the slices in memory; of them the kept ones
     double roomBytes = 0., keepBytes = 0., eachBytes = 0.;    // ... the most of both (planMemory); a partition's
@@ -90,6 +90,7 @@ struct PSPlaneSweep
     double tessSec = 0., depositSec = 0., writeSec = 0., waitSec = 0., volumeSum = 0.;
     size_t nTets = 0, nPieces = 0, nAgain = 0, aside = 0;     // (partitions tessellated again; those clear of the window)
     size_t nFlat = 0;                                         // tetrahedra dropped as flat
+    flatDelaunay::Signs signs;                                // of the tessellations
 
     long groups() const { return ( b - a + G - 1 ) / G; }
     long groupOf(long const plane) const { return ( std::max( plane, a ) - a ) / G; }
@@ -498,6 +499,7 @@ struct PSPlaneSweep
         lock.unlock();
         double const t0 = now();
         size_t tets = 0, flat = 0;
+        flatDelaunay::Signs asked;
         double volume = 0.;
         if ( not again )
         {
@@ -507,6 +509,7 @@ struct PSPlaneSweep
             {
                 tets = P->F->mesh.tets();
                 flat = P->F->nFlatDropped;
+                asked = P->F->signs;
                 volume = P->F->lagVolume;
                 mine = slices( *P, shifts );
             }
@@ -525,6 +528,7 @@ struct PSPlaneSweep
         if ( not again )
         {
             nTets += tets;
+            signs += asked;
             if ( first ) { volumeSum += volume; nFlat += flat; }
             else ++nAgain;
             for (std::shared_ptr<Slice> &s : mine)
@@ -651,7 +655,9 @@ struct PSPlaneSweep
         writeSec += t1 - t0;
         --writing;
         written[size_t(g)] = 1;
+        planesGiven += planes;
         given( first, planes );
+        sweepOnly::planesOut( planesGiven );
         advance();
     }
 

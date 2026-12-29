@@ -426,12 +426,11 @@ QRect painter_clip(const QTransform& to_device, const QRectF& r) {
     return QRect(to_device.map(r.topLeft()).toPoint(), to_device.map(r.bottomRight()).toPoint() - QPoint(1, 1));
 }
 
-bool fills_strokes(const QImage& img, const QTransform& to_device, const QPen& pen, bool thin) {
+bool fills_strokes(const QImage& img, const QTransform& to_device, const QPen& pen) {
     const auto f = img.format();
     const bool fits = f == QImage::Format_ARGB32_Premultiplied || f == QImage::Format_RGB32;
     return fits && to_device.type() <= QTransform::TxScale && to_device.m11() > 0 && to_device.m22() > 0 &&
-           pen.brush().style() == Qt::SolidPattern && !pen.isCosmetic() && pen.style() != Qt::NoPen &&
-           (thin || pen.widthF() * std::max(to_device.m11(), to_device.m22()) > 1.0);
+           pen.brush().style() == Qt::SolidPattern && !pen.isCosmetic() && pen.style() != Qt::NoPen;
 }
 
 void fill_strokes(QImage& img, const QTransform& tr, const QRect& clip, const std::vector<StrokeSet>& sets, int threads,

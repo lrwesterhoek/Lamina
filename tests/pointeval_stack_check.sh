@@ -5,7 +5,7 @@
 #       rounding), and the run takes the partition split already in the tessellation cache
 #   E2  the exact stack's mean over all slices is the full grid's mean along the axis (the slabs tile the box)
 #   E3  an exact sub-stack (--window, --range) along x equals the matching block of a full grid of the same cells
-#   E4  a --window whose cells do not tile the box is refused
+#   E4  a --window whose cells do not tile the box is refused for exact averages, with the way that takes it: --method point
 #   E5  a stack folder of the other method is refused (exit 3), and a sidecar written before '--method' reads as point
 #   E6  stream counts above the cap (65535; lowered to 1 here) are stored capped and kept exactly in streams.u16.over:
 #       an exact stack's slices, rows and columns (also from the column copy) read the full grid's counts, and a point
@@ -19,6 +19,8 @@
 #       found its tessellations built
 #   E9  a stopped stack goes on with its own snapshot and initial positions only (also when the snapshot got more columns),
 #       and is refused (exit 3) when another file is at either path; a stack.json that does not name the files only warns
+#   E10 without '--method' a stopped stack goes on with its own method, given its folder or in the usual one beside the
+#       snapshot, and a new stack is exact
 # Usage: tests/pointeval_stack_check.sh [--no-build]
 
 set -euo pipefail
@@ -93,11 +95,13 @@ die_on_failed_run "$rc" "${TMP}/E3.log" "lamina stack"
 
 echo ">> E4, E5: refusals"
 set +e
-"${TOOL[@]}" --method exact --nu 31 --slices 16 --window 25 75 25 75 --estimate > "${TMP}/E4.log" 2>&1
-rc4=$?
-"${TOOL[@]}" --nu 64 --slices 32 --fields "${ALL[@]}" -o "${TMP}/E" > "${TMP}/E5.log" 2>&1
+E4=("${TOOL[@]}" --nu 31 --slices 16 --window 25 75 25 75 --estimate)
+"${E4[@]}" --method exact > "${TMP}/E4.log" 2>&1; rc4=$?
+"${E4[@]}" > "${TMP}/E4n.log" 2>&1; rc4="${rc4} $?"
+"${E4[@]}" --method point > "${TMP}/E4p.log" 2>&1; rc4="${rc4} $?"
+"${TOOL[@]}" --method point --nu 64 --slices 32 --fields "${ALL[@]}" -o "${TMP}/E" > "${TMP}/E5.log" 2>&1
 rc5=$?
-"${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/P" > "${TMP}/P1.log" 2>&1
+"${TOOL[@]}" --method point --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/P" > "${TMP}/P1.log" 2>&1
 rcp1=$?
 set -e
 die_on_failed_run "$rcp1" "${TMP}/P1.log" "lamina stack"
@@ -111,13 +115,26 @@ set +e
 "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/P" > "${TMP}/P2.log" 2>&1
 rcp2=$?
 set -e
+echo ">> E10: stacks without '--method'"
+beside="${TMP}/pointeval_stack_z64x32"
+set +e
+"${TOOL[@]}" --method point --nu 64 --slices 32 --partition 2 --max-slices 1 > "${TMP}/E10a.log" 2>&1
+rc10a=$?
+"${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 1 > "${TMP}/E10b.log" 2>&1
+rc10b=$?
+"${TOOL[@]}" --nu 64 --slices 32 --fields density --max-slices 1 -o "${TMP}/N" > "${TMP}/E10c.log" 2>&1
+rc10c=$?
+set -e
+check_ok "E10 a stopped point stack beside the snapshot goes on as one (exits ${rc10a} ${rc10b})" \
+    "$([ "${rc10a}${rc10b}" = 00 ] && has "${TMP}/E10b.log" "2/32 slices written" && [ -d "${beside}" ] && [ ! -e "${TMP}/exact_stack_z64x32" ] && echo 1 || echo 0)"
+check_ok "E10 a new stack is exact (exit ${rc10c})" "$([ "${rc10c}" = 0 ] && grep -qE '"method": *"exact"' "${TMP}/N/stack.json" && echo 1 || echo 0)"
 echo ">> E6: stream counts above the cap (lowered to 1: the waves' 3-stream cells) kept exactly"
 set +e
 LAMINA_STACK_STREAMS_CAP=1 "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields density streams \
     --slices-per-run 8 -o "${TMP}/C" > "${TMP}/E6.log" 2>&1
 rc6=$?
-LAMINA_STACK_STREAMS_CAP=1 "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 2 -o "${TMP}/Q" \
-    > "${TMP}/E6q.log" 2>&1
+LAMINA_STACK_STREAMS_CAP=1 "${TOOL[@]}" --method point --nu 64 --slices 32 --partition 2 --max-slices 2 \
+    -o "${TMP}/Q" > "${TMP}/E6q.log" 2>&1
 rc6q=$?
 set -e
 die_on_failed_run "$rc6" "${TMP}/E6.log" "lamina stack"
@@ -166,7 +183,7 @@ echo ">> E8: a stack of points and one of window runs, each with a cache of its 
 mv "${LAMINA_CACHE_DIR}/run-times.jsonl" "${LAMINA_CACHE_DIR}/run-times.jsonl.E7"
 for n in 1 2; do
     set +e
-    { "${BARE[@]}" --cache "${CACHE}/points" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/T${n}" \
+    { "${BARE[@]}" --cache "${CACHE}/points" --method point --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/T${n}" \
       && "${BARE[@]}" --cache "${CACHE}/runs" --method exact --window-runs --nu 64 --slices 32 --max-slices 2 -o "${TMP}/U${n}"; } \
         > "${TMP}/E8${n}.log" 2>&1
     rc=$?
@@ -239,9 +256,10 @@ check_ok "E9 a stack.json that does not name the files warns and goes on (exit $
 ref "${TMP}/refx" "32 64 64" --field density_a --ps-caustics
 ref "${TMP}/refy" "64 64 64" --field density_a --ps-caustics
 
-check_ok "E4 a window that does not tile the box is refused" "$([ "$rc4" -ne 0 ] && has "${TMP}/E4.log" "do not tile the box" && echo 1 || echo 0)"
+check_ok "E4 a window that does not tile the box is refused, also without --method; the message names --method point, which takes it (exits ${rc4})" \
+    "$([ "$rc4" = "1 1 0" ] && has "${TMP}/E4.log" "do not tile the box" && has "${TMP}/E4n.log" "or --method point, which takes any window" && echo 1 || echo 0)"
 check_ok "E5 the point method refuses the exact stack's folder (exit 3)" "$([ "$rc5" -eq 3 ] && has "${TMP}/E5.log" "method: the folder has 'exact'" && echo 1 || echo 0)"
-check_ok "E5 a sidecar without 'method' goes on as a point stack" "$([ "$rcp2" -eq 0 ] && has "${TMP}/P2.log" "2/32 slices written" && echo 1 || echo 0)"
+check_ok "E5 a sidecar without 'method' goes on as a point stack, also where the command does not name one" "$([ "$rcp2" -eq 0 ] && has "${TMP}/P2.log" "2/32 slices written" && echo 1 || echo 0)"
 
 set +e
 "${PY}" - "${TMP}" <<'PY'

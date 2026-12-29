@@ -27,7 +27,7 @@ void StdParticleStore::read(size_t const group, char *records) const
 // why a run cannot keep its particles on disk ("": it can)
 static std::string stdStoreRefusal(User_options const &u)
 {
-    if ( not u.sweepOptions() ) return "only an Exact run over a whole periodic box, in one sweep on the CPU, works on a part of them at a time";
+    if ( not u.sweepRefuses().empty() ) return "only an Exact run over a whole periodic box, in one sweep on the CPU, works on a part of them at a time";
     if ( u.inputFileType != 105 ) return "the input is no Gadget HDF5 snapshot";
     if ( u.interlace ) return "'--interlace' takes the particles twice";
     if ( not snapshotStraight( u ) ) return "it holds no scalar field";

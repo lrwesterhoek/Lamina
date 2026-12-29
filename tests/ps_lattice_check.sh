@@ -45,6 +45,9 @@
 #   L17 thin windows as those of L15 where the particles lie 1e-12 to 1e-8 spacings from the grid's planes (L11's comparison)
 #   L18 a lattice at the cell centres, its initial positions 1e-3 spacings to either side of them: the same quadratic and
 #       cubic grids; a kept lattice whose sites were numbered from another cut is not read
+#   L19 the tetrahedra one by one (LAMINA_TEST_LATTICE_TETS=1, and the per-stream records): each one's volume in a cell from its
+#       faces in projection (CGAL_triangulation/exact_proj.h) is that of L12's pieces, clipped in numpy, and so are the mass and
+#       the velocity
 # Usage: tests/ps_lattice_check.sh [--no-build]
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -307,6 +310,15 @@ pair m_squash squash "${MOM[@]}" --ps-elements lattice-linear --ps-subdivide 1 -
 pair m_cold cold "${MOM[@]}" "${Q[@]}" --grid 8
 pair m_deep flow "${MOM[@]}" "${Q[@]}" --ps-subdivide 1 --grid 20000 --grid-window 0.0405 0.040524 0.052 0.052018 0.063 0.063012
 OMP_NUM_THREADS=1 pair m_one rough4 "${MOM[@]}" "${Q[@]}" --grid 7 6 9
+# L19
+alone() {  # alone TAG EXTRA...: the density and the velocity of 'rough4', where the tetrahedra go one by one
+    local tag=$1; shift
+    "${BIN}" "${TMP}/rough4.hdf5" "${TMP}/${tag}" --periodic --input-format 105 --mpc-unit 1000 --exact --field density_a velocity_a "${Q[@]}" "$@" > "${TMP}/${tag}.log" 2>&1 \
+        || { echo "FAIL: run ${tag} exited non-zero (log ${TMP}/${tag}.log)"; exit 1; }
+}
+LAMINA_TEST_LATTICE_TETS=1 alone v_rough4 --grid 7 6 9
+LAMINA_TEST_LATTICE_TETS=1 alone v_fine --ps-subdivide 1 --grid 20 21 19
+alone v_records --ps-cell-streams 512 --grid 7 6 9
 # L13: three particles of the smooth lattice without a velocity, and the same with an ordinary one
 "${PY}" - "${SNAP}" "${TMP}" <<'PY'
 import sys, h5py, numpy as np
@@ -551,7 +563,7 @@ def tetrahedra(name, m, curved, G):
     kuhn = ((0, 1, 3, 7), (0, 1, 5, 7), (0, 2, 3, 7), (0, 2, 6, 7), (0, 4, 5, 7), (0, 4, 6, 7))
     return np.stack([np.stack([c[b] for b in t], 1) for t in kuhn], 1).reshape(-1, 4, 6)
 def spread(T, G):
-    out = np.zeros((np.prod(G), 10)); T[:, :, 3:] -= T[:, :, 3:].mean((0, 1))
+    out = np.zeros((np.prod(G), 14)); mean = T[:, :, 3:].mean((0, 1)); T[:, :, 3:] -= mean
     ia, ib = [0, 0, 0, 1, 1, 2], [0, 1, 2, 1, 2, 2]
     for lot in range(0, len(T), 32):
         S = T[lot:lot + 32]; M = np.ones(len(S))
@@ -570,17 +582,20 @@ def spread(T, G):
                 low = S[:, :, a].max(1) <= p; kept.append((S[low], M[low])); S, M = S[~low], M[~low]
             kept.append((S, M)); S, M = np.concatenate([k[0] for k in kept]), np.concatenate([k[1] for k in kept])
         c = np.floor(S[:, :, :3].mean(1)).astype(int) % G; v = S[:, :, 3:]; s = v.sum(1)
-        Q = np.concatenate([M[:, None], M[:, None] * s / 4., M[:, None] * (np.einsum("ncq,ncq->nq", v[:, :, ia], v[:, :, ib]) + s[:, ia] * s[:, ib]) / 20.], 1)
-        for q in range(10): out[:, q] += np.bincount((c[:, 0] * G[1] + c[:, 1]) * G[2] + c[:, 2], Q[:, q], len(out))
+        V = np.abs(np.linalg.det(S[:, 1:, :3] - S[:, :1, :3]))[:, None] / 6.
+        Q = np.concatenate([M[:, None], M[:, None] * s / 4., M[:, None] * (np.einsum("ncq,ncq->nq", v[:, :, ia], v[:, :, ib]) + s[:, ia] * s[:, ib]) / 20., V, V * (s / 4. + mean)], 1)
+        for q in range(14): out[:, q] += np.bincount((c[:, 0] * G[1] + c[:, 1]) * G[2] + c[:, 2], Q[:, q], len(out))
     w = out[:, :1]; mu = out[:, 1:4] / w
-    return w[:, 0] / w.mean(), out[:, 4:] / w - mu[:, ia] * mu[:, ib]
-rms, dens = {}, {}
+    w = w / w.mean()                                      # density, dispersion, and of all streams together: volume, volume and mass times velocity
+    return w[:, 0], out[:, 4:10] / out[:, :1] - mu[:, ia] * mu[:, ib], out[:, 10:11], out[:, 11:], w * (mu + mean)
+rms, dens, cut = {}, {}, {}
 for name, m, curved, G in (("rough4", 2, True, (7, 6, 9)), ("rough5", 2, True, (8, 8, 8)), ("fine", 1, True, (20, 21, 19)), ("squash", 1, False, (12, 12, 12))):
-    w, D = spread(tetrahedra("rough4" if name == "fine" else name, m, curved, G), G)
+    w, D, *cut[name] = spread(tetrahedra("rough4" if name == "fine" else name, m, curved, G), G)
     size = (D[:, 0] + D[:, 3] + D[:, 5])[:, None]
     for t in ("f", "t"):
         rms[f"{name}.{t}"] = np.max(np.abs(grid(f"m_{name}.{t}", "a_velDispTensor").reshape(-1, 6) - D) / size)
         dens[f"{name}.{t}"] = np.max(np.abs(grid(f"m_{name}.{t}") - w)) / w.max()
+    cut[name].append(w[:, None])
 check("L12 the dispersion is that of the tetrahedra cut in numpy, cell by cell", max(max(rms.values()), max(dens.values())) < 1e-6,
       ", ".join(f"{k} {v:.0e}" for k, v in rms.items()) + " of the trace; density " + ", ".join(f"{k} {v:.0e}" for k, v in dens.items()))
 one = np.max(np.abs(grid("m_one.f", "a_velDispTensor") - grid("m_rough4.f", "a_velDispTensor"))) / np.max(grid("m_one.f", "a_velDispTensor"))
@@ -589,6 +604,17 @@ check("L12 the same with one thread, and none in a box that moves as one", one <
 # (a lattice at rest whose velocity grows by 100 km/s a spacing: a cell of width w has (100 w)^2 / 12 an axis, and no shear)
 deep = {t: np.max(np.abs(grid(f"m_deep.{t}", "a_velDispTensor").reshape(-1, 6) / ((100. * 4 / 20000) ** 2 / 12.) - [1., 0., 0., 1., 0., 1.])) for t in "ft"}
 check("L12 and in cells 5000 times finer than the lattice", max(deep.values()) < 1e-5, ", ".join(f"{t} {v:.0e}" for t, v in deep.items()))
+# L19: over the largest value of each
+n = np.fromfile(f"{tmp}/v_records.a_stream_n", np.uint32); rec = np.fromfile(f"{tmp}/v_records.a_stream_rec", np.float32).reshape(-1, 5).astype(np.float64)
+cell = np.repeat(np.arange(n.size), n)
+total = lambda a: np.stack([np.bincount(cell, q, n.size) for q in a.T], 1)
+alone = {"records": [(total(a), cut["rough4"][q]) for a, q in ((rec[:, 1:2], 0), (rec[:, :1] * rec[:, 2:], 2), (rec[:, :1], 3))]}
+for name in ("rough4", "fine"):
+    volume = grid(f"v_{name}", "a_streams")[:, None]
+    alone[name] = [(volume, cut[name][0]), (volume * grid(f"v_{name}", "a_vel").reshape(-1, 3), cut[name][1]), (grid(f"v_{name}")[:, None], cut[name][3])]
+alone = {k: [np.max(np.abs(a - b)) / np.max(np.abs(b)) for a, b in v] for k, v in alone.items()}
+check("L19 volume, velocity and density in a cell, each tetrahedron alone: those of the pieces cut in numpy", max(map(max, alone.values())) < 1e-6 and n.max() > 5,
+      ", ".join(f"{k} " + " ".join(f"{v:.0e}" for v in a) for k, a in alone.items()) + f"; up to {n.max()} streams")
 # L13
 bad = np.isnan(grid("n_lost", "a_vel").reshape(-1, 3)).any(1); badD = np.isnan(grid("n_lost", "a_velDispTensor").reshape(-1, 6)).any(1)
 far = max(np.max(np.abs(np.nan_to_num(grid("n_lost", f).reshape(bad.size, -1)[~bad] - grid("n_found", f).reshape(bad.size, -1)[~bad], nan=1e30))) / np.nanmax(np.abs(grid("n_found", f)))

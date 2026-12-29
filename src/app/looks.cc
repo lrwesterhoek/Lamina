@@ -68,7 +68,7 @@ void Looks::run() {
 
 void Looks::found(const std::shared_ptr<Found>& f) {
     const std::shared_ptr<Item> item = now_;
-    // (what cannot be remembered is read here: LAMINA_NO_VALUE_MEMORY, a file name with a tab)
+    // (what cannot be remembered is read here: a file name with a tab)
     constexpr int kRounds = 6;
     const bool lacks = !f->reads.empty(), again = lacks && !item->dropped && ++item->rounds < kRounds;
     if (again) {

@@ -760,6 +760,7 @@ struct Shell
 struct Counts
 {
     size_t points = 0, cells = 0, tets = 0, looked = 0, rounds = 0, merged = 0, flat = 0;
+    flatDelaunay::Signs signs;
     double selectSec = 0., delaunaySec = 0., certifySec = 0., densitySec = 0., depositSec = 0., rowSec = 0.;
 };
 struct Maker : Counts
@@ -1025,7 +1026,7 @@ struct Maker : Counts
         double const f[3] = { double( B.in.grid[0] ) / B.in.length[0], double( B.in.grid[1] ) / B.in.length[1], double( B.in.grid[2] ) / B.in.length[2] };
         for (size_t i = 0; i < np; ++i) for (int d = 0; d < 3; ++d) mesh.x[3 * i + size_t( d )] = x[3 * i + size_t( d )] * f[d] + meshDeposit::GENERIC[d];
         mesh.v.swap( v );
-        points += np - 4; cells += nc; tets += nTets;
+        points += np - 4; cells += nc; tets += nTets; signs += T.signs;
         densitySec += now() - t0;
     }
 
@@ -1438,7 +1439,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     }
     for (auto const &M : makers)
     {
-        R.points += M->points; R.cells += M->cells; R.tets += M->tets; R.looked += M->looked; R.tried += M->shell.tried; R.rounds += M->rounds; R.merged += M->merged; R.flat += M->flat;
+        R.points += M->points; R.cells += M->cells; R.tets += M->tets; R.looked += M->looked; R.tried += M->shell.tried; R.rounds += M->rounds; R.merged += M->merged; R.flat += M->flat; R.signs += M->signs;
         R.selectSec += M->selectSec; R.delaunaySec += M->delaunaySec; R.certifySec += M->certifySec; R.densitySec += M->densitySec;
         R.depositSec += M->depositSec; R.rowSec += M->rowSec;
     }

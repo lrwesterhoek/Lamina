@@ -346,31 +346,18 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
     sh.precision->addItem("Double", QString("double"));       // (or not built: sync_more)
     connect(sh.precision, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
     f->addRow(qs(jobs::advanced_row("precision")), sh.precision);
-    struct Number {
-        const char *key, *tip;
-        int most;
-    };
-    int wide = 0;
-    for (const Number& n : {Number{"mem_budget_gb", "", 4096},
-                            Number{"partition", "More partitions: less memory, more time", 8},
-                            Number{"max_concurrent", "Fewer at once: less memory, more time", 16}, Number{"nsub", "", 6}}) {
-        auto* row = new AutoRow(1, n.most);
-        set_tip(row, n.tip);
-        row->on_changed.push_back([this] { changed(); });
-        f->addRow(qs(jobs::advanced_row(n.key)), row);
-        if (QWidget* label = f->labelForField(row)) set_tip(label, n.tip);
-        wide = std::max(wide, row->control()->sizeHint().width());
-        sh.machine.emplace_back(n.key, row);
-    }
+    auto* budget = new AutoRow(1, 4096);
+    auto* samples = new AutoRow(1, 6);
     auto* sites = new AutoRow;
     sites->set_choices(jobs::advanced_choices(spec, "smooth_sites"));
-    const char* more_sites = "More: a finer sheet, more memory";
-    set_tip(sites, more_sites);
-    sites->on_changed.push_back([this] { changed(); });
-    f->addRow(qs(jobs::advanced_row("smooth_sites")), sites);
-    if (QWidget* label = f->labelForField(sites)) set_tip(label, more_sites);
-    sh.machine.emplace_back("smooth_sites", sites);
-    for (auto& [key, row] : sh.machine) row->control()->setMinimumWidth(wide);    // one column: the grey notes line up
+    sh.machine = {{"mem_budget_gb", budget}, {"nsub", samples}, {"smooth_sites", sites}};
+    const int wide = std::max(budget->control()->sizeHint().width(), samples->control()->sizeHint().width());
+    for (auto& [key, row] : sh.machine) {
+        row->control()->setMinimumWidth(wide);    // one column: the grey notes line up
+        row->on_changed.push_back([this] { changed(); });
+        f->addRow(qs(jobs::advanced_row(key)), row);
+    }
+    for (QWidget* w : {static_cast<QWidget*>(sites), f->labelForField(sites)}) set_tip(w, "More: a finer sheet, more memory");
     if (extra) f->addRow("Extra options", extra);
     sh.more = g;
     return g;

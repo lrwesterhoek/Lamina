@@ -74,14 +74,10 @@ def build():
     q = np.mod(q + rng.uniform(-0.05, 0.05, q.shape) * BOX / N, BOX)
     c = (np.arange(CELLS) + 0.5) * BOX / CELLS
     (nx, dx), (ny, dy), (nz, dz) = (grid_along(a, c) for a in range(3))
-    # one void a little deeper than its seven copies, and of the lines through its flat walls the one through its middle the best (three
-    # streams all along, five in the wall's middle on the others): else the machine's last digits and the order of a sort choose
+    # one void a little deeper than its seven copies: else the machine's last digits choose. (Its two walls are flat: the lines through
+    # them are equally good, and the one through the void's middle has to come out)
     deeper = np.ones((CELLS, CELLS, CELLS), np.float32)
     deeper[tuple(slice(0, int((x + WAVES / 2) * CELLS / BOX)) for x in CENTRE)] = 0.98
-    middle = np.abs((c - CENTRE[0]) % WAVES - WAVES / 2) < 0.5 * BOX / CELLS
-    assert middle.sum() == 2 and (nx[middle] == 3).all(), nx
-    streams = np.einsum("i,j,k->ijk", nx + 2 * middle, ny, nz).astype(np.float32)
-    streams[tuple(int(x % BOX * CELLS / BOX) for x in CENTRE - (WAVES / 2, 0, 0))] = 3
     for d in (RUN.parent, BARE, CALM.parent):
         d.mkdir(parents=True)
     for name in ("ps_output", "output"):
@@ -91,7 +87,7 @@ def build():
         (deeper * np.einsum("i,j,k->ijk", dx, dy, dz)).astype(np.float32).tofile(f"{root}.a_den")
         np.zeros((CELLS, CELLS, CELLS, 3), np.float32).tofile(f"{root}.a_vel")
         if root.name == "ps_output":
-            streams.tofile(f"{root}.a_streams")
+            np.einsum("i,j,k->ijk", nx, ny, nz).astype(np.float32).tofile(f"{root}.a_streams")
     write_snapshot(CALM.parent / "combined_099.hdf5", 1000 * q, 1000 * q, speeds(q), 1000 * BOX, 1.0)
     (deeper * np.einsum("i,j,k->ijk", dx, dy, dz) ** 0.4).astype(np.float32).tofile(f"{CALM}.a_den")
     np.zeros((CELLS, CELLS, CELLS, 3), np.float32).tofile(f"{CALM}.a_vel")

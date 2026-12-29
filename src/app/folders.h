@@ -74,8 +74,7 @@ inline Folders kept_folders(QSettings* settings) {
     };
     // (the figures folder of a job was always written out: the default ones are not a choice)
     const auto chosen = [](const std::string& folder) {
-        return !folder.empty() && jobs::detail::expanded(folder) != jobs::figures_root() &&
-               jobs::detail::expanded(folder) != jobs::places().repo + "/python/figures";
+        return !folder.empty() && jobs::detail::expanded(folder) != jobs::figures_root() && !jobs::is_programs_figures(folder);
     };
     auto get = [&](const char* key, std::vector<const char*> kinds, const char* old) -> std::string {
         if (settings->contains(key)) return settings->value(key).toString().toStdString();

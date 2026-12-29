@@ -24,7 +24,7 @@ struct RunState {
     int there = 0, wanted = 0;                 // the snapshots on the disk; those its settings ask for (0: not known)
     std::string kind;                          // 'dmo' (lamina dmo) or 'zoom' (lamina zoom); '' its settings are not there
     std::string code;                          // what a stopped run goes on with (pm, tree, gadget4; '' it cannot)
-    std::string made_with;                     // the code its settings name
+    std::string made_with;                     // the code its settings name last
     std::string by;                            // the program that is running there now ("lamina dmo, process 1234")
     std::vector<double> redshifts;             // of its settings, the earliest snapshot first
 };

@@ -126,7 +126,7 @@ int run_void_tree(int argc, char** argv) {
     double smooth_mpc = 0, box_mpc = 0, least = 1., highest = 0, particles = -1;
     int threads = 0;
     int64_t most_cells = 0;
-    bool copies = false, no_map = false;
+    bool no_map = false;
     po::options_description opts(
         "lamina void-tree <output> -o <table.h5> [options]\n\n"
         "Which void lies inside which larger one, how dense the wall between them is, and which voids stand out. Every cell of "
@@ -150,11 +150,10 @@ int run_void_tree(int argc, char** argv) {
         ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
         ("cells", po::value(&most_cells), "also the basins and the smoothed contrast, on a grid of at most this many cells a side")
-        ("copies", po::bool_switch(&copies), "read the density off its coarse copy where that is enough (the numbers change by their rounding)")
         ("no-map", po::bool_switch(&no_map), "leave out the slab for the map (a table for Explore)")
         ("threads", po::value(&threads), "threads (default: all cores)");
     po::options_description hidden;
-    hidden.add_options()("path", po::value(&path));
+    hidden.add_options()("path", po::value(&path))("copies", "no effect (older scripts may give it)");
     po::positional_options_description pos;
     pos.add("path", 1);
     po::options_description all;
@@ -190,7 +189,7 @@ int run_void_tree(int argc, char** argv) {
 
         // the density on blocks of cells that keep at least 8 of them (else the grid's own cells) in a smoothing length
         const int k = blocks_in(in, sigma);
-        const Grid<float> rho = read_density(in, k, copies);
+        const Grid<float> rho = read_density(in, k, true);
         Frame fr = in.frame;
         fr.n = rho.n0, fr.cell_mpc *= k;
         auto smoothed = [&](double length) {

@@ -195,6 +195,9 @@ def t_finished():
              # ... and one saved with a Device: the CPU's plan holds, the GPU's does not
              ({**planned, "advanced": {"gpu": False}, "plan_key": saved(advanced={"gpu": False}), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
              ({**planned, "advanced": {"gpu": True}, "plan_key": saved(advanced={"gpu": True}), "plan": {"done": {"050": 64, "099": 128}}}, both, "stops"),
+             # ... with partitions of its own: the runs split themselves to fit
+             ({**planned, "advanced": {"partition": 4, "max_concurrent": 2}, "plan_key": saved(advanced={"partition": 4, "max_concurrent": 2}),
+               "plan": {"done": {"050": 64, "099": 128}}}, [99]),
              ({**planned, "plan": {"done": {"050": 64, "099": 64}}, "plan_nu": 256}, both, "stops"),
              ({**planned, "plan": {"done": {"050": 64, "099": 64}}, "grid": 256}, both, "stops")]
     got = lamina_job([{**base, **c[0]} for c in cases], env)

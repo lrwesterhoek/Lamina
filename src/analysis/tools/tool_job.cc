@@ -81,8 +81,6 @@ json::object grids_report(const json::object& d, const std::string& now) {
     r["script"] = jb::export_script(steps, s.summary(), nullptr, now);
     r["summary"] = s.summary();
     r["precision"] = jb::job_precision(s);
-    r["partition"] = jb::job_partition(s);
-    r["concurrency"] = jb::job_concurrency(s);
     r["memory_budget"] = jb::job_memory_budget(s);
     json::array refused;
     for (const auto& [k, why] : jb::advanced_refused(s)) refused.push_back(json::array{json::value(k), json::value(why)});

@@ -39,6 +39,7 @@
   "adaptive True, plan_key, nu 128, advanced {'gpu': False}, plan",
   "adaptive True, plan_key, nu 128, advanced {'gpu': True}, plan",
   "  error: Settings changed: run Check memory again",
+  "adaptive True, plan_key, nu 128, advanced {'partition': 4, 'max_concurrent': 2}, plan",
   "adaptive True, plan_key, nu 128, plan, plan_nu",
   "  error: Settings changed: run Check memory again",
   "adaptive True, plan_key, nu 128, plan, grid 256",
@@ -119,9 +120,7 @@
   "Merge order: completion order   (21x)",
   "Samples: 1   (16x)",
   "Memory budget: 24 GB   (16x)",
-  "Tessellations at once: 2   (10x)",
   "Velocity derivatives: exact face integrals   (20x)",
-  "Partitions: 2   (18x)",
   "Velocity derivatives: stream average   (18x)"
  ]
 }

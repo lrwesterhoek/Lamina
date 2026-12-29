@@ -1,6 +1,6 @@
 // Part of src/DTFE.cpp: included once, in order, by that file and compiled only as part of its object, never alone.
-// Standard DTFE's whole periodic box in one sweep (CGAL_triangulation/std_sweep.h; User_options::sweepOptions says which runs take
-// it): its memory plan, and its rows into the run's grids. Everything else, and a sweep that says no, goes the partitioned way (std_partitioned_run.cc).
+// Standard DTFE's whole periodic box in one sweep (CGAL_triangulation/std_sweep.h; User_options::sweepRefuses says which runs do
+// not take it): its memory plan, and its rows into the run's grids. Everything else, and a sweep that says no, goes the partitioned way (std_partitioned_run.cc).
 
 #if NO_DIM==3 && !defined(PHASE_SPACE)
 #include "../CGAL_triangulation/std_sweep.h"
@@ -95,8 +95,9 @@ bool stdMemoryPlan(User_options const &userOptions, size_t const N, size_t const
     return true;
 }
 
-// ... and whether the memory holds them, or partitions would take still more (LAMINA_STD_SWEEP=1: take the sweep all the same)
-static bool stdSweepFits(User_options &u, size_t const n)
+// ... and whether the memory holds them, or partitions would take still more (LAMINA_STD_SWEEP=1: take the sweep all the same); 'why': what
+// it says where it does not
+static bool stdSweepFits(User_options &u, size_t const n, std::string &why)
 {
     StdSweepPlan const plan = stdSweepPlan( u, n );
     if ( not ( plan.peak() > plan.budget ) or Env::integer( "LAMINA_STD_SWEEP", -1 ) == 1 ) return true;
@@ -110,14 +111,15 @@ static bool stdSweepFits(User_options &u, size_t const n)
         else warning << "In partitions it would need " << std::round( 10. * other / gb::kMemory ) / 10. << " GB.\n" << MESSAGE::EndWarning;
         return true;
     }
-    MESSAGE::Message message( MESSAGE::brief( u.verboseLevel ) );
-    message << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " one sweep of the whole box would take at least " << std::round( 10. * plan.peak() / gb::kMemory ) / 10.
-            << " GB, more than the memory budget (" << plan.why << "): in partitions instead.\n" << MESSAGE::Flush;
+    std::ostringstream text;
+    text << "one sweep of the whole box would take at least " << std::round( 10. * plan.peak() / gb::kMemory ) / 10. << " GB, more than the memory budget (" << plan.why << ")";
+    why = text.str();
+    MESSAGE::Message( MESSAGE::brief( u.verboseLevel ) ) << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " " << why << ": in partitions instead.\n" << MESSAGE::Flush;
     return false;
 }
 
-// The sweep: true when the run's grids are made; false, with the particles as they were, when it does not take them
-static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities *aQuantities)
+// The sweep: true when the run's grids are made; false, with 'why' and the particles as they were, when it does not take them
+static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities *aQuantities, std::string &why)
 {
     User_options &o = state.options;
     Field &want = userOptions.aField;
@@ -143,7 +145,6 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     if ( scalar ) { in.velocity = size_t( reinterpret_cast<char const*>( &probe.scalar( 0 ) ) - base ); in.components = int( std::min<size_t>( 3, noScalarComp ) ); }
     else
     in.velocity = size_t( reinterpret_cast<char const*>( &probe.velocity( 0 ) ) - base );
-    if ( scalar and noScalarComp > 3 ) return false;
     if ( store )
     {
         in.source = store;
@@ -220,6 +221,7 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
             default: return reinterpret_cast<Real*>( q.scalar.data() );
         }
     };
+    std::atomic<long> planesDone{ 0 };
     // a thread's plane in the making: one row after the other, z fastest
     stdSweep::Row const row = [&](long const i, long const j, float const *const density, float const *const velocity, float const *const grad, bool const add)
     {
@@ -256,6 +258,7 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
             Real *const g = grid( k ) + size_t( i ) * plane * c;
             for (size_t z = 0; z < plane * c; ++z) g[z] = add ? Real( g[z] + all[z] ) : Real( all[z] );
         }
+        if ( j + 1 == ny ) sweepOnly::planesOut( ++planesDone );
     };
     auto const start = std::chrono::steady_clock::now();
     auto said = start;
@@ -273,7 +276,6 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
         runProgressPhase( "partitions", long( done ), long( of ), eta );
         partitionProgress( userOptions.verboseLevel, int( done ), int( of ), int( 100. * double( done ) / double( of ) + 0.5 ), elapsed, eta );
     };
-    std::string why;
     bool good = false;
     try
     {
@@ -317,6 +319,7 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
                    std::fabs( R.volumeError ), std::fabs( R.massError ),
                    R.merged ? ( "; " + std::to_string( R.merged ) + " particle(s) at another one's place, their mass added to it" ).c_str() : "" );
     message << b;
+    if ( userOptions.verboseLevel >= 3 ) message << R.signs.line();
     if ( store ) message << "  the particles were read back from the disk " << std::round( 100. * R.readBack ) / 100. << " times\n";
     message << MESSAGE::Flush;
     vector<Particle_data>().swap( p );

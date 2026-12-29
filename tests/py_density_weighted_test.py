@@ -33,7 +33,7 @@ LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 DOUBLE = os.environ.get("LAMINA_TEST_PRECISION", "single") == "double"
 BINS = {"st": REPO / ("DTFE-double" if DOUBLE else "DTFE"), "ps": REPO / ("PS-DTFE-double" if DOUBLE else "PS-DTFE")}
 BOX = 100.0
-ENV = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_"))}
+ENV = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_")) or k.startswith("LAMINA_SWEEP_ONLY")}
 ENV.update({"OMP_NUM_THREADS": "2", "LC_ALL": "C", "LAMINA_PRECISION": "double" if DOUBLE else "single"})
 RHO = ("velocityRho_a", "divergenceRho_a", "shearRho_a", "vorticityRho_a")
 TOL = 1e-12 if DOUBLE else 1e-5

@@ -64,7 +64,7 @@ std::vector<Step> plan_steps(const JobSpec& s, Step check) {
         if (!names.empty()) files.argv.insert(files.argv.end(), {"--meanfield", names});
         if (own.whole_box() && !own.mean_field_extra.empty()) files.argv.insert(files.argv.end(), {"--extra", own.mean_field_extra});
         if (own.grid >= 512 && (own.window.empty() || own.estimator() != "ps"))
-            files.argv.insert(files.argv.end(), {"--coarse", own.estimator() == "ps" ? "1" : "0", "--bricks", "1"});
+            files.argv.insert(files.argv.end(), {"--coarse", "1", "--bricks", "1"});
         files.argv.insert(files.argv.end(), {"--tessellation", "1"});
         if (own.whole_box()) files.argv.insert(files.argv.end(), {"--tables", explore::needs::without("all", explore::needs::kFates)});
         if (!own.tess_folder.empty()) files.argv.insert(files.argv.end(), {"--tessellation-dir", detail::expanded(own.tess_folder)});
@@ -144,7 +144,7 @@ std::optional<double> earlier_peak_gb(const std::vector<runlog::RunRecord>& runs
     std::vector<runlog::RunRecord> same;
     for (const auto& r : runs)
         // (the resident memory of a run with its grids on a scratch folder holds their file pages)
-        if (r.partition() == job_partition(s) && (points.empty() || r.command.find(points) != std::string::npos) &&
+        if (r.partition() == 0 && (points.empty() || r.command.find(points) != std::string::npos) &&
             (r.footprint_gb || !r.has("--scratch-dir")))
             same.push_back(r);
     return runlog::peak_estimate_gb(same, q);
@@ -155,7 +155,7 @@ WriteNeed write_need(const JobSpec& s, const json::object& plan) {
     w.sure = jget::num(plan, "run_b");
     if (s.is_custom() && static_cast<const CustomSpec&>(s).after_driver().empty()) return w;
     const bool ps = s.estimator() == "ps";
-    w.sure += jget::num(plan, "meanfield_extra_b") + (ps ? jget::num(plan, "coarse_b") : 0) +
+    w.sure += jget::num(plan, "meanfield_extra_b") + jget::num(plan, "coarse_b") +
               (ps && s.mean_field_grids ? jget::num(plan, "meanfield_b") : 0);
     const std::string root = s.kind() == "pipeline" ? static_cast<const PipelineSpec&>(s).data_root
                              : s.is_custom() ? static_cast<const CustomSpec&>(s).output_root() : static_cast<const RunSpec&>(s).data_root;

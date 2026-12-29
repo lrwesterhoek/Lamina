@@ -100,14 +100,8 @@ std::string g_join(const std::vector<double>& v) {
 
 // More's number rows of a job's page: those that its runs read
 bool machine_row(const jobs::JobSpec& s, const std::string& key) {
-    const auto* c = dynamic_cast<const jobs::CustomSpec*>(&s);
-    const bool stack = s.output() == "stack";
-    if (key == "nsub") return s.estimator() == "ps" && s.quality == "fast" && !stack;
-    if (key == "smooth_sites") return s.smooth();
-    if (s.smooth() && (key == "partition" || key == "max_concurrent")) return false;
-    if (key == "partition") return !stack && !(c && c->lattice());
-    if (key == "max_concurrent") return !(stack && static_cast<const jobs::RunSpec&>(s).stack_method != "exact") && !(c && c->lattice());
-    return true;
+    if (key == "nsub") return s.estimator() == "ps" && s.quality == "fast" && s.output() != "stack";
+    return key != "smooth_sites" || s.smooth();
 }
 
 // as chosen, whether its programs are built or not

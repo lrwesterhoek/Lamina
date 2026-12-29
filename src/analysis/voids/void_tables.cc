@@ -164,14 +164,14 @@ std::string fates_file(const std::vector<std::string>& densities, double sigma, 
 bool kept(const std::string& file) { return file_stamp(file).ok(); }
 
 std::vector<std::string> tree_args(const std::string& density, double sigma, int m, const std::string& file) {
-    std::vector<std::string> a{"void-tree", density, "-o", file, "--copies", "--no-map", "--smooth-mpc", py_float_repr(sigma)};
+    std::vector<std::string> a{"void-tree", density, "-o", file, "--no-map", "--smooth-mpc", py_float_repr(sigma)};
     if (m > 0) a.insert(a.end(), {"--cells", std::to_string(m)});
     return a;
 }
 std::vector<std::string> fates_args(const std::vector<std::string>& densities, double sigma, int m, const std::string& file) {
     std::vector<std::string> a{"basins"};
     a.insert(a.end(), densities.begin(), densities.end());
-    a.insert(a.end(), {"-o", file, "--copies", "--no-map", "--smooth-mpc", py_float_repr(sigma)});
+    a.insert(a.end(), {"-o", file, "--no-map", "--smooth-mpc", py_float_repr(sigma)});
     if (m > 0) a.insert(a.end(), {"--cells", std::to_string(m)});
     return a;
 }

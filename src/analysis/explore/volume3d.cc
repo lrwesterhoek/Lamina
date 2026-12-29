@@ -1565,15 +1565,13 @@ std::shared_ptr<const Prepared> shells_within(const std::shared_ptr<const Prepar
     return out;
 }
 
-namespace {
-// each level's straight colour (0..1) and a reference cell's opacity: transfer's table before the exponent
-void level_colours(const std::vector<double>& levels, double lo, double hi, double opacity,
-                   const std::vector<std::array<uint8_t, 3>>& colours, bool symmetric, double gamma,
-                   const std::vector<Shell>& shells, std::vector<double>& alpha, std::vector<std::array<double, 3>>& rgb) {
+MarchTable march_table(const std::vector<double>& levels, double lo, double hi, double opacity,
+                       const std::vector<std::array<uint8_t, 3>>& colours, bool symmetric, double gamma,
+                       const std::vector<Shell>& shells) {
     const size_t n = levels.size();
     const double span = hi > lo ? hi - lo : 1.0;
-    alpha.assign(n, 0.0);
-    rgb.assign(n, {0.0, 0.0, 0.0});
+    std::vector<double> alpha(n, 0.0);
+    std::vector<std::array<double, 3>> rgb(n, {0.0, 0.0, 0.0});
     const double top = std::max(std::abs(hi), 1e-30);
     for (size_t i = 0; i < n; i++) {
         const double v = levels[i];
@@ -1605,25 +1603,19 @@ void level_colours(const std::vector<double>& levels, double lo, double hi, doub
         }
     }
     if (n) alpha[0] = 0.0;
-}
-}  // namespace
-
-std::vector<std::array<uint16_t, 4>> transfer(const std::vector<double>& levels, double lo, double hi, double opacity,
-                                              double exponent, const std::vector<std::array<uint8_t, 3>>& colours,
-                                              bool symmetric, double gamma, const std::vector<Shell>& shells) {
-    const size_t n = levels.size();
-    std::vector<double> alpha;
-    std::vector<std::array<double, 3>> rgb;
-    level_colours(levels, lo, hi, opacity, colours, symmetric, gamma, shells, alpha, rgb);
-    std::vector<std::array<uint16_t, 4>> out(n);
-    const double ex = std::max(exponent, 1e-6);
-    for (size_t i = 0; i < n; i++) {
-        double a = 1.0 - std::pow(1.0 - alpha[i], ex);
-        if (i == 0) a = 0.0;
-        for (int k = 0; k < 3; k++) out[i][size_t(k)] = uint16_t(std::nearbyint(rgb[i][size_t(k)] * a * 65535.0));
-        out[i][3] = uint16_t(std::nearbyint(a * 65535.0));
+    MarchTable t;
+    t.rgba.resize(n);
+    for (size_t i = 0; i < n; i++) t.rgba[i] = {float(rgb[i][0]), float(rgb[i][1]), float(rgb[i][2]), float(alpha[i])};
+    int start = -1;
+    for (int i = 1; i <= int(n); i++) {              // the longest run of levels without a colour
+        if (i < int(n) && t.rgba[size_t(i)][3] == 0.0f) {
+            if (start < 0) start = i;
+        } else if (start >= 0) {
+            if (t.c0 == 256 || i - 1 - start > t.c1 - t.c0) t.c0 = start, t.c1 = i - 1;
+            start = -1;
+        }
     }
-    return out;
+    return t;
 }
 
 std::pair<double, double> default_range(const Prepared& p, const std::string& name, bool symmetric) {
@@ -1670,21 +1662,6 @@ double share_above(const Prepared& p, double lo, bool symmetric) {
                      : at < 0  ? all - beyond(kSign, -at, true)
                                : beyond(0, at, false);
     return all > 0 ? n / all : 0.0;
-}
-
-std::pair<int, int> clear_levels(const std::vector<std::array<uint16_t, 4>>& lut) {
-    std::pair<int, int> best{256, 256};
-    int start = -1;
-    const int n = int(lut.size());
-    for (int i = 1; i <= n; i++) {
-        if (i < n && lut[size_t(i)][3] == 0) {
-            if (start < 0) start = i;
-        } else if (start >= 0) {
-            if (best.first == 256 || i - 1 - start > best.second - best.first) best = {start, i - 1};
-            start = -1;
-        }
-    }
-    return best;
 }
 
 // ------------------------------------------------------------------------------------------------- the GPU's side
@@ -1808,29 +1785,6 @@ Geometry geometry(const view3d::Camera& cam, const V3& lo, const V3& hi, const s
 }
 
 // ------------------------------------------------------------------------------------------------ the ray-march
-MarchTable march_table(const std::vector<double>& levels, double lo, double hi, double opacity,
-                       const std::vector<std::array<uint8_t, 3>>& colours, bool symmetric, double gamma,
-                       const std::vector<Shell>& shells) {
-    std::vector<double> alpha;
-    std::vector<std::array<double, 3>> rgb;
-    level_colours(levels, lo, hi, opacity, colours, symmetric, gamma, shells, alpha, rgb);
-    MarchTable t;
-    t.rgba.resize(levels.size());
-    for (size_t i = 0; i < levels.size(); i++)
-        t.rgba[i] = {float(rgb[i][0]), float(rgb[i][1]), float(rgb[i][2]), float(alpha[i])};
-    int start = -1;
-    const int n = int(t.rgba.size());
-    for (int i = 1; i <= n; i++) {                   // clear_levels on the exact opacities
-        if (i < n && t.rgba[size_t(i)][3] == 0.0f) {
-            if (start < 0) start = i;
-        } else if (start >= 0) {
-            if (t.c0 == 256 || i - 1 - start > t.c1 - t.c0) t.c0 = start, t.c1 = i - 1;
-            start = -1;
-        }
-    }
-    return t;
-}
-
 MarchParams march_params(const view3d::Camera& cam, const V3& lo, const V3& hi, const std::array<int64_t, 3>& shape,
                          int width, int height, const MarchTable& table, bool masked, bool shade, bool jitter,
                          const Surfaces* surfaces) {
@@ -2068,164 +2022,6 @@ std::vector<float> raymarch_cpu(const uint8_t* q, const std::vector<uint8_t>& oc
         }
     }, progress, true);
     return out;
-}
-
-// ---------------------------------------------------------------------------------------- the slices on the screen
-std::pair<int, V3> slice_axis(const view3d::Camera& cam, const V3& lo, const V3& hi,
-                              const std::optional<std::array<int64_t, 3>>& shape) {
-    const V3 t = cam.toward();
-    const V3 ray{-t[0], -t[1], -t[2]};
-    V3 score;
-    for (int a = 0; a < 3; a++) {
-        const double cell = cam.perspective && shape ? (hi[size_t(a)] - lo[size_t(a)]) / double((*shape)[size_t(a)]) : 1.0;
-        score[size_t(a)] = std::abs(t[size_t(a)]) / cell;
-    }
-    int best = 0;
-    for (int a = 1; a < 3; a++)
-        if (score[size_t(a)] > score[size_t(best)]) best = a;
-    return {best, ray};
-}
-
-namespace {
-struct Transforms {
-    std::vector<view3d::T9> T;
-    std::array<int, 2> size{0, 0};
-    std::vector<bool> ahead;
-};
-Transforms slice_transforms(const view3d::Camera& cam, const V3& lo, const V3& cell, const std::array<int64_t, 3>& shape, int a) {
-    const auto r = view3d::rest_axes(a);
-    const int64_t m = shape[size_t(a)];
-    const auto P = cam.matrix();
-    V3 ex{0, 0, 0}, ey{0, 0, 0}, step{0, 0, 0}, origin = lo;
-    ex[size_t(r[1])] = cell[size_t(r[1])], ey[size_t(r[0])] = cell[size_t(r[0])], step[size_t(a)] = cell[size_t(a)];
-    origin[size_t(a)] = lo[size_t(a)] + 0.5 * cell[size_t(a)];
-    auto mul3 = [&](const V3& v) {
-        V3 h;
-        for (int i = 0; i < 3; i++) h[size_t(i)] = P[size_t(i)][0] * v[0] + P[size_t(i)][1] * v[1] + P[size_t(i)][2] * v[2];
-        return h;
-    };
-    const V3 hx = mul3(ex), hy = mul3(ey), hs = mul3(step);
-    V3 h00 = mul3(origin);
-    for (int i = 0; i < 3; i++) h00[size_t(i)] += P[size_t(i)][3];
-    Transforms out;
-    out.size = {int(shape[size_t(r[1])]), int(shape[size_t(r[0])])};
-    for (int64_t k = 0; k < m; k++) {
-        view3d::T9 t{hx[0], hx[1], hx[2], hy[0], hy[1], hy[2], h00[0] + double(k) * hs[0], h00[1] + double(k) * hs[1],
-                     h00[2] + double(k) * hs[2]};
-        double div;
-        bool ahead = true;
-        if (!cam.perspective) {
-            div = std::abs(t[8]);
-        } else {
-            const double w0 = t[8], wx = out.size[0] * hx[2], wy = out.size[1] * hy[2];
-            const double far = std::max({w0, w0 + wx, w0 + wy, w0 + wx + wy});
-            ahead = far > 1e-9 * cam.distance();
-            div = ahead ? far : 1.0;
-        }
-        for (double& v : t) v /= div;
-        out.T.push_back(t);
-        out.ahead.push_back(ahead);
-    }
-    return out;
-}
-}  // namespace
-
-SlicePlan slice_plan(const view3d::Camera& cam, const V3& lo, const V3& hi, const std::array<int64_t, 3>& shape) {
-    V3 cell;
-    double ext = 0;
-    for (int a = 0; a < 3; a++) {
-        cell[size_t(a)] = (hi[size_t(a)] - lo[size_t(a)]) / double(shape[size_t(a)]);
-        ext = std::max(ext, hi[size_t(a)] - lo[size_t(a)]);
-    }
-    const auto [a, ray] = slice_axis(cam, lo, hi, shape);
-    const double ref = ext / kRefCells;
-    SlicePlan plan;
-    plan.axis = a, plan.perspective = cam.perspective;
-    plan.exponent = ref > 0 ? cell[size_t(a)] / std::max(std::abs(ray[size_t(a)]), 1e-9) / ref : 1.0;
-    if (!cam.perspective) {
-        const auto tr = slice_transforms(cam, lo, cell, shape, a);
-        SlicePart part;
-        part.axis = a, part.sign = ray[size_t(a)] > 0 ? 1 : -1;
-        for (int64_t i = 0; i < shape[size_t(a)]; i++) part.order.push_back(ray[size_t(a)] > 0 ? i : shape[size_t(a)] - 1 - i);
-        part.transforms = tr.T, part.size = tr.size;
-        plan.parts.push_back(part);
-    } else {
-        const V3 e = cam.eye();
-        V3 eye;
-        for (int k = 0; k < 3; k++) eye[size_t(k)] = (e[size_t(k)] - lo[size_t(k)]) / cell[size_t(k)];
-        const auto R = cam.R();
-        V3 corner, qx, qy;
-        for (int k = 0; k < 3; k++) {
-            const size_t K = size_t(k);
-            const double c = cam.target[K] + (-0.5 * cam.width * R[0][K] + 0.5 * cam.height * R[1][K]) / cam.scale;
-            corner[K] = (c - lo[K]) / cell[K];
-            qx[K] = R[0][K] / (cam.scale * cell[K]);
-            qy[K] = -R[1][K] / (cam.scale * cell[K]);
-        }
-        plan.view = {corner, qx, qy, eye};
-        plan.screen = {cam.width, cam.height};
-        for (int b = 0; b < 3; b++) {
-            const auto tr = slice_transforms(cam, lo, cell, shape, b);
-            for (int sign : {1, -1}) {
-                std::vector<int64_t> front;
-                for (int64_t i = 0; i < shape[size_t(b)]; i++)
-                    if (sign * (double(i) + 0.5 - eye[size_t(b)]) > 0) front.push_back(i);
-                if (sign < 0) std::reverse(front.begin(), front.end());   // nearest the eye first
-                if (front.empty()) continue;
-                SlicePart part;
-                part.axis = b, part.sign = sign;
-                const double gap = double(front[0]) + 0.5 - eye[size_t(b)];
-                part.first = std::pair<int64_t, double>{front[0], std::min(1.0, sign * gap)};
-                for (int64_t i : front)
-                    if (tr.ahead[size_t(i)]) part.order.push_back(i);
-                part.transforms = tr.T, part.size = tr.size;
-                plan.parts.push_back(part);
-            }
-        }
-    }
-    bool found = false;
-    for (const auto& p : plan.parts)
-        if (p.axis == a && p.sign == (ray[size_t(a)] > 0 ? 1 : -1)) {
-            plan.order = p.order, plan.transforms = p.transforms, plan.size = p.size;
-            found = true;
-            break;
-        }
-    if (!found) {
-        const auto r = view3d::rest_axes(a);
-        plan.transforms.assign(static_cast<size_t>(shape[size_t(a)]), view3d::T9{});
-        plan.size = {int(shape[size_t(r[1])]), int(shape[size_t(r[0])])};
-    }
-    return plan;
-}
-
-std::vector<int8_t> part_ids(const SlicePlan& plan, int width, int height) {
-    if (!plan.perspective) return {};
-    const auto& [q0, qx, qy, eye] = plan.view;
-    std::vector<int8_t> out(static_cast<size_t>(width * height));
-    for (int y = 0; y < height; y++) {
-        const double Y = (y + 0.5) * (double(plan.screen[1]) / height);
-        for (int x = 0; x < width; x++) {
-            const double X = (x + 0.5) * (double(plan.screen[0]) / width);
-            double D[3], A[3];
-            for (int k = 0; k < 3; k++) {
-                D[k] = (q0[size_t(k)] - eye[size_t(k)]) + X * qx[size_t(k)] + Y * qy[size_t(k)];
-                A[k] = std::abs(D[k]);
-            }
-            int8_t v = A[1] >= A[2] ? int8_t(2 + (D[1] < 0)) : int8_t(4 + (D[2] < 0));
-            if (A[0] >= A[1] && A[0] >= A[2]) v = int8_t(D[0] < 0);
-            out[size_t(y * width + x)] = v;
-        }
-    }
-    return out;
-}
-
-void slice_image(const uint8_t* q, const std::array<int64_t, 3>& s, int a, int64_t k, uint8_t* out) {
-    const auto r = view3d::rest_axes(a);
-    const int64_t n0 = s[size_t(r[0])], n1 = s[size_t(r[1])];
-    std::array<int64_t, 3> st{s[1] * s[2], s[2], 1};
-    const int64_t base = k * st[size_t(a)];
-    for (int64_t i = 0; i < n0; i++)
-        for (int64_t j = 0; j < n1; j++) out[i * n1 + j] = q[base + i * st[size_t(r[0])] + j * st[size_t(r[1])]];
 }
 
 }  // namespace lamina::explore::vol

@@ -456,8 +456,8 @@ single-precision rounding, and its bytes depend neither on the number of threads
 about 50,000 particles in every run. Only where not even one thread has the memory for the densest of them are they
 smaller, which changes the last digits; the run log says so. A run that needs more takes the partitions: `--partition`,
 `--region`, a tessellation cache, the per-tetrahedron gradient, the dispersion, momentum and density-gradient fields,
-the `-double` programs, or a grid whose planes do not fit the memory budget even so while partitions need less (the
-`--verbose` log says so). A stopped sweep starts again from the beginning; it has no checkpoints.
+the `-double` programs, or a grid whose planes do not fit the memory budget even so while partitions need less. The
+`--verbose 2` log says why. A stopped sweep starts again from the beginning; it has no checkpoints.
 
 ## Phase-space DTFE in one sweep
 
@@ -607,7 +607,7 @@ requests on stdin; `dtfelib.Estimator` drives it from Python.
 - Seconds for 128^3 particles of a 42 Mpc box at z = 0 on 4 cloud cores: 6.6 until a server answers, then 0.9 for a plane of 2048^2
   points and 1.3 for a million scattered ones.
 - One slice of 2048^2 cells straight from that snapshot: 4.6 s with `--point-values --grid 2048` and a `--grid-window` one cell thick,
-  9 s for the exact averages with `./lamina stack --method exact` and a `--range`.
+  9 s for the exact averages with `./lamina stack` and a `--range`.
 
 `./lamina stream-velocities <output> --at X Y Z` gives the velocity distribution of the dark matter at a point: every
 stream there with its density, its velocity and where its matter started, and their mean and dispersion by mass.

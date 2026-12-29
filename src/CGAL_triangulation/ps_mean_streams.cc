@@ -4,6 +4,7 @@
 #include "../define.h"
 
 #include "../ps_point_eval.h"
+#include "../sweep_only.h"
 
 #include "triangulation_common.h"
 // up to 256 random Lagrangian patches of 20 mean spacings a side: Delaunay-triangulate each patch, keep the tets whose Lagrangian
@@ -27,6 +28,7 @@ double psEstimateMeanStreams(std::vector<Particle_data> const &particles, double
     if ( patchesUsed ) *patchesUsed = 0;
     size_t const N = particles.size();
     if ( N < 2000 or N > size_t(4294967295u) ) return -1.;
+    sweepOnly::left( __func__, "the patches of the estimate are tessellated by CGAL" );
     // The Lagrangian domain the patches tile. Periodic: the box. Non-periodic: the particles' OWN Lagrangian bounding box (the
     // output region '--box' can be smaller than the cloud, and wrapping into it would fold far-apart particles into one patch
     // whose tets would span the whole cloud in Eulerian space).

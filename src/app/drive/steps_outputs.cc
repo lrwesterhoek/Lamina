@@ -31,6 +31,7 @@
 
 #include "../../analysis/explore/cube_cache.h"
 #include "../../analysis/base/json_get.h"
+#include "../../analysis/base/util.h"
 #include "../../analysis/jobs/preset_needs.h"
 #include "../../analysis/voids/void_tables.h"
 #include "../explore_3d_ui.h"
@@ -76,23 +77,19 @@ void open_in_explore(ExploreDrive& app, const Ask& ask) {
 // tests: files to take away mid-run (a run trashed from outside); only under the temporary folder
 void remove_files(ExploreDrive& app, const Ask& ask) {
     int n = 0;
-    const std::string tmp = QDir::tempPath().toStdString() + "/";
     for (const auto& e : ask.value.as_array()) {
         const std::string path(e.as_string());
         std::error_code ec;
-        if (path.rfind(tmp, 0) == 0 && std::filesystem::remove(path, ec)) n++;
+        if (in_temp_folder(path) && std::filesystem::remove(path, ec)) n++;
     }
     ask.note["removed"] = n;
 }
 
 // tests: [from, to] pairs, a run's files written again mid-run; only under the temporary folder
-// (compared by their real paths: macOS's temporary folder is a link)
 void copy_files(ExploreDrive& app, const Ask& ask) {
-    const auto real = [](const std::filesystem::path& p) { return std::filesystem::weakly_canonical(p).generic_string() + "/"; };
-    const std::string tmp = real(QDir::tempPath().toStdString());
     for (const auto& e : ask.value.as_array()) {
         const std::string from(e.as_array().at(0).as_string()), to(e.as_array().at(1).as_string());
-        if (real(std::filesystem::path(to).parent_path()).rfind(tmp, 0) == 0) std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing);
+        if (in_temp_folder(to)) std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing);
     }
 }
 

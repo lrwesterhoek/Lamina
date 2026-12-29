@@ -173,7 +173,8 @@ static std::shared_ptr<PSFlatPartition> psFlatPartition(List const &p, PSLagrang
     plan.regions( pi, region, padded );
     double const most = std::max( double( plan.lagPadding[0] ), std::max( double( plan.lagPadding[1] ), double( plan.lagPadding[2] ) ) );
     double margin = std::min( most, Env::real( "LAMINA_FLAT_PADDING", keep ? 4. : 3. ) * spacing );
-    double selectSec = 0., delaunaySec = 0., cellSec = 0.;
+    double selectSec = 0., delaunaySec = 0., cellSec = 0.;           // (these and the signs: of all tries)
+    flatDelaunay::Signs signs;
     for (tries = 1; ; ++tries)
     {
         auto const t0 = std::chrono::steady_clock::now();
@@ -190,12 +191,14 @@ static std::shared_ptr<PSFlatPartition> psFlatPartition(List const &p, PSLagrang
         F->selectSec = selectSec += std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
         F->delaunaySec = delaunaySec;
         F->cellSec = cellSec;
+        F->signs = signs;
         bool const good = psFlatTessellate( *F, opt, why );
         if ( good ) { engineNote::tessellation( "flat Delaunay" ); return F; }
         if ( why != "margin" ) return nullptr;
         if ( margin >= most ) { why = "a tetrahedron whose circumsphere reaches past the padding"; return nullptr; }
         delaunaySec = F->delaunaySec;
         cellSec = F->cellSec;
+        signs = F->signs;
         margin = std::min( most, 1.3 * margin );
     }
 }

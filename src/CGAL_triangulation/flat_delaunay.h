@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace flatDelaunay
@@ -30,10 +31,18 @@ struct alignas(64) Cell
     uint32_t mark, spare[2];
 };
 
-// The exact predicates (flat_predicates.cc), on points of three doubles
-int exactOrientation(double const *a, double const *b, double const *c, double const *d);
+// How many signs the exact predicates gave: from whole numbers of a fixed width, and from CGAL
+struct Signs
+{
+    size_t own = 0, cgal = 0;
+    Signs &operator+=(Signs const &s) { own += s.own; cgal += s.cgal; return *this; }
+    std::string line() const     // (of the whole log)
+    { return "  exact signs of the tessellations: " + std::to_string( own ) + " from whole numbers, " + std::to_string( cgal ) + " by CGAL\n"; }
+};
+// The exact predicates (flat_predicates.cc), on points of three doubles; 'asked' counts them
+int exactOrientation(double const *a, double const *b, double const *c, double const *d, Signs &asked);
 // +1: e lies inside the circumsphere of the positively oriented a b c d, ties by CGAL's perturbation; 0: e is one of the four
-int exactInSphere(double const *a, double const *b, double const *c, double const *d, double const *e);
+int exactInSphere(double const *a, double const *b, double const *c, double const *d, double const *e, Signs &asked);
 
 class Tessellation
 {
@@ -81,7 +90,8 @@ public:
     }
     double const *point(size_t const i) const { return &x[3 * i]; }
     std::vector<uint32_t> left;            // the points equal to an earlier one
-    size_t nExact = 0, nDouble = 0, nWalk = 0;
+    Signs signs;                           // of the points so far
+    size_t nDouble = 0, nWalk = 0;
 
 private:
     size_t n_ = 0;

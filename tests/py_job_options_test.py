@@ -42,7 +42,7 @@ NOT_IN_PRESET = {"data_root", "sim", "snapshots", "output_prefix", "output_dir",
 # two values of an option that takes no text or number; else ("<name> a", "<name> b"), (3, 4), (0.5, 0.75), true and false
 VALUES = {"quality": ("fast", "smooth"), "estimator": ("dtfe", "ps"), "stack_method": ("point", "exact"),
           "stack_fields": (["density"], ["density", "streams"]), "sets": (["fields"], ["voidpop"]),
-          "advanced": ({"partition": 2}, {"partition": 3}), "maps": ({"smooth_px": 1.0}, {"smooth_px": 2.0}),
+          "advanced": ({"mem_budget_gb": 2}, {"mem_budget_gb": 3}), "maps": ({"smooth_px": 1.0}, {"smooth_px": 2.0}),
           "plan": ({"A": {"004": 512}}, {"A": {"004": 1024}}), "options": ({"fields": {"a": 1}}, {"fields": {"a": 2}}),
           "extra": ("potential", "momentum"), "tng": ("gas_density", "tng_potential"), "tables": ("tree", "tree skeleton")}
 OF_KIND = {("grids", "output"): ("stack", "grids"), ("pipeline", "output_prefix"): ("one", "two"), ("grids", "output_prefix"): ("one", "two"),

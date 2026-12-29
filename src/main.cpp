@@ -36,6 +36,7 @@
 #include "ps_point_eval.h"
 #include "CGAL_triangulation/ps_cell_streams.h"
 #include "ps_globals_record.h"
+#include "sweep_only.h"
 #include "ps_lattice_cache.h"
 #include "ps_lattice_plan.h"
 #include "ps_particle_store.h"
@@ -115,6 +116,7 @@ try
 
     User_options userOptions;		// program options plus program-wide constants
     userOptions.readOptions( argc, argv );
+    sweepOnly::begins( userOptions.programOptions );   // (a particle store plans its run before DTFE() begins it)
 
     // '--list-outputs': the files this run would write (output_plan.h), before anything is read or written
     if ( userOptions.listOutputs )

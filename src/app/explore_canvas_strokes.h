@@ -42,7 +42,7 @@ struct CanvasLayout {                      // where a w x h picture goes on a ca
 CanvasLayout canvas_layout(const CanvasGeom& g, int w, int h, double aspect);
 QSize device_size(const QRectF& place, double dpr);
 // the contour layer of these levels for a canvas of that geometry (its own picture of size * dpr device pixels), as
-// MapCanvas strokes it: drawn in tiles on several threads, the same pixels as one drawPath per level
+// MapCanvas strokes it: every level's lines filled as one outline (stroke_fill.h), lines of a pixel or less too
 struct ContourKey {
     QSize dev;                             // the layer's device pixels
     double dpr = 0, pt = 0;
@@ -52,8 +52,7 @@ struct ContourKey {
 };
 ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect);
 // 'part': only these device pixels of the layer (null: all of it), the same as the whole layer has there
-QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads = 0,
-                       const QRect& part = {});
+QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, const QRect& part = {});
 QImage stroke_arrows(const ArrowLayer& arrows, const ContourKey& key);      // the layer of the arrows, their key aside
 QImage stroke_arrows(const std::vector<ArrowLayer>& painted, const ContourKey& key);
 QImage clear_layer(QSize size);            // a layer without a stroke

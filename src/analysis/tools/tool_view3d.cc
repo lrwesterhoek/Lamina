@@ -385,7 +385,7 @@ json::value volume_one(const std::vector<std::pair<std::string, std::shared_ptr<
         for (int64_t e : vol::block_edges(int64_t(num(at("count"))), int64_t(num(at("m"))))) o.push_back(e);
         return o;
     }
-    if (op == "transfer") {
+    if (op == "table") {                     // the colours and opacities of the levels, as the ray-march and the shader take them
         std::vector<double> levels;
         for (const auto& v : at("levels").as_array()) levels.push_back(num(v));
         std::vector<std::array<uint8_t, 3>> cols;
@@ -397,36 +397,17 @@ json::value volume_one(const std::vector<std::pair<std::string, std::shared_ptr<
                 const auto& a = e.as_array();
                 shells.push_back({num(a[0]), int(num(a[1])), int(num(a[2])), int(num(a[3])), num(a[4]), num(a[5])});
             }
-        const auto lut = vol::transfer(levels, num(at("lo")), num(at("hi")), num(at("opacity")), num(at("exponent")), cols,
-                                       flag("symmetric"), r.contains("gamma") ? num(at("gamma")) : vol::kDefaultGamma, shells);
+        const auto table = vol::march_table(levels, num(at("lo")), num(at("hi")), num(at("opacity")), cols, flag("symmetric"),
+                                            r.contains("gamma") ? num(at("gamma")) : vol::kDefaultGamma, shells);
         json::array o;
-        for (const auto& e : lut) o.push_back(json::array{e[0], e[1], e[2], e[3]});
-        const auto [c0, c1] = vol::clear_levels(lut);
-        return json::object{{"lut", o}, {"clear", json::array{c0, c1}}};
+        for (const auto& e : table.rgba) o.push_back(json::array{e[0], e[1], e[2], e[3]});
+        return json::object{{"rgba", o}, {"clear", json::array{table.c0, table.c1}}};
     }
-    if (op == "plan") {
-        const v3::Camera cam = camera(at("cam").as_object());
+    if (op == "geometry") {
         std::array<int64_t, 3> shape{};
         for (int k = 0; k < 3; k++) shape[size_t(k)] = int64_t(num(at("shape").as_array()[size_t(k)]));
-        const auto plan = vol::slice_plan(cam, vec3(at("lo")), vec3(at("hi")), shape);
-        json::array parts;
-        for (const auto& p : plan.parts) {
-            json::array order, T;
-            for (int64_t i : p.order) order.push_back(i);
-            for (const auto& t : p.transforms) T.push_back(arr(t));
-            json::object po{{"axis", p.axis}, {"sign", p.sign}, {"order", order}, {"transforms", T},
-                            {"size", json::array{p.size[0], p.size[1]}}};
-            if (p.first) po["first"] = json::array{p.first->first, out_num(p.first->second)};
-            else po["first"] = nullptr;
-            parts.push_back(po);
-        }
-        json::array ids;
-        if (r.contains("ids"))
-            for (int8_t v : vol::part_ids(plan, int(num(at("ids").as_array()[0])), int(num(at("ids").as_array()[1])))) ids.push_back(v);
-        const auto g = vol::geometry(cam, vec3(at("lo")), vec3(at("hi")), shape);
-        return json::object{{"axis", plan.axis}, {"exponent", out_num(plan.exponent)}, {"parts", parts}, {"ids", ids},
-                            {"geometry", json::object{{"q0", arr(g.q0)}, {"qx", arr(g.qx)}, {"qy", arr(g.qy)},
-                                                      {"eye", arr(g.eye)}, {"dir", arr(g.dir)}}}};
+        const auto g = vol::geometry(camera(at("cam").as_object()), vec3(at("lo")), vec3(at("hi")), shape);
+        return json::object{{"q0", arr(g.q0)}, {"qx", arr(g.qx)}, {"qy", arr(g.qy)}, {"eye", arr(g.eye)}, {"dir", arr(g.dir)}};
     }
     if (op == "march") {                     // the CPU's ray-march (raymarch_cpu) of a level cube in a file
         std::array<int64_t, 3> shape{};

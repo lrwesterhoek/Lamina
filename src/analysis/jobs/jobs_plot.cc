@@ -243,8 +243,7 @@ PlotSpec PlotSpec::from_dict(const json::object& d) {
         }
     s.smooth_mpc = std::max(s.smooth_mpc, 0.0);
     s.smooth_maps_mpc = d.contains("smooth_maps_mpc") ? std::max(s.smooth_maps_mpc, 0.0) : s.smooth_mpc;       // (one length for both, before)
-    if (!s.figures_root_.empty() && py_path(s.figures_root_) == py_path(places().repo + "/python/figures"))
-        s.figures_root_ = figures_root();
+    if (is_programs_figures(s.figures_root_)) s.figures_root_ = figures_root();
     return s;
 }
 

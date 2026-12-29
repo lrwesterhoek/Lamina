@@ -111,14 +111,18 @@ static json::array without_driver_extras(const json::array& a, bool& had) {
     return out;
 }
 
-// the arguments that decide the grids: of a smooth-sheet run, not where it keeps its sheet
-static json::array without_sheet_folder(const json::array& a) {
-    auto is = [](const json::value& v, const char* s) { return v.is_string() && v.as_string() == s; };
-    if (std::none_of(a.begin(), a.end(), [&](const json::value& v) { return is(v, "smooth"); })) return a;
+// the arguments that decide the grids: without the split into partitions and the paddings, and of a smooth-sheet run not
+// where it keeps its sheet
+static json::array deciding(const json::array& a) {
+    std::vector<std::string> aside = {"--partition", "--max-concurrent", "--padding", "--ps-lagrangian-padding"};
+    if (std::any_of(a.begin(), a.end(), [](const json::value& v) { return v == "smooth"; })) aside.push_back("--tessellation-cache");
     json::array out;
-    for (size_t i = 0; i < a.size(); i++)
-        if (is(a[i], "--tessellation-cache")) i++;
-        else out.push_back(a[i]);
+    bool left_out = false;                              // (an option and its values)
+    for (const auto& v : a) {
+        const std::string word = v.is_string() ? json_str(v) : "";
+        if (word.rfind("--", 0) == 0) left_out = std::find(aside.begin(), aside.end(), word) != aside.end();
+        if (!left_out) out.push_back(v);
+    }
     return out;
 }
 
@@ -158,10 +162,10 @@ static bool record_holds(const std::vector<std::string>& cmd, std::string& why, 
         why = "no run record";
         return false;
     }
-    const json::array want = without_sheet_folder(record_arguments(cmd));
+    const json::array want = deciding(record_arguments(cmd));
     bool same = false;
     if (run->contains("arguments") && run->at("arguments").is_array()) {
-        const json::array ran = without_sheet_folder(run->at("arguments").as_array());
+        const json::array ran = deciding(run->at("arguments").as_array());
         same = ran == want;
         bool want_had = false;
         if (!same && loose) same = without_driver_extras(ran, record_had) == without_driver_extras(want, want_had);

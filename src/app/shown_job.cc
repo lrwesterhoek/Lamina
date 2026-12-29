@@ -369,8 +369,8 @@ ShownJob::MemoryFit ShownJob::memory_fit(const jobs::JobSpec& s, const json::obj
     f.room = memory_room();
     f.sure = !plan.contains("quick");
     const double alone = jobs::memory_room_gb(s, true);
-    // (the peaks belong to the split of a computer with nothing else on it, or to the one that is set)
-    if (f.room >= 0.9 * alone || jobs::job_partition(s) > 0)
+    // (the peaks belong to the split of a computer with nothing else on it)
+    if (f.room >= 0.9 * alone)
         if (const auto peak = jobs::earlier_peak_gb(records(), s, sim, grid, points); peak && *peak >= f.need) f.need = *peak, f.sure = true;
     f.fits = f.need <= f.room;
     f.alone = f.need <= alone;

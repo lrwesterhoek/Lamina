@@ -1317,7 +1317,7 @@ struct Driver {
         if (ps) after.meanfield = mean_field_wanted(words(FIELDS));
         after.meanfield_extra = MEAN_FIELD_EXTRA;
         after.tng_fields = tng_fields_of(TNG_FIELDS);
-        after.coarse = ps && integer_ge(GRID_SIZE, 512);
+        after.coarse = integer_ge(GRID_SIZE, 512);
         after.bricks = after.bricks_all = integer_ge(GRID_SIZE, 512);
         after.tessellation = true;
         after.tables = explore::needs::tables_of("all");
@@ -1500,23 +1500,16 @@ struct Driver {
         FIELDS += " " + join_words(exact_extras_added);
         exact_extras_args = {"--exact-extras-cpu-only"};
     }
-    // the after-steps a good run takes (the disk preflight counts their files): PS-DTFE's mean-field grids
-    // (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA) and coarse copies (COARSE_GRIDS, a grid of 512 and up); standard DTFE's
-    // optional mean-field fields; TNG's own fields (TNG_FIELDS). None without ./lamina (the steps then only say so).
-    AfterSteps ps_after_steps() const {
+    // the after-steps a good run takes (the disk preflight counts their files): the mean-field grids (MEAN_FIELD_GRIDS for
+    // PS-DTFE, MEAN_FIELD_EXTRA), TNG's own fields (TNG_FIELDS) and the coarse copies (COARSE_GRIDS, a grid of 512 and up).
+    // None without ./lamina (the steps then only say so).
+    AfterSteps after_steps() const {
         AfterSteps a;
         if (!is_exec(repo + "/lamina")) return a;
-        if (MEAN_FIELD_GRIDS == "1") a.meanfield = mean_field_wanted(words(FIELDS));
+        if (ps && MEAN_FIELD_GRIDS == "1") a.meanfield = mean_field_wanted(words(FIELDS));
         a.meanfield_extra = MEAN_FIELD_EXTRA;
         a.tng_fields = tng_fields_of(TNG_FIELDS);
         a.coarse = COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512);
-        return a;
-    }
-    AfterSteps dtfe_after_steps() const {
-        AfterSteps a;
-        if (!is_exec(repo + "/lamina")) return a;
-        a.meanfield_extra = MEAN_FIELD_EXTRA;
-        a.tng_fields = tng_fields_of(TNG_FIELDS);
         return a;
     }
     // mean_field_grids (both drivers): after a run, './lamina meanfield <root>' for the velocity derivatives FIELDS
@@ -1670,7 +1663,7 @@ struct Driver {
         if (tessellation_state(kept, input_file, lagrangian, true).ready) return {};
         const auto cost = server_cost(input_file);
         for (const auto& a : report_args()) cmd.erase(std::remove(cmd.begin(), cmd.end(), a), cmd.end());
-        const DiskPlan plan = disk_plan(cmd, ps_after_steps());
+        const DiskPlan plan = disk_plan(cmd, after_steps());
         if (!cost || !plan.error.empty()) return {};
         double need = cost->flat_gb * gb::kDisk;
         const std::string at = nearest_folder(cache);
@@ -1769,30 +1762,31 @@ struct Driver {
         if (wait_beside(spawn(cmd, -1), beside) != 0 && !g_stop)
             out("  WARNING: the fast-read copies were not written");
     }
-    // copies_args (both drivers): the run makes the coarse copies (PS-DTFE) and the fast-read copies with its grids, so that no step has
-    // to read them again; the steps after it then enter these in the manifest, and make those of the grids that they write themselves.
+    // copies_args (both drivers): the run makes the coarse copies and the fast-read copies with its grids, so that no step has to
+    // read them again; the steps after it then enter these in the manifest, and make those of the grids that they write themselves.
     // {} for a grid without copies and for a program that does not know the options. They change no grid: the run's record is
     // without them.
-    std::vector<std::string> copies_args(std::vector<std::string> cmd, bool coarse) const {
+    std::vector<std::string> copies_args(std::vector<std::string> cmd) const {
         if (!integer_ge(GRID_SIZE, 512) || !is_exec(repo + "/lamina")) return {};
-        const std::vector<std::string> args = jobs::copies_args(coarse && COARSE_GRIDS == "1", BRICK_GRIDS);
+        const std::vector<std::string> args = jobs::copies_args(COARSE_GRIDS == "1", BRICK_GRIDS);
         if (args.empty()) return {};
         for (const auto& a : report_args()) cmd.erase(std::remove(cmd.begin(), cmd.end(), a), cmd.end());
         return disk_plan(chained(cmd, args), AfterSteps{}).error.empty() ? args : std::vector<std::string>{};
     }
-    // the steps after a good PS-DTFE run, in order: the mean-field grids (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA), TNG's own
+    // the steps after a good run, in order: the mean-field grids (MEAN_FIELD_GRIDS for PS-DTFE, MEAN_FIELD_EXTRA), TNG's own
     // fields (TNG_FIELDS), the coarse copies Explore previews (COARSE_GRIDS, a grid of 512 and up), the fast-read copies
     // (BRICK_GRIDS, 512 and up), the void catalogue, the tables of Explore's presets (EXPLORE_TABLES) and the kept
     // tessellation. Each makes only what is not up to date, so
     // they also run after a snapshot that was up to date ('timed': after a run, so all of them are made: run_times.h keeps
     // their time). A stop (g_stop) ends them where they are.
-    void ps_after(const std::string& root, bool timed = false) const {
+    void after_run(const std::string& root, bool timed = false) const {
         const auto t0 = std::chrono::steady_clock::now();
-        const Missing own = copies_missing(root, true);
-        mean_field_grids(root, MEAN_FIELD_GRIDS == "1");
+        const bool derivatives = ps && MEAN_FIELD_GRIDS == "1";
+        const Missing own = copies_missing(root);
+        mean_field_grids(root, derivatives);
         tng_grids(root);
-        const Missing left = copies_missing(root, true);
-        const std::string steps = "ps: " + steps_text(MEAN_FIELD_GRIDS == "1", own, left);
+        const Missing left = copies_missing(root);
+        const std::string steps = (ps ? "ps: " : "dtfe: ") + steps_text(derivatives, own, left);
         const VoidSearch voids = void_catalogue_begin(root, left.coarse || left.bricks);
         if (COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512) && !g_stop) {
             const std::string lam = repo + "/lamina";
@@ -1808,7 +1802,7 @@ struct Driver {
         if (!g_stop) explore_tables({root});
         if (g_stop) return;
         if (timed) keep_time(steps, t0);
-        if (!smooth_sheet()) keep_tessellation(root);
+        if (!ps || !smooth_sheet()) keep_tessellation(root);
         else if (KEEP_TESSELLATION == "1") sheet_kept(root);
     }
     // The copies of the grids there are now that the steps after a run have still to make: a run makes those of its own grids with them
@@ -1816,10 +1810,10 @@ struct Driver {
     struct Missing {
         bool coarse = false, bricks = false;
     };
-    Missing copies_missing(const std::string& root, bool coarse) const {
+    Missing copies_missing(const std::string& root) const {
         Missing m;
         if (!integer_ge(GRID_SIZE, 512)) return m;
-        m.coarse = coarse && COARSE_GRIDS == "1" && coarse_copies_missing(root);
+        m.coarse = COARSE_GRIDS == "1" && coarse_copies_missing(root);
         m.bricks = BRICK_GRIDS != "0" && bricks_missing(root, BRICK_GRIDS == "all" ? brick_all_suffixes(root) : brick_default_suffixes(),
                                                         std::atof(keep_free_gb().c_str()) * 1e9);
         return m;
@@ -1836,23 +1830,6 @@ struct Driver {
         t.cells = std::pow(std::atof(GRID_SIZE.c_str()), 3);
         t.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), t.peak_gb = times::own_peak_gb(true);
         times::record(t);
-    }
-    // the same after a good standard DTFE run: its optional mean-field fields, TNG's own fields, the fast-read copies, the
-    // void catalogue, the tables of Explore's presets, the tessellation
-    void dtfe_after(const std::string& root, bool timed = false) const {
-        const auto t0 = std::chrono::steady_clock::now();
-        const Missing own = copies_missing(root, false);
-        mean_field_grids(root, false);
-        tng_grids(root);
-        const Missing left = copies_missing(root, false);
-        const std::string steps = "dtfe: " + steps_text(false, own, left);
-        const VoidSearch voids = void_catalogue_begin(root, left.bricks);
-        fast_read_copies(root, voids.pid);
-        void_catalogue_end(root, voids);
-        if (!g_stop) explore_tables({root});
-        if (g_stop) return;
-        if (timed) keep_time(steps, t0);
-        keep_tessellation(root);
     }
     // snapshot_outcome: the wall time and the snapshot's line; true when it was processed
     bool outcome(int rc, const std::string& log) const {
@@ -2077,7 +2054,7 @@ struct Driver {
                 out("  Running PS-DTFE on " + input_file + "...");
                 cmd = command(resume_args_for(root));
                 keep = keep_flat_args(input_dir, input_file, lagr.empty() ? "" : lagr[1], cmd);
-                if (!reporting()) copies = copies_args(cmd, true);
+                if (!reporting()) copies = copies_args(cmd);
             }
             if (DRY_RUN == "1") {
                 if (current_run) current++;
@@ -2087,7 +2064,7 @@ struct Driver {
                 continue;
             }
             if (current_run) {  // the steps after the run only, each of which skips what is up to date
-                ps_after(root);
+                after_run(root);
                 with_grids.push_back(root);
                 check_stop();
                 out("  Snapshot " + n + " up to date");
@@ -2096,7 +2073,7 @@ struct Driver {
                 continue;
             }
             // a real run: room and the lock (a report takes neither), the run log, the earlier run's files recorded
-            if (!reporting() && !preflight(input_dir, run_log, cmd, ps_after_steps())) {
+            if (!reporting() && !preflight(input_dir, run_log, cmd, after_steps())) {
                 failed++;
                 out("");
                 continue;
@@ -2128,7 +2105,7 @@ struct Driver {
             run_finish(rc, root);
             if (rc == 0) record_run_after(cmd);
             const std::string log = rc == 0 ? run_log : run_log + ".failed";
-            if (rc == 0) ps_after(root, true), with_grids.push_back(root);
+            if (rc == 0) after_run(root, true), with_grids.push_back(root);
             check_stop();
             std::string peak = peak_memory_text(log);
             if (!peak.empty()) {
@@ -2207,13 +2184,14 @@ struct Driver {
         MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
         TNG_FIELDS = env("TNG_FIELDS");
         EXPLORE_TABLES = env("EXPLORE_TABLES");
+        COARSE_GRIDS = envd("COARSE_GRIDS", "1");
         BRICK_GRIDS = envd("BRICK_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
         KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "0");
         TESSELLATION_FOLDER = env("TESSELLATION_FOLDER");
         FORCE = envd("FORCE", "0");
         for (std::string* k : {&LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &DRY_RUN, &PTS_VEL_GRAD,
-                               &LAMINA_RESUME, &VOIDS, &KEEP_TESSELLATION, &FORCE})
+                               &LAMINA_RESUME, &COARSE_GRIDS, &VOIDS, &KEEP_TESSELLATION, &FORCE})
             knob_bool(*k);
         auto_tune_report_check();
         mean_field_extra_check();
@@ -2322,7 +2300,7 @@ struct Driver {
             std::vector<std::string> cmd, copies;
             if (!current_run) {
                 cmd = command(resume_args_for(root));
-                if (!reporting()) copies = copies_args(cmd, false);
+                if (!reporting()) copies = copies_args(cmd);
                 out("  Running DTFE on " + input_file + "...");
             }
             if (DRY_RUN == "1") {
@@ -2333,7 +2311,7 @@ struct Driver {
                 continue;
             }
             if (current_run) {  // the steps after the run only, each of which skips what is up to date
-                dtfe_after(root);
+                after_run(root);
                 with_grids.push_back(root);
                 check_stop();
                 out("  Snapshot " + n + " up to date");
@@ -2349,7 +2327,7 @@ struct Driver {
                 out("");
                 continue;
             }
-            if (!preflight(input_dir, run_log, cmd, dtfe_after_steps())) {
+            if (!preflight(input_dir, run_log, cmd, after_steps())) {
                 failed++;
                 out("");
                 continue;
@@ -2363,7 +2341,7 @@ struct Driver {
             run_finish(rc, root);
             if (rc == 0) record_run_after(cmd);
             const std::string log = rc == 0 ? run_log : run_log + ".failed";
-            if (rc == 0) dtfe_after(root, true), with_grids.push_back(root);
+            if (rc == 0) after_run(root, true), with_grids.push_back(root);
             check_stop();
             const std::string peak = peak_memory_text(log);
             if (!peak.empty()) out("  Peak memory: " + peak);
@@ -2586,9 +2564,9 @@ std::string plane_points(const std::string& sidecar) {
 
 // run_ps_pipeline.sh run_settings: a command's grid-changing options, one per line, sorted
 std::string run_settings(const std::string& cmd) {
-    static const std::vector<std::string> val = {"--grid", "--padding", "--subsamples", "--field",
-                                                 "--scalar-dataset", "--ps-lagrangian-padding", "--ps-alpha-shape",
-                                                 "--ps-halo-release", "--ps-elements", "--ps-smooth-sites"};
+    static const std::vector<std::string> val = {"--grid", "--subsamples", "--field", "--scalar-dataset",
+                                                 "--ps-alpha-shape", "--ps-halo-release", "--ps-elements",
+                                                 "--ps-smooth-sites"};
     static const std::vector<std::string> flag = {"--periodic", "--ps-vertex-mass", "--exact", "--ps-caustics",
                                                   "--ps-caustic-cusps", "--pts-vel-grad", "--face-gradient",
                                                   "--per-tet-gradient", "--ps-no-mass-flux",
@@ -3313,8 +3291,7 @@ int run_after(const std::string& repo, const std::vector<std::string>& a) {
         describe_own_run(a[1]);
         d.supersede_earlier(a[1]);
         d.contract_start();
-        if (d.ps) d.ps_after(a[1], timed);
-        else d.dtfe_after(a[1], timed);
+        d.after_run(a[1], timed);
         d.check_stop();
     } catch (const Stop& s) {
         return s.code;

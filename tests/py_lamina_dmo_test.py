@@ -65,7 +65,7 @@ def conf(path):
 
 
 # ---- settings ----
-rc, log = dmo(TMP / "t300", "--sim", "TNG300", "--redshifts", "3,0,1", "--write-only")
+rc, log = dmo(TMP / "t300", "--sim", "TNG300", "--code", "gadget4", "--redshifts", "3,0,1", "--write-only")
 check("TNG300 --write-only exits 0", rc == 0, log[-400:])
 mc = conf(TMP / "t300/ics/monofonic.conf")
 check("monofonIC: 624^3 in 205 Mpc/h, seed 2695896, NGENIC, lattice load",
@@ -157,7 +157,8 @@ for label, args in (("odd particle count", ("--particles", "625")), ("unknown --
 
 # ---- speed options: mesh, time split, force cut, tolerances, start, SWIFT ----
 small = ("--sim", "custom", "--box", "21", "--seed", "1", "--particles", "64", "--write-only")
-rc, log = dmo(TMP / "g_on", *small, "--pm-factor", "2", "--timesplit", "on", "--rcut", "4.5", "--accuracy", "fast")
+gadget = (*small, "--code", "gadget4")
+rc, log = dmo(TMP / "g_on", *gadget, "--pm-factor", "2", "--timesplit", "on", "--rcut", "4.5", "--accuracy", "fast")
 cfg = (TMP / "g_on/gadget4/Config.sh").read_text()
 par = {l.split()[0]: l.split()[1] for l in (TMP / "g_on/gadget4/param.txt").read_text().splitlines()
                   if len(l.split()) >= 2 and not l.startswith("%")}
@@ -168,7 +169,7 @@ check("--timesplit on: no ActivePartFracForPMinsteadOfEwald (Gadget-4 refuses it
 check("--accuracy fast: ErrTolForceAcc 0.01, ErrTolIntAccuracy 0.035, MaxSizeTimestep 0.04",
       float(par.get("ErrTolForceAcc", 0)) == 0.01 and float(par.get("ErrTolIntAccuracy", 0)) == 0.035
       and float(par.get("MaxSizeTimestep", 0)) == 0.04, str(par))
-rc, log = dmo(TMP / "g_off", *small, "--timesplit", "off", "--accuracy", "high", "--rcut", "0", "--pm-factor", "1")
+rc, log = dmo(TMP / "g_off", *gadget, "--timesplit", "off", "--accuracy", "high", "--rcut", "0", "--pm-factor", "1")
 cfg = (TMP / "g_off/gadget4/Config.sh").read_text()
 par = (TMP / "g_off/gadget4/param.txt").read_text()
 check("--timesplit off --rcut 0 --pm-factor 1: TREEPM_NOTIMESPLIT + ActivePartFracForPMinsteadOfEwald; no RCUT line; "
@@ -177,26 +178,26 @@ check("--timesplit off --rcut 0 --pm-factor 1: TREEPM_NOTIMESPLIT + ActivePartFr
       and "PMGRID=64" in cfg, cfg)
 check("--accuracy high: ErrTolForceAcc 0.001", "ErrTolForceAcc 0.001\n" in par, par[:400])
 mc = conf(TMP / "g_off/ics/monofonic.conf")
-rc, log = dmo(TMP / "loose", *small, "--accuracy", "loose")
+rc, log = dmo(TMP / "loose", *gadget, "--accuracy", "loose")
 par = (TMP / "loose/gadget4/param.txt").read_text() if rc == 0 else log
 check("--accuracy loose: ErrTolForceAcc 0.02, ErrTolIntAccuracy 0.07, MaxSizeTimestep 0.08, softening 1/20 spacing",
       "ErrTolForceAcc 0.02\n" in par and "ErrTolIntAccuracy 0.07\n" in par and "MaxSizeTimestep 0.08\n" in par
       and json.loads((TMP / "loose/dmo.json").read_text()).get("softening") == 0.05, par[:400])
-rc, log = dmo(TMP / "loose2", *small, "--accuracy", "loose", "--softening", "0.025")
+rc, log = dmo(TMP / "loose2", *gadget, "--accuracy", "loose", "--softening", "0.025")
 check("--accuracy loose keeps a --softening given", rc == 0
       and json.loads((TMP / "loose2/dmo.json").read_text()).get("softening") == 0.025, log[-300:])
 rc, log = dmo(TMP / "loose3", *small, "--accuracy", "loose", "--code", "swift")
 check("--accuracy loose is refused with SWIFT", rc != 0 and "Gadget-4" in log, log[-200:])
 check("monofonIC: ztarget = 0 (CLASS + Gadget HDF5 output stops without it); LPT 2 from z = 127",
       mc.get("ztarget") == "0" and mc.get("LPTorder") == "2", str(mc))
-rc, log = dmo(TMP / "with space" / "run", *small)
+rc, log = dmo(TMP / "with space" / "run", *gadget)
 pv = g4_values((TMP / "with space/run/gadget4/param.txt").read_text()) if rc == 0 else {}
 sh = (TMP / "with space/run/run_dmo.sh").read_text() if rc == 0 else ""
 check("a run folder with a space: every Gadget-4 value is one word; run_dmo.sh changes into the quoted folder",
       rc == 0 and pv and all(n == 2 for _, n in pv.values()) and f"cd '{TMP / 'with space/run'}'" in sh,
       log[-300:] + str(pv)[:300] + sh[:300])
-rc, log = dmo(TMP / "lowfree", *small, env={"LAMINA_FREE_GB": "0.1"})
-rc2, log2 = dmo(TMP / "highfree", *small, env={"LAMINA_FREE_GB": "100"})
+rc, log = dmo(TMP / "lowfree", *gadget, env={"LAMINA_FREE_GB": "0.1"})
+rc2, log2 = dmo(TMP / "highfree", *gadget, env={"LAMINA_FREE_GB": "100"})
 check("a warning when open programs leave less memory free than the run needs, none when enough is free",
       rc == 0 and "only 0.1 GB of memory is free now" in log and rc2 == 0 and "is free now" not in log2, log[-300:] + log2[-200:])
 rc, log = dmo(TMP / "z49", *small, "--zstart", "49")
@@ -237,12 +238,53 @@ for attempt in (1, 2):
 
 for label, args in (("--code other", ("--code", "arepo")), ("--pm-factor 8", ("--pm-factor", "8")),
                     ("--pm-factor 2x", ("--pm-factor", "2x")),
-                    ("--rcut 2", ("--rcut", "2")), ("--accuracy ultra", ("--accuracy", "ultra")),
-                    ("--timesplit maybe", ("--timesplit", "maybe")),
+                    ("--rcut 2", ("--code", "gadget4", "--rcut", "2")), ("--accuracy ultra", ("--code", "gadget4", "--accuracy", "ultra")),
+                    ("--timesplit maybe", ("--code", "gadget4", "--timesplit", "maybe")),
+                    ("--gadget4 without --code gadget4", ("--gadget4", "Gadget4")), ("--swift with Gadget-4", ("--code", "gadget4", "--swift", "swift")),
                     ("--timesplit with SWIFT", ("--code", "swift", "--timesplit", "on")),
                     ("--ranks with SWIFT", ("--code", "swift", "--ranks", "4"))):
     rc, log = dmo(TMP / "bad2", *small, *args)
     check(f"refused: {label}", rc != 0, log[-200:])
+
+# an option of another code: which code it belongs to and, without --code, which one was taken
+for folder, args, codes, taken in ((TMP / "bad2", ("--ranks", "2"), "gadget4", "pm"), (TMP / "bad2", ("--timesplit", "off"), "gadget4", "pm"),
+                                   (TMP / "bad2", ("--nodes", "2"), "gadget4", "pm"), (TMP / "bad2", ("--rcut", "6"), "gadget4 or swift", "pm"),
+                                   (TMP / "bad2", ("--accuracy", "high"), "tree, gadget4 or swift", "pm"),
+                                   (TMP / "bad2", ("--softening", "0.02"), "tree, gadget4 or swift", "pm"),
+                                   (TMP / "g_on", ("--pm-steps", "20"), "pm", "gadget4"), (TMP / "g_on", ("--full-snapshots",), "pm", "gadget4")):
+    said = f"lamina dmo: {args[0]} goes with --code {codes}"
+    rc, log = dmo(folder, *small, *args)
+    rc2, log2 = dmo(folder, *small, "--code", taken, *args)
+    check(f"{args[0]} without --code: the refusal names the code it goes with, and that {taken} was taken",
+          rc == rc2 == 1 and log.strip().endswith(f"{said}; without --code this run is made with {taken}") and log2.strip().endswith(said), log[-300:] + log2[-300:])
+
+# ---- without --code: a new run is a particle-mesh run; one that is there, or a run that stopped, keeps its own ----
+def code_of(folder, *args):
+    rc, log = dmo(folder, *small[:-1], "--redshifts", "0", *args)
+    return re.search(r"(\w+), (?:\d+ steps|\w+ accuracy)", log)[1] if rc == 0 else f"exit {rc}: {log[-300:]}"
+
+
+mine = [code_of(TMP / "which", "--plan")]
+for code in ("gadget4", "swift", "tree", "pm"):
+    dmo(TMP / "which", *small, "--code", code)
+    mine += [code_of(TMP / "which", "--plan"), code_of(TMP / "which", "--write-only")]
+(TMP / "which/dmo.json").write_text(json.dumps({"code": "gadget4", "continued_with": "pm"}))
+mine.append(code_of(TMP / "which", "--plan"))
+check("without --code: pm for a new run, else what the folder's dmo.json names", mine == [
+    "pm", "gadget4", "gadget4", "swift", "swift", "tree", "tree", "pm", "pm", "pm"], str(mine))
+stopped = {"pm": "pm/restart.hdf5", "tree": "tree/restart.hdf5", "gadget4": "output/restartfiles/restart.0"}
+mine = []
+for made, left in (("tree", "pm"), ("gadget4", "pm"), ("gadget4", "tree"), ("pm", "tree"), ("", "pm"), ("", "tree"), ("", "gadget4")):
+    shutil.rmtree(TMP / "left", ignore_errors=True)
+    (TMP / "left" / stopped[left]).parent.mkdir(parents=True)
+    (TMP / "left" / stopped[left]).touch()
+    (TMP / "left/dmo.json").write_text(json.dumps({"code": made} if made else {}))
+    mine.append(code_of(TMP / "left", "--write-only"))
+check("... also where another code's stopped run left its restart file; that file decides where dmo.json names no code",
+      mine == ["tree", "gadget4", "gadget4", "pm", "pm", "tree", "gadget4"], str(mine))
+rc, log = dmo(TMP / "g_on", *small[:-1], "--redshifts", "0", "--continue")
+check("--continue without --code in a Gadget-4 DMO run that has no restart files: refused, no particle-mesh run in its place",
+      rc == 1 and "no restart files" in log and not (TMP / "g_on/pm").exists(), log[-300:])
 
 # ---- a SWIFT snapshot through the app's header lookups ----
 sw = TMP / "swift_snap.hdf5"
@@ -278,10 +320,10 @@ check("--code pm: a whole-number mesh (3 x 64 here), 80 steps, run_dmo.sh runs l
       rc == 0 and js.get("code") == "pm" and js.get("pm_mesh") == 192 and js.get("pm_steps") == 80
       and " dmo . " in sh and "--reuse-ics" in sh and "--write-only" not in sh, log[-300:] + sh[-300:])
 for args, why in ((("--pm-factor", "1.5"), "a mesh of 1.5 x"), (("--timesplit", "on"), "--timesplit"),
-                  (("--accuracy", "fast"), "--accuracy"), (("--pm-steps", "1"), "1 step")):
+                  (("--accuracy", "fast"), "--accuracy"), (("--softening", "0.02"), "--softening"), (("--pm-steps", "1"), "1 step")):
     rc, log = dmo(TMP / "pm_bad", *small, "--code", "pm", *args)
     check(f"--code pm refuses {why}", rc != 0, log[-200:])
-rc, log = dmo(TMP / "pm_bad2", *small, "--pm-steps", "20")
+rc, log = dmo(TMP / "pm_bad2", *gadget, "--pm-steps", "20")
 check("--pm-steps without --code pm is refused", rc != 0, log[-200:])
 
 
@@ -650,7 +692,7 @@ rc, log = dmo(TMP / "pmz", *small, "--code", "pm", "--redshifts", "0,-1")
 check("--redshifts -1 (an infinite scale factor) is refused", rc != 0, log[-300:])
 rc, log = dmo(TMP / "pmz", *small, "--code", "pm", "--redshifts", "")
 check("--redshifts without a redshift is refused", rc > 0 and "--redshifts takes one or more" in log, f"exit {rc}: {log[-300:]}")
-rc, log = dmo(TMP / "g4f", *small, "--redshifts", "0,-0.5")
+rc, log = dmo(TMP / "g4f", *gadget, "--redshifts", "0,-0.5")
 par = (TMP / "g4f/gadget4/param.txt").read_text() if rc == 0 else ""
 rc2, log2 = dmo(TMP / "swf", *small, "--redshifts", "0,-0.5", "--code", "swift")
 yml = (TMP / "swf/swift/params.yml").read_text() if rc2 == 0 else ""
@@ -715,6 +757,22 @@ rc, log = dmo(TMP / "trr", *tree, "--redshifts", "40,30", "--reuse-ics", "--rest
 rc2, log2 = dmo(TMP / "trr", *[a if a != "1" else "777" for a in tree], "--redshifts", "40,30", "--continue", env=short)
 check("refused: --continue of a tree run with another seed", rc == 75 and (TMP / "trr/tree/restart.hdf5").exists() and rc2 == 1
       and "other settings: --seed 1 " in log2, log[-300:] + log2[-300:])
+# the folder of a tree run, or of a Gadget-4 run, in which a particle-mesh run had stopped before
+shutil.copytree(TMP / "trr", TMP / "both")
+(TMP / "both/pm").mkdir()
+was = shutil.copy(TMP / "pmr/pm/restart.hdf5", TMP / "both/pm/restart.hdf5").read_bytes()
+box = tree[:tree.index("--code")]
+rc, log = dmo(TMP / "both", *box, "--continue", env=short)
+said = [(rc, "continuing from " + str(TMP / "both/tree/restart.hdf5") in log)]
+dmo(TMP / "both", *box, "--code", "gadget4", "--write-only")
+rc, log = dmo(TMP / "both", *box, "--continue")
+said.append((rc, "no restart files" in log))
+(TMP / "both/output/restartfiles").mkdir()
+rc, log = dmo(TMP / "both", *box, "--continue", "--plan")
+said.append((rc, "gadget4, fast accuracy" in log))
+check("--continue without --code goes on with the run of dmo.json, not with the particle-mesh run that had stopped there before",
+      said == [(75, True), (1, True), (0, True)] and (TMP / "both/pm/restart.hdf5").read_bytes() == was
+      and not list((TMP / "both/output").glob("snapshot_*")), str(said) + log[-300:])
 # a disk with room for one restart file (a small library tells how much is free): the old one goes first where the run stops,
 # and stays where there is no room for one either
 if sys.platform.startswith("linux") and shutil.which("cc"):

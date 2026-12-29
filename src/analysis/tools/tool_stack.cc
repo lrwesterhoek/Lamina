@@ -2,12 +2,12 @@
 // uint16 / uint8 files that dtfelib.pointstack.PointStack and the launcher's Explore read, with the TNG runs' options
 // (--ps-vertex-mass, the simulation's initial positions, --padding 50, --periodic). Two methods:
 //
-//   --method point (the default): the phase-space fields at every pixel centre of 'slices' parallel planes, one plane per
-//       request to the query server (PS-DTFE '--serve'): the same point evaluation as the pipeline's '--sample-points'
-//       image plane, for a whole volume.
-//   --method exact: every pixel is the EXACT AVERAGE of the field over its cell (the Exact deposit of the '_a' grids), the
-//       cells of a virtual nu x nv x slices grid over the box, by windowed PS-DTFE runs of a few slices each over the
-//       same tessellation cache.
+//   --method exact (the default): every pixel is the EXACT AVERAGE of the field over its cell (the Exact deposit of the '_a'
+//       grids), the cells of a virtual nu x nv x slices grid over the box, by windowed PS-DTFE runs of a few slices each over
+//       the same tessellation cache.
+//   --method point: the phase-space fields at every pixel centre of 'slices' parallel planes, one plane per request to the
+//       query server (PS-DTFE '--serve'): the same point evaluation as the pipeline's '--sample-points' image plane, for a
+//       whole volume.
 //
 // Resumable: every finished slice is flushed to disk and marked in 'done.u8' before the next one starts; the same command
 // goes on at the first unfinished slice, also of a stack that an earlier version started. A stack folder that
@@ -237,7 +237,7 @@ struct Exit : std::runtime_error {
 // ---------------------------------------------------------------------------------------------- the options
 struct Args {
     std::string sim, combined, ics, axis = "z", out, cache, run_mode = "performance", binary;
-    std::string method = "point";
+    std::string method;                  // '' the folder's stack decides
     std::optional<int> snap, grid, nu, slices;
     double mpc_unit = 1000.0, cached_partition_gb = kExactCachedPartitionGb, padding = kPsPadding;
     std::vector<double> range, window;
@@ -360,9 +360,10 @@ std::pair<std::array<int64_t, 3>, std::array<int64_t, 3>> exact_grid(const Geome
         const double full = box / d, first = s.lo / d;
         if (std::fabs(full - std::nearbyint(full)) > 1e-6 * full ||
             std::fabs(first - std::nearbyint(first)) > 1e-6 * std::max(1.0, full))
-            die(std::string("--method exact: the ") + "xyz"[s.a] + " cells (" + std::to_string(s.cells) + " over " + g(s.lo) +
+            die(std::string("exact averages: the ") + "xyz"[s.a] + " cells (" + std::to_string(s.cells) + " over " + g(s.lo) +
                 ".." + g(s.hi) + ") do not tile the box (" + g(box) + "): choose a --window / --range whose width is a " +
-                "whole number of cells of a grid over the box, starting on one of its cell edges");
+                "whole number of cells of a grid over the box, starting on one of its cell edges, or --method point, which " +
+                "takes any window");
         n[size_t(s.a)] = int64_t(std::nearbyint(full));
         c0[size_t(s.a)] = int64_t(std::nearbyint(first));
     }
@@ -1314,24 +1315,39 @@ void stack_voids(const std::string& out, const Geometry& geo, const std::vector<
              out + "' builds it");
 }
 
+// the method where --method names none: that of the stack in 'folder' (its name may depend on the method: one that is not
+// finished before a finished one), for a new stack exact
+template <class F>
+std::string method_there(F folder) {
+    std::string whole;
+    for (const char* name : {"exact", "point"}) {
+        const auto st = jobs::stack_state(folder(name));
+        if (!st || !st->readable) continue;
+        const std::string method = st->method == "exact" ? "exact" : "point";
+        if (st->written < st->slices) return method;
+        if (whole.empty()) whole = method;
+    }
+    return whole.empty() ? "exact" : whole;
+}
+
 // ---------------------------------------------------------------------------------------------- main
 bool parse_args(int argc, char** argv, Args& a, int& rc) {
     const std::string slices_help = "exact: slices per run (default: as many as fit in " + g(100 * jobs::kStackMemoryShare) +
                                     "% of the memory, at most " + std::to_string(jobs::kStackMaxSlicesPerRun) + ")";
     po::options_description opts(
         "lamina stack [options]\n\n"
-        "Slices through the whole box, a slab or a window, kept as a folder that Explore opens: the fields at the pixel "
-        "centres (--method point) or their averages over the pixels' cells (--method exact). The same command goes on with a "
+        "Slices through the whole box, a slab or a window, kept as a folder that Explore opens: the fields' averages over the "
+        "pixels' cells (--method exact) or their values at the pixel centres (--method point). The same command goes on with a "
         "stopped stack; a folder with another stack is left alone (exit 3). A finished stack gets its void catalogue.\n\n"
-        "  LAMINA_SIM=TNG100-3-Dark lamina stack --snap 99 --method exact --grid 2048 --estimate\n\n"
+        "  LAMINA_SIM=TNG100-3-Dark lamina stack --snap 99 --grid 2048 --estimate\n\n"
         "Options");
     std::string grid_s;
     opts.add_options()("help,h", "this help")
         ("sim", po::value(&a.sim), "simulation under LAMINA_DATA_ROOT (default LAMINA_SIM); needs --snap")
         ("combined", po::value(&a.combined), "an explicit combined_*.hdf5 snapshot instead of --sim/--snap")
         ("snap", po::value<int>(), "snapshot number (with --sim)")
-        ("method", po::value(&a.method), "point (default): the fields at the pixel centres; exact: the averages over the "
-                                         "pixels' cells")
+        ("method", po::value(&a.method), "exact: the averages over the pixels' cells; point: the values at the pixel centres "
+                                         "(default: that of the folder's stack; exact for a new one)")
         ("ics", po::value(&a.ics), "the initial positions (default: the simulation's combined_ics.hdf5; 'none': the snapshot's "
                                    "own)")
         ("mpc-unit", po::value(&a.mpc_unit), "input length units per box unit (default 1000, kpc)")
@@ -1392,7 +1408,7 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
     if (vm.count("slices")) a.slices = vm["slices"].as<int>();
     a.ics_given = vm.count("ics") > 0;
     if (vm.count("sim") && vm.count("combined")) return error("argument --combined: not allowed with argument --sim");
-    if (a.method != "point" && a.method != "exact") return error("argument --method: invalid choice: '" + a.method + "' (choose from 'point', 'exact')");
+    if (vm.count("method") && a.method != "point" && a.method != "exact") return error("argument --method: invalid choice: '" + a.method + "' (choose from 'point', 'exact')");
     if (a.axis != "x" && a.axis != "y" && a.axis != "z") return error("argument --axis: invalid choice: '" + a.axis + "' (choose from 'x', 'y', 'z')");
     if (a.run_mode != "gentle" && a.run_mode != "balanced" && a.run_mode != "performance")
         return error("argument --run-mode: invalid choice: '" + a.run_mode + "' (choose from 'gentle', 'balanced', 'performance')");
@@ -1410,7 +1426,6 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
 }
 
 int stack_main(Args& a) {
-    const bool exact = a.method == "exact";
     const int64_t cap = streams_cap();
     // ---- the inputs
     std::string combined, ics, snapdir, near;
@@ -1454,10 +1469,15 @@ int stack_main(Args& a) {
         if (std::find(fields.begin(), fields.end(), n) == fields.end()) fields.push_back(n);
     const int64_t ns = geo.slices, nv = geo.nv, nu = geo.nu;
     const bool sub = !a.range.empty() || !a.window.empty();
-    const std::string kind = exact ? "exact_stack" : "pointeval_stack";
-    const std::string out = py_path(runlog::expand_user(!a.out.empty() ? a.out
-                                                              : path_join(snapdir, kind + "_" + a.axis + std::to_string(nu) + "x" +
-                                                                                       std::to_string(ns) + (sub ? "_sub" : ""))));
+    const auto folder = [&](const std::string& method) {
+        const std::string kind = method == "exact" ? "exact_stack_" : "pointeval_stack_";
+        return py_path(runlog::expand_user(!a.out.empty() ? a.out
+                                                          : path_join(snapdir, kind + a.axis + std::to_string(nu) + "x" +
+                                                                                   std::to_string(ns) + (sub ? "_sub" : ""))));
+    };
+    if (a.method.empty()) a.method = method_there(folder);
+    const bool exact = a.method == "exact";
+    const std::string out = folder(a.method);
     // (one kept in another folder that Explore looks in is taken, not made again)
     TessRun tess;
     tess.snapshot = combined, tess.lagrangian = ics, tess.mpc_unit = a.mpc_unit, tess.real_bytes = binary_real_bytes(a.binary);

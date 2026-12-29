@@ -113,7 +113,7 @@ check("without the options dmo.json and the log say nothing of dark energy", rc 
 rc, log = lamina("dmo", TMP / "sw", *small, "--code", "swift", "--w0", "-0.7", "--wa", "-0.4")
 yml = (TMP / "sw/swift/params.yml").read_text() if rc == 0 else ""
 check("--code swift: w_0 and w_a in params.yml", "\n  w_0: -0.7\n  w_a: -0.4\n" in yml, log[-300:])
-for why, args in (("--w0 with Gadget-4", ("--w0", "-0.7")), ("--no-dark-energy with Gadget-4", ("--no-dark-energy",)),
+for why, args in (("--w0 with Gadget-4", ("--w0", "-0.7", "--code", "gadget4")), ("--no-dark-energy with Gadget-4", ("--no-dark-energy", "--code", "gadget4")),
                   ("--no-dark-energy with --w0", ("--code", "pm", "--no-dark-energy", "--w0", "-0.7")),
                   ("w0 + wa = -0.2 (dark energy already at the start)", ("--code", "pm", "--w0", "-0.7", "--wa", "0.5"))):
     rc, log = lamina("dmo", TMP / "bad", *small, *args)

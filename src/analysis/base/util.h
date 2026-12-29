@@ -31,8 +31,8 @@ struct Refused : std::runtime_error {
 // Work nobody waits for (the Explore tab's searches and passes ahead) on macOS: this thread at the utility QoS class,
 // below the user-interactive and default classes a map or a click runs at, still on the performance cores (the
 // background class would keep it to the efficiency cores and throttle its reads). Threads it starts afterwards,
-// OpenMP's among them, inherit it. Elsewhere, and with LAMINA_NO_BACKGROUND_QOS set, nothing. Returns the class
-// before (for restore_thread_qos), or -1 when nothing changed.
+// OpenMP's among them, inherit it. Elsewhere nothing. Returns the class before (for restore_thread_qos), or -1
+// when nothing changed.
 int lower_thread_qos();
 void restore_thread_qos(int before);
 void default_thread_qos();      // macOS: this thread at the default QoS class (a pass ahead the map now waits for)
@@ -55,8 +55,8 @@ bool sim_less(const std::string& a, const std::string& b);
 // A number read from a file (an HDF5 header attribute, say), remembered between calls and app launches: keyed by the
 // file's path, size and modification time and 'what' (the reader's own tag, no tabs), so a file read again only once
 // it changed. Explore's output list and the Grids tab's redshifts otherwise open every snapshot's HDF5 file once per
-// attribute per scan (on a USB disk that may have to wake). $LAMINA_CACHE_DIR/explore/values-v1.tsv, appended to;
-// LAMINA_NO_VALUE_MEMORY=1: neither. A file that is not there: nullopt, read() not called. read() throws Unread when the
+// attribute per scan (on a USB disk that may have to wake). $LAMINA_CACHE_DIR/explore/values-v1.tsv, appended to.
+// A file that is not there: nullopt, read() not called. read() throws Unread when the
 // file cannot be read at the moment (a disk that fails, or that this app has no access to yet): nullopt, nothing remembered.
 struct Unread {};
 std::optional<double> remembered_value(const std::string& file, const std::string& what,
@@ -194,6 +194,10 @@ inline constexpr double kKeepFreeBytes = 100e9;
 std::string keep_free_gb();                             // the same as 'lamina bricks --keep-free-gb' takes it
 double keep_free_bytes(const std::string& folder);      // of that folder's disk (LAMINA_KEEP_TESS_FREE: a share of it, for tests)
 std::string nearest_folder(const std::string& path);     // 'path', or the nearest folder above it that is there
+// 'path' with its links followed, of the folders that are there ("": not to be told): what to compare two folders by (macOS's
+// temporary folder is behind a link)
+std::string real_path(const std::string& path);
+bool in_temp_folder(const std::string& path);            // the tests' files, that a test may have changed or removed
 bool same_disk(const std::string& a, const std::string& b);     // (of a path not there yet: its nearest folder's)
 
 // where a partitioned run with the output root 'out' keeps its checkpoint, the one that '--resume' reads: beside it, or in

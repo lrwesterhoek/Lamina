@@ -17,8 +17,9 @@ typedef CGAL::Exact_predicates_inexact_constructions_kernel K;
 typedef K::Point_3 P;
 static inline P point(double const *a) { return P( a[0], a[1], a[2] ); }
 
-int exactOrientation(double const *a, double const *b, double const *c, double const *d)
+int exactOrientation(double const *a, double const *b, double const *c, double const *d, Signs &asked)
 {
+    ++asked.cgal;
     return int( K().orientation_3_object()( point( a ), point( b ), point( c ), point( d ) ) );
 }
 
@@ -93,11 +94,12 @@ static bool byWords(double const *const (&at)[5], int &side, int (&replaced)[4])
     return true;
 }
 
-int exactInSphere(double const *a, double const *b, double const *c, double const *d, double const *e)
+int exactInSphere(double const *a, double const *b, double const *c, double const *d, double const *e, Signs &asked)
 {
     double const *const at[5] = { a, b, c, d, e };
     int side, replaced[4];
     bool const known = byWords( at, side, replaced );
+    ++( known ? asked.own : asked.cgal );
     if ( !known ) side = int( K().side_of_oriented_sphere_3_object()( point( a ), point( b ), point( c ), point( d ), point( e ) ) );
     if ( side != 0 ) return side;
     for (int i = 0; i < 4; ++i) if ( std::equal( e, e + 3, at[i] ) ) return 0;
@@ -112,7 +114,7 @@ int exactInSphere(double const *a, double const *b, double const *c, double cons
         if ( last == 4 ) return -1;
         double const *p[4] = { a, b, c, d };
         p[last] = e;
-        int const o = known ? replaced[last] : exactOrientation( p[0], p[1], p[2], p[3] );
+        int const o = known ? replaced[last] : exactOrientation( p[0], p[1], p[2], p[3], asked );
         if ( o != 0 ) return o;
     }
     return -1;

@@ -79,7 +79,7 @@ def fresh_root():
 
 
 def driver_env(env):
-    e = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_"))}
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_")) or k.startswith("LAMINA_SWEEP_ONLY")}
     e.update({"LAMINA_DATA_ROOT": str(ROOT), "LAMINA_BIN": str(LAMINA), "THREADS": "2", "OMP_NUM_THREADS": "2",
               "LAMINA_CACHE_DIR": os.environ["LAMINA_CACHE_DIR"], "SPACE_CHECK": "0", "PYTHON": sys.executable, "LC_ALL": "C",
               "KEEP_TESSELLATION": "0"})   # (kept or not by the disk's free space: the same everywhere)
@@ -271,6 +271,26 @@ def t_up_to_date():
     assert ran(go("8", FORCE="1")) and superseded() == 4, "FORCE=1"
 
 
+def t_same_grids():
+    """What changes no grid makes no snapshot again, for either driver: the split into partitions (the app's saved jobs
+    gave one) and the paddings."""
+    need_binaries()
+    for driver, name in (("run_dtfe.sh", "output"), ("run_ps_dtfe.sh", "ps_output")):
+        fresh_root()
+
+        def go(grid="16", **env):
+            p = subprocess.run(sh([str(REPO / "scripts" / driver), "-s", SIM, "-g", grid, SNAP]), cwd=REPO, capture_output=True,
+                               text=True, timeout=900, env=driver_env({"VOIDS": "0", "FIELDS": "density_a", **env}))
+            assert p.returncode == 0, (driver, grid, env, p.stdout[-2000:], p.stderr[-1000:])
+            return "ran" if "RUNNING:" in p.stdout else "current" if f"Up to date: {name}.*" in p.stdout else p.stdout
+
+        split = {"PARTITION": "2 2 2", "MAX_CONCURRENT": "1"}
+        got = [go(**split), go(**split), go(), go("8", **split), go("8")]
+        assert got == ["ran", "current", "current", "ran", "current"], (driver, got)
+        got = [go("8", PADDING="30"), go("8", PADDING="30", PS_LAGRANGIAN_PADDING="9"), go(PADDING="30"), go()]
+        assert got == ["current", "current", "ran", "current"], (driver, got)
+
+
 FAKE_LAMINA = """#!{python}
 # './lamina' of 't_copies_left': says how each step was called; 'meanfield' writes a grid
 import os, sys
@@ -333,7 +353,7 @@ def t_copies_left():
                             (("-", "ps: voids"), "ps", "no more grids", True, False, "0"), (("-", "ps: voids"), "ps", "no more grids, entered", False, True, "0"),
                             (("1", "ps: mean-field grids, coarse copies, fast-read copies, voids"), "ps", "without", False, False),
                             (("1", "ps: mean-field grids, coarse copies, voids"), "ps", "without, a full disk", False, False, "1", "50"),
-                            (("-", "dtfe: voids"), "dtfe", "standard, with", True, False), (("1", "dtfe: fast-read copies, voids"), "dtfe", "standard, without", False, False)):
+                            (("-", "dtfe: voids"), "dtfe", "standard, with", True, False), (("1", "dtfe: coarse copies, fast-read copies, voids"), "dtfe", "standard, without", False, False)):
             got = after(*args)
             assert got == want, (args, got, want)
     finally:
@@ -345,6 +365,7 @@ check("run_ps_dtfe.sh for real == the recorded drivers' run (driver lines, files
 check("run_ps_pipeline.sh for real == the recorded drivers' run (driver lines, files, plane, point values)", t_pipeline)
 check("a snapshot whose manifest records the same run is up to date; inputs, outputs, options, FORCE=1 rerun it",
       t_up_to_date)
+check("another split into partitions or another padding makes no finished snapshot again", t_same_grids)
 check("the steps after a run that made its copies itself: the void search's time and the steps' name go by the copies still to make", t_copies_left)
 note = GOLDEN.save()
 if note:

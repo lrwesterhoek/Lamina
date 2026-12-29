@@ -1,7 +1,10 @@
-# Makefile for DTFE and PS-DTFE on macOS and Linux (x86_64, arm64). Targets: DTFE, PS-DTFE, library, lamina, clean,
-# check.
+# Makefile for DTFE and PS-DTFE on macOS and Linux (x86_64, arm64). Targets: DTFE, PS-DTFE, library, lamina, lamina-app,
+# clean, check; without one, the first two and lamina.
 # Override paths and flags on the command line (GSL_PATH_OVERRIDE=, BOOST_PATH_OVERRIDE=, CC_OVERRIDE=,
 # EXTRA_FLAGS=, BUILD_MODE=debug); see docs/building.md for the build options and dependencies.
+
+.PHONY: all
+all: DTFE PS-DTFE lamina
 
 # Detect operating system. Windows: MSYS2's UCRT64 shell (uname MINGW64_NT-...), or a cross build with
 # TARGET_OS=windows (CC_OVERRIDE=x86_64-w64-mingw32-g++ WIN_PREFIX=<the libraries' prefix>); see docs/windows.md.

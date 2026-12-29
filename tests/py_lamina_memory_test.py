@@ -198,10 +198,10 @@ def t_grids_tab():
     assert half and half[0] < fits[0], (half, fits)
     # a plan near the budget is not sure: it does not see how clustered the particles are
     assert [any("probably" in c for c in checks), half[0] > 0.8 * 38.4] in ([True, True], [False, False]), checks
-    checks = pages(grids(grid=256, advanced={"partition": 2, "max_concurrent": 1, "mem_budget_gb": 100}), LAMINA_RAM_GB="128")[0]
+    checks = pages(grids(grid=256, advanced={"mem_budget_gb": 100}), LAMINA_RAM_GB="128")[0]
     small = said(FITS, checks)[0]
     assert not any("probably" in c for c in checks), checks
-    checks = pages(grids(grid=256, advanced={"partition": 2, "max_concurrent": 1, "mem_budget_gb": int(small) + 1}), LAMINA_RAM_GB="128")[0]
+    checks = pages(grids(grid=256, advanced={"mem_budget_gb": int(small) + 1}), LAMINA_RAM_GB="128")[0]
     assert said(FITS, checks) and any("probably" in c for c in checks), (small, checks)
 
 
@@ -306,7 +306,7 @@ def t_beside_a_program():
             if int(subprocess.run(["ps", "-o", "rss=", "-p", str(server.pid)], capture_output=True, text=True).stdout) > 650000:
                 break
             time.sleep(0.5)
-        small["spec"]["advanced"] = {"partition": 1}
+        small["spec"]["quality"] = "smooth"                                    # (it does not split itself to fit)
         takes = said(FITS, pages(small, LAMINA_FREE_GB=str(installed))[0])[0]
         tight = pages(small, LAMINA_FREE_GB=str(takes + 4 - 0.4))[0]           # (4 GB of the free memory are left to other programs)
         assert said(held, tight) and said(re.compile(r"this run needs ~([\d.]+) GB"), tight) and not said(MEMORY, tight), (takes, tight)

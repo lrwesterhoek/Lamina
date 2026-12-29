@@ -359,13 +359,11 @@
   "    echo 'skipped: w.hdf5: extra grids and copies: '\\''w.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (1x)"
  ],
  "a file of your own: Advanced settings": [
-  "Tessellations at once: 2   (14x)",
   "Memory budget: 24 GB   (25x)",
   "Parallel tessellation: on   (29x)",
   "Merge order: completion order   (33x)",
   "Samples: 1   (21x)",
   "Velocity derivatives: exact face integrals   (19x)",
-  "Velocity derivatives: stream average   (20x)",
-  "Partitions: 1   (16x)"
+  "Velocity derivatives: stream average   (20x)"
  ]
 }

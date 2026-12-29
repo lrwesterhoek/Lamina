@@ -12,6 +12,8 @@
 | `python/plot/` | The figure scripts (they draw `./lamina`'s tables); `python/analyze.py` runs them |
 | `tests/golden/app/` | The app's texts, menus and order of rows as the tests see them; `tests/write_app_golden.sh` writes them again |
 | `tests/golden/answers/` | What `./lamina` and the app answer (commands, settings, files, estimates, numbers) and small copies of saved figures; the same script writes them again and prints what changed |
+| `tests/golden/grids/` | Grids of both programs on small boxes, one file a suite, with rounded numbers; `python tests/<suite>.py --write` adds what is missing, and `--write KEY` replaces an answer (`tests/_grids.py`) |
+| `tests/golden/old_files/` | What an earlier version left on disk, to be opened by the next ones (`tests/old_files_test.py`) |
 | `scripts/` | Install scripts and the IllustrisTNG batch drivers |
 | `tests/` | The test suites; `tests/dev/` holds the local tools CI does not run |
 | `third_party/` | r3d (exact polyhedron clipping) and metal-cpp |
@@ -27,7 +29,8 @@ make check
 `tests/ci_suite.sh <stage>` is the one list of suites that CI and the Docker image run: `build` (the single, double
 and 2D pairs), `core` (every CPU suite on the single pair, the dtfelib and void suites, the documents
 check, the app's suites; `programs` and `analysis` are its two halves, which CI runs side by side), `double`, `2d`,
-`oldpy` (every file parses under Python 3.10), `wheel` (`dtfelib` as `pip install ./python` gives it), `variants`
+`oldpy` (every file parses under Python 3.10), `wheel` (`dtfelib` as `pip install ./python` gives it), `strict` (the
+suites once more, with a list of the runs that leave the sweep of the box; it fails no build), `variants`
 (builds without TBB, libdeflate and c-blosc, the library and its demo) and `sanitizers` (a build that stops at a memory
 error or undefined behaviour, the C++ checks and the quicker suites on it; like `variants` it compiles everything again,
 so it wants a checkout of its own). A compiler's warning of a place in the sources stops `build` (`lamina`, `lamina-app`)
@@ -72,7 +75,9 @@ What `lamina multistream` (commit abf5d2c) and `lamina nexus` (5ac6e95) touched:
   the checkpoint's settings key are compared verbatim by later runs: changing a label makes every cache miss and
   every checkpoint refuse.
 - **A default run's outputs stay byte-identical** unless a change means to change results: run the old and the new
-  binary with the same command and `cmp` every output, single and double, one domain and split.
+  binary with the same command and `cmp` every output, single and double, one domain and split. Where the last digits
+  may change, `python tests/_compare_grids.py OLD NEW` gives each field's rms and largest difference in units of its rms, a
+  density's also in units of the cell itself (`--planes`: by plane), and ends with 1 above a limit.
 - **The deposit loops are timed before and after an edit**, old and new binary alternating on an idle computer.
 - **Environment variables go through `src/env_knobs.h`**, one rule for every variable.
 - **A tool of `./lamina` that reads a whole grid asks for its memory first**, with its bytes a cell: `blocks_or_refuse` of
@@ -145,8 +150,6 @@ and 0, false, no and off turn a switch off (`LAMINA_NO_PRELOAD=0` leaves the pre
 | `LAMINA_FLAT_MESH` | `0`: Explore's point values reload the partitions' cached tessellations instead of mapping their compact copies (`--flat-mesh`; the same answers) | 1 |
 | `LAMINA_RANGE_TIMES`, `LAMINA_CONTOUR_TIMES` | `1`: Explore prints the stage times of each whole-cube colour range and of each map's contour lines (stderr; changes no output) | off |
 | `LAMINA_MAP_TIMES` | `1`: Explore prints for each map it makes the ms of its plane and of its picture (stderr; changes no output) | off |
-| `LAMINA_QT_STROKES` | `1`: Explore's contour lines are filled by Qt's painter, not by the app's own filler (slower; the same pixels, but dashed lines start their dashes afresh where they come back into the picture) | off |
-| `LAMINA_CACHED_READ` | how Explore reads planes off a grid that the system holds in memory: `1` copies them, `0` maps the file (the same values) | 1 on macOS, else 0 |
 | `LAMINA_HALF_SMOOTH` | `0`: Explore's 3D smoothing of 3.3 cells and more goes over every cell, not through a grid of half the cells a side (the same map to 1e-6 of each cell, 1e-5 below 3.7 cells) | on |
 | `LAMINA_DIRECT_SMOOTH` | where Explore's 3D smoothing goes over every cell, it sums the neighbours up to this width in cells and uses Fourier transforms above it; `0`: always transforms (the same map to 1e-6 of each cell) | 7 on ARM (arm64), else 3.5 |
 | `LAMINA_TIMING` | `1`: `./lamina voids` (and the tools that build catalogues) prints the seconds of each stage, `timing <stage> <s>` on stderr (changes no output) | off |
@@ -157,14 +160,14 @@ The app's own (a switch is off unless the default says otherwise):
 |---|---|---|
 | `LAMINA_NO_PRELOAD`, `LAMINA_NO_GRID_AHEAD`, `LAMINA_NO_RANGE_AHEAD`, `LAMINA_NO_OVERLAYS_AHEAD` | `1`: no planes, grids, colour ranges, or critical points and voids made ahead | off |
 | `LAMINA_NO_QUIET_WORK`; `LAMINA_QUIET_THREADS` | `1`: nothing is made ahead on the app's quiet thread (the next likely maps, overlays, volumes); the threads that work may use | off; half the cores, at most 4 |
-| `LAMINA_NO_DERIVED_CUBE`, `LAMINA_NO_DERIVED_LOAD` | `1`: a field computed from the velocity is not kept for the whole box; does not load the velocity grid whole | off |
+| `LAMINA_NO_DERIVED_LOAD` | `1`: a field computed from the velocity does not load the velocity grid whole | off |
 | `LAMINA_NO_PROVISIONAL`, `LAMINA_NO_QUICK_LINES` | `1`: a map waits for its colour range; contours are traced once, at the screen's detail | off |
 | `LAMINA_NO_KEPT_MAPS` | `1`: no finished map is kept to be shown again, and none is made ahead for a click away | a tenth of the memory, at most 6 GB |
 | `LAMINA_NO_MAP_AGAIN`, `LAMINA_NO_RECOLOUR`, `LAMINA_NO_GRID_MEMO`, `LAMINA_NO_STROKE_THREAD` | `1`: each change makes the map afresh; new colours too; the figure grid all its panels; the lines, arrows, voids and critical points over a map are painted on the window's thread | off |
-| `LAMINA_NO_MMAP`, `LAMINA_NO_BRICKS`, `LAMINA_NO_PLANE_GATHER`, `LAMINA_NO_BLOCK_READS`, `LAMINA_NO_RANGE_FFT` | `1`: a private copy of the grid instead of the mapped file; no fast-read copies; no z-planes gathered from the file cache; the flow lines read whole files; the ranges of smoothed planes by direct sums | off |
-| `LAMINA_NO_KEPT_RANGES`, `LAMINA_NO_VALUE_MEMORY`, `LAMINA_NO_DISK_MEMORY` | `1`: colour ranges, header values, the disks' speeds are neither kept between sessions nor read | off |
+| `LAMINA_NO_MMAP`, `LAMINA_NO_BRICKS`, `LAMINA_NO_PLANE_GATHER`, `LAMINA_NO_BLOCK_READS` | `1`: a private copy of the grid instead of the mapped file; no fast-read copies; no z-planes gathered from the file cache; the flow lines read whole files | off |
+| `LAMINA_NO_KEPT_RANGES` | `1`: colour ranges are neither kept between sessions nor read | off |
 | `LAMINA_SLOW_DISK` | `1`: every disk counts as slow (only the velocity grid is loaded ahead), `0`: none | measured |
-| `LAMINA_BACKGROUND`, `LAMINA_NO_BACKGROUND_QOS` | `1`: `lamina` runs on a lower priority (macOS: at the utility class) with at most 4 threads, as Explore starts its searches ahead; macOS: `1`: the app's work ahead stays at the app's class | off |
+| `LAMINA_BACKGROUND` | `1`: `lamina` runs on a lower priority (macOS: at the utility class) with at most 4 threads, as Explore starts its searches ahead | off |
 | `LAMINA_FLOW_N` | the cells a side of the flow lines' quick grid | 256 |
 | `LAMINA_PAINT_TIMES` | `1` prints each overlay's drawing time | off |
 | `LAMINA_NO_PROGRAM_BUILD` | `1`: `scripts/gui.sh` does not rebuild `./PS-DTFE` and `./DTFE` when they are older than `./lamina` | off |
@@ -179,6 +182,13 @@ free), `LAMINA_TEST_CACHE_HOLD_S` (the seconds between a compact copy's claim of
 `LAMINA_TEST_COPIES_ROOM` (the bytes a run has for the planes of its coarse and fast-read copies), `LAMINA_TEST_DISK_FULL=K`
 (from the K-th write of its grids on, the disk is full as long as there are such copies in the making) and
 `LAMINA_PROVISIONAL_BYTES` (the bytes a colour range must read for the map to be drawn in its own colours first).
+
+Which runs still leave the sweep of the box, for partitions or a tessellation by CGAL, and why: `LAMINA_SWEEP_ONLY=1` ends such
+a run with an error that names the function where it leaves and the reason, and `LAMINA_SWEEP_ONLY_LIST=FILE` (a whole path) adds a
+line for it to FILE (function, reason, command, between tabs), also without the first. `tests/ci_suite.sh strict` runs the suites
+with both and prints the runs by reason; with `LAMINA_SWEEP_ONLY=0` it lets them go on, so that the list holds them all,
+`STRICT_SUITES="name name"` takes these suites alone, and `STRICT_OUT` is the folder for the logs.
+`LAMINA_TEST_EXIT_AFTER_PLANES=K` kills a sweep once K planes of its grid have gone out.
 
 ## Upstream
 

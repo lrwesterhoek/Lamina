@@ -141,7 +141,7 @@ from the run's budget; with little of it, planes are read back at the end. `--ke
 where they would leave less of the disk free. If the disk fills up while the run writes, the copies are deleted and the
 grids get their room. Only whole 3D grids with as many cells along each axis have copies.
 
-The drivers ask for them for a run of 512³ or more, the coarse copies for PS-DTFE only, and make what is missing after it.
+The drivers ask for them for a run of 512³ or more, and make what is missing after it.
 A copy counts only while its grid is unchanged.
 
 ## The manifest
