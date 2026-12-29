@@ -106,7 +106,7 @@ std::string openOutputBinaryFile(std::fstream & outputFile,
 void openInputTextFile(std::fstream & inputFile,
                        std::string & fileName);
 std::string openOutputTextFile(std::fstream & outputFile,
-                               std::string & fileName);
+                               std::string const & fileName);
 
 
 
@@ -868,11 +868,11 @@ uint64_t outputPlanGridBytes(int const format, size_t const values, uint64_t con
     if ( format == 101 ) return n * sizeof(Real);                                   // writeBinaryFile: raw, no header
     if ( format == 100 )                                                            // writeSpecialFile: two framed records
         return n * sizeof(Real) + 4u * sizeof(size_t) + sizeof(Density_header);
-    // text (111-114): '<value>\t' per value at the stream's default 6 significant digits, at most 13 bytes with the sign and
-    // exponent (an upper bound: a flag writes '0'), and 112-114 prefix each line with NO_DIM coordinates
+    // text (111-114): '<value>\t' with max_digits10 digits, a sign, a point and an exponent (an upper bound: a flag writes '0'),
+    // and 112-114 prefix each line with NO_DIM coordinates
     exact = false;
-    uint64_t const perLine = ( format == 111 ? 0u : uint64_t(NO_DIM) * 14u );
-    return n * 13u + cells * ( perLine + 1u );
+    uint64_t const each = uint64_t( std::numeric_limits<Real>::max_digits10 ) + ( sizeof(Real) == 4 ? 7u : 8u );
+    return ( n + ( format == 111 ? 0u : uint64_t(NO_DIM) * cells ) ) * each + cells;
 }
 
 // the points in a '--sample-points' file, as ps_point_eval.cc readSamplePoints reads it: text 'x y z' lines (counted by

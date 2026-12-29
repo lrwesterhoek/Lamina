@@ -12,6 +12,9 @@ using memory_budget::kTetsPerVertex;
 // finished tessellation. Fitted on the 27 partitions of a 256^3 Zel'dovich box at 512^3, 6 threads, with freed memory handed back
 // (main.cpp dtfeAllocatorReexec); TNG partitions inserting in parallel are not measured. (Standard DTFE: std_plan.cc stdInsertBytes.)
 constexpr double kParInsertBytes = 250.;
+// What a thread of the mesh's deposit holds of its own (mesh_deposit.cc: a block's cells and edges): 17 MB measured with 1, 2 and 4
+// threads, density on 2048^2 x 1 cells
+constexpr double kMeshThreadBytes = 20. * 1024. * 1024.;
 // PS-DTFE's flat partitions (ps_flat_partition.h), per point of the padded box, which reaches kFlatPadding mean spacings beyond the
 // partition (dtfe/ps_flat_select.cc: 3, and 3.9 where that proves too little): while the points are tessellated (the points 64 B, 6.24
 // cells of 64 B, the tetrahedra read off them), and what stays through the deposit. Fitted with '--max-concurrent 1' on a
@@ -144,8 +147,8 @@ struct AutoTunePS
                                             // (the '_a' field: autoTuneFaceVelocity; not set = either pass)
     bool faceCompact = false;      // PS-DTFE: the face sums held once per face (a periodic box, no '--grid-window')
     bool noMassFlux = false;       // '--ps-no-mass-flux': no momentum face sums, no mass flux grid
-    bool noDiagnostics = false;    // '--ps-no-diagnostics': no hidden-stream flags, no tet-touch count
-    bool tetTouch = true;          // the tet-touch count grid (User_options::psTetTouchOut: a window run's, or '--ps-tet-touch')
+    bool noDiagnostics = false;    // '--ps-no-diagnostics': no hidden-stream flags
+    bool tetTouch = true;          // the tet-touch count grid ('--ps-diagnostics')
     bool noStreamAverage = false;  // '--ps-no-stream-average': no per-tetrahedron gradient deposit, no stream-average grids
     unsigned streamTwins = 15u;    // '--ps-stream-twins': the twins it lets through (bit 0 gradient, 1 shear, 2 vorticity)
 };

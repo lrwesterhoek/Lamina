@@ -20,13 +20,9 @@ CLASS_COLORS = ("#b5b5b5", style.COLORS[1], style.COLORS[0], style.COLORS[2])
 
 # ---------------------------------------------------------------------------------------------------------- labels
 
-def _names(t, key):
-    return [x.decode() if isinstance(x, bytes) else str(x) for x in t[key]]
-
-
 def _stat(t, name):
     """The (rows, values, 3) block of one statistic: value, 16% and 84%."""
-    names = _names(t, "stat_names")
+    names = lamina.names(t, "stat_names")
     off = np.asarray(t["stat_offsets"], int)
     j = names.index(name)
     return np.asarray(t["stat"], float)[:, off[j]:off[j + 1]]
@@ -50,7 +46,7 @@ def _centres(e):
 
 
 def _class_names(t):
-    return _names(t, "class_names")
+    return lamina.names(t, "class_names")
 
 
 def _r200(t):

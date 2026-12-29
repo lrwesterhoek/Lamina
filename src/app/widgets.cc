@@ -1,4 +1,4 @@
-// The app's own small widgets (widgets.h): tests/reference/gui/app_widgets.py in Qt C++.
+// The app's own small widgets (widgets.h).
 #include "widgets.h"
 
 #include <algorithm>
@@ -28,12 +28,12 @@
 #include <QSettings>
 #include <QSpinBox>
 #include <QStyle>
-#include <QStyleFactory>
 #include <QStyleOptionButton>
 #include <QTableWidget>
 #include <QToolButton>
 #include <QVBoxLayout>
 
+#include "app_style.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
@@ -46,6 +46,12 @@ void emit_all(const Callbacks& cbs) {
 QLayout* flush(QLayout* layout) {
     layout->setContentsMargins(0, 0, 0, 0);
     return layout;
+}
+
+QVBoxLayout* boxes(QWidget* parent) {
+    auto* col = new QVBoxLayout(parent);
+    col->setSpacing(sizes::kBetween);
+    return col;
 }
 
 QGroupBox* group(const QString& title) {
@@ -61,6 +67,7 @@ void set_tip(QWidget* w, const std::string& text) { w->setToolTip(qs(text)); }
 FieldGrid field_grid(const std::vector<std::pair<std::string, std::string>>& names_labels, int columns,
                      const std::function<void()>& changed) {
     FieldGrid fg{new QGridLayout, {}};
+    fg.grid->setHorizontalSpacing(sizes::kBeside), fg.grid->setVerticalSpacing(sizes::kRow);
     for (size_t i = 0; i < names_labels.size(); i++) {
         auto* cb = new WrapCheck(qs(names_labels[i].second));
         if (changed) QObject::connect(cb, &QCheckBox::toggled, cb, [changed](bool) { changed(); });
@@ -104,7 +111,7 @@ GridRow grid_row(QWidget* parent, const std::function<void()>& changed, const QS
 }
 
 QHBoxLayout* button_row(const std::vector<QWidget*>& buttons, bool stretch, QWidget* field) {
-    auto* row = new QHBoxLayout;
+    auto* row = beside();
     for (QWidget* b : buttons) row->addWidget(b);
     if (field) row->addWidget(field, 1);
     else if (stretch) row->addStretch(1);
@@ -119,7 +126,7 @@ WrapRow* wrap_row(const std::vector<QWidget*>& controls, QWidget* field) {
 }
 
 QHBoxLayout* dir_row(QLineEdit* edit, const std::function<void()>& on_browse) {
-    auto* row = new QHBoxLayout;
+    auto* row = beside();
     auto* b = new QToolButton;
     b->setText(QString::fromUtf8("…"));
     QObject::connect(b, &QToolButton::clicked, b, [on_browse](bool) {
@@ -127,12 +134,13 @@ QHBoxLayout* dir_row(QLineEdit* edit, const std::function<void()>& on_browse) {
     });
     row->addWidget(edit);
     row->addWidget(b);
+    grey_with(b, edit);
     return row;
 }
 
 QFont mono() {
     QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    f.setPointSize(11);
+    f.setPointSizeF(std::min(11.0, QApplication::font().pointSizeF()));       // (no larger than the letters beside them)
     return f;
 }
 
@@ -166,6 +174,7 @@ QScrollArea* scroll(QWidget* inner) {
     auto* s = new FitScroll;
     s->setWidget(inner);
     s->setWidgetResizable(true);
+    s->setFrameShape(QFrame::NoFrame);
     s->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     return s;
 }
@@ -184,6 +193,16 @@ void size_by_current_page(QTabWidget* tabs) {
     auto apply = [tabs] { pages_by_current(tabs, tabs->count(), tabs->currentIndex(), [tabs](int i) { return tabs->widget(i); }); };
     QObject::connect(tabs, &QTabWidget::currentChanged, tabs, apply);
     apply();
+}
+
+PagesBox::PagesBox(QWidget* parent) : QTabWidget(parent) {
+    connect(this, &QTabWidget::currentChanged, this, [this] { updateGeometry(); });
+}
+
+int PagesBox::heightForWidth(int width) const {
+    const QWidget* page = currentWidget();
+    const int bar = tabBar()->sizeHint().height() + sizes::kBeside;
+    return bar + (!page ? 0 : page->hasHeightForWidth() ? page->heightForWidth(width) : page->sizeHint().height());
 }
 
 PageStack::PageStack(QWidget* parent) : QWidget(parent) {
@@ -335,9 +354,9 @@ QRadioButton* ChoiceRadios::button(const std::string& key) const {
 }
 
 // ---------------------------------------------------------------- ElidedLabel
-ElidedLabel::ElidedLabel(const QString& text, Qt::TextElideMode where) : where_(where) {
+ElidedLabel::ElidedLabel(const QString& text, Qt::TextElideMode where, bool grey) : where_(where) {
     setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    setStyleSheet("color: gray");
+    if (grey) setStyleSheet("color: gray");
     set_full_text(text);
 }
 
@@ -368,9 +387,8 @@ Collapsible::Collapsible(const QString& title, const std::string& key, QSettings
     arrow_->setCheckable(true);
     arrow_->setText(title);
     arrow_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    arrow_->setStyleSheet("QToolButton { border: none; }");
     summary_label_ = new ElidedLabel;
-    auto* head = new QHBoxLayout;
+    auto* head = beside();
     flush(head);
     head->addWidget(arrow_);
     head->addWidget(summary_label_, 1);
@@ -378,7 +396,7 @@ Collapsible::Collapsible(const QString& title, const std::string& key, QSettings
     form_ = new FormLayout(body_);
     auto* v = new QVBoxLayout(this);
     flush(v);
-    v->setSpacing(kGap);
+    v->setSpacing(sizes::kUnderTitle / 2);           // (the title's own room is the other half)
     v->addLayout(head);
     v->addWidget(body_);
     setContentsMargins(0, 0, 0, 0);
@@ -464,32 +482,6 @@ void CheckDelegate::initStyleOption(QStyleOptionViewItem* option, const QModelIn
         option->palette.setBrush(QPalette::Text, option->widget->palette().brush(QPalette::Disabled, QPalette::Text));
 }
 
-void CheckDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const {
-    QStyledItemDelegate::paint(painter, option, index);
-    const QVariant state = index.data(Qt::CheckStateRole);
-    if (!state.isValid() || !(index.flags() & Qt::ItemIsUserCheckable)) return;
-    QStyleOptionViewItem opt(option);
-    initStyleOption(&opt, index);
-    const QWidget* widget = option.widget;
-    QStyle* style = widget ? widget->style() : QApplication::style();
-    const QRect area = style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &opt, widget);
-    const int side = std::min({14, area.width(), area.height()});
-    if (side <= 0) return;
-    static QStyle* fusion = QStyleFactory::create("Fusion");
-    QStyleOptionButton box;
-    box.rect = QRect(area.x() + (area.width() - side) / 2, area.y() + (area.height() - side) / 2, side, side);
-    box.palette = option.palette;
-    box.state = Qt::CheckState(state.toInt()) == Qt::Checked ? QStyle::State_On : QStyle::State_Off;
-    if (option.state & QStyle::State_Enabled) box.state |= QStyle::State_Enabled;
-    painter->save();
-    const QRect text = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, widget);
-    const QRect strip(option.rect.left(), option.rect.top(), std::max(text.left() - option.rect.left(), area.width()),
-                      option.rect.height());
-    painter->fillRect(strip, option.state & QStyle::State_Selected ? option.palette.highlight() : option.palette.base());
-    if (fusion) fusion->drawPrimitive(QStyle::PE_IndicatorCheckBox, &box, painter, nullptr);
-    painter->restore();
-}
-
 // ================================================================ AutoRow
 
 static bool same_value(const boost::json::value& a, const boost::json::value& b) {      // (3 and 3.0 are the same)
@@ -497,22 +489,21 @@ static bool same_value(const boost::json::value& a, const boost::json::value& b)
 }
 
 AutoRow::AutoRow(int least, int most) : spin_(new QSpinBox), note_(new FormNote) {
-    auto* row = new QHBoxLayout(this);
-    flush(row);
+    auto* row = new WrapRow(this);
     spin_->setRange(least - 1, most);
     spin_->setSpecialValueText("automatic");
-    spin_->setMinimumWidth(spin_->sizeHint().width() + 8);    // (macOS draws the word against the left edge)
     QObject::connect(spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { emit_all(on_changed); });
     row->addWidget(spin_);
+    row->join();
     row->addWidget(note_, 1);
 }
 
 AutoRow::AutoRow() : combo_(new QComboBox), note_(new FormNote) {
-    auto* row = new QHBoxLayout(this);
-    flush(row);
+    auto* row = new WrapRow(this);
     combo_->addItem("automatic");
     QObject::connect(combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { emit_all(on_changed); });
     row->addWidget(combo_);
+    row->join();
     row->addWidget(note_, 1);
 }
 

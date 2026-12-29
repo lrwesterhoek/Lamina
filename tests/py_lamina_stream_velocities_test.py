@@ -1,4 +1,4 @@
-"""lamina stream-velocities (src/analysis/tool_stream_velocities.cc): every stream at chosen points of a PS-DTFE output, on a sheet
+"""lamina stream-velocities (src/analysis/tools/tool_stream_velocities.cc): every stream at chosen points of a PS-DTFE output, on a sheet
 folded once along x (three streams in half of the box, one in the rest, each half the mean density), where the density, the velocity
 and the start of each stream are known.
   * the table and the printed lines: counts, densities, velocities, starts, the mean by mass and the dispersion.

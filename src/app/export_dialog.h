@@ -18,7 +18,7 @@
 #include <QSettings>
 #include <QSpinBox>
 
-#include "../analysis/util.h"
+#include "../analysis/base/util.h"
 #include "job_tabs.h"
 #include "widgets.h"
 #include "wrap_row.h"

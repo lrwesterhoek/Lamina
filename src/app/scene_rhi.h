@@ -8,7 +8,7 @@
 #include <memory>
 #include <stdexcept>
 
-#include "../analysis/scene3d.h"
+#include "../analysis/explore/scene3d.h"
 
 class QRhi;
 class QRhiTexture;

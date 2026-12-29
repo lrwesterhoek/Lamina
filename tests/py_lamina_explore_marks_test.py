@@ -1,5 +1,5 @@
 """The Explore map's presets "Caustic skeleton" and "Tides around voids", and the two Overlays rows they tick
-(src/app/explore_preset_overlays.cc, src/analysis/slice_marks.cc), driven offscreen on a small box made here:
+(src/app/explore_preset_overlays.cc, src/analysis/explore/slice_marks.cc), driven offscreen on a small box made here:
   * the skeleton: its lines and dots are where NumPy cuts every triangle and filament of lamina skeleton-mesh with the
     plane, on each axis, at the box's edges and at another smoothing; nothing folded yet is said;
   * the tides: every bar is the first eigenvector of the traceless Hessian of NumPy's own potential, projected on the
@@ -8,7 +8,7 @@
   * the rows and the menu: grey with the reason (no initial conditions, a comparison, a 2D output, only a part of a box),
     remembered, 'none' puts the picture back, freed for a job and made again, asked for where memory is short, there once
     the initial conditions are chosen;
-  * saved figures: the app's own drawer and the script draw the same lines, dots and key.
+  * saved figures: the lines, dots and key drawn, against stored pictures.
 Usage:  python3 tests/py_lamina_explore_marks_test.py      (exit 0 = pass; needs ./lamina and ./lamina-app)"""
 import json
 import os
@@ -19,13 +19,15 @@ from pathlib import Path
 
 import numpy as np
 
-from _app_golden import plain_env
+from _answers import Answers
+from _app_golden import draw_figure, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_marks_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
+answers = Answers("py_lamina_explore_marks_test", TMP)
 NP, N, BOX, H0 = 48, 96, 60.0, 0.6774            # particles and cells a side
 SIM = TMP / "data" / "Waves-Dark"
 ROOT, EARLY = (SIM / f"snapdir_{k:03d}" / "ps_output" for k in (1, 0))
@@ -548,31 +550,24 @@ def ink(path, colour, within=60):
 
 
 def t_figures():
-    """The app's own drawer and the script: as much of each colour, at the same places."""
-    draw = TMP / "drawn"
-    draw.mkdir(exist_ok=True)
-    out = []
-    for name, colours in (("skeleton0", (WALL, SWALLOWTAIL, UMBILIC)), ("tides0", TIDES[2:]), ("tides4", TIDES[2:])):
-        folder = TMP / "figures" / name
-        if not (folder / "figure.json").exists():
-            raise Skip("the checks before made no figure")
-        run("--draw-figure", folder, draw / f"{name}_app.png")
-        p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_explore_figure.py"), str(folder), str(draw / f"{name}_py.png")],
-                           capture_output=True, text=True, timeout=300)
-        assert p.returncode == 0, p.stderr[-2000:]
+    """The skeleton and the tides drawn in a figure, their colours' ink and the picture; the tides in a magnified view too."""
+    steps({"set": {"map_preset": "caustic_skeleton"}}, {"set": {"axis": 2, "index": 48}}, bundle("lines"),
+          {"set": {"map_preset": "tides"}}, bundle("bars"), {"set": {"axis": 0, "index": 30}}, {"zoom_view": 3}, bundle("magnified"))
+    out = 0
+    for name, colours in (("lines", (WALL, SWALLOWTAIL, UMBILIC)), ("bars", TIDES[2:]), ("magnified", TIDES[2:])):
+        f = TMP / "figures" / f"{name}.png"
+        draw_figure(TMP, TMP / "figures" / name, f)
+        answers.picture(name, f)
         has = {rgb(m["colour"]) for o in marks(name)[2] for m in o["lines"] + o["dots"]}
-        for c in (c for c in colours if c in has):
-            a, b = (ink(draw / f"{name}_{who}.png", c) for who in ("app", "py"))
-            assert a > 5e-5 and 0.7 < a / b < 1.4, (name, c, a, b)
-            out.append(f"{a / b:.2f}")
-    assert len(out) >= 4, out
-    return "the app's ink over the script's: " + ", ".join(out)
+        shares = [ink(f, c) for c in colours if c in has]
+        assert min(shares) > 5e-5, (name, shares)
+        answers.hold(f"{name}: the share of each colour, in millionths", [1e6 * s for s in shares], tol=0.3)
+        out += len(shares)
+    assert out >= 4, out
 
 
 if __name__ == "__main__":
     for t in (t_skeleton, t_not_folded, t_tides, t_void_sizes, t_which_way, t_reasons, t_presets_and_state, t_lost_meanwhile, t_job, t_little_memory,
               t_other_file, t_figures):
-        if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
-            continue
-        check(t.__name__, t)
+        (answers.check if t is t_figures else check)(t.__name__, t)
     raise SystemExit(summary())

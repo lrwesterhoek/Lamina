@@ -1,4 +1,4 @@
-// The TreePM force (src/analysis/treepm.cc) against the exact one: an Ewald sum over all particles and all periodic
+// The TreePM force (src/analysis/sim/treepm.cc) against the exact one: an Ewald sum over all particles and all periodic
 // images, for a sample of particles of a Gadget HDF5 snapshot, or of a clustered set of particles of three masses made
 // here (no file given). Prints the error's percentiles; exits 1 when they pass the limits.
 //   treepm_force_check [snapshot] [--mesh N] [--alpha A] [--theta T] [--asmth A] [--rcut R] [--sample N] [--leaf N] [--group N]
@@ -16,9 +16,9 @@
 #include <string>
 #include <vector>
 
-#include "../src/analysis/h5util.h"
-#include "../src/analysis/spectral.h"
-#include "../src/analysis/treepm.h"
+#include "../src/analysis/base/h5util.h"
+#include "../src/analysis/grids/spectral.h"
+#include "../src/analysis/sim/treepm.h"
 #include <omp.h>
 
 using namespace lamina;

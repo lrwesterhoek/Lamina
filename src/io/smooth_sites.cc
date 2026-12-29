@@ -230,7 +230,7 @@ bool readSmoothSites(User_options *userOptions)
     if ( u.psElements != "smooth" ) return false;
     auto const refuse = [](std::string const &why) { throwError( "'--ps-elements smooth' " + why ); };
     if ( u.inputFileType != 105 ) refuse( "reads HDF5 snapshots ('--input-format 105')." );
-    if ( u.regionOn or u.poisson != 0 or u.randomSample >= Real(0.) or u.transformToRedshiftSpaceOn or u.interlace or u.redshiftConeOn
+    if ( u.regionOn or u.poisson != 0 or u.randomSample >= Real(0.) or u.interlace or u.redshiftConeOn
          or not u.scalarDataset.empty() )
         refuse( "takes a snapshot's whole box as it is: no region, redshift space or cone, interlacing, scalar, or a part of the particles." );
     if ( not u.readParticleData[0] or not u.readParticleData[2] ) refuse( "needs the particles' positions and velocities." );
@@ -402,7 +402,6 @@ bool readSmoothSites(User_options *userOptions)
                 after->add( &P->q[3*s] );
             }
         }
-        in.stop();
         nonFinitePositions( bad, N, "Lagrangian (initial) position", u.lagrangianInputFilename );
         if ( twice > 0 )
             throwError( twice, " particle(s) of the Lagrangian file '", u.lagrangianInputFilename, "' repeat an ID another one has." );
@@ -465,7 +464,6 @@ bool readSmoothSites(User_options *userOptions)
                 }
             }
         }
-        in.stop();
     }
     slots = SmoothSlots();   // (IDs with gaps: 8 bytes a particle less while the solver runs)
     nonFinitePositions( bad, N, "position or velocity", u.inputFilename );

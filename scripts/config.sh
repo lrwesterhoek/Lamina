@@ -3,7 +3,7 @@
 # (-s, -d; long forms --sim, --sim-dir). The data root and the simulation have NO default: a run sets LAMINA_DATA_ROOT
 # (require_data_root; -d stands in for it) and names the simulation with -s or LAMINA_SIM (require_simulation).
 # The batch drivers (run_ps_dtfe.sh, run_dtfe.sh, run_ps_pipeline.sh) hand their arguments to 'lamina run'
-# (src/analysis/tool_run.cc), which reads the same variables; so do dtfelib.cli and the Qt app.
+# (src/analysis/tools/tool_run.cc), which reads the same variables; so do dtfelib.cli and the Qt app.
 # Functions only, besides the two settings: nothing here runs or exits when the file is sourced. Everything holds
 # under 'set -u' and runs on bash 3.2 (no associative arrays, no mapfile).
 

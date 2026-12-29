@@ -154,7 +154,6 @@ inline bool psFilterCell(CellT &cell,
                          bool const skipOwnership = false,
                          EarlyReject const &earlyReject = EarlyReject())
 {
-#ifdef TEST_PADDING
     // Skip cells touching a dummy padding vertex.
     {
         bool hasDummy = false;
@@ -162,7 +161,6 @@ inline bool psFilterCell(CellT &cell,
             if (cell->vertex(v)->info().isDummy()) { hasDummy = true; break; }
         if (hasDummy) { return false; }
     }
-#endif
 
     if ( !skipOwnership && !psCellOwned( cell, userOptions ) ) { return false; }
 

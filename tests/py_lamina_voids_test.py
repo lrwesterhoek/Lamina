@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Tests for the compiled void finder, ./lamina voids (src/analysis), against the Python pipeline (dtfelib) on a
-synthetic lognormal field:
-  * --python rebuilds the Python catalogue: minima, contrast, flags, the three R_v, the raw-density radii, distinct and
-    the potential maxima identical; eigenvalues to float32-FFT rounding;
+"""Tests for the compiled void finder, ./lamina voids (src/analysis), on a synthetic lognormal field and on voids whose
+radii are known, against plain NumPy and SciPy sums and against stored numbers (tests/_answers.py):
+  * --python, the rules of older catalogues: the numbers those had, stored; the minima, the crossing, the 0.8 radius and the
+    ridge of the smoothed density; the distinct voids;
   * the default rules: the same gate without its largest-axis clause, on underdense minima only, half-depth semi-axes, the first ridge past R_v, the
     Hessian in double precision (also on an odd grid);
+  * a compensated void's three radii against its profile's integral; how far out the search looks;
   * the raw-density radii against a count of every cell of the sphere, on a lumpy field that sampled shells get wrong;
   * --coarsen searches the means of a grid's blocks, whatever its unit;
   * the catalogue file is reused, --json carries the Explore keys, --cache-dir writes nothing beside the data,
@@ -23,9 +24,13 @@ from pathlib import Path
 
 import numpy as np
 
-from _harness import REPO, Skip, check, peak_bytes, setup, summary
+import _plain_sums as plain
+from _answers import Answers
+from _harness import REPO, Skip, check, data_root, peak_bytes, setup, summary
+from _synthetic import offsets, snapshot
 
 TMP = Path(setup("lamina_voids_", paths=("python",), mpl_agg=False))
+answers = Answers("py_lamina_voids_test", TMP, packed=True)
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for
 os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -74,31 +79,56 @@ def read_h5(path):
     return cat, pm, attrs
 
 
-_REF = {}
+def smoothed(rho, sigma=SIGMA):
+    """The density contrast after lamina's Gaussian, in single precision as it searches it."""
+    from scipy import ndimage
+    return ndimage.gaussian_filter((rho - rho.mean()) / rho.mean(), sigma, mode="wrap")
 
 
-def python_reference():
-    """The Python pipeline's catalogue of RHO, as void_outlines / the cache build it (ref: tests' own copy of the steps)."""
-    if _REF:
-        return _REF
-    from dtfelib import config, pipeline, raw_radius, catalog, gridtools as dtfe
-    config.FIELD_RESOLUTION, config.CELL_SIZE, config.BOX_SIZE = N, BOX / N, BOX
-    config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE = SIGMA, FOOTPRINT
-    delta_s = dtfe.smooth_field(dtfe.calculate_density_contrast(RHO), sigma=SIGMA)
-    cat = pipeline.build_void_catalog(delta_s, pipeline.hessian_from_field(delta_s))
-    wr = np.asarray(cat["well_resolved"]).astype(bool)
-    coords = np.asarray(cat["coords"])
-    raw = raw_radius.raw_radii_cells(RHO, coords[wr], reach_cells=raw_radius.RAW_REACH_FRAC * N)
-    rc = raw_radius.recentred_radii_cells(RHO, coords[wr], raw["r_cells"], np.asarray(cat["r_v_cells"])[wr])
-    r_v = catalog.r_v_mpc(cat)
-    phi = pipeline.potential_from_delta(delta_s, BOX, float(np.mean(RHO)))
-    _REF.update({k: np.asarray(v) for k, v in cat.items()})
-    _REF.update({f"raw08_{k}": np.asarray(v) for k, v in raw.items()})
-    _REF.update({f"raw08rc_{k}": np.asarray(v) for k, v in rc.items()})
-    _REF["distinct"] = catalog.distinct_mask(cat, wr & np.isfinite(r_v), N)
-    _REF["phi_maxima"] = np.argwhere(phi == dtfe.box_filter(phi, FOOTPRINT, mode="wrap", maximum=True))
-    _REF["delta_s"] = delta_s
-    return _REF
+def radii_of(ds, coords, sigma=SIGMA, first_ridge=False):
+    """Around the cells 'coords' of the smoothed contrast: where the shells' mean first rises to 0, where the enclosed contrast first
+    rises to -0.8, and the shells' highest mean (or the first maximum from the crossing on); in cells, NaN where there is none.
+    Shells of 128 points every sigma / 5, out to 24 sigma or a sigma less than half the box."""
+    step, n = sigma / 5, len(ds)
+    r = np.arange(int(min(24 * sigma, n / 2 - sigma) / step) + 1) * step
+    f = np.column_stack([ds[tuple(coords.T)].astype(float), plain.shells(ds, coords, np.tile(r[1:], (len(coords), 1)), 128).mean(-1)])
+    slope = np.diff(f) / np.diff(r)
+    part = (f[:, :-1] - slope * r[:-1]) * np.diff(r ** 3) / 3 + slope * np.diff(r ** 4) / 4
+    inside = np.column_stack([f[:, 0], 3 * np.cumsum(part, axis=1) / r[1:] ** 3])
+    out = np.full((3, len(coords)), np.nan)
+    for i, (p, d) in enumerate(zip(f, inside)):
+        if p[0] >= 0:
+            continue
+        for k, (v, level) in enumerate(((p, 0.0), (d, -0.8))):
+            up = np.flatnonzero(v[1:] >= level)
+            if v[0] < level and up.size:
+                j = up[0] + 1
+                out[k, i] = r[j - 1] + step * (level - v[j - 1]) / (v[j] - v[j - 1])
+        top = np.argmax(p[1:]) + 1
+        if first_ridge:
+            up = np.flatnonzero(p[1:] >= 0)
+            at = [j for j in range(up[0] + 1, len(r) - 1) if p[j - 1] <= p[j] > p[j + 1]] if up.size else []
+            top = at[0] if at else len(r) - 1
+        if top < len(r) - 1:
+            bend = p[top - 1] - 2 * p[top] + p[top + 1]
+            out[2, i] = r[top] + (np.clip(0.5 * (p[top - 1] - p[top + 1]) / bend, -0.5, 0.5) * step if bend < 0 else 0)
+    return dict(zip(("r_v_cells", "r_v_delta08_cells", "r_v_ridge_cells"), out))
+
+
+def near(name, a, b, atol=1e-9):
+    assert np.allclose(a, b, rtol=0, atol=atol, equal_nan=True), f"{name} differs by {np.nanmax(np.abs(a - b)):.2e}: {a} vs {b}"
+
+
+SHAPE = ("eigenvalues", "eigenvectors", "semi_axes", "axis_ratios", "bbks_params", "fit_ellipticity", "fit_prolateness", "orientations", "r_eff_mpc")
+
+
+def hold(key, path, tol):
+    """A catalogue against the stored one; the ellipsoids, of the Fourier transform's precision, for the resolved voids alone (of
+    axes without their sign)."""
+    cat, _, _ = read_h5(path)
+    answers.table(key, path, [f"voids/{k}" for k in SHAPE])
+    wr = cat["well_resolved"].astype(bool)
+    answers.hold(f"{key}, ellipsoids", {k: np.abs(cat[k][wr]) if k in ("eigenvectors", "orientations") else cat[k][wr] for k in SHAPE}, tol)
 
 
 def same(name, a, b):
@@ -108,32 +138,33 @@ def same(name, a, b):
 
 
 def t_python_rules():
-    ref = python_reference()
+    """The catalogue of the older rules is the stored one, which the Python that they came from had too; its columns are what they say."""
+    from scipy import ndimage
     lamina("--python", out=TMP / "py.h5")
     cat, pm, attrs = read_h5(TMP / "py.h5")
-    same("coords", cat["coords"], ref["coords"])
-    for k in ("delta_values", "deep", "well_resolved", "positions_mpc", "r_v_cells", "r_v_delta08_cells",
-              "r_v_ridge_cells", "distinct"):
-        same(k, cat[k], ref[k])
-    wr = ref["well_resolved"].astype(bool)
-    for k in ("r_cells", "never_below", "capped", "min_enclosed"):
-        same("raw08_" + k, cat["raw08_" + k][wr], ref["raw08_" + k])
-        same("raw08rc_" + k, cat["raw08rc_" + k][wr], ref["raw08rc_" + k])
-    same("raw08rc_coords", cat["raw08rc_coords"][wr], ref["raw08rc_coords_rc"])
-    same("potential maxima", pm, ref["phi_maxima"])
-    # the Hessian: FFTW against pocketfft, both float32
-    ev, er = cat["eigenvalues"], ref["eigenvalues"]
-    err = np.max(np.abs(ev - er)) / np.max(np.abs(er))
-    assert err < 1e-3, f"eigenvalues differ by {err:.2e} of the largest"
-    rel = np.abs(cat["semi_axes"][wr] / ref["semi_axes"][wr] - 1)
-    assert np.nanmax(rel) < 1e-2, f"semi-axes differ by {np.nanmax(rel):.2e}"
+    hold("--python", TMP / "py.h5", 1e-4)
+    ds = smoothed(RHO)
+    same("minima", cat["coords"], np.argwhere(ds == ndimage.minimum_filter(ds, FOOTPRINT, mode="wrap")))
+    same("delta_values", cat["delta_values"], ds[tuple(cat["coords"].T)])
+    for k, r in radii_of(ds, cat["coords"]).items():
+        near(k, cat[k], r)
+    # the distinct voids: from the deepest on, those whose centre is not in a deeper one, of radius min(R_v, R_eff)
+    claim = np.fmin(cat["r_v_cells"], np.prod(cat["semi_axes"], axis=1) ** (1 / 3) / (BOX / N))
+    claim[cat["well_resolved"] == 0] = np.nan
+    left = plain.apart(cat["coords"], claim, np.argsort(cat["delta_values"], kind="stable"), N)
+    same("distinct", np.flatnonzero(cat["distinct"]), left[np.isfinite(cat["r_v_cells"][left])])
+    k = 2 * np.pi * np.fft.fftfreq(N)
+    k2 = k[:, None, None] ** 2 + k[:, None] ** 2 + k ** 2
+    k2[0, 0, 0] = np.inf
+    phi = -np.fft.ifftn(np.fft.fftn(ds.astype(float)) / k2).real
+    same("potential maxima", pm, np.argwhere(phi == ndimage.maximum_filter(phi, FOOTPRINT, mode="wrap")))
     assert attrs["size_rule"] == "curvature" and attrs["ridge_rule"] == "global" and attrs["hessian"] == "float", \
         "the --python rules are not recorded"
 
 
 def t_default_rules():
-    ref = python_reference()
     lamina(out=TMP / "new.h5")
+    hold("the default rules", TMP / "new.h5", 1e-6)
     cat, _, attrs = read_h5(TMP / "new.h5")
     if not (TMP / "py.h5").is_file():
         lamina("--python", out=TMP / "py.h5")
@@ -159,36 +190,12 @@ def t_default_rules():
     want = (BOX / N) * np.sqrt(np.abs(cat["delta_values"].astype(np.float64))[:, None] / lam)
     rel = np.abs(cat["semi_axes"][wr] / want[wr] - 1)
     assert rel.max() < 1e-6, f"semi-axes are not at half the depth ({rel.max():.2e})"
-    # the ridge: the first maximum of the shell profile at or past the crossing shell
-    from dtfelib.profiles import fibonacci_sphere, shell_means
-    from dtfelib import void_radius
-    ds = ref["delta_s"]
-    step = void_radius.R_V_STEP_SIGMA * SIGMA
-    radii = np.arange(1, int(void_radius.r_v_reach_cells(SIGMA, N) / step) + 1) * step
-    k = radii.size
+    # the ridge: the first maximum of the shells' mean from the crossing on
+    ds = smoothed(RHO)
     co = cat["coords"]
-    v0 = ds[co[:, 0], co[:, 1], co[:, 2]].astype(np.float64)
-    todo = np.nonzero(v0 < 0)[0]
-    sh = shell_means(ds, np.repeat((co[todo] + 0.5) / N, k, axis=0), np.tile(radii, todo.size),
-                     fibonacci_sphere(void_radius.R_V_DIRS)).reshape(todo.size, k)
-    prof = np.concatenate([v0[todo, None], sh], axis=1)
-    r_all = np.concatenate([[0.0], radii])
-    ridge = np.full(len(co), np.nan)
-    for i, p in zip(todo, prof):
-        up = np.nonzero(p[1:] >= 0)[0]
-        if not up.size:
-            continue
-        for j in range(up[0] + 1, k):
-            if p[j] >= p[j - 1] and p[j] > p[j + 1]:
-                c = p[j - 1] - 2 * p[j] + p[j + 1]
-                off = 0.5 * (p[j - 1] - p[j + 1]) / c if c < 0 else 0.0
-                ridge[i] = r_all[j] + np.clip(off, -0.5, 0.5) * step
-                break
-    got = cat["r_v_ridge_cells"]
-    assert np.array_equal(np.isfinite(got), np.isfinite(ridge)), "the ridge is defined for other minima"
-    m = np.isfinite(ridge)
-    assert np.allclose(got[m], ridge[m], rtol=0, atol=1e-9), f"ridge differs by {np.max(np.abs(got[m] - ridge[m])):.2e}"
-    assert (ridge[m] >= cat["r_v_cells"][m] - step).all(), "a ridge inside R_v"
+    ridge = radii_of(ds, co, first_ridge=True)["r_v_ridge_cells"]
+    near("the ridge", cat["r_v_ridge_cells"], ridge)
+    assert np.isfinite(ridge).sum() > 5 and not (ridge < cat["r_v_cells"] - SIGMA / 5).any(), "a ridge inside R_v"
     assert attrs["size_rule"] == "half_depth" and attrs["gate_rule"] == "curvature" and attrs["ridge_rule"] == "first_after_crossing"
     # the Hessian in double: the eigenvalues as numpy's float64 transform of the same float32 contrast gives them
     true = _double_eigenvalues(ds, co)
@@ -285,6 +292,86 @@ def _double_eigenvalues(ds, co):
     return np.linalg.eigvalsh(H)
 
 
+def search(name, delta, *args):
+    """The catalogue of a contrast on a grid of cells of 1 Mpc, hardly smoothed."""
+    root = snapshot(TMP / name / "snapdir_099", 0, len(delta), density=1 + delta)
+    p = subprocess.run([str(LAMINA), "voids", str(root), "--footprint", "9", "--no-extrema", "-o", str(TMP / f"{name}.h5"), *args],
+                       capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0, p.stderr[-400:]
+    return read_h5(TMP / f"{name}.h5")
+
+
+def t_known_radii():
+    """A compensated void, delta = -d (1 - r^2 / 64) exp(-r^2 / 72), and beyond it matter that thins out by 1e-4 a cell: the three
+    radii are those of its profile, also through the box's faces; a shallow one has no -0.8 radius."""
+    r = np.linspace(0, 40, 400001)
+    for c, depth in (((40, 50, 30), 0.95), ((40, 50, 30), 0.5), ((2, 1, 90), 0.95), ((2, 1, 90), 0.5)):
+        rho = lambda x: 1 - depth * (1 - x ** 2 / 64) * np.exp(-x ** 2 / 72) - 1e-4 * x       # noqa: E731
+        grid = rho(np.sqrt((offsets(96, c) ** 2).sum(axis=0)))
+        f = rho(r) / grid.mean() - 1
+        inside = 3 * np.cumsum(f * r ** 2) * r[1] / np.maximum(r, r[1]) ** 3
+        cat, _, _ = search("known", grid - 1, "--smooth-cells", "0.3")
+        i = np.flatnonzero((cat["coords"] == c).all(axis=1))
+        assert len(i) == 1, cat["coords"][:5]
+        near("R_v", cat["r_v_cells"][i], [r[np.argmax(f >= 0)]], 0.05)
+        near("the ridge", cat["r_v_ridge_cells"][i], [r[np.argmax(f)]], 0.15)
+        # (0.2: the enclosed contrast is flat there, and the interpolated shells near the centre 0.013 above the profile)
+        near("the -0.8 radius", cat["r_v_delta08_cells"][i], [r[1:][np.argmax(inside[1:] >= -0.8)] if depth > 0.8 else np.nan], 0.2)
+
+
+def t_known_raw_radii():
+    """rho = a + 0.15 r^2 / 64 within 8 cells and 1 outside: the enclosed contrast reaches -0.8 where the profile's integral says, whatever
+    the smoothing that found the void, through the box's faces and with a dense cell on its centre; never in a shallow void; not
+    within reach in one of half the box. Where a neighbour draws the smoothed minimum away, the re-centred one is back at the centre."""
+    n, middle, corner, shallow, pulled = 96, (30, 40, 50), (1, 0, 94), (70, 20, 50), (60, 75, 20)
+    delta = np.zeros((n,) * 3)
+    for c, a in ((middle, 0.05), (corner, 0.05), (shallow, 0.4), (pulled, 0.05)):
+        r2 = (offsets(n, c) ** 2).sum(axis=0)
+        delta[r2 < 64] = a + 0.15 * r2[r2 < 64] / 64 - 1
+        inside = (r2 < 64).sum()
+    beside = ((offsets(n, (69, 75, 20)) ** 2).sum(axis=0) < 81) & (delta == 0)
+    delta[beside] = -0.8
+    delta[corner] = 2
+    r = np.sqrt((offsets(n, pulled) ** 2).sum(axis=0)).ravel()
+    mean = np.cumsum((1 + delta.ravel()[np.argsort(r)]) / (1 + delta.mean())) / np.arange(1, r.size + 1)
+    reaches = (np.argmax(mean >= 0.2) * 3 / 4 / np.pi) ** (1 / 3)
+    found = {}
+    for smooth in (3, 4):
+        cat, _, _ = search(f"bowls{smooth}", delta, "--smooth-cells", str(smooth))
+        row = {c: np.flatnonzero((cat["coords"] == c).all(axis=1)) for c in (middle, corner, shallow)}
+        assert all(len(i) == 1 for i in row.values()), (smooth, row)
+        out = 1 / (1 + delta.mean())                           # (the matter outside over the box's mean)
+        want = (3 / (4 * np.pi) * inside * 0.86 * out / (out - 0.2)) ** (1 / 3)
+        near("a void's raw radius", cat["raw08_r_cells"][row[middle]], [want], 0.1)
+        near("through the faces, a dense cell on the centre", cat["raw08_r_cells"][row[corner]], [want], 0.1)
+        assert cat["raw08_never_below"][row[shallow]].all() and np.isnan(cat["raw08_r_cells"][row[shallow]]).all()
+        found[smooth] = cat["r_v_delta08_cells"][row[middle]][0]
+        off = np.linalg.norm(cat["coords"] - np.array(pulled), axis=1)
+        i = off.argmin()
+        assert smooth - 2 <= off[i] < 6 and np.array_equal(cat["raw08rc_coords"][i], pulled), (off[i], cat["raw08rc_coords"][i])
+        near("the way back", cat["raw08rc_offset_cells"][i], off[i], 1e-6)
+        near("the radius about it", cat["raw08rc_r_cells"][i], reaches, 0.15)
+    assert np.isnan(found[4]) or abs(found[4] - found[3]) > 0.3, found           # the smoothed density's radius does move
+    r = np.sqrt((offsets(64, (20, 20, 20)) ** 2).sum(axis=0))
+    cat, _, _ = search("half", np.where(r < 30, 0.05 + 1e-4 * r, 3) / np.where(r < 30, 0.05 + 1e-4 * r, 3).mean() - 1, "--smooth-cells", "4")
+    i = np.flatnonzero((cat["coords"] == 20).all(axis=1))
+    assert len(i) == 1 and cat["raw08_capped"][i].all() and np.isnan(cat["raw08_r_cells"][i]).all(), cat["coords"][:5]
+
+
+def t_reach():
+    """The search looks out to 24 smoothing lengths, or to one less than half the box: a void of 20 of them has its radius, one that
+    reaches the mean density a cell before half the box has none. delta = -0.3 exp(-r^2 / s^2), in matter that thins out."""
+    for n, c, smooth, s, reach in ((128, (60, 70, 3), 2, 20.8, 48), (48, (24, 24, 24), 1, 20, 23), (48, (24, 24, 24), 1, 40, 23)):
+        rho = lambda x: 1 - 0.3 * np.exp(-(x / s) ** 2) - 1e-5 * x                             # noqa: E731
+        grid = rho(np.sqrt((offsets(n, c) ** 2).sum(axis=0)))
+        r = np.linspace(0, n / 2, 64001)
+        want = r[np.argmax(rho(r) >= grid.mean())]
+        cat, _, attrs = search("wide", grid - 1, "--smooth-cells", str(smooth))
+        i = np.flatnonzero((cat["coords"] == c).all(axis=1))
+        assert len(i) == 1 and attrs["reach_cells"] == reach, (cat["coords"][:5], attrs["reach_cells"])
+        near(f"R_v of {want:.1f} cells", cat["r_v_cells"][i], [want if want < reach else np.nan], 0.3)      # (the smoothing widens it)
+
+
 def t_odd_grid():
     """An odd number of cells per side (no Nyquist plane): the Hessian at the minima (evaluated there only, not by
     whole-grid transforms) is still numpy's float64 one."""
@@ -300,8 +387,7 @@ def t_odd_grid():
                        timeout=300)
     assert p.returncode == 0, p.stderr[-300:]
     cat, _, attrs = read_h5(TMP / "odd.h5")
-    from dtfelib import gridtools as dtfe
-    ds = dtfe.smooth_field(dtfe.calculate_density_contrast(rho), sigma=SIGMA)
+    ds = smoothed(rho)
     co = cat["coords"]
     assert len(co) > 5, f"only {len(co)} minima on the odd grid"
     true = _double_eigenvalues(ds, co)
@@ -548,8 +634,8 @@ def t_sparse():
 
     for sigma in (2.5, 5.0):
         run(sigma, "--no-raw", "-o", d / f"s{sigma}.h5"), run(sigma, "--sparse", "--no-raw", "-o", d / f"s{sigma}_sparse.h5")
-        plain, sparse = read_h5(d / f"s{sigma}.h5"), read_h5(d / f"s{sigma}_sparse.h5")
-        assert not {"window_rule", "distinct_rule"} & set(plain[2]) and "r_half_cells" not in plain[0], plain[2]
+        usual, sparse = read_h5(d / f"s{sigma}.h5"), read_h5(d / f"s{sigma}_sparse.h5")
+        assert not {"window_rule", "distinct_rule"} & set(usual[2]) and "r_half_cells" not in usual[0], usual[2]
         assert sparse[2]["window_rule"] == "sigma" and sparse[2]["distinct_rule"] == "measured", sparse[2]
         want, got = {tuple(c) for c in window(contrast(sigma), sigma / 2)}, {tuple(map(int, c)) for c in sparse[0]["coords"]}
         assert got <= want and len(want) - len(got) <= 1 + len(want) // 50, (sigma, len(want), len(got))    # (or with a trace <= 0)
@@ -570,14 +656,7 @@ def t_sparse():
     for i in np.nonzero(ok)[0][:30]:                 # r_half: the mean over a sphere of that radius is half the depth
         m = ndimage.map_coordinates(f, (c[i] + u * meas["r_half_cells"][i]).T, order=1, mode="grid-wrap").mean()
         assert abs(m - dl[i] / 2) < .04 * abs(dl[i]), (i, m, dl[i])
-    kept = []
-    for i in np.argsort(dl.astype(float), kind="stable"):
-        if np.isfinite(own[i]):
-            x = c[kept] - c[i]
-            x -= n * np.rint(x / n)
-            if not kept or not (np.sqrt((x ** 2).sum(1)) < own[kept]).any():
-                kept.append(i)
-    want = np.isin(np.arange(len(c)), kept) & np.isfinite(rv)
+    want = np.isin(np.arange(len(c)), plain.apart(c, own, np.argsort(dl, kind="stable"), n)) & np.isfinite(rv)
     assert np.array_equal(meas["distinct"] > 0, want), (int(meas["distinct"].sum()), int(want.sum()))
     few, many = int(fit["distinct"].sum()), int(want.sum())
     assert many > 50 and few < 5, (few, many)        # (the hole's shell mean never reaches the box's mean: no R_v, only the fit)
@@ -604,7 +683,7 @@ def t_sparse():
     a, b = int(read_h5(d / "o.h5")[0]["distinct"].sum()), int(cat["distinct"].sum())
     assert np.isnan(cat["r_half_cells"][ok]).any() and a < 5 and b > 30, (a, b)
     # what it does not go with, and an older program, which knows neither rule, does not take the file for its own
-    assert at["format"] == "lamina-voids-2" and plain[2]["format"] == "lamina-voids-1", at["format"]
+    assert at["format"] == "lamina-voids-2" and usual[2]["format"] == "lamina-voids-1", at["format"]
     for tool, more, word in (("voids", ("--python",), "not with --sparse"), ("voids", ("--footprint", "5"), "not with --sparse"),
                              ("fields", (), "no --sparse"), ("fate", (str(grid), "-o", str(d / "x.h5")), "no --sparse"),
                              ("track", ("-o", str(d / "x.h5")), "no --sparse")):
@@ -785,9 +864,26 @@ def t_part_of_a_box():
             assert "part of the box" in str(e), e
 
 
+def t_tng100():
+    """TNG100-3-Dark at z = 0 under the older rules: 83 distinct voids of a median radius of 7.419 Mpc (77 and 6.938 Mpc with a search
+    that stops at 15 smoothing lengths, within which 88 minima have no crossing), the -0.8 sphere inside it, the ridge outside."""
+    from dtfelib.cli import sim_dir
+    snap = sim_dir("TNG100-3-Dark", data_root()) / "snapdir_099"
+    if not snap.is_dir():
+        raise Skip("TNG100-3-Dark's snapshot 99 is not on this disk")
+    subprocess.run([str(LAMINA), "voids", str(snap), "--python", "--no-extrema", "--cache-dir", str(TMP), "-o", str(TMP / "tng100.h5")],
+                   check=True, timeout=3600)
+    cat, _, attrs = read_h5(TMP / "tng100.h5")
+    each = [np.median(cat[k][cat["distinct"] == 1]) * attrs["cell_mpc"] for k in ("r_v_delta08_cells", "r_v_cells", "r_v_ridge_cells")]
+    assert cat["distinct"].sum() == 83 and abs(each[1] - 7.419) < 0.01 and each == sorted(each), (cat["distinct"].sum(), each)
+
+
 if __name__ == "__main__":
-    for name, fn in (("--python rebuilds the Python catalogue", t_python_rules),
-                     ("default rules: underdense gate, half-depth axes, first ridge, double Hessian", t_default_rules),
+    answers.check("--python: the older catalogues' numbers, and what its columns mean", t_python_rules, required=True)
+    answers.check("default rules: underdense gate, half-depth axes, first ridge, double Hessian", t_default_rules, required=True)
+    for name, fn in (("a compensated void's three radii against its profile", t_known_radii),
+                     ("voids in even matter: the raw -0.8 radius, never or not within reach, the re-centred one", t_known_raw_radii),
+                     ("how far out the search of the radii looks", t_reach),
                      ("the raw-density radii: every cell of the sphere counted", t_raw_radii),
                      ("an odd grid: the Hessian at the minima is still the float64 one", t_odd_grid),
                      ("catalogue reused, --json for Explore", t_reuse_and_json),
@@ -804,4 +900,5 @@ if __name__ == "__main__":
                      ("no multi-stream cell: no region, and no more memory", t_all_single_stream),
                      ("a window's grids are refused, a region's are placed, by the programs' note beside them", t_part_of_a_box)):
         check(name, fn, required=True)
+    check("TNG100-3-Dark at z = 0 (LAMINA_DATA_ROOT): the distinct voids and their radii", t_tng100, missing=(FileNotFoundError,), data_backed=True)
     sys.exit(summary())

@@ -249,12 +249,8 @@ inline bool readFlatWindow(std::string const &path, std::string const &descripto
     typedef typename std::remove_reference<decltype( V[0]->info() )>::type Info;
     reals( DEN, 1, [](Info &i, int, Real const x) { i.setDensity( x ); } );
     reals( WEIGHT, 1, [](Info &i, int, Real const x) { i.setWeight( x ); } );
-#ifdef VELOCITY
     reals( VEL, noVelComp, [](Info &i, int const j, Real const x) { i.velocity( j ) = x; } );
-#endif
-#ifdef SCALAR
     reals( SCAL, noScalarComp, [](Info &i, int const j, Real const x) { i.scalar( j ) = x; } );
-#endif
     ok = ok and file.elements( h.off[PID], 8, vert, [&](size_t const k, char const *p) { uint64_t x; std::memcpy( &x, p, 8 ); V[k]->info().setParticleID( x ); } );
     ok = ok and file.elements( h.off[DEGREE], 4, vert, [&](size_t const k, char const *p) { std::memcpy( &V[k]->info().psDegree(), p, 4 ); } );
     if ( not ok ) return false;

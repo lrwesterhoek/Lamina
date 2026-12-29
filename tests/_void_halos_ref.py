@@ -1,4 +1,4 @@
-"""A NumPy reference for lamina void-halos (src/analysis/tool_voidhalos.cc), for tests/py_lamina_void_halos_test.py: given
+"""A NumPy reference for lamina void-halos (src/analysis/tools/tool_voidhalos.cc), for tests/py_lamina_void_halos_test.py: given
 the voids the table lists (catalogue rows, centres, radii), the halos (h-free Mpc and Msun, particle counts) and the density
 grid, every count, expectation, stack, band, fit, census, random sphere, mass function and nearest-void match the command
 writes, computed independently (brute force, no cell list) with the same arithmetic where rounding decides a bin."""

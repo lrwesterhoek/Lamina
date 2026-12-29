@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina fate (src/analysis/tool_fate.cc) against dtfelib/lagrangian.py, the numbers plot_void_fate.py
-computed itself, on three synthetic snapshot folders (lognormal densities that drift a little, merged particle files
-whose particles move and are stored in another order each time) with catalogues under --python:
-  * the followed voids (void_sample), the descendant pool and its capped spheres (void_pool, void_spheres);
-  * the links, streamed (link_stream against void_members of the followed spheres), plain and --exclusive, read in
-    one chunk or many; the classes (classify), the chained survival (chain_survival) and the direct link;
-  * the link cache: reused, rebuilt with --relink and for other voids; left-out snapshots and refusals.
+"""Tests for ./lamina fate (src/analysis/tools/tool_fate.cc) on three synthetic snapshot folders (lognormal densities that drift a
+little, merged particle files whose particles move and are stored in another order each time) and on voids whose fate is built in:
+  * the followed voids, the descendant pool and its capped spheres, from the catalogues' columns;
+  * the links, the classes, the chained survival and the direct link, plain and --exclusive, read in one chunk or many, against
+    every particle's distance to every centre (NumPy), and against stored numbers (tests/_answers.py);
+  * one void of each fate, one across the box's faces;
+  * the link cache: reused, rebuilt with --relink and for other voids; left-out snapshots and refusals; plot_void_fate.py.
 Usage:  python3 tests/py_lamina_fate_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 
+import _plain_sums as plain
+from _answers import Answers
 from _harness import REPO, Skip, check, setup, summary
+from _synthetic import dips, snapshot
 
-TMP = Path(setup("lamina_fate_", paths=("python", "python/plot", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_fate_", paths=("python", "python/plot"), mpl_agg=True))
+answers = Answers("py_lamina_fate_test", TMP)
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
 os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -28,6 +33,8 @@ NP = 28                                       # NP^3 particles
 F32 = 2.5e-7                                  # a float32 step, relative
 SIM = TMP / "SIM"
 CACHE = TMP / "links"
+RADII = {"snap*_pool_radii": (3e-6, 0)}       # (R_eff over the box)
+CLASSES = ["survive", "merge", "split", "vanish", "unresolved"]
 
 
 def snapdir(s):
@@ -116,68 +123,71 @@ def same(name, a, b):
                              f"{b[tuple(i)]!r})")
 
 
-def reference(t, exclusive):
-    """lagrangian.py on lamina's catalogues: the voids, spheres, links (streamed), classes and chains of the table."""
-    from dtfelib import lagrangian as L
-    snaps = []
-    for j in range(int(t["@n_snaps"])):
-        cat = catalogue(t[f"@snap{j}_catalogue"])
-        n = int(t[f"@snap{j}_n_grid"])
-        rows = L.void_sample(cat, n)
-        pool_rows, r = L.void_pool(cat, n, rows, sigma_cells=float(t[f"@snap{j}_sigma_cells"]))
-        pc, pr = L.void_spheres(cat, n, pool_rows, r)
-        # a pool radius from R_eff, (a b c)^(1/3) in float32, may be one float32 step from numpy's (its SIMD pow):
-        # within that, the links below are made with lamina's radii, so they test the links alone
-        assert np.allclose(t[f"snap{j}_pool_radii"], pr, rtol=F32, atol=0), j
-        pr = np.asarray(t[f"snap{j}_pool_radii"], dtype=np.float64)
-        path = snapdir(SNAPS[j]) / f"combined_{SNAPS[j]:03d}.hdf5"
-        snaps.append(dict(cat=cat, n=n, rows=rows, pool_rows=pool_rows, pc=pc, pr=pr, k=rows.size, path=path))
-    for s in snaps:
-        s["members"] = L.void_members(s["path"], s["pc"][:s["k"]], s["pr"][:s["k"]], exclusive)
-    links, fates = [], []
-    for a, b in zip(snaps[:-1], snaps[1:]):
-        lk = L.link_stream([a["members"]], b["path"], b["pc"], b["pr"], exclusive, n_sample=b["k"],
-                           keep_sample=False)[0][0]
-        links.append(lk)
-        fates.append(L.classify(lk))
-    direct = None
-    if t["@has_direct"]:
-        a, b = snaps[int(t["@direct_a"])], snaps[int(t["@direct_b"])]
-        lk = L.link_stream([a["members"]], b["path"], b["pc"], b["pr"], exclusive, n_sample=b["k"],
-                           keep_sample=False)[0][0]
-        direct = (lk, L.classify(lk))
-    return snaps, links, fates, direct
+def spheres(cat, n, sigma_cells):
+    """The followed voids' rows, then every other void's with a radius, the centres and the radii in the box's units: R_v for the
+    followed, the smaller of R_v and (a b c)^(1/3) for the others; none beyond 15 smoothing lengths."""
+    r_v, resolved = cat["r_v_cells"], cat["well_resolved"].astype(bool)
+    r_eff = np.where(resolved, np.prod(cat["semi_axes"], axis=1) ** (1 / 3), np.nan) / cat["cell_mpc"]
+    followed = np.flatnonzero(resolved & np.isfinite(r_v) & cat["distinct"].astype(bool))
+    claim = np.fmin(r_v, r_eff)
+    others = np.setdiff1d(np.flatnonzero(claim > 0), followed)
+    rows = np.concatenate([followed, others])
+    r = np.minimum(np.concatenate([r_v[followed], claim[others]]), 15 * max(sigma_cells, 1.0))
+    return len(followed), rows, (cat["coords"][rows] + 0.5) / n, r / n
 
 
-def check_link(pre, t, lk):
-    for k in ("prog", "desc", "count", "n_prog_members", "n_desc_members"):
-        same(f"{pre}link_{k}", t[f"{pre}link_{k}"], getattr(lk, k))
-    assert int(t[f"@{pre}link_n_desc_sample"]) == lk.n_followed(), pre
+def particles(path):
+    """The positions in the box's units, in the order of their numbers."""
+    import h5py
+    with h5py.File(path, "r") as f:
+        order = np.argsort(f["PartType1/ParticleIDs"][()])
+        return np.mod(f["PartType1/Coordinates"][()].astype(float) / f["Header"].attrs["BoxSize"], 1.0)[order]
 
 
-def check_fate(pre, t, fate, a, b):
-    from dtfelib import lagrangian as L
-    for k in ("cls", "desc", "n_split", "n_main"):
-        same(f"{pre}{k}", t[f"{pre}{k}"], fate[k])
-    same(f"{pre}in_sample", t[f"{pre}in_sample"].astype(bool), fate["in_sample"])
-    for k in ("f_desc", "f_max", "f_second", "f_sample"):
-        same(f"{pre}{k}", t[f"{pre}{k}"], fate[k])
-    same(f"{pre}class_counts", t[f"{pre}class_counts"], [int((fate["cls"] == i).sum()) for i in range(len(L.CLASSES))])
-    # the census line's numbers (plot_void_fate's old _vanish_note and direct-link fraction)
-    v = fate["cls"] == L.CLASSES.index("vanish")
-    med = float(np.median(fate["f_max"][v])) if v.any() else np.nan
-    assert np.array_equal(t[f"@{pre}vanish_f_max_median"], med, equal_nan=True), (pre, t[f"@{pre}vanish_f_max_median"], med)
-    assert int(t[f"@{pre}vanish_no_member"]) == int((fate["f_max"][v] == 0).sum()), pre
-    alive = float(np.isin(fate["cls"], (0, 1)).mean()) if fate["cls"].size else np.nan
-    assert np.array_equal(t[f"@{pre}survive_fraction"], alive, equal_nan=True), (pre, t[f"@{pre}survive_fraction"], alive)
-    d = fate["desc"]
-    same(f"{pre}desc_row", t[f"{pre}desc_row"], np.where(d >= 0, b["pool_rows"][np.maximum(d, 0)], -1))
-    same(f"{pre}desc_in_sample", t[f"{pre}desc_in_sample"], np.where(d >= 0, fate["in_sample"].astype(int), -1))
+def fate(count, members, followed):
+    """What becomes of each void, from count[void, later void], the members they share, over its own members: a followed void with half
+    of them is the descendant, else the void with the most; two voids with one descendant merge; a quarter in each of two is a split."""
+    f = count / np.maximum(members, 1)[:, None]
+    ranked = np.sort(f, axis=1)[:, ::-1]
+    sample = f[:, :followed].max(axis=1)
+    desc = np.where(sample >= 0.5, f[:, :followed].argmax(axis=1), f.argmax(axis=1))
+    f_desc = f[np.arange(len(f)), desc]
+    main = f_desc >= 0.5
+    n_main = np.where(main, np.bincount(desc[main], minlength=f.shape[1])[desc], 0)
+    n_split = (f >= 0.25).sum(axis=1)
+    desc = np.where(f_desc > 0, desc, -1)
+    kept = (desc >= 0) & (desc < followed)
+    cls = np.select([main & ~kept, main & (n_main > 1), main, n_split > 1], [4, 1, 0, 2], 3)
+    return {"cls": cls, "desc": desc, "in_sample": kept, "f_desc": f_desc, "f_max": ranked[:, 0], "f_second": ranked[:, 1], "f_sample": sample,
+            "n_split": n_split, "n_main": n_main}
+
+
+def check_fate(pre, t, a, b):
+    """One interval of the table, between two of check_table's snapshots."""
+    of_a, of_b = a["held"][:, :a["k"]].astype(int), b["held"].astype(int)
+    members, count = of_a.sum(axis=0), of_a.T @ of_b
+    want = fate(count, members, b["k"])
+    prog, desc = np.nonzero(count)
+    for k, v in (("prog", prog), ("desc", desc), ("count", count[prog, desc]), ("n_prog_members", members), ("n_desc_members", of_b.sum(axis=0))):
+        same(f"{pre}link_{k}", t[f"{pre}link_{k}"], v)
+    assert int(t[f"@{pre}link_n_desc_sample"]) == b["k"], pre
+    for k, v in want.items():
+        same(f"{pre}{k}", t[f"{pre}{k}"], v)
+    cls, d = want["cls"], want["desc"]
+    same(f"{pre}class_counts", t[f"{pre}class_counts"], np.bincount(cls, minlength=5))
+    gone = want["f_max"][cls == 3]
+    same(f"{pre}vanish_f_max_median", t[f"@{pre}vanish_f_max_median"], np.median(gone) if gone.size else np.nan)
+    assert int(t[f"@{pre}vanish_no_member"]) == (gone == 0).sum(), pre
+    same(f"{pre}survive_fraction", t[f"@{pre}survive_fraction"], np.isin(cls, (0, 1)).mean())
+    same(f"{pre}desc_row", t[f"{pre}desc_row"], np.where(d >= 0, b["rows"][d], -1))
+    same(f"{pre}desc_in_sample", t[f"{pre}desc_in_sample"], np.where(d >= 0, want["in_sample"], -1))
+    near = members / (NP ** 3 * 4 / 3 * np.pi * a["r"][:a["k"]] ** 3) - 1
+    assert np.allclose(t[f"{pre}enclosed_delta"], near, rtol=0, atol=1e-12), pre
+    return want
 
 
 def check_census(t):
-    """The census figure's class fractions by R_v / sigma and central delta: plot_void_fate's old numpy (edges from the
-    data, np.digitize, a bin's fraction 0 when empty)."""
+    """The census figure's class fractions by R_v / sigma and central delta (edges from the data, a bin's fraction 0 when empty)."""
     n = int(t["@n_intervals"])
     sigma = float(t["@snap0_sigma_mpc"])
     assert t["@census_sigma_mpc"] == sigma
@@ -203,43 +213,43 @@ def check_census(t):
 
 
 def check_table(t, exclusive):
-    from dtfelib import lagrangian as L
-    assert list(t["@classes"]) == list(L.CLASSES), t["@classes"]
-    assert bool(t["@exclusive"]) == exclusive
+    assert list(t["@classes"]) == CLASSES and bool(t["@exclusive"]) == exclusive, t["@classes"]
     check_census(t)
-    snaps, links, fates, direct = reference(t, exclusive)
-    for j, s in enumerate(snaps):
+    snaps = []
+    for j, s in enumerate(SNAPS):
         pre = f"snap{j}_"
-        same(pre + "rows", t[pre + "rows"], s["rows"])
-        same(pre + "pool_rows", t[pre + "pool_rows"], s["pool_rows"])
-        same(pre + "radii", t[pre + "radii"], s["pr"][:s["k"]])
-        cell = float(t[f"@{pre}cell_mpc"])
-        same(pre + "r_v_mpc", t[pre + "r_v_mpc"], np.asarray(s["cat"]["r_v_cells"], float)[s["rows"]] * cell)
-        same(pre + "pos_mpc", t[pre + "pos_mpc"].reshape(-1, 3), (s["cat"]["coords"][s["rows"]] + 0.5) * cell)
+        cat = catalogue(t[f"@{pre}catalogue"])
+        k, rows, at, r = spheres(cat, N, float(t[f"@{pre}sigma_cells"]))
+        same(pre + "rows", t[pre + "rows"], rows[:k])
+        same(pre + "pool_rows", t[pre + "pool_rows"], rows)
+        # (R_eff in single precision may be a step off numpy's; within that, the particles are counted with lamina's radii)
+        assert np.allclose(t[pre + "pool_radii"], r, rtol=F32, atol=0), j
+        r = t[pre + "pool_radii"]
+        same(pre + "radii", t[pre + "radii"], r[:k])
+        same(pre + "r_v_mpc", t[pre + "r_v_mpc"], cat["r_v_cells"][rows[:k]] * cat["cell_mpc"])
+        same(pre + "pos_mpc", t[pre + "pos_mpc"].reshape(-1, 3), (cat["coords"][rows[:k]] + 0.5) * cat["cell_mpc"])
         assert int(t[f"@{pre}n_particles"]) == NP ** 3
-    classes = set()
-    for i, (lk, fate) in enumerate(zip(links, fates)):
-        check_link(f"int{i}_", t, lk)
-        check_fate(f"int{i}_", t, fate, snaps[i], snaps[i + 1])
-        a = snaps[i]
-        vol = 4.0 / 3.0 * np.pi * a["pr"][:a["k"]] ** 3
-        # R^3: numpy's pow (SIMD here) and libm's may differ in the last bit
-        assert np.allclose(t[f"int{i}_enclosed_delta"], lk.n_prog_members / (NP ** 3 * vol) - 1.0, rtol=0, atol=1e-12)
-        classes |= {L.CLASSES[c] for c in fate["cls"]}
-    for i in range(len(fates)):
-        alive = L.chain_survival(fates[i:])
-        assert t["chain_n"][i] == alive.size and t["chain_frac"][i] == (alive.mean() if alive.size else np.nan), i
-    assert direct is not None
-    check_link("direct_", t, direct[0])
-    check_fate("direct_", t, direct[1], snaps[int(t["@direct_a"])], snaps[int(t["@direct_b"])])
-    return classes
+        x = particles(snapdir(s) / f"combined_{s:03d}.hdf5")
+        snaps.append(dict(k=k, rows=rows, r=r, held=plain.held(x, at, r, k if exclusive else None)))
+    assert exclusive == all((s["held"].sum(axis=1) <= 1).all() for s in snaps), "no two spheres share a particle"
+    fates = [check_fate(f"int{i}_", t, a, b) for i, (a, b) in enumerate(zip(snaps, snaps[1:]))]
+    for i in range(len(fates)):                              # the voids still there after every step from the i-th on
+        at, alive = np.arange(snaps[i]["k"]), np.ones(snaps[i]["k"], bool)
+        for f in fates[i:]:
+            alive &= np.isin(f["cls"][at], (0, 1))
+            at = np.where(alive, f["desc"][at], 0)
+        assert t["chain_n"][i] == alive.size and t["chain_frac"][i] == alive.mean(), i
+    assert t["@has_direct"] and (t["@direct_a"], t["@direct_b"]) == (0, 2)
+    check_fate("direct_", t, snaps[0], snaps[2])
+    return {CLASSES[c] for f in fates for c in f["cls"]}
 
 
 def t_links():
-    """Plain members, the links read in one chunk and in 1000-particle chunks: lagrangian.py's numbers."""
+    """Plain members, the links read in one chunk and in 1000-particle chunks."""
     out = TMP / "fate.h5"
     run(out, "--ref-snap", 33, "--no-link-cache")
     t = read_table(out)
+    answers.table("three snapshots, --python", out, loose=RADII)
     classes = check_table(t, False)
     assert len(classes) >= 3, classes                     # the synthetic run is not all one class
     assert t["snaps"].tolist() == list(SNAPS) and np.allclose(t["redshift"], ZS)
@@ -252,11 +262,61 @@ def t_links():
     print(f"        classes seen: {sorted(classes)}")
 
 
+def t_wide_void():
+    """The particles of a void wider than 15 smoothing lengths are those within these; its R_v stays."""
+    rho = dips(N, [((24, 24, 24), 8.0, 0.8)], 0)
+    x = (24.5 + np.array([[0, 0, 14.9], [14.9, 0, 0], [0, 15.1, 0], [0, 0, -17]])) / N
+    t = two_snapshots(TMP / "WIDE", {33: rho, 50: rho}, (x, x), np.random.default_rng(3), 1.0)
+    assert len(t["snap0_r_v_mpc"]) == 1 and 18 < t["snap0_r_v_mpc"][0] < 20 and np.allclose(t["snap0_radii"], 15 / N), (t["snap0_r_v_mpc"], t["snap0_radii"])
+    assert t["int0_link_n_prog_members"].tolist() == [2] == t["int0_link_count"].tolist() and t["int0_cls"].tolist() == [0], t["int0_link_n_prog_members"]
+
+
 def t_exclusive():
     """--exclusive: each particle to its nearest centre in R_v units, followed voids first."""
     out = TMP / "fate_excl.h5"
     run(out, "--ref-snap", 33, "--exclusive", "--no-link-cache", "--chunk", 2500)
+    answers.table("three snapshots, --python --exclusive", out, loose=RADII)
     check_table(read_table(out), True)
+
+
+def two_snapshots(root, densities, positions, draw, *rules):
+    """The table of two snapshots made by hand: densities by number, the same particles' positions in the box's units, stored in another order."""
+    import h5py
+    for (snap, rho), x in zip(densities.items(), positions):
+        snapshot(root / f"snapdir_{snap:03d}", 2.0 if snap == 33 else 1.0, BOX, density=rho)
+        order = draw.permutation(len(x))
+        with h5py.File(root / f"snapdir_{snap:03d}" / f"combined_{snap:03d}.hdf5", "r+") as f:
+            f["PartType1/Coordinates"] = (x[order] * BOX * 1000).astype(np.float32)
+            f["PartType1/ParticleIDs"] = order.astype(np.uint64) + 7
+            f["Header"].attrs["NumPart_ThisFile"] = np.array([0, len(x), 0, 0, 0, 0])
+    lamina(*(root / f"snapdir_{snap:03d}" for snap in densities), "-o", root / "fate.h5", "--no-link-cache", "--smooth-mpc", *rules)
+    return read_table(root / "fate.h5")
+
+
+def t_known_fates():
+    """One void of each fate: its 400 particles are in one later void, with those of another in one, 40 per cent each in two, in a
+    minimum above the mean density that is not followed, in none. The first void lies across the box's faces."""
+    root = TMP / "KNOWN"
+    corner, a, b, c, d, e = (1, 1, 47), (12, 14, 24), (26, 14, 24), (40, 14, 24), (12, 32, 24), (30, 36, 8)
+    later = {"kept": (2, 47, 1), "both": (19, 14, 24), "left": (40, 14, 17), "right": (40, 14, 32), "above": (30, 36, 10)}
+    empty = (36, 32, 34)
+    void = lambda at: (at, 2.0, 0.8)                       # noqa: E731
+    clouds = {corner: [("kept", 400)], a: [("both", 400)], b: [("both", 400)], c: [("left", 160), ("right", 160), (empty, 80)],
+              d: [(empty, 400)], e: [("above", 400)]}
+    draw = np.random.default_rng(3)
+    around = lambda at, m: np.mod((np.array(at) + 0.5 + draw.uniform(-0.8, 0.8, (m, 3))) / N, 1.0)       # noqa: E731
+    before = np.concatenate([around(at, 400) for at in clouds])
+    after = np.concatenate([around(later.get(to, to), m) for to_all in clouds.values() for to, m in to_all])
+    densities = {33: dips(N, [void(at) for at in clouds], 0.02),
+                 50: dips(N, [*(void(later[k]) for k in ("kept", "both", "left", "right")), (later["above"], 3.0, -1.2), (later["above"], 1.5, 1.3)], 0.02)}
+    t = two_snapshots(root, densities, (before, after), draw, 1.5, "--python")
+    got = {tuple(at): i for i, at in enumerate((t["snap0_pos_mpc"].reshape(-1, 3) - 0.5).round().astype(int).tolist())}
+    assert set(clouds) <= set(got), got
+    i = [got[at] for at in clouds]
+    assert [CLASSES[c] for c in t["int0_cls"][i]] == ["survive", "merge", "merge", "split", "vanish", "unresolved"], t["int0_cls"][i]
+    assert np.allclose(t["int0_f_max"][i], [1, 1, 1, 0.4, 0, 1]) and np.allclose(t["int0_f_second"][i][3], 0.4), t["int0_f_max"][i]
+    assert t["int0_n_main"][i].tolist() == [1, 2, 2, 0, 0, 1] and t["int0_n_split"][i].tolist() == [1, 1, 1, 2, 0, 1]
+    assert (t["int0_link_n_prog_members"][i] == 400).all() and t["int0_desc"][i[4]] == -1
 
 
 def t_cache():
@@ -297,6 +357,9 @@ def t_script():
     finally:
         (config.BOX_SIZE, config.FIELD_RESOLUTION, config.CELL_SIZE, config.SMOOTHING_SIGMA_CELLS,
          config.SMOOTHING_SIGMA_MPC, config.FOOTPRINT_SIZE) = saved
+    said = subprocess.run([sys.executable, F.__file__, "--help"], capture_output=True, text=True, check=True).stdout
+    assert all(o in said for o in ("--ref-snap", "--snaps", "--out", "--exclusive")), said
+    assert [F.name_tag(*g) for g in (("ps", "ps_output."), ("ps", None), ("dtfe", "output."), ("ps", "ps_mw."))] == ["", "", "_dtfe", "_ps_mw"]
     drawn = {f.stem for f in out.glob("*.png")}
     assert drawn == {f"fate_census_{k}" for k in ("counts", "survival", "by_size", "by_depth")} == {f.stem for f in out.glob("*.pdf")}, drawn
     z = np.load(out / "fate_census.npz")
@@ -339,9 +402,10 @@ def t_left_out_and_refusals():
 
 
 def main():
-    print("lamina fate against dtfelib/lagrangian.py")
-    check("followed voids, pool spheres, streamed links, classes, chains, direct link (1 and many chunks)", t_links)
-    check("--exclusive members", t_exclusive)
+    answers.check("followed voids, pool spheres, streamed links, classes, chains, direct link (1 and many chunks)", t_links)
+    answers.check("--exclusive members", t_exclusive)
+    check("one void of each fate", t_known_fates)
+    check("a void wider than 15 smoothing lengths: its members within these", t_wide_void)
     check("the link cache: reused, --relink, other voids", t_cache)
     check("left-out snapshots and refusals", t_left_out_and_refusals)
     check("plot_void_fate.py draws lamina fate's table (figure, csv, npz)", t_script)

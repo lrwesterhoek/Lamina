@@ -15,8 +15,8 @@
 #include <QWidget>
 class QShowEvent;
 
-#include "../analysis/explore_data.h"
-#include "../analysis/runlog.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/runs/runlog.h"
 #include "looks.h"
 
 class QLabel;

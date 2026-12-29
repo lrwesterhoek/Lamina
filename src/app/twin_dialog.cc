@@ -15,11 +15,11 @@
 #include <QSpinBox>
 #include <QTimer>
 
-#include "../analysis/jobs.h"
-#include "../analysis/run_layout.h"
-#include "../analysis/runlog.h"
-#include "../analysis/twin_presets.h"
-#include "../analysis/util.h"
+#include "../analysis/jobs/jobs.h"
+#include "../analysis/runs/run_layout.h"
+#include "../analysis/runs/runlog.h"
+#include "../analysis/runs/twin_presets.h"
+#include "../analysis/base/util.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -488,10 +488,10 @@ void TwinDialog::ask_needs() {
     if (key == asked_) return;                               // (answered, or being answered)
     asked_ = key;
     refused_ = false;
-    if (t.folder.empty()) return ask_->stop(), needs_->set("");
-    if (needs_->text().isEmpty()) needs_->set("…");
+    if (t.folder.empty()) return ask_->stop(), needs_->say("");
+    if (needs_->said().isEmpty()) needs_->say("…");
     ask_->start(a, [this](int code, const std::string&, const QString& err) {
-        needs_->set(code == 0 ? needs_text(err) : refusal(err));
+        needs_->say(code == 0 ? needs_text(err) : refusal(err));
         refused_ = code != 0;
         refresh();
     });

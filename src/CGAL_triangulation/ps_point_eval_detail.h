@@ -415,11 +415,9 @@ inline bool standardCell(Cell_handle &cell, OwnBox const &own, double rho[NO_DIM
                          double vel[NO_DIM+1][noVelComp], PosReal eulerPos[NO_DIM+1][NO_DIM],
                          PosReal rawPos[NO_DIM+1][NO_DIM])
 {
-#ifdef TEST_PADDING
     // skip cells touching a dummy padding-test vertex
     for (int v = 0; v <= NO_DIM; ++v)
         if (cell->vertex(v)->info().isDummy()) return false;
-#endif
 
     // vertex DTFE densities must be positive to interpolate the linear profile
     for (int v = 0; v <= NO_DIM; ++v)
@@ -459,10 +457,9 @@ inline bool standardCell(Cell_handle &cell, OwnBox const &own, double rho[NO_DIM
 
 #endif // PHASE_SPACE
 
-// The per-triangulation workers (ps_point_eval.cc), which the servers call per request and partition.
+// The per-triangulation workers (ps_point_eval.cc, besides those of triangulation.h), which the servers call per request and partition.
 #ifdef PHASE_SPACE
-void interpolatePoints_phaseSpace(DT &dt, User_options &userOptions);
-// The same from partitions' flat meshes, all at once. Points that make a grid: from every kept cell of a mesh, or only those of
+// interpolatePoints_phaseSpace from partitions' flat meshes, all at once. Points that make a grid: from every kept cell of a mesh, or only those of
 // 'list'; loose points: from the mesh's 'tree' (ps_point_flat.h), or without one from its own index. In 2D from the listed cells or
 // every one, the points in buckets (at least 'bucketFloor' layers per axis). 'done': called after a partition's last share of the
 // work, by the thread that had it. ps_point_eval.cc
@@ -477,7 +474,6 @@ struct FlatWork
 };
 void interpolatePoints_phaseSpaceFlat(std::vector<FlatWork> const &work, int const bucketFloor);
 #else
-void interpolatePoints_standard(DT &dt, User_options &userOptions);
 void interpolatePoints_standardOwn(DT &dt, User_options &userOptions, psPointEvalDetail::OwnBox const &own);
 #endif
 

@@ -1,4 +1,4 @@
-// What the 3D view draws over or instead of its volume (view3d_draw.h; explore_3d.py's View3D).
+// What the 3D view draws over or instead of its volume (view3d_draw.h).
 #include "view3d_draw.h"
 
 #include <QPainterPath>

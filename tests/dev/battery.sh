@@ -38,9 +38,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-PY_SUITES="dtfelib:py_dtfelib_test void_core:py_void_core_test profiles:py_profiles_test population:py_population_test
-           environment:py_environment_test fate:py_fate_test convergence:py_convergence_test sizefn:py_size_function_test
-           vic:py_vic_test meanfield:py_meanfield_test"
+PY_SUITES="dtfelib:py_dtfelib_test profiles:py_profiles_test population:py_population_test environment:py_environment_test
+           convergence:py_convergence_test meanfield:py_meanfield_test"
 selected() { [ -z "$ONLY" ] || [[ "$ONLY" == *",$1,"* ]]; }
 if [ "$LIST" = 1 ]; then
     for s in build build_d build_2d ci_core ci_double ci_2d padding_d auto_tune_d; do echo "$s"; done

@@ -1,25 +1,27 @@
-"""The Explore map's contour lines in C++ (src/analysis/explore_contours.cc, `lamina explore view` ops contours and
-level_plan) against the launcher's tests/reference/gui/contours.py, which it replaces: the levels of every kind of map (the
+"""The Explore map's contour lines (src/analysis/explore/explore_contours.cc, `lamina explore view` ops contours and level_plan). Against
+stored answers (tests/golden/answers/py_lamina_explore_contours_test.json.xz, _answers.py): the levels of every kind of map (the
 density's ladder around its mean, the stream count's even counts, round steps elsewhere; log and linear, a comparison,
-every position of the level slider), the slider's factor and old stops, the line colours, and marching squares on
-planes small and large (block-averaged above 256 a side), with NaN holes and saddles, clipped and in image pixels.
+every position of the level slider), the slider's factor and old stops, the line colours. Against what a contour line is:
+marching squares on planes small and large (block-averaged above 256 a side), with NaN holes and saddles, clipped and in image pixels.
 Usage:  python3 tests/py_lamina_explore_contours_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
 
 import numpy as np
 
+from _answers import Answers, checks
 from _app_golden import AppGolden
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_contours_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_contours_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
-import contours as C  # noqa: E402
 
 words = AppGolden("py_lamina_explore_contours_test", TMP)
+answers = Answers("py_lamina_explore_contours_test", TMP, packed=True)
 
 
 def lamina_view(reqs):
@@ -64,24 +66,10 @@ def t_levels():
                       "detail": detail, "stop": float(rng.uniform(-4, 4)), "raw": float(10 ** rng.uniform(-8, 8)),
                       "cmap": str(rng.choice(["viridis", "tab10", "magma", "coolwarm"]))})
     got = lamina_view(cases)
-    bad = []
-    for r, g in zip(cases, got):
-        p = C.level_plan(r["field"], (r["lo"], r["hi"]), r["log"], r["compare"], r["detail"])
-        want = {"levels": p["levels"], "mean": p["mean"], "below": p["below"], "above": p["above"], "step": p["step"],
-                "factor": p["factor"]}
-        gp = g["plan"]
-        # the stream count's levels on a log map are numpy's log10 (1 ulp from libm's on x86)
-        rel = 4e-16 if r["field"] == "streams" and r["log"] else 0.0
-        ok = same(gp["levels"], want["levels"], rel) and all(
-            (gp[k] is None and want[k] is None) or (gp[k] is not None and want[k] is not None and same(gp[k], want[k]))
-            for k in ("mean", "below", "above", "step", "factor"))
-        ok = ok and g["factor"] == C.factor(r["detail"], r["field"], r["compare"])
-        ok = ok and g["from_stop"] == C.from_stop(r["stop"], r["field"])
-        ok = ok and bool(g["why_not"]) == bool(C.why_not(r["field"], r["cmap"], r["compare"]))
-        ok = ok and same(g["nice"], C._nice_step(r["raw"]))
-        if not ok:
-            bad.append((r, g, {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in want.items()}))
-    assert not bad, json.dumps(bad[:4], default=str)[:3000] + f"\n{len(bad)} of {len(cases)}"
+    # a row for each plan: its numbers (no value: NaN) as _answers.checks has them
+    answers.hold("level plans", [[bool(g["why_not"]), *checks([math.nan if v is None else num(v) for v in (
+        *g["plan"]["levels"], *(g["plan"][k] for k in ("mean", "below", "above", "step", "factor")), g["factor"], g["from_stop"], g["nice"])])[1:]]
+        for g in got])
     n = sum(len(g["plan"]["levels"]) for g in got)
     return f"{len(cases)} plans, {n} levels"
 
@@ -144,8 +132,13 @@ def edge_value(sv, p):
     return sv[i0, j0] * (1 - t) + sv[i0 + 1, j0] * t
 
 
+def scaled(v, log):
+    """The values that a map's colours show: log10 of those above 0, the rest at the least of them."""
+    return np.log10(np.where(v > 0, v, np.where(np.isnan(v), np.nan, v[v > 0].min()))) if log else v
+
+
 def t_lines():
-    """every map kind: levels / colours as contours.py; at full resolution every point is the level's
+    """every map kind: levels / colours as stored; at full resolution every point is the level's
     crossing of a grid edge, every crossed edge is on exactly one line once, lines step cell to cell"""
     rng = np.random.default_rng(6)
     shapes = [(2, 2), (3, 9), (40, 40), (64, 50), (257, 120), (300, 300)]
@@ -155,7 +148,7 @@ def t_lines():
         field = str(rng.choice(["density", "streams", "divergence", "caustic"]))
         v = plane(rng, n0, n1, field)
         log = bool(field in ("density", "streams") and rng.random() < 0.5)
-        sv = C.scaled(v, log)
+        sv = scaled(v, log)
         fin = sv[np.isfinite(sv)]
         lo, hi = (float(np.percentile(fin, 1)), float(np.percentile(fin, 99))) if fin.size else (0.0, 1.0)
         reqs.append(req(v, field, lo, hi, log=log, cmap=str(rng.choice(["viridis", "magma", "RdBu_r"])),
@@ -165,21 +158,13 @@ def t_lines():
         planes.append(v)
     got = lamina_view(reqs)
     bad, nlines, npts = [], 0, 0
+    answers.hold("lines", [g and {k: np.ravel([num(x) for x in np.ravel(g[k])]) for k in ("levels", "colours", "solid")} for g in got])
     for r, v, g in zip(reqs, planes, got):
-        w = C.map_lines(v, r["field"], (r["lo"], r["hi"]), r["log"], r["cmap"], r["compare"], 1 << 20, r["detail"])
-        if (w is None) != (g is None):
-            bad.append((r["field"], r["rows"], "None on one side"))
+        if g is None:
             continue
-        if w is None:
-            continue
-        if not same(g["levels"], w["levels"]) or not same(g["colours"], w["colours"]):
-            bad.append((r["field"], r["rows"], "levels/colours"))
-            continue
-        if not same(g["solid"], C.solid_colours(w["levels"], (r["lo"], r["hi"]), r["cmap"]), 1e-15):
-            bad.append((r["field"], r["rows"], "solid colours"))
         if g["factor"] != 1:
             bad.append((r["rows"], r["cols"], "factor", g["factor"]))
-        sv = np.asarray(C.scaled(v, r["log"]), float)
+        sv = scaled(v, r["log"])
         for li, (L, lines, img) in enumerate(zip(g["levels"], g["lines"], g["image"])):
             L = num(L)
             n = 0
@@ -399,7 +384,7 @@ def t_styles_labels():
 
 
 def t_thinning():
-    """crowded levels thinned (choice 25): a deep, narrow well on a log density map; at 8 screen pixels a cell and
+    """crowded levels thinned: a deep, narrow well on a log density map; at 8 screen pixels a cell and
     3 pixels the least spacing, no cell keeps more than 3 levels' lines, the kept points are the full lines' points,
     the mean line and the lines away from the well are untouched"""
     i, j = np.meshgrid(np.arange(120), np.arange(100), indexing="ij")
@@ -444,10 +429,9 @@ def t_thinning():
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
-    check("the levels of every kind of map, the slider's factor and old stops, why not, round steps "
-          "(lamina explore view level_plan == contours.py)", t_levels, required=True)
-    check("contour lines: levels and colours as contours.py; every point a level crossing, every crossed "
-          "edge once, image pixels", t_lines, required=True)
+    answers.check("the levels of every kind of map, the slider's factor and old stops, why not, round steps "
+                  "(lamina explore view level_plan)", t_levels, required=True)
+    answers.check("contour lines: levels and colours; every point a level crossing, every crossed edge once, image pixels", t_lines, required=True)
     words.check("the contour lines' tooltip, and why a map has none", t_words, required=True)
     check("saddle cells joined by the asymptotic decider", t_saddles, required=True)
     check("line lengths per level as contourpy's", t_contourpy, required=True)
@@ -455,7 +439,7 @@ def main():
           required=True)
     check("periodic planes: lines across the edges, a corner loop folded into parts", t_periodic, required=True)
     check("reference line thicker, levels below dashed, labels", t_styles_labels, required=True)
-    check("crowded levels thinned to a readable spacing (choice 25), the rest untouched", t_thinning, required=True)
+    check("crowded levels thinned to a readable spacing, the rest untouched", t_thinning, required=True)
     return summary()
 
 

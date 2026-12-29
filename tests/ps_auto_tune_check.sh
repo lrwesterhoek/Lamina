@@ -523,13 +523,15 @@ run_w() {  # $1 = log; the rest = extra flags
 }
 run_w "${TMP}/at_w.log"
 mw=$("${PY}" - "${TMP}/at_w.log" <<'PYEOF'
-import re, sys
+import os, re, sys
 m = re.search(r"memory model\s*:\s*([\d.]+) GB predicted \(auto-tune\) vs ([\d.]+) GB measured", open(sys.argv[1]).read())
-print(f"{m.group(1)} {m.group(2)}" if m else "none none")
+threads = int(os.environ.get("OMP_NUM_THREADS", "").split(",")[0] or os.cpu_count())
+print(f"{m.group(1)} {m.group(2)} {1.5 * float(m.group(2)) + threads * 20 / 1024:.2f}" if m else "none none none")
 PYEOF
 )
-check_ok "W a window+exact run's prediction covers its peak (predicted / measured GB: ${mw}; at most 1.5x)" \
-      "$(echo "${mw}" | awk '$1 != "none" && $1 >= $2 && $1 <= 1.5*$2 {ok=1} END{print ok ? 1 : 0}')"
+# (20 MB a thread are booked for the deposit's own blocks; macOS gives them back sooner, and counts 4 MB)
+check_ok "W a window+exact run's prediction covers its peak (predicted / measured / most GB: ${mw}; at most 1.5x and 20 MB a thread)" \
+      "$(echo "${mw}" | awk '$1 != "none" && $1 >= $2 && $1 <= $3 {ok=1} END{print ok ? 1 : 0}')"
 rm -f "${TMP}"/at_w*
 
 # ---------- (Y) dynamic concurrency: more partitions in flight when the memory holds them, same grids ----------

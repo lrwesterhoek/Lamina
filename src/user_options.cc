@@ -350,7 +350,6 @@ void User_options::addOptions(po::options_description &allOptions,
                     "the value at the cell centre:\n"
 #endif
                     "  density = \tthe density (the default is 'density_a').\n"
-#ifdef VELOCITY
                     "  velocity = \tthe velocity.\n"
                     "  gradient = \tits gradient; divergence, shear and vorticity = its parts.\n"
                     "  velocityStd_a = \tthe standard deviation of the velocity in a cell ('--average-method 2').\n"
@@ -364,11 +363,8 @@ void User_options::addOptions(po::options_description &allOptions,
                     "and '.a_velVortRho' (3D, exact).\n"
                     "  (The velocity, gradient and scalar fields are volume-weighted over the streams in a cell.)\n"
 #endif
-#endif
-#ifdef SCALAR
                     "  scalar = \tthe particles' scalar value ('--scalar-dataset').\n"
                     "  scalarGradient = \tits gradient.\n"
-#endif
             )
             ("mean-density", po::value<Real>(&averageDensity), "divide the density by this value instead of the mean density of the box"
 #ifdef PHASE_SPACE
@@ -570,9 +566,6 @@ void User_options::addOptions(po::options_description &allOptions,
                     "wins.")
             ("verbose,v", po::value<int>(&(this->verboseLevel))->default_value( Env::verboseLevel() ), "the run log: 0 errors only, 1 the short log (the default), 2 every step, 3 everything; "
                     "'--verbose' alone is 3. LAMINA_VERBOSE=2 and 3 do the same.")
-#ifdef REDSHIFT_SPACE
-            ("redshiftSpace", po::value< std::vector<Real> >()->multitoken(), "not available: the run stops with an error.")
-#endif
             ;
 
 
@@ -598,8 +591,10 @@ void User_options::addOptions(po::options_description &allOptions,
 #endif
 #ifdef PHASE_SPACE
             ("ps-no-mass-flux", po::bool_switch(&(this->psNoMassFlux)), "leave out '.a_massFluxDiv', to save memory.")
-            ("ps-no-diagnostics", po::bool_switch(&(this->psNoDiagnostics)), "leave out '.hidden_streams', '.a_hidden_streams', '.tetTouch' and '.caustic' ('.causticClass' "
-                    "stays), to save memory.")
+            ("ps-no-diagnostics", po::bool_switch(&(this->psNoDiagnostics)), "leave out '.hidden_streams', '.a_hidden_streams' and '.caustic' ('.causticClass' stays), "
+                    "to save memory.")
+            ("ps-diagnostics", po::bool_switch(&(this->psTetTouch)), "with '--exact': also write '.tetTouch', how many tetrahedra touch each cell. It is counted cell by "
+                    "cell, which makes the run several times slower.")
             ("ps-map", po::bool_switch(&(this->psMap)), "the exact density made faster where very many streams overlap: for a fine map of a small region "
                     "such as a cluster ('--grid-window'), quickest with few cells along z. 3D, "
                     "'density_a' alone. Implies '--exact' and '--ps-no-diagnostics'.")
@@ -609,8 +604,6 @@ void User_options::addOptions(po::options_description &allOptions,
                     "for 'lamina stack --method exact'. 3D, periodic, '--exact', 'density_a' alone, with or without "
                     "'--ps-caustics'. Exit status 4: not possible with these options or this memory; nothing was "
                     "written.")
-            ("ps-tet-touch", po::bool_switch(&(this->psTetTouch)), "with '--exact': also write '.tetTouch', how many tetrahedra touch each cell ('--grid-window' "
-                    "runs always do).")
             ("ps-no-stream-average", po::bool_switch(&(this->psNoStreamAverage)), "with '--face-gradient': leave out the average of the streams' own gradients ('.a_velDivStreams', "
                     "'.a_vel*Streams'), to save memory and time. In a non-periodic box the gradient at the edge is "
                     "then 0.")
@@ -628,9 +621,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     "run in partitions writes them as it goes; '--serve --partition' answers from them.")
             ("serve-resident", po::value<int>(&(this->serveResident))->default_value(0), "with '--serve --partition --tessellation-cache': the most partitions held in memory; the others "
                     "are loaded when a request needs them. Default 0: as many as the memory budget holds.")
-#ifdef TEST_PADDING
             ("no-padding-test", "do not test with dummy particles at the edge whether the padding is wide enough.")
-#endif
 #ifdef PHASE_SPACE
             ("ps-lagrangian-padding", po::value<Real>(&(this->psLagPadding)), "the margin of a partition in mean particle spacings, at least 4.2 times '--ps-alpha-shape' "
                     "(default 8; 0: as '--padding').")
@@ -649,6 +640,9 @@ void User_options::addOptions(po::options_description &allOptions,
     hidden.add_options()
             ("input-file", po::value<std::string>(&(this->inputFilename)), "name of the input position file")
             ("output-file", po::value<std::string>(&(this->outputFilename)), "root name of the output file/files")
+#ifdef PHASE_SPACE
+            ("ps-tet-touch", "as '--ps-diagnostics'")
+#endif
             ("gpu", po::bool_switch(&(this->gpuFlag)), "ignored")
             ("gpu-share", po::value<std::string>(&(this->gpuShare)), "ignored")
             ("no-overlap", po::bool_switch(&(this->noOverlapFlag)), "ignored")
@@ -711,7 +705,7 @@ void User_options::helpInformation( po::options_description &visibleOptions, cha
 // '--full-help' groups. A display-only second list, one line an option but for '--field': each
 // declaration must keep the short letter and 'arg' of its real declaration in addOptions, and a '--full-help' name
 // (tests/docs_drift_check.py rule G). The lines keep boost's format ('  -g [ --grid ] arg   text') at 80 columns:
-// tests/run_scripts_check.sh, tests/docs_drift_check.py (help_names) and tests/reference/gui/presets.py (parse_help) read it.
+// tests/run_scripts_check.sh and tests/docs_drift_check.py (help_names) read it.
 void User_options::shortHelp( char *progName )
 {
     // (po::value<std::string>() without a bind target: the line shows 'arg', nothing is stored)
@@ -1044,7 +1038,7 @@ void User_options::printOptions()
     else if ( this->aField.selected() and this->DTFE and not this->Voronoi and not this->averageModeSource.empty() )
         message << "\t grid deposit           : SAMPLED on nSub^" << NO_DIM << " sub-points (" << this->averageModeSource << ")\n";
     // the velocity moments' weighting, in every PS-DTFE run: the readers of a run log (python/dtfelib/io.py
-    // run_velocity_weighting, tests/reference/gui/results.py) take this line as the record that its grids' velocity moments
+    // run_velocity_weighting, src/analysis/runs/runlog.cc) take this line as the record that its grids' velocity moments
     // are volume-weighted
     message << "\t velocity moments       : volume-weighted (the dispersion mass-weighted)\n";
     // the velocity gradient's route (resolveGradientRoute), where a field built on the gradient is computed: the mean flow's
@@ -1113,12 +1107,6 @@ void User_options::printOptions()
     if ( poisson>0 )
         message << "\t Particle positions will be generated randomly. Particle number = " << (NO_DIM==2? poisson*poisson : poisson*poisson*poisson) << ".\n";
 
-#ifdef REDSHIFT_SPACE
-    if ( transformToRedshiftSpaceOn )
-        message << "\t Transforming from position-space to redshift space using the velocity along the direction :  ( " << MESSAGE::printElements( transformToRedshiftSpace, ", " ) << " )\n";
-#endif
-
-
     message << "\n" << MESSAGE::Flush;
     if ( this->gridSize.empty() )
     {
@@ -1151,7 +1139,7 @@ void User_options::sayInitialPositions(bool const inSnapshot) const
 
 
 // The short log's header: what the run reads, makes and how. The lines that a program reads back from a saved log
-// (src/analysis/runlog.cc, python/dtfelib/io.py: command, average, gradient, moments, run mode) begin as the full
+// (src/analysis/runs/runlog.cc, python/dtfelib/io.py: command, average, gradient, moments, run mode) begin as the full
 // header's do.
 void User_options::printShortOptions()
 {
@@ -1495,12 +1483,6 @@ void User_options::resolveAverageMode(po::variables_map &vm)
     int const pin = Env::tristate( "LAMINA_EXACT_AVERAGE" );   // 1 = as '--exact', 0 = as '--sampled', -1 = unset or auto
     bool const otherMethod = vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi");
     Field a = this->aField;   // the '_a' fields the run computes
-#ifndef VELOCITY
-    a.deselectVelocity();
-#endif
-#ifndef SCALAR
-    a.deselectScalar();
-#endif
     bool exact = false;
     std::string source;       // empty: no header line (another method; PS-DTFE: no '_a' field)
 #ifdef PHASE_SPACE
@@ -1530,21 +1512,15 @@ void User_options::resolveAverageMode(po::variables_map &vm)
     // where the default cannot be exact, the reason (the explicit '--exact' is refused there, or samples on a cone)
     char const *noExact = a.velocity_std ? "velocityStd_a has no exact form"
                         : cone ? "a redshift cone grid has no exact form" : nullptr;
-#ifdef MY_SCALAR
-    if ( noExact == nullptr ) noExact = "the MY_SCALAR build has no exact form";
-#endif
     if ( this->sampledFlag ) source = "--sampled";
     else if ( this->exactFlag or pin == 1 )
     {
         exact = true;
         source = this->exactFlag ? "--exact" : "--exact from LAMINA_EXACT_AVERAGE=1";
         // a redshift cone grid samples its '_a' fields (method 2, updateEntries): a warning and the sampled average,
-        // not a refusal -- unless the request is refused anyway (MY_SCALAR, another method, '--average-method 2',
+        // not a refusal -- unless the request is refused anyway (another method, '--average-method 2',
         // velocityStd_a: resolveGradientRoute and readAveragingOptions then say why)
         bool refused = otherMethod or a.velocity_std or ( methodGiven and this->method != 1 );
-#ifdef MY_SCALAR
-        refused = true;
-#endif
         if ( cone and not refused )
         {
             MESSAGE::Warning warning( this->verboseLevel );
@@ -1622,13 +1598,13 @@ void User_options::resolveRunMode(po::variables_map &vm)
 // PS-DTFE's default velocity-gradient route: true = the face gradient wherever the run
 // qualifies (faceGradientBlocker), as in standard DTFE; false = the stream average of each stream's own gradient unless
 // '--face-gradient' or LAMINA_FACE_GRADIENT=1 asks for the face route. The drivers follow it (an empty FACE_GRADIENT
-// passes neither flag); the launcher spells the route out on every job (tests/reference/gui/runspec.py face_gradient_env).
+// passes neither flag); the app spells the route out on every job (src/analysis/jobs/jobs.h).
 static constexpr bool kPsFaceGradientDefault = true;
 #endif
 
 
 // Why the face gradient (the velocity gradient from exact face integrals) is not this run's default route, or "" where it is:
-// it is 3D, on the DTFE interpolant, not in the MY_SCALAR build; PS-DTFE's face sums are integrated beside the exact
+// it is 3D, on the DTFE interpolant; PS-DTFE's face sums are integrated beside the exact
 // deposit, give the gradient of the VOLUME-weighted mean velocity and need every tetrahedron's faces (no halo release), and
 // are its default only while kPsFaceGradientDefault says so. resolveGradientRoute asks only when neither flag nor
 // LAMINA_FACE_GRADIENT decides; the run then keeps the deposit's own gradient and the header's line gives this reason.
@@ -1641,10 +1617,6 @@ std::string User_options::faceGradientBlocker(po::variables_map const &vm) const
         why = "the face gradient is 3D only";
     else if ( otherMethod )
         why = "the face gradient needs the DTFE interpolation method";
-#ifdef MY_SCALAR
-    if ( why.empty() )
-        why = "the MY_SCALAR build has no face gradient";
-#endif
 #ifdef PHASE_SPACE
     if ( why.empty() )
     {
@@ -1746,17 +1718,11 @@ void User_options::resolveGradientRoute(po::variables_map &vm)
             throwError( "'--face-gradient' is 3D only for now; drop it in the 2D build." );
         if ( vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi") )
             throwError( "'--face-gradient' needs the DTFE interpolation method; it is not available with NGP/CIC/TSC/PCS/SPH/Voronoi." );
-#ifdef MY_SCALAR
-        throwError( "'--face-gradient' is not built with MY_SCALAR (the user's scalar keeps one thread and its own path)." );
-#endif
     }
     // exact '_a' averaging (--exact) options, standard binary only: the resolved default is never refused here
     // (resolveAverageMode makes it exact only where none of these applies)
     if ( this->exactAverage )
     {
-#ifdef MY_SCALAR
-        throwError( "'--exact' cannot integrate the user-defined MY_SCALAR function (it is not linear inside a tetrahedron); rebuild without MY_SCALAR or use the sampled averaging." );
-#endif
         // .defaulted(): '--average-method' carries a default_value, so vm.count() alone is always 1
         if ( vm.count("average-method") and not vm["average-method"].defaulted() and this->method != 1 )
             throwError( "'--exact' replaces the sampled averaging and runs on the method-1 scatter topology; drop '--average-method' or pass '--average-method 1'." );
@@ -2083,14 +2049,15 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
         if ( vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi") )
             throwError( "'--exact' (the exact deposit) needs the PS-DTFE interpolation method; it is not available with NGP/CIC/TSC/PCS/SPH/Voronoi." );
     }
-    // '--ps-tet-touch' asks for a file that only the exact deposit counts and that '--ps-no-diagnostics' leaves out:
+    // '--ps-diagnostics' asks for a file that only the exact deposit counts and that '--ps-no-diagnostics' leaves out:
     // said, not silently ignored (psTetTouchOut; the run goes on without the file)
+    if ( vm.count("ps-tet-touch") ) this->psTetTouch = true;
     if ( this->psTetTouch and ( this->psNoDiagnostics or not this->psExactDeposit ) )
     {
         MESSAGE::Warning warning( this->verboseLevel );
         warning << ( this->psNoDiagnostics
-                     ? "'--ps-tet-touch' is ignored: '--ps-no-diagnostics' leaves out '.tetTouch'."
-                     : "'--ps-tet-touch' is ignored: only the exact deposit counts the tetrahedra ('--exact' and an '_a' field)." )
+                     ? "'--ps-diagnostics' is ignored: '--ps-no-diagnostics' leaves out '.tetTouch'."
+                     : "'--ps-diagnostics' is ignored: only the exact deposit counts the tetrahedra ('--exact' and an '_a' field)." )
                 << MESSAGE::EndWarning;
     }
 
@@ -2270,9 +2237,6 @@ void User_options::checkExactExtras(po::variables_map &vm)
     if ( otherMethod or vm.count("redshift-cone") or this->psServe )
         return refuse( kAll, they( kAll ) + " " + need( kAll ) + " the DTFE interpolation on a regular grid ('--grid'), not "
                        "another method, a redshift cone or '--serve'" );
-#ifdef MY_SCALAR
-    return refuse( kAll, std::string( "the MY_SCALAR build does not make " ) + ( they( kAll ) == "it" ? "it" : "them" ) );
-#endif
 #ifdef PHASE_SPACE
     if ( not this->psExactDeposit )
         return refuse( kAll, they( kAll ) + " " + need( kAll ) + " the exact deposit ('--exact', the default); this run "
@@ -2363,7 +2327,7 @@ void User_options::readRedshiftConeOptions(po::variables_map &vm)
 }
 
 
-// Reads the additional options: NGP/CIC/TSC/PCS/SPH/Voronoi, '--interlace', units, verbosity and '--redshiftSpace'.
+// Reads the additional options: NGP/CIC/TSC/PCS/SPH/Voronoi, '--interlace', units and verbosity.
 void User_options::readAdditionalOptions(po::variables_map &vm)
 {
     if ( vm.count("ngp") )
@@ -2459,40 +2423,12 @@ void User_options::readAdditionalOptions(po::variables_map &vm)
         lowerBoundCheck( poisson, size_t(1), "value of option '--poisson'" );
 #endif
     }
-#ifdef REDSHIFT_SPACE
-    if ( vm.count("redshiftSpace") )
-    {
-        // the transform itself is not implemented -- nothing under src/ reads these two members except the
-        // tessellation-cache / globals-record keys -- so accepting the option would make it a SILENT no-op.
-        // Refuse loudly until the shift is implemented (x += (d.v) d / H with H = 100 h km/s/Mpc, Gadget velocities
-        // times sqrt(a), periodic wrap, applied after the read and before the triangulation).
-        throwError( "The '--redshiftSpace' transform is not implemented in this version: the positions would not be shifted. Remove the option, or shift the positions before running." );
-    }
-    else
-#endif
-    {
-        transformToRedshiftSpaceOn = false;
-        transformToRedshiftSpace.assign( NO_DIM, Real(0.) );
-    }
 }
 
 
-// Drops what this build compiled out and fits the field choice to the NGP/CIC/TSC/PCS/SPH methods.
+// Fits the field choice to the NGP/CIC/TSC/PCS/SPH methods.
 void User_options::applyMethodFieldRules()
 {
-    // disable options that were turned off at compile time
-#ifndef TEST_PADDING
-    this->testPaddedBoundaries = false;
-#endif
-#ifndef VELOCITY
-    this->uField.deselectVelocity();
-    this->aField.deselectVelocity();
-#endif
-#ifndef SCALAR
-    this->uField.deselectScalar();
-    this->aField.deselectScalar();
-#endif
-
     // special settings for the NGP/CIC/TSC/PCS/SPH methods
     if ( this->NGP or this->CIC or this->TSC or this->PCS or this->SPH )
     {
@@ -2763,7 +2699,7 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
     if ( showOptions and not this->listOutputs )   // ('--list-outputs' prints its plan alone)
     {
         this->printOptions();
-        // (an old saved command; in the header, where the Runs tab reads the device: src/analysis/runlog.cc read_device)
+        // (an old saved command; in the header, where the Runs tab reads the device: src/analysis/runs/runlog.cc read_device)
         if ( this->gpuFlag or this->gpuShare.find_first_not_of( "0." ) != std::string::npos )
             MESSAGE::Message( MESSAGE::brief( this->verboseLevel ) ) << "the GPU deposit was removed: this runs on the CPU\n" << MESSAGE::Flush;
     }
@@ -2908,21 +2844,6 @@ void User_options::updateEntries(size_t const noTotalParticles,
         if ( (CIC or TSC or PCS) and aField.scalar )
             throwError( "The NGP, CIC, TSC and PCS grid interpolation methods do not have implemented a method for computing the scalar fields on the grid. The scalar field cannot be computed!");
     }
-
-
-    // check that the options are disabled in the absence of the VELOCITY and SCALAR compiler directives
-#ifndef VELOCITY
-    if ( uField.selectedVelocity() or aField.selectedVelocity() )
-        throwError( "Compiler directive 'VELOCITY' not detected. You cannot interpolate the velocity and/or velocity related quantities if the compiler directive 'VELOCITY' is not activated." );
-#endif
-#ifndef SCALAR
-    if ( uField.selectedScalar() or aField.selectedScalar() )
-        throwError( "Compiler directive 'SCALAR' not detected. You cannot interpolate the scalar data and/or scalar gradient if the compiler directive 'SCALAR' is not activated." );
-#endif
-#ifndef TEST_PADDING
-    if ( testPaddedBoundaries )
-        throwError( "Compiler directive 'TEST_PADDING' not detected. You cannot test the padding efficiency if the compiler directive 'TEST_PADDING' is not activated." );
-#endif
 }
 
 

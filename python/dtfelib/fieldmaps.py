@@ -30,7 +30,7 @@ ARROWS = 64                     # the velocity's arrows a side, about, and as Ex
 ARROW_LENGTH, ARROW_SHAFT = 3.2, 0.19       # in blocks: the arrow at the upper end of the colours, none longer; a shaft's width
 
 _HERE = Path(__file__).resolve().parent
-_CODE = [_HERE / f for f in ("fieldmaps.py", "figures.py", "config.py", "names.py")] + [_HERE.parents[1] / "src" / "analysis" / "tool_slices.cc"]
+_CODE = [_HERE / f for f in ("fieldmaps.py", "figures.py", "config.py", "names.py")] + [_HERE.parents[1] / "src" / "analysis" / "tools" / "tool_slices.cc"]
 
 
 # ---------------------------------------------------------------- the figures (a slice as stored, drawn transposed)

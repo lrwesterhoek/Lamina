@@ -4,13 +4,6 @@
 // line come from the loaded tessellation, as a click's do (explore_server_ui.h). The line can be dragged.
 #include "explore_presets_ui.h"
 
-#include <QApplication>
-#include <QComboBox>
-#include <QLabel>
-#include <QMetaObject>
-#include <QPainter>
-#include <QSpinBox>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -18,10 +11,20 @@
 #include <memory>
 #include <utility>
 
-#include "../analysis/phase_line.h"
-#include "../analysis/presets3d.h"
-#include "../analysis/query_client.h"
+#include <QApplication>
+#include <QComboBox>
+#include <QLabel>
+#include <QMetaObject>
+#include <QPainter>
+#include <QSpinBox>
+
+#include "../analysis/explore/phase_line.h"
+#include "../analysis/explore/presets3d.h"
+#include "../analysis/grids/query_client.h"
+#include "explore_answers.h"
 #include "explore_canvas.h"
+#include "explore_layers.h"
+#include "explore_colour_bar.h"
 #include "explore_save.h"
 #include "explore_server_ui.h"
 #include "explore_tab.h"
@@ -29,7 +32,7 @@
 #include "explore_zoom_ui.h"
 #include "off_window.h"
 #include "phase_chart.h"
-#include "widgets.h"
+#include "text.h"
 
 namespace lamina::app {
 
@@ -49,7 +52,7 @@ constexpr double kShare = 0.004;                         // of the velocities' r
 constexpr double kSquare = 70;                           // degrees: a wall crossed at less is said so
 }  // namespace
 
-struct ExploreControls::Phase {
+struct MapPresets::Phase {
     ~Phase() { stop(); }
     void stop() {                                        // the search for a wall: it ends by itself, waited for by nobody
         if (search) search->cancel = true;
@@ -83,7 +86,7 @@ struct ExploreControls::Phase {
     int placed_axis = -1, placed_index = -1;
 };
 
-void ExploreControls::add_phase_preset(std::vector<ViewPreset>& to) {
+void MapPresets::add_phase_preset(std::vector<ViewPreset>& to) {
     ViewPreset p;
     p.id = kId, p.name = kName;
     p.menu = "zoom";
@@ -91,18 +94,18 @@ void ExploreControls::add_phase_preset(std::vector<ViewPreset>& to) {
     p.voids = true;
     p.needs = {"density", "streams"};
     p.why = [this]() -> std::string {
-        const ex::OutputSet& o = *current_;
+        const ex::OutputSet& o = *c_.current_;
         if (o.dim != 3) return "needs a 3D output";
         if (!o.box) return "needs the box's size";
         if (!o.has("streams")) return "needs PS-DTFE's streams";
         if (!o.has("density")) return "needs the density";
         if (!o.wraps()) return "needs a whole periodic box";
         if (!o.equal_sides()) return "needs a cubic box";
-        const std::string missing = server_->seen_missing(o);
+        const std::string missing = c_.server_->seen_missing(o);
         return missing.empty() ? "" : "needs the " + missing;
     };
     p.settings = [this] {
-        phase_before_ = slice_kept();
+        phase_before_ = c_.steps_->slice_kept();
         return json::object{{"compare", 0},      {"hires", 0},     {"field", "streams"}, {"thickness", 1},  {"smooth", 0.0},
                             {"cmap", "streams"}, {"log", false},   {"light", false},
                             {"~contours", false}, {"~vectors", false}, {"~voids", true}};
@@ -111,13 +114,13 @@ void ExploreControls::add_phase_preset(std::vector<ViewPreset>& to) {
     p.leave = [this] { phase_leave(); };
     to.push_back(std::move(p));
     // the line over the map; the map drawn tells it here which part of the box it shows
-    mark_sources_["phase"] = [this](const SliceGeom& g) -> std::optional<MarkLayer> {
+    c_.mark_sources_["phase"] = [this](const SliceGeom& g) -> std::optional<MarkLayer> {
         if (!phase_) return std::nullopt;
         Phase& s = *phase_;
         s.geom = g;
-        if (!s.wall || !shown_ || g.axis != s.wall->axis || g.field != "streams" || current_ != s.out) return std::nullopt;
+        if (!s.wall || !c_.shown_ || g.axis != s.wall->axis || g.field != "streams" || c_.current_ != s.out) return std::nullopt;
         // (a window moved away takes the line along at its edge)
-        const auto v = view_->canvas->view();
+        const auto v = c_.view_->canvas->view();
         const double high = g.hi[1] - g.lo[1], top = g.hi[1] - v[1] * high, bottom = g.hi[1] - v[3] * high, edge = 0.03 * (top - bottom);
         s.y = std::clamp(s.y, bottom + edge, top - edge);
         s.drawn_y = s.y;
@@ -126,59 +129,59 @@ void ExploreControls::add_phase_preset(std::vector<ViewPreset>& to) {
         m.lines.push_back({.colour = Qt::white, .width_pt = 1.4, .dashed = true, .edge = true, .segs = {QLineF(0, at, 1, at)}});
         return m;
     };
-    view_->canvas->on_line = [this](double y, bool done) {
+    c_.view_->canvas->on_line = [this](double y, bool done) {
         if (!phase_ || !phase_->geom) return;
         Phase& s = *phase_;
         const SliceGeom& g = *s.geom;
         s.y = g.hi[1] - y * (g.hi[1] - g.lo[1]);
         s.dragging = !done, s.moved = true;
-        voids_redraw();
+        c_.voids_redraw();
         phase_follow();
     };
 }
 
 // the same output, its files listed again: the wall and the line stay as long as its voids are the same
-void ExploreControls::phase_again() {
-    if (phase_->out == current_) return;
-    if (phase_->cat && phase_->cat == voids_->shown_catalogue() && ex::same_output(*phase_->out, *current_)) {
-        phase_->out = current_;
-        voids_redraw();
+void MapPresets::phase_again() {
+    if (phase_->out == c_.current_) return;
+    if (phase_->cat && phase_->cat == c_.voids_->shown_catalogue() && ex::same_output(*phase_->out, *c_.current_)) {
+        phase_->out = c_.current_;
+        c_.voids_redraw();
         phase_follow();
     } else {
         preset_place();
     }
 }
 
-ViewPreset::Placed ExploreControls::phase_place() {
-    const auto cat = voids_->shown_catalogue();
+ViewPreset::Placed MapPresets::phase_place() {
+    const auto cat = c_.voids_->shown_catalogue();
     const auto row = preset_void();
-    if (!cat || !row || !current_) return "no voids here";
+    if (!cat || !row || !c_.current_) return "no voids here";
     if (!phase_) phase_ = std::make_shared<Phase>();
     Phase& s = *phase_;
-    if (s.out == current_ && s.cat == cat && s.row == *row) {
+    if (s.out == c_.current_ && s.cat == cat && s.row == *row) {
         if (s.search) return {"", true};
         if (!s.wall) return "no wall found around this void";
         phase_show();                                    // (the same void clicked again: back to its wall)
         return {};
     }
     s.stop();
-    if (s.out != current_) s.load_tried = false;
-    s.out = current_, s.cat = cat, s.row = *row;
+    if (s.out != c_.current_) s.load_tried = false;
+    s.out = c_.current_, s.cat = cat, s.row = *row;
     s.centre = cat->centres[size_t(*row)], s.radius = ex::presets::void_radius(*cat, *row);
     s.wall.reset(), s.motion.reset(), s.line.reset();
     s.serial++, s.asking = false, s.asked.clear();
-    view_->phase->set(nullptr);
+    c_.view_->phase->set(nullptr);
     phase_follow();
     s.search = std::make_shared<ex::vol::Progress>();
     auto job = s.search;
-    const std::string snapshot = server_->plan_options(current_).snapshot;
+    const std::string snapshot = c_.server_->plan_options(c_.current_).snapshot;
     struct Found {
         std::optional<ph::Wall> wall;
         double spacing = 0;
         std::string why = "no wall found around this void";
         bool failed = false;
     };
-    off_window(this, [job, out = s.out, centre = s.centre, radius = s.radius, snapshot] {
+    off_window(&c_, [job, out = s.out, centre = s.centre, radius = s.radius, snapshot] {
         Found f;
         try {
             f.wall = ph::find_wall(out, centre, radius, job.get());
@@ -188,18 +191,18 @@ ViewPreset::Placed ExploreControls::phase_place() {
         }
         return f;
     }, [job](ExploreControls& x, const Found& f) {
-        if (!x.phase_ || x.phase_->search != job) return;      // (another void, or another preset, meanwhile)
-        x.phase_->stop();
-        x.phase_->wall = f.wall, x.phase_->spacing = f.spacing;
-        if (f.failed) x.phase_->row = -1;            // (chosen again: searched again)
-        x.preset_placed(f.wall ? "" : f.why);
-        if (f.wall) x.phase_show();
-        x.phase_follow();
+        if (!x.presets_->phase_ || x.presets_->phase_->search != job) return;      // (another void, or another preset, meanwhile)
+        x.presets_->phase_->stop();
+        x.presets_->phase_->wall = f.wall, x.presets_->phase_->spacing = f.spacing;
+        if (f.failed) x.presets_->phase_->row = -1;            // (chosen again: searched again)
+        x.presets_->preset_placed(f.wall ? "" : f.why);
+        if (f.wall) x.presets_->phase_show();
+        x.presets_->phase_follow();
     });
     return {"", true};
 }
 
-void ExploreControls::phase_show() {
+void MapPresets::phase_show() {
     Phase& s = *phase_;
     const ph::Wall& w = *s.wall;
     const ph::Window at = ph::window_of(*s.out, w);
@@ -208,40 +211,40 @@ void ExploreControls::phase_show() {
     const auto its = by_preset();
     preset_applying_++;
     s.y = w.at[size_t(rest[1])], s.moved = false, s.values_asked = false;
-    drop_kept_zoom();
-    zoom_->cancel();
-    zoom_->set_at(0);
-    show_step();
-    axis_->setCurrentIndex(w.axis);
-    index_->setValue(int(std::floor((w.at[size_t(w.axis)] - s.out->lo()[size_t(w.axis)]) / cell)));
-    s.placed_axis = axis_->currentIndex(), s.placed_index = index_->value();
-    zoom_->add_step(zoom_window(*s.out, rest, at.x, at.y), nullptr);     // (the one step: another axis has none)
-    show_step();
+    c_.steps_->drop_kept_zoom();
+    c_.zoom_->cancel();
+    c_.zoom_->set_at(0);
+    c_.steps_->show_step();
+    c_.axis_->setCurrentIndex(w.axis);
+    c_.index_->setValue(int(std::floor((w.at[size_t(w.axis)] - s.out->lo()[size_t(w.axis)]) / cell)));
+    s.placed_axis = c_.axis_->currentIndex(), s.placed_index = c_.index_->value();
+    c_.zoom_->add_step(zoom_window(*s.out, rest, at.x, at.y), nullptr);     // (the one step: another axis has none)
+    c_.steps_->show_step();
     preset_applying_--;
     phase_follow();
 }
 
 // the chart goes; with 'none' also the slice and the zoom as they were
-void ExploreControls::phase_leave() {
+void MapPresets::phase_leave() {
     const auto before = std::exchange(phase_before_, nullptr);
     if (!phase_) return;
     const std::shared_ptr<Phase> s = std::exchange(phase_, nullptr);
     s->stop();
-    if (need_ && need_->at.empty()) drop_answer();
-    view_->phase->hide(), view_->phase_bar->hide();
-    view_->phase->set(nullptr);
-    view_->canvas->show_x_axis(true);
-    view_->canvas->set_line(std::nullopt);
-    if (before && preset_back_ && current_ && s->placed_axis >= 0) before(axis_->currentIndex() == s->placed_axis);
+    c_.answers_->drop_need();
+    c_.view_->phase->hide(), c_.view_->phase_bar->hide();
+    c_.view_->phase->set(nullptr);
+    c_.view_->canvas->show_x_axis(true);
+    c_.view_->canvas->set_line(std::nullopt);
+    if (before && preset_back_ && c_.current_ && s->placed_axis >= 0) before(c_.axis_->currentIndex() == s->placed_axis);
 }
 
-bool ExploreControls::phase_busy() const {
-    return phase_ && (phase_->search || phase_->asking || (phase_->wall && server_->phase() == "starting" && need_));
+bool MapPresets::phase_busy() const {
+    return phase_ && (phase_->search || phase_->asking || (phase_->wall && c_.server_->phase() == "starting" && c_.answers_->needing()));
 }
 
-bool ExploreControls::phase_close() const { return phase_ && phase_->wall && zoom_->step(); }
+bool MapPresets::phase_close() const { return phase_ && phase_->wall && c_.zoom_->step(); }
 
-void ExploreControls::phase_failed(bool other_files) {
+void MapPresets::phase_failed(bool other_files) {
     if (!phase_) return;
     if (other_files) phase_->motion.reset(), phase_->line.reset();
     phase_->asking = false, phase_->serial++;
@@ -249,7 +252,7 @@ void ExploreControls::phase_failed(bool other_files) {
     phase_->load_tried = true;                           // (the button, from here on)
 }
 
-void ExploreControls::phase_follow() {
+void MapPresets::phase_follow() {
     if (!phase_ || phase_->in) return;
     const std::shared_ptr<Phase> held = phase_;          // (the preset may end in here)
     Phase& s = *held;
@@ -258,50 +261,50 @@ void ExploreControls::phase_follow() {
         bool& in;
         ~Out() { in = false; }
     } out{s.in};
-    PhaseChart* chart = view_->phase;
-    const bool here = picture() == Picture::map;
+    PhaseChart* chart = c_.view_->phase;
+    const bool here = c_.steps_->picture() == Picture::map;
     if (chart->isHidden() == here) {
-        chart->setVisible(here), view_->phase_bar->setVisible(here);
-        view_->canvas->show_x_axis(!here);
-        if (!here) view_->canvas->set_line(std::nullopt);
+        chart->setVisible(here), c_.view_->phase_bar->setVisible(here);
+        c_.view_->canvas->show_x_axis(!here);
+        if (!here) c_.view_->canvas->set_line(std::nullopt);
     }
     if (!here) return;
     if (!s.wall) {
         chart->set_words(s.search ? "Finding a wall…" : "No wall found around this void");
-        view_->canvas->set_line(std::nullopt);
+        c_.view_->canvas->set_line(std::nullopt);
         return;
     }
-    if (!preset_applying_ && preset_on_ && current_->dim == 3 && axis_->currentIndex() != s.wall->axis) {      // the line is along another axis
+    if (!preset_applying_ && preset_on_ && c_.current_->dim == 3 && c_.axis_->currentIndex() != s.wall->axis) {      // the line is along another axis
         end_preset(false);
         return;
     }
-    if (!s.geom || !shown_ || current_ != s.out || s.geom->axis != s.wall->axis || s.geom->field != "streams") return;
+    if (!s.geom || !c_.shown_ || c_.current_ != s.out || s.geom->axis != s.wall->axis || s.geom->field != "streams") return;
     // the line on the map as it is now, over the part shown
     const SliceGeom& g = *s.geom;
-    const auto v = view_->canvas->view();
+    const auto v = c_.view_->canvas->view();
     const double wide = g.hi[0] - g.lo[0], high = g.hi[1] - g.lo[1];
     const double top = g.hi[1] - v[1] * high, bottom = g.hi[1] - v[3] * high;
-    if (s.y != s.drawn_y || s.y < bottom || s.y > top || !view_->canvas->has_image()) voids_redraw();
-    view_->canvas->set_line((g.hi[1] - s.y) / high);
-    const double w = std::max(1, view_->canvas->image_width());
-    const QRect shown = view_->canvas->source();         // (whole pixels of the picture are shown)
+    if (s.y != s.drawn_y || s.y < bottom || s.y > top || !c_.view_->canvas->has_image()) c_.voids_redraw();
+    c_.view_->canvas->set_line((g.hi[1] - s.y) / high);
+    const double w = std::max(1, c_.view_->canvas->image_width());
+    const QRect shown = c_.view_->canvas->source();         // (whole pixels of the picture are shown)
     const double x0 = g.lo[0] + wide * shown.left() / w, x1 = g.lo[0] + wide * (shown.left() + shown.width()) / w;
     chart->set_ends(x0, x1, QString(QChar("xyz"[g.rest[0]])));
     char b[200];
     std::snprintf(b, sizeof b, "%d %.9g %.9g %.9g %.9g %d", g.axis, g.position, s.y, x0, x1, int(s.dragging));
     s.want = b;
-    if (server_->running_for(current_.get())) {
+    if (c_.server_->running_for(c_.current_.get())) {
         if (s.want != s.asked) phase_ask();
         // the map itself: point values of the window in the place of the grid's cells
-        const ZoomStep* step = zoom_->step();
-        if (!s.values_asked && !s.asking && step && !step->shot && !zoom_->running() && drawn_serial_ == serial_ && !preset_applying_) {
+        const ZoomStep* step = c_.zoom_->step();
+        if (!s.values_asked && !s.asking && step && !step->shot && !c_.zoom_->running() && c_.drawn_serial_ == c_.serial_ && !preset_applying_) {
             ex::ZoomRegion z;
-            z.axis = g.axis, z.index = index_->value(), z.thickness = 1, z.rest = g.rest;
+            z.axis = g.axis, z.index = c_.index_->value(), z.thickness = 1, z.rest = g.rest;
             const auto at = step->at;
             z.a0 = {g.lo[0] + at[0] * wide, g.lo[0] + at[2] * wide};
             z.a1 = {g.hi[1] - at[3] * high, g.hi[1] - at[1] * high};
-            z.res = std::clamp(view_->canvas->target_pixels().width(), 800, 1600);
-            s.values_asked = zoom_->carry(current_, z, false, true);
+            z.res = std::clamp(c_.view_->canvas->target_pixels().width(), 800, 1600);
+            s.values_asked = c_.zoom_->carry(c_.current_, z, false, true);
         }
         return;
     }
@@ -314,21 +317,21 @@ void ExploreControls::phase_follow() {
     } else if (!chart->curve()) {
         phase_curve();
     }
-    if (need_) return;
-    need_ = Need{current_, "", [this] { phase_follow(); }, nullptr};
-    if (!std::exchange(s.load_tried, true)) meet_need();
-    else say_need();
+    if (c_.answers_->needing()) return;
+    c_.answers_->need_loaded([this] { phase_follow(); });
+    if (!std::exchange(s.load_tried, true)) c_.answers_->meet_need();
+    else c_.answers_->say_need();
 }
 
-void ExploreControls::phase_ask() {
+void MapPresets::phase_ask() {
     Phase& s = *phase_;
     if (s.asking) return;                                // (its answer asks again)
     const SliceGeom& g = *s.geom;
     const int along = g.rest[0], up = g.rest[1], axis = g.axis;
-    const auto ends = view_->phase->ends();
+    const auto ends = c_.view_->phase->ends();
     auto line = std::make_shared<ph::Line>(along, ends.first, ends.second);
     s.asking = true, s.asked = s.want;
-    view_->phase->set_words(QString(kReading) + "…");      // (seen while there is no curve)
+    c_.view_->phase->set_words(QString(kReading) + "…");      // (seen while there is no curve)
     const uint64_t serial = ++s.serial;
     const bool quick = s.dragging;
     std::array<double, 3> at{};
@@ -367,12 +370,12 @@ void ExploreControls::phase_ask() {
             phase_follow();                              // (the line moved meanwhile, and the map's values wait)
             return;
         }
-        server_->query(points(more), [self = weak.lock(), k, more](std::shared_ptr<PointFields> g) { (*self)(k + 1, more, g); }, kReading);
+        c_.server_->query(points(more), [self = weak.lock(), k, more](std::shared_ptr<PointFields> g) { (*self)(k + 1, more, g); }, kReading);
     };
-    server_->query(first, [round, x](std::shared_ptr<PointFields> f) { (*round)(0, x, f); }, kReading);
+    c_.server_->query(first, [round, x](std::shared_ptr<PointFields> f) { (*round)(0, x, f); }, kReading);
 }
 
-void ExploreControls::phase_curve() {
+void MapPresets::phase_curve() {
     Phase& s = *phase_;
     if (!s.line || !s.motion || !s.wall) return;
     auto d = s.line->dots((*s.motion)[size_t(s.wall->along)]);
@@ -384,17 +387,17 @@ void ExploreControls::phase_curve() {
         const double low = std::min(0.0, *a), high = std::max(0.0, *b), room = 0.06 * std::max(1.0, high - low);
         c->v0 = low - room, c->v1 = high + room;
         // (while the line is dragged the axis stands still as long as the dots fill most of it)
-        if (const auto was = view_->phase->curve(); was && s.dragging && s.row_ranged == s.row && was->v0 <= low && was->v1 >= high && c->v1 - c->v0 > 0.6 * (was->v1 - was->v0))
+        if (const auto was = c_.view_->phase->curve(); was && s.dragging && s.row_ranged == s.row && was->v0 <= low && was->v1 >= high && c->v1 - c->v0 > 0.6 * (was->v1 - was->v0))
             c->v0 = was->v0, c->v1 = was->v1;
     }
     s.row_ranged = s.row;
     c->x = std::move(d.x), c->v = std::move(d.v), c->density = std::move(d.density);
     c->spacing = s.spacing;
     if (!ex::lattice_elements(*s.out).empty()) c->note = "from Delaunay cells";       // (the grids: of curved ones)
-    if (!s.moved && index_->value() == s.placed_index && s.wall->angle < kSquare)
+    if (!s.moved && c_.index_->value() == s.placed_index && s.wall->angle < kSquare)
         c->note += QString(c->note.isEmpty() ? "" : " · ") + QString("wall at %1° to the line").arg(std::lround(s.wall->angle));
-    view_->phase_bar->set(kPhaseColours, c->lo, c->hi, "ρ/ρ̄ of the stream (log scale)", true, 0);
-    view_->phase->set(std::move(c));
+    c_.view_->phase_bar->set(kPhaseColours, c->lo, c->hi, "ρ/ρ̄ of the stream (log scale)", true, 0);
+    c_.view_->phase->set(std::move(c));
 }
 
 namespace {
@@ -406,25 +409,25 @@ json::array pairs(const std::vector<std::array<double, 2>>& v) {
 }
 }  // namespace
 
-json::value ExploreControls::phase_dump() const {
+json::value MapPresets::phase_dump() const {
     if (!phase_) return nullptr;
     const Phase& s = *phase_;
-    json::object d{{"shown", !view_->phase->isHidden()}, {"words", ss(view_->phase->words())}, {"void", s.row}, {"radius", s.radius}, {"spacing", s.spacing},
+    json::object d{{"shown", !c_.view_->phase->isHidden()}, {"words", ss(c_.view_->phase->words())}, {"void", s.row}, {"radius", s.radius}, {"spacing", s.spacing},
                    {"centre", json::array{s.centre[0], s.centre[1], s.centre[2]}}, {"y", s.y}, {"busy", phase_busy()}};
     if (const auto& w = s.wall)
         d["wall"] = json::object{{"along", w->along}, {"axis", w->axis}, {"at", json::array{w->at[0], w->at[1], w->at[2]}}, {"thick", w->thick},
                                  {"normal", json::array{w->normal[0], w->normal[1], w->normal[2]}}, {"angle", w->angle}};
     if (s.motion) d["motion"] = json::array{(*s.motion)[0], (*s.motion)[1], (*s.motion)[2]};
     if (s.geom) d["position"] = s.geom->position;
-    if (const auto c = view_->phase->curve()) {
+    if (const auto c = c_.view_->phase->curve()) {
         d["x"] = list(c->x), d["v"] = list(c->v), d["density"] = list(c->density);
         d["folded"] = pairs(c->folded);
         d["range"] = json::array{c->lo, c->hi}, d["speeds"] = json::array{c->v0, c->v1};
         d["note"] = ss(c->note);
-        const QRectF t = view_->phase->plot();
-        const QPoint at = view_->phase->mapTo(view_, QPoint(0, 0));
+        const QRectF t = c_.view_->phase->plot();
+        const QPoint at = c_.view_->phase->mapTo(c_.view_, QPoint(0, 0));
         d["plot"] = json::array{t.left() + at.x(), t.top() + at.y(), t.width(), t.height()};
-        const auto e = view_->phase->ends();
+        const auto e = c_.view_->phase->ends();
         d["ends"] = json::array{e.first, e.second};
     }
     if (s.line) {
@@ -435,15 +438,15 @@ json::value ExploreControls::phase_dump() const {
     return d;
 }
 
-bool ExploreControls::phase_drawn() const { return phase_ && view_->phase->curve() && !view_->phase->isHidden(); }
+bool MapPresets::phase_drawn() const { return phase_ && c_.view_->phase->curve() && !c_.view_->phase->isHidden(); }
 
-std::string ExploreControls::phase_title(const std::string& where) const { return std::string(kName) + (where.empty() ? "" : " · " + where); }
+std::string MapPresets::phase_title(const std::string& where) const { return std::string(kName) + (where.empty() ? "" : " · " + where); }
 
-QImage ExploreControls::phase_under(QImage map) const {
-    if (view_->phase->isHidden()) return map;
-    const QImage chart = view_->phase->grab().toImage();
+QImage MapPresets::phase_under(QImage map) const {
+    if (c_.view_->phase->isHidden()) return map;
+    const QImage chart = c_.view_->phase->grab().toImage();
     QImage both(std::max(map.width(), chart.width()), map.height() + chart.height(), QImage::Format_ARGB32_Premultiplied);
-    both.fill(view_->palette().color(QPalette::Window));
+    both.fill(c_.view_->palette().color(QPalette::Window));
     both.setDevicePixelRatio(map.devicePixelRatio());
     QPainter p(&both);
     p.drawImage(QPointF(0, 0), map);
@@ -451,9 +454,9 @@ QImage ExploreControls::phase_under(QImage map) const {
     return both;
 }
 
-save::Bundle ExploreControls::phase_bundle() const {
+save::Bundle MapPresets::phase_bundle() const {
     if (!phase_drawn()) return nullptr;
-    return [c = view_->phase->curve(), name = ss(view_->phase->name())](const std::string& folder) {
+    return [c = c_.view_->phase->curve(), name = ss(c_.view_->phase->name())](const std::string& folder) {
         const auto put = [&](const char* of, const std::vector<double>& v) {
             const std::string file = std::string("phase_") + of + ".npy";
             save::write_npy(folder + "/" + file, v, 1, int64_t(v.size()));

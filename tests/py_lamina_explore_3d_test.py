@@ -1,6 +1,6 @@
-"""The Qt app's 3D view in the Explore tab (src/app/explore_3d_ui.cc, view3d_ui.cc; lamina-app --explore-steps), driven
+"""The Qt app's 3D view in the Explore tab (src/app/explore_3d_*.cc, view3d_ui.cc; lamina-app --explore-steps), driven
 on a made-up 32^3 run in a periodic 50 Mpc box: 3D puts the view in the map's place and back; the volume is
-the grid at its own cells, drawn by the GPU's ray-march (choice 46) where there is one and by the CPU's same march
+the grid at its own cells, drawn by the GPU's ray-march where there is one and by the CPU's same march
 otherwise (the two pictures agree); the Shading tick (47) changes the picture; a computed field (the shear from the
 velocity: 48) makes a volume; the planes style follows the slice; voids are drawn at every periodic image that reaches
 into the box, besides their own place (36), and in a close-up at the image nearest the void looked at; a 2D output
@@ -19,8 +19,9 @@ import numpy as np
 
 from _app_golden import AppGolden, outline, plain_env
 from _harness import REPO, Skip, gpu_env, setup, slow_reads, summary
+from _void_slices import Voids
 
-TMP = Path(setup("lamina_explore_3d_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_3d_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
@@ -442,14 +443,7 @@ def t_computed_refused():
 
 
 def catalogue():
-    pr = subprocess.run([str(LAMINA), "voids", str(RUN) + ".a_den", "--json", "--smooth-mpc", repr(SIG),
-                         "--cache-dir", str(TMP / "cache" / "lamina")], capture_output=True, text=True, timeout=300)
-    assert pr.returncode == 0, pr.stderr[-800:]
-    res = json.loads(pr.stdout.strip().splitlines()[-1])
-    import grids as G
-    res["_centres"] = np.asarray(res["centres_mpc"], dtype=np.float64).reshape(-1, 3)
-    res["_semi"] = G.drawn_ellipsoids(res)["semi"]
-    return res
+    return Voids(LAMINA, RUN, SIG, TMP / "cache" / "lamina")
 
 
 def t_voids():
@@ -463,7 +457,7 @@ def t_voids():
     # the list's first line: why there is no void to choose, by the Voids overlay's own state
     words.say("3D view, the list of voids, its first line", [x["view3d"]["void_first"] for x in dumps(d)])
     cat = catalogue()
-    C, semi = cat["_centres"], cat["_semi"]
+    C, semi = cat.centres, cat.semi
     places = v["void_places"]
     rows = sorted({p[0] for p in places})
     assert rows and v["void_rows"] == len(rows), v.get("void_rows")
@@ -519,7 +513,7 @@ def t_voids():
         assert np.all(np.abs(np.array(xyz) - C[edge]) <= BOX / 2 + 1e-9), (row, xyz)
     assert not b["close"] and np.allclose(b["window"], [[0, 0, 0], [BOX] * 3]), b["window"]
     # another choice of sizes made on the map, as many voids but others: the 3D page's menu has those drawn
-    r = np.asarray(cat["r_v_mpc"], dtype=float)
+    r = cat.r_v
     r = np.sort(r[np.isfinite(r)])[::-1]
     show, menu = ({"set": {"view3d_toggle": True}}, {"wait3d": 120000, "dump": True}), {"popup": "view3d_void"}
     d = steps({"set": {"voids": True, "void_sigma": SIG, "view3d_style": "planes", "void_shape": "sphere", "void_depth": 0.0,
@@ -730,7 +724,7 @@ def t_shells():
     assert d[0]["contours_enabled"] and not d[1]["contours_enabled"], "the tick acts where there are shells only"
     # a close-up: from the void's own minimum, within its basin
     cat = catalogue()
-    big = int(np.argmax(np.asarray(cat["r_v_mpc"] if "r_v_mpc" in cat else cat["r_v"], dtype=float)))
+    big = int(np.argmax(cat.r_v))
     d = dumps(steps({"set": {"voids": True, "void_sigma": SIG, "contours": True}}, {"set": {"view3d_toggle": True}},
                     {"wait3d": 120000}, {"set": {"view3d_void": {"data": big}}}, {"press": "view3d_close"},
                     {"wait3d": 120000, "dump": True},

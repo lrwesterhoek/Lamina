@@ -87,27 +87,10 @@ void DTFE_parallel(vector<Particle_data> *allParticles,
                    User_options & userOptions,
                    Quantities *uQuantities,
                    Quantities *aQuantities);
-// the TBB allocator's kept tessellation blocks back to the system (triangulation.cpp)
-void dtfeReleaseTessellationMemory();
-
-// Builds the velocity-space DTFE density g_i used by the approximate phase-space density (--approx-phase-space-density).
-#if defined(VELOCITY) && defined(SCALAR) && !defined(PHASE_SPACE)
-extern void computeVelocitySpaceDensity(vector<Particle_data> &particles,
-                                         User_options &userOptions);
-#endif
-
-#ifdef PHASE_SPACE
-// The Lagrangian volume of the tetrahedra a run keeps (triangulation.cpp); frees the particles.
-extern double psKeptLagrangianVolume(vector<Particle_data> *p, User_options &userOptions);
-#endif
-
 
 // A partition loop announces how many tessellations it builds at once and how many it has left
 // (triangulation.cpp divides the cores of its parallel insertion by the smaller of the two);
 // each partition counts itself off when it is done with its build and deposit.
-extern std::atomic<int> dtfeTriangulationConcurrency;
-extern std::atomic<int> dtfeTriangulationsRemaining;
-extern std::atomic<int> dtfePartitionsInFlight;   // (thread_count.h: the dynamic PS loop's partitions in flight)
 struct ConcurrentTriangulationPlan
 {
     ConcurrentTriangulationPlan(int const concurrency, int const total)
@@ -142,12 +125,14 @@ static void partitionProgress(int const verboseLevel, int const done, int const 
     prog << line.str() << MESSAGE::Flush;
 }
 
-// The short log's split and expected memory (a budget of 0: not planned, the user set the split and the number at once).
+// The split, for the summary too, and in the short log the expected memory (a budget of 0: not planned, the user set the split and
+// the number at once).
 static bool shortSplitSaid = false;    // (standard DTFE makes some fields in a second pass)
 static void shortSplitLines(User_options const &u, std::string const &split, double const peak, double const budget)
 {
     if ( shortSplitSaid ) return;
     shortSplitSaid = true;
+    engineNote::notes().split = split;
     MESSAGE::Message message( MESSAGE::shortOnly( u.verboseLevel ) );
     if ( not split.empty() ) message << MESSAGE::cYellowD() << "   partitions        : " << MESSAGE::cReset() << split << "\n";
     if ( peak > 0. )
@@ -317,7 +302,7 @@ void DTFE(vector<Particle_data> *allParticles,
 
     // approxPSD: compute velocity-space density g_i for all particles before
     // partitioning/padding so the velocity tessellation uses the global distribution
-#if defined(VELOCITY) && defined(SCALAR) && !defined(PHASE_SPACE)
+#ifndef PHASE_SPACE
     if ( state.options.approxPSD && !state.particles.empty() )
         computeVelocitySpaceDensity( state.particles, state.options );
 #endif
@@ -399,13 +384,6 @@ void DTFE(vector<Particle_data> *allParticles,
 }
 
 
-
-// Builds the Delaunay triangulation and interpolates the fields onto the grid (DTFE method).
-extern void DTFE_interpolation(vector<Particle_data> *p,
-                               vector<Sample_point> &samples,
-                               User_options &userOptions,
-                               Quantities *uQuantities,
-                               Quantities *aQuantities);
 
 // Dispatches to the interpolation method selected in userOptions (DTFE, NGP, CIC, TSC, PCS, SPH).
 void interpolate(vector<Particle_data> *allParticles,
@@ -517,31 +495,9 @@ void DTFE_parallel(vector<Particle_data> *allParticles,
 }
 
 
-
-
-
-
-// shared zero placeholders for the velocity/scalar members that are compiled out
-#ifndef VELOCITY
-Pvector<Real,noVelComp> Data_structure::_velocity = Pvector<Real,noVelComp>::zero();
-#endif
-#ifndef SCALAR
-Pvector<Real,noScalarComp> Data_structure::_scalar = Pvector<Real,noScalarComp>::zero();
-#endif
-
-
-
-
-
-
 #ifdef TRIANGULATION
 #include "DTFE.h"
-extern void DTFE_interpolation(vector<Particle_data> *p,
-                               vector<Sample_point> &samples,
-                               User_options &userOptions,
-                               Quantities *uQuantities,
-                               Quantities *aQuantities,
-                               DT &delaunay_triangulation);
+#include "CGAL_triangulation/triangulation.h"
 
 // DTFE interpolation that also hands back the Delaunay triangulation (single-triangulation only). Clears allParticles.
 void DTFE(vector<Particle_data> *allParticles,

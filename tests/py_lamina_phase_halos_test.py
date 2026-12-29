@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina phase-halos (src/analysis/tool_phasehalos.cc) on the synthetic simulation of tests/_halo_sim.py,
+"""Tests for ./lamina phase-halos (src/analysis/tools/tool_phasehalos.cc) on the synthetic simulation of tests/_halo_sim.py,
 against Python's own numbers:
   * the cells' stream classes (single-stream by io.single_stream_mask's rule: the 1e-3 tolerance and the hidden-streams
     bit, then the --stream-edges bins; --streams cell_streams counts <= 1 as single) and the collapse classes of the
@@ -15,7 +15,7 @@ against Python's own numbers:
     finder on a profile whose steepest point is known;
   * the FoF mass of the catalogue against the box, and every particle in its cell split by FoF membership;
   * --accretion: Gamma_dyn over Diemer's crossing time (Python's quadrature) and Gamma over ln 1.5 from the group's
-    M200m along the main branch (walked here), nu200m (the oracle's sigma), the stacks per Gamma bin, Spearman's rank
+    M200m along the main branch (walked here), nu200m (sigma of _linear_theory), the stacks per Gamma bin, Spearman's rank
     correlation, More et al.'s and Diemer 2020's R_sp / R200m (the replica checked against Colossus' numbers); with
     --gamma dlna --gamma-mass subhalo, lamina halo-assembly's Gamma for the same central;
   * the options, what happens without the caustic grid or the particles, the refusals; plot_phase_halos.py drawing
@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
+from _linear_theory import Linear
 
 TMP = Path(setup("lamina_phase_halos_", paths=("python", "python/plot", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -913,10 +914,9 @@ def t_accretion():
     close("halo_m200m_msun", t["halo_m200m_msun"], m200, rel=1e-12)
     assert np.isfinite(gd).sum() > 50 and np.isfinite(m200).all() and int(t["@no_branch"]) == 0, \
         (np.isfinite(gd).sum(), int(t["@no_branch"]))
-    # nu200m: delta_c over sigma of the linear spectrum in the Lagrangian radius of M200m (the oracle's sigma_tophat)
-    from dtfelib import theory
+    # nu200m: delta_c over sigma of the linear spectrum in the Lagrangian radius of M200m
     rho_m0 = OM * 2.77536627e11 * H * H
-    nu = 1.68647 / theory.sigma_tophat(np.cbrt(3 * m200 / (4 * np.pi * rho_m0)), z0)
+    nu = 1.68647 / Linear().sigma(np.cbrt(3 * m200 / (4 * np.pi * rho_m0)), z0)
     close("halo_nu200m", t["halo_nu200m"], nu, rel=1e-9)
     g = np.asarray(t["halo_gamma"], float)
     assert len(np.unique(t["halo_gamma_bin"][np.isfinite(g)])) == 3, np.unique(t["halo_gamma_bin"])

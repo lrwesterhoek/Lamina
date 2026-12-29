@@ -107,8 +107,7 @@ void psPointEvalSetOwnership(double const *ownLo, double const *ownHi);
 
 // --grid-window in a batch partition run: 1 when partition 'partOpts' can reach the window of
 // 'mainOpts' by its occupancy map (beside its cached tessellation), 0 when it cannot (skip it),
-// -1 when no usable map exists (process it). The map writer, which needs the tessellation type,
-// psOccupancyAfterBuild(DT&, User_options&), is declared with the workers (triangulation.cpp).
+// -1 when no usable map exists (process it). The map's writer is psOccupancyAfterBuild (CGAL_triangulation/triangulation.h).
 int psOccupancyTouchesWindow(User_options const &partOpts, User_options const &mainOpts);
 // ... and the part of the window that map can reach: sets partOpts.psWindowCrop* (the partition's sub-grid box, ps_serve.cc
 // says how it is safe); false, with the crop off, without a usable map (then psWindowCropLate: the map the partition's

@@ -54,9 +54,7 @@ static bool readSnapshotStraight(std::vector<Particle_data> *p, User_options *us
     SnapshotColumns c;
     c.pos = c.add( { "Coordinates" }, NO_DIM, h5PosReal() );
     if ( u.readParticleData[1] ) c.addMasses();
-#ifdef VELOCITY
     if ( u.readParticleData[2] ) c.vel = c.add( { "Velocities" }, NO_DIM, h5Real() );
-#endif
 #ifdef PHASE_SPACE
     c.id = c.add( { "ParticleIDs" }, 0, H5T_NATIVE_UINT64 );
     InitialPositions initial;
@@ -98,10 +96,8 @@ static bool readSnapshotStraight(std::vector<Particle_data> *p, User_options *us
         PosReal const *const x = b->col<PosReal>( size_t( c.pos ) );
         Real const *const w = c.mass >= 0 and b->has( size_t( c.mass ) ) ? b->col<Real>( size_t( c.mass ) ) : nullptr;
         Real const mass = Real( b->seg->mass );
-#ifdef VELOCITY
         Real const *const v = c.vel >= 0 ? b->col<Real>( size_t( c.vel ) ) : nullptr;
         Real const f = b->seg->velocityFactor();
-#endif
 #ifdef PHASE_SPACE
         uint64_t const *const id = b->col<uint64_t>( size_t( c.id ) );
         Real const *const q = c.lag >= 0 ? b->col<Real>( size_t( c.lag ) ) : nullptr;
@@ -123,10 +119,8 @@ static bool readSnapshotStraight(std::vector<Particle_data> *p, User_options *us
             }
             if ( w ) o.weight() = w[i];
             else if ( c.mass >= 0 ) o.weight() = mass;
-#ifdef VELOCITY
             if ( v )
                 for (int d = 0; d < NO_DIM; ++d) o.velocity( d ) = f != Real(1.) ? v[i * NO_DIM + size_t( d )] * f : v[i * NO_DIM + size_t( d )];
-#endif
 #ifdef PHASE_SPACE
             o.particleID() = id[i];
             Real l[NO_DIM];

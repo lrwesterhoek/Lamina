@@ -109,8 +109,6 @@ def bands_of(t):
 def main(argv=None):
     args = parse_args(argv)
     style.apply()
-    # keep the pipeline's cache/param hash in charge of consistency: an explicit --smooth / --smooth-mpc changes
-    # SMOOTHING_SIGMA_CELLS (and, in Mpc, the footprint) exactly the way a pipeline run with that value would
     settings.apply_smoothing_args(args)
     use_data_root(args.data_root)      # --data-root for the snapshots and the trees
     with tempfile.TemporaryDirectory(prefix="void-track-") as work:
@@ -174,7 +172,7 @@ RADIUS_LABEL = {"r_v": "void radius $R_v$ [Mpc]", "r_eff": "effective radius $R_
 
 def plot_void(t, k, args, outdir):
     """void<K>_evolution<tag>_<radius|depth|shape|orientation|tracers>.png. Hollow markers: before the merger trees
-    begin (the void's identity is frozen there) or below the resolution cut (config.ELLIPSOID_CUT_RULES)."""
+    begin (the void's identity is frozen there) or below the resolution cut."""
     x, finish = style.times(t["redshift"], t["snap"])
     unsure = ~np.asarray(t["tree_identity"], dtype=bool) | ~np.asarray(t["well_resolved"], dtype=bool)
 

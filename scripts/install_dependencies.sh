@@ -144,7 +144,7 @@ install_ubuntu_debian() {
         libfftw3-dev \
         libdeflate-dev \
         libblosc-dev \
-        qt6-base-dev qt6-base-private-dev qt6-shadertools-dev qt6-svg-dev libvulkan-dev
+        qt6-base-dev qt6-base-private-dev qt6-shadertools-dev qt6-svg-dev qt6-image-formats-plugins libvulkan-dev
     
     print_success "All dependencies installed successfully!"
 }
@@ -177,7 +177,7 @@ install_fedora_rhel() {
         gmp-devel \
         fftw-devel \
         blosc-devel \
-        qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtshadertools-devel qt6-qtsvg-devel
+        qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtshadertools-devel qt6-qtsvg-devel qt6-qtimageformats
     
     print_success "All dependencies installed successfully!"
 }
@@ -201,7 +201,7 @@ install_arch() {
         fftw \
         libdeflate \
         blosc \
-        qt6-base qt6-shadertools qt6-svg
+        qt6-base qt6-shadertools qt6-svg qt6-imageformats
     
     print_success "All dependencies installed successfully!"
 }
@@ -222,7 +222,7 @@ install_opensuse() {
         fftw3-devel \
         libdeflate-devel \
         blosc-devel \
-        qt6-base-devel qt6-base-private-devel qt6-shadertools-devel qt6-svg-devel
+        qt6-base-devel qt6-base-private-devel qt6-shadertools-devel qt6-svg-devel qt6-imageformats
     
     print_success "All dependencies installed successfully!"
 }

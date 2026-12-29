@@ -1,4 +1,4 @@
-"""lamina tng-fields (src/analysis/tool_tngfields.cc, tng_columns.cc): TNG's own columns as grids, on a small snapshot made
+"""lamina tng-fields (src/analysis/tools/tool_tngfields.cc, tng_columns.cc): TNG's own columns as grids, on a small snapshot made
 here (the merged dark matter without h, the gas in raw chunks) with NumPy and scipy as the reference.
   * the gas: each sample's nearest cell by scipy's tree at the same points, the shares, averages and units written out here;
     the mass is all there; a uniform field and temperature stay uniform.

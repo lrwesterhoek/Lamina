@@ -24,12 +24,13 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
-#include "../analysis/jobqueue.h"
-#include "../analysis/jobs.h"
-#include "../analysis/json_get.h"
-#include "../analysis/run_plan.h"
-#include "../analysis/runlog.h"
-#include "../analysis/util.h"
+#include "../analysis/jobs/jobqueue.h"
+#include "../analysis/jobs/jobs.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/jobs/run_plan.h"
+#include "../analysis/runs/runlog.h"
+#include "../analysis/base/util.h"
+#include "app_style.h"
 #include "folders.h"
 #include "widgets.h"
 
@@ -97,7 +98,7 @@ QuijoteDialog::QuijoteDialog(QWidget* parent, const std::string& data_root) : Si
     runs_ = new QLabel;
     runs_->setObjectName("runs");
     f->addRow("Box number", button_row({run_no_, runs_}));
-    auto* zs = new QHBoxLayout;
+    auto* zs = beside();
     for (const auto& [n, z] : quijote::snapshots()) {
         auto* cb = new QCheckBox("z = " + QString::number(z));
         cb->setObjectName(qs(snapdir(n)));

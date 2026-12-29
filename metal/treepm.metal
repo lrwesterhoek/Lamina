@@ -1,4 +1,4 @@
-//  The tree solver's short-range gravity on the GPU (src/analysis/treepm.cc has the method and the same sums for the
+//  The tree solver's short-range gravity on the GPU (src/analysis/sim/treepm.cc has the method and the same sums for the
 //  CPU). treeMoments: a level of the tree, its nodes' mass, centre, radius and quadrupole from their particles or
 //  children. treeForces: one SIMD-group of 32 threads for up to 32 neighbouring particles. The threads walk the tree
 //  together, each looking at a node of its own; the nodes and particles found wait until there are 32 of a kind. Then

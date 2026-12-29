@@ -1,4 +1,4 @@
-// The Explore tab's 3D view (view3d_ui.h; explore_3d.py's View3D).
+// The Explore tab's 3D view (view3d_ui.h).
 #include "view3d_ui.h"
 
 #include <QFontMetrics>
@@ -11,7 +11,7 @@
 #include <cstdio>
 #include <tuple>
 
-#include "../analysis/explore_view.h"
+#include "../analysis/explore/explore_view.h"
 #include "explore_canvas.h"
 #include "quiet_work.h"
 

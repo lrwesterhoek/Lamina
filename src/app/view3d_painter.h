@@ -15,8 +15,8 @@
 #include <string>
 #include <thread>
 
-#include "../analysis/scene3d.h"
-#include "../analysis/volume3d.h"
+#include "../analysis/explore/scene3d.h"
+#include "../analysis/explore/volume3d.h"
 #include "view3d_draw.h"
 
 class QObject;

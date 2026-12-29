@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
-"""The field figure scripts take their void catalogue from ./lamina (dtfelib.lamina.voids_of) instead of the Python
-pipeline's products.voids(): on a synthetic snapshot folder (lognormal density, a header at z = 0.5),
-  * the catalogue voids_of reads is the one 'lamina voids' wrote, in the Python catalogue's form: the same columns,
-    the yes/no ones as booleans, the frame ('cell_mpc', 'n_grid', 'box_mpc') and the settings as '@name';
-  * against products.voids(): the same minima, contrasts, deep flags and positions; the Hessian's eigenvalues to the
-    float32 transform's rounding (lamina's default rules take it in double);
-  * reused while grid and settings match (the path read from either progress line), and another smoothing
-    (sigma_cells) gives pipeline.build_void_catalog's minima at that smoothing;
+"""The void catalogue and the field table of one output as the figure scripts read them from ./lamina, on a synthetic snapshot
+folder (lognormal density, a header at z = 0.5), against NumPy's transforms in double and SciPy's filters (_plain_sums):
+  * the catalogue (dtfelib.lamina.read_catalogue): the minima, contrasts, deep flags and positions; the Hessian's eigenvalues,
+    axes and axis ratios; the yes/no columns as booleans, the frame ('cell_mpc', 'n_grid', 'box_mpc') and the settings as '@name';
+  * reused while grid and settings match (the path read from either progress line); another smoothing gives its own minima;
   * LAMINA_VOID_GATE=ellipsoid reaches lamina as --gate ellipsoid (its own file);
   * plot_contour_filter's per-snapshot numbers come out of the lamina catalogue; a snapshot without grids is skipped.
-The field table ('lamina fields', dtfelib.pipeline.fields_of) against the Python products it replaces:
-  * the critical points (pipeline.find_critical_points): the same cells and values, the contrast's mean and spread
-    exactly, the Hessian's eigenvalues there to the float32 transform's rounding; the eigenvalue slices likewise; the
-    contrast's middle slices exactly, the potential's to float32 rounding; the potential's maxima at the same cells;
-  * --tidal: the tidal tensor's eigenvalues and eigen-frame at the catalogue's voids (pipeline.hessian_from_field of
-    the potential, eigh_at_coords) to rounding, the frame's axes parallel;
+The field table ('lamina fields', dtfelib.lamina.fields_at):
+  * the critical points: the cells and values, the contrast's mean and spread, the Hessian's eigenvalues there and on the
+    middle slices; the contrast's middle slices exactly, the potential's; the potential's maxima;
+  * --tidal: the potential's second derivatives at the catalogue's voids, eigenvalues and axes;
   * a grid that does not fit in memory: the table of its 2^3 block averages, the voids in the same cells;
   * reused while grid and settings match; another gradient threshold, or a rebuilt catalogue, builds it again;
   * plot_PDF_CDF's counts and plot_tidal_correlation's alignments come out of the table.
@@ -26,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+import _plain_sums as plain
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_fields_", paths=("python", "python/plot"), mpl_agg=True))
@@ -33,7 +29,6 @@ os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
 os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache")
-os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "pycache")      # the Python products' caches: never the real cache folder
 N, SIGMA, FOOTPRINT, BOX, Z = 64, 3.0, 5, 64.0, 0.5
 SNAP = TMP / "SIM" / "snapdir_050"
 
@@ -59,43 +54,43 @@ def make_snapshot():
 make_snapshot()
 
 
-def frame():
+def frame(sigma=SIGMA):
     """config set to the synthetic snapshot's frame and smoothing (as a script's --smooth would)."""
     from dtfelib import config
     config.FIELD_RESOLUTION, config.CELL_SIZE, config.BOX_SIZE = N, BOX / N, BOX
-    config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE = SIGMA, FOOTPRINT
-    config.SMOOTHING_SIGMA_MPC = SIGMA * BOX / N
-
-
-def products():
-    from dtfelib import pipeline
-    frame()
-    return pipeline.products(50, sim="SIM", method="ps", data_root=str(TMP))
-
-
-def need_lamina():
-    if not LAMINA.is_file():
-        raise Skip(f"{LAMINA} is not built (make lamina)")
-
-
-_PY = {}
-
-
-def python_catalogue():
-    """products.voids() of the same snapshot: the Python pipeline's catalogue (built once, from the grid)."""
-    if not _PY:
-        _PY.update(products().voids())
-    return _PY
+    config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE = sigma, FOOTPRINT
+    config.SMOOTHING_SIGMA_MPC = sigma * BOX / N
 
 
 def quiet(*_):
     pass
 
 
-def t_read_and_columns():
-    need_lamina()
+def voids(sigma=SIGMA, say=quiet):
+    """The catalogue at the smoothing and the gate of this process."""
+    if not LAMINA.is_file():
+        raise Skip(f"{LAMINA} is not built (make lamina)")
     from dtfelib import lamina
-    cat = lamina.voids_of(products(), say=quiet)
+    frame(sigma)
+    err = lamina.run("voids", *lamina.output_args("SIM", "050", "ps", None, TMP), *lamina.catalogue_args(), say=say)
+    frame()
+    return lamina.read_catalogue(lamina.catalogue_path(err))
+
+
+_PLAIN = {}
+
+
+def plainly():
+    """The smoothed contrast, the size of its gradient and its Hessian, the potential and its Hessian."""
+    if not _PLAIN:
+        s = plain.smoothed(np.fromfile(SNAP / "ps_output.a_den", np.float32).reshape(N, N, N), SIGMA)
+        phi = plain.potential(s, BOX)
+        _PLAIN.update(delta=s, hessian=plain.derivatives(s)[1], phi=phi, tidal=plain.derivatives(phi)[1])
+    return _PLAIN
+
+
+def t_read_and_columns():
+    cat = voids()
     for k in ("deep", "well_resolved", "edge", "distinct", "raw08_measured"):
         assert cat[k].dtype == bool, f"{k} is {cat[k].dtype}, not bool"
     assert float(cat["cell_mpc"]) == BOX / N and int(cat["n_grid"]) == N and float(cat["box_mpc"]) == BOX
@@ -105,29 +100,31 @@ def t_read_and_columns():
         assert k in cat and len(cat[k]) == len(cat["coords"]), k
 
 
-def t_as_python():
-    need_lamina()
-    from dtfelib import lamina
-    py = python_catalogue()
-    cat = lamina.voids_of(products(), say=quiet)
-    assert np.array_equal(cat["coords"], py["coords"]), "the minima differ"
-    for k in ("delta_values", "deep", "positions_mpc"):
-        assert np.array_equal(np.asarray(cat[k]), np.asarray(py[k])), f"{k} differs"
-    ev, er = cat["eigenvalues"], np.asarray(py["eigenvalues"])
-    err = np.max(np.abs(ev - er)) / np.max(np.abs(er))
-    assert err < 1e-3, f"eigenvalues differ by {err:.2e} of the largest"
-    ok = ~np.isnan(np.asarray(py["axis_ratios"])).any(axis=1) & ~np.isnan(cat["axis_ratios"]).any(axis=1)
-    assert ok.sum() > 5, "too few shapes to compare"
-    assert np.allclose(cat["axis_ratios"][ok], np.asarray(py["axis_ratios"])[ok], rtol=1e-3, atol=1e-4)
+def t_minima():
+    from dtfelib import config
+    cat, p = voids(), plainly()
+    at = np.argwhere(plain.minima(p["delta"], FOOTPRINT))
+    assert len(at) > 20 and np.array_equal(cat["coords"], at), "the minima differ"
+    d = p["delta"][tuple(at.T)]
+    assert np.array_equal(np.asarray(cat["delta_values"], np.float32), d), "the contrasts"
+    assert np.array_equal(cat["deep"], d < config.DEEP_VOID_THRESHOLD) and cat["deep"].any(), "the deep ones"
+    assert np.array_equal(cat["positions_mpc"], at * BOX / N), "the positions"
+    want, axes = np.linalg.eigh(p["hessian"][tuple(at.T)])
+    assert rel(cat["eigenvalues"], want) < 1e-5, f"the eigenvalues differ by {rel(cat['eigenvalues'], want):.1e} of the largest"
+    cos = np.abs(np.einsum("nki,nki->ni", cat["eigenvectors"], axes))
+    assert cos.min() > 1 - 1e-6, f"an axis turned: |cos| {cos.min():.8f}"
+    ok = ~np.isnan(cat["axis_ratios"]).any(axis=1)
+    long = np.sort(1 / np.sqrt(np.abs(want)), axis=1)[:, ::-1]
+    assert ok.sum() > 5 and np.allclose(cat["axis_ratios"][ok], (long[:, 1:] / long[:, :1])[ok], atol=1e-4), "the axis ratios"
 
 
 def t_reuse_and_paths():
-    need_lamina()
     from dtfelib import lamina
+    voids()
     seen = []
-    a = lamina.voids_of(products(), say=seen.append)
+    a = voids(say=seen.append)
     assert any(s.rstrip().endswith("(cached)") for s in seen), seen
-    b = lamina.voids_of(products(), say=quiet)
+    b = voids()
     assert all(np.array_equal(a[k], b[k], equal_nan=True) for k in ("coords", "eigenvalues", "r_v_cells"))
     built = "lamina voids: 12 minima, 3 resolved -> /a b/c d/ps_output.voids.h5"
     cached = "lamina voids: /a b/c: d/ps_output.voids.h5 (cached)"
@@ -137,41 +134,32 @@ def t_reuse_and_paths():
 
 
 def t_other_smoothing():
-    need_lamina()
-    from dtfelib import lamina, pipeline, gridtools as dtfe
-    p = products()
-    cat = lamina.voids_of(p, sigma_cells=2.0, say=quiet)
-    frame()
-    delta_s = dtfe.smooth_field(dtfe.calculate_density_contrast(p.density_raw), sigma=2.0)
-    ref = pipeline.build_void_catalog(delta_s, pipeline.hessian_from_field(delta_s))
-    assert np.array_equal(cat["coords"], ref["coords"]), "the minima at sigma 2 differ"
-    assert abs(float(cat["@sigma_cells"]) - 2.0) < 1e-12 if "@sigma_cells" in cat else True
+    cat = voids(sigma=2.0)
+    s = plain.smoothed(np.fromfile(SNAP / "ps_output.a_den", np.float32).reshape(N, N, N), 2.0)
+    assert np.array_equal(cat["coords"], np.argwhere(plain.minima(s, FOOTPRINT))), "the minima at sigma 2 differ"
+    assert len(cat["coords"]) > len(voids()["coords"]), "a finer smoothing has more"
 
 
 def t_gate():
-    need_lamina()
-    from dtfelib import lamina, config
+    from dtfelib import config
     config.VOID_GATE = "ellipsoid"           # what LAMINA_VOID_GATE=ellipsoid sets
     try:
         seen_gated = []
-        gated = lamina.voids_of(products(), say=seen_gated.append)
+        gated = voids(say=seen_gated.append)
     finally:
         config.VOID_GATE = "none"
     seen = []
-    cat = lamina.voids_of(products(), say=seen.append)
+    cat = voids(say=seen.append)
     assert any("gatenone" in s for s in seen) and not any("gatenone" in s for s in seen_gated), (seen, seen_gated)
     assert np.array_equal(cat["coords"], gated["coords"])
     assert not (gated["well_resolved"] & ~cat["well_resolved"]).any(), "the ungated set lost a resolved void"
 
 
 def t_script_numbers():
-    need_lamina()
     import plot_contour_filter as C
-    from dtfelib import lamina
-    frame()
+    cat = voids()
     out = C.process_snapshot("050", Z, "SIM", "ps", None, str(TMP))
     assert out is not None, "plot_contour_filter found no catalogue"
-    cat = lamina.voids_of(products(), say=quiet)
     assert out["@n_voids"] == len(cat["coords"]), (out["@n_voids"], len(cat["coords"]))
     assert np.array_equal(out["ba"], cat["axis_ratios"][:, 0], equal_nan=True)
     assert np.array_equal(out["ca"], cat["axis_ratios"][:, 1], equal_nan=True)
@@ -187,61 +175,57 @@ def rel(a, b):
 _FL = {}
 
 
-def fields(tidal=True):
-    if tidal not in _FL:
-        from dtfelib import pipeline
-        _FL[tidal] = pipeline.fields_of(products(), tidal=tidal, say=quiet)
-    return _FL[tidal]
+def fields_at(tidal=True, say=quiet):
+    if not LAMINA.is_file():
+        raise Skip(f"{LAMINA} is not built (make lamina)")
+    from dtfelib import lamina
+    frame()
+    return lamina.fields_at("SIM", "050", "ps", None, TMP, tidal=tidal, say=say)
 
 
-def t_fields_as_python():
-    need_lamina()
-    fl = fields()
-    p = products()
-    cp = p.critical_points()
-    assert fl["@field_mean"] == cp["field_mean"] and fl["@field_std"] == cp["field_std"], "the contrast's mean or spread"
+def fields():
+    if not _FL:
+        _FL.update(fields_at())
+    return _FL
+
+
+def t_fields():
+    fl, p = fields(), plainly()
+    s, phi = p["delta"], p["phi"]
+    assert abs(fl["@field_mean"] - s.mean(dtype=float)) < 1e-7 and abs(fl["@field_std"] / s.std(dtype=float) - 1) < 1e-6
     assert fl["@hessian"] == "double" and fl["@sigma_cells"] == SIGMA and fl["@footprint"] == FOOTPRINT
-    for t in ("minima", "maxima", "saddle1", "saddle2"):
-        c, r = fl[f"{t}_coords"], cp[t]["coords"]
-        assert len(r) > 0 and np.array_equal(c, r), f"the {t} differ ({len(c)} vs {len(r)})"
-        assert np.array_equal(np.asarray(fl[f"{t}_values"], dtype=np.float32), cp[t]["values"]), f"the {t}' values"
-        err = rel(fl[f"{t}_eigenvalues"], cp[t]["eigenvalues"])
-        assert err < 1e-4, f"the {t}' eigenvalues differ by {err:.1e}"
-    es, ds, ps = p.eigen_slices(), p.delta_slices(), p.phi_slices()
+    for kind, at in plain.critical_points(s, FOOTPRINT).items():
+        assert len(at) > 20 and np.array_equal(fl[f"{kind}_coords"], at), f"the {kind} differ ({len(fl[f'{kind}_coords'])} vs {len(at)})"
+        assert np.array_equal(np.asarray(fl[f"{kind}_values"], np.float32), s[tuple(at.T)]), f"the {kind}' values"
+        err = rel(fl[f"{kind}_eigenvalues"], np.linalg.eigvalsh(p["hessian"][tuple(at.T)]))
+        assert err < 1e-5, f"the {kind}' eigenvalues differ by {err:.1e}"
     for d in (0, 1, 2):
-        for k in ("lambda1", "lambda2", "lambda3", "trace", "det"):
-            err = rel(fl[f"eig{d}_{k}"], es[d][k])
-            assert err < 1e-4, f"slice {d} {k} differs by {err:.1e}"
-        assert np.array_equal(np.asarray(fl[f"delta_slice{d}"], dtype=np.float32), ds[d]), f"delta slice {d}"
-        err = rel(fl[f"phi_slice{d}"], ps[d])
-        assert err < 1e-6, f"potential slice {d} differs by {err:.1e}"
-    pm = p.phi_maxima()
-    assert len(pm["coords"]) > 0 and np.array_equal(fl["phi_maxima_coords"], pm["coords"]), "the potential's maxima"
-    err = rel(fl["phi_maxima_values"], pm["values"])
-    assert err < 1e-6, f"the potential at its maxima differs by {err:.1e}"
+        ev = np.linalg.eigvalsh(p["hessian"].take(N // 2, axis=d))
+        for k, want in (("lambda1", ev[..., 0]), ("lambda2", ev[..., 1]), ("lambda3", ev[..., 2]), ("trace", ev.sum(-1)),
+                        ("det", ev.prod(-1))):
+            assert rel(fl[f"eig{d}_{k}"], want) < 1e-5, f"slice {d} {k} differs by {rel(fl[f'eig{d}_{k}'], want):.1e}"
+        assert np.array_equal(np.asarray(fl[f"delta_slice{d}"], np.float32), s.take(N // 2, axis=d)), f"the contrast's slice {d}"
+        assert rel(fl[f"phi_slice{d}"], phi.take(N // 2, axis=d)) < 1e-6, f"the potential's slice {d}"
+    at = np.argwhere(plain.minima(-phi, FOOTPRINT))
+    assert len(at) > 3 and np.array_equal(fl["phi_maxima_coords"], at), "the potential's maxima"
+    assert rel(fl["phi_maxima_values"], phi[tuple(at.T)]) < 1e-6, "the potential at its maxima"
 
 
 def t_fields_tidal():
-    need_lamina()
-    from dtfelib import lamina, pipeline
     fl = fields()
-    cat = lamina.voids_of(products(), say=quiet)
-    assert np.array_equal(fl["tidal_coords"], cat["coords"]), "the tidal frame is not at the catalogue's voids"
-    p = products()
-    tev, tvec = pipeline.eigh_at_coords(pipeline.hessian_from_field(p.phi), cat["coords"])
-    err = rel(fl["tidal_eigenvalues"], tev)
-    assert err < 1e-4, f"the tidal eigenvalues differ by {err:.1e}"
-    cos = np.abs(np.einsum("nki,nki->ni", fl["tidal_eigenvectors"], tvec))
+    at = voids()["coords"]
+    assert np.array_equal(fl["tidal_coords"], at), "the tidal frame is not at the catalogue's voids"
+    want, axes = np.linalg.eigh(plainly()["tidal"][tuple(at.T)])
+    assert rel(fl["tidal_eigenvalues"], want) < 1e-4, f"the tidal eigenvalues differ by {rel(fl['tidal_eigenvalues'], want):.1e}"
+    cos = np.abs(np.einsum("nki,nki->ni", fl["tidal_eigenvectors"], axes))
     assert cos.min() > 1 - 1e-6, f"a tidal axis turned: |cos| {cos.min():.8f}"
 
 
 def t_fields_reuse():
-    need_lamina()
-    import os as _os
-    from dtfelib import config, lamina, pipeline
+    from dtfelib import config, lamina
     fields()
     seen = []
-    pipeline.fields_of(products(), tidal=True, say=seen.append)
+    fields_at(say=seen.append)
     assert seen and seen[-1].rstrip().endswith("(cached)"), seen
     path = lamina.catalogue_path("".join(s.strip() + "\n" for s in seen))
     assert path is not None and path.suffix == ".h5" and path.is_file(), path
@@ -249,23 +233,25 @@ def t_fields_reuse():
     config.GRADIENT_THRESHOLD = 0.2
     try:
         seen = []
-        b = pipeline.fields_of(products(), say=seen.append)
+        b = fields_at(tidal=False, say=seen.append)
     finally:
         config.GRADIENT_THRESHOLD = old
     assert not seen[-1].rstrip().endswith("(cached)") and b["@gradient_threshold"] == 0.2, seen
-    a = pipeline.fields_of(products(), tidal=True, say=quiet)          # built again: the threshold is config's again
-    assert np.array_equal(a["minima_coords"], fields()["minima_coords"]) and a["@gradient_threshold"] == old
+    for kind, at in plain.critical_points(plainly()["delta"], FOOTPRINT, 0.2).items():
+        assert np.array_equal(b[f"{kind}_coords"], at), f"the {kind} at another threshold"
+    a = fields_at()                                                   # built again: the threshold is config's again
+    assert np.array_equal(a["saddle1_coords"], fields()["saddle1_coords"]) and a["@gradient_threshold"] == old
     cat = Path(a["@catalogue"])                                       # a rebuilt catalogue (another time): built again
     st = cat.stat()
-    _os.utime(cat, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
+    os.utime(cat, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
     seen = []
-    pipeline.fields_of(products(), tidal=True, say=seen.append)
+    fields_at(say=seen.append)
     assert not seen[-1].rstrip().endswith("(cached)"), seen
 
 
 def t_fields_other_box():
     """A grid whose box only '--box-mpc' gives: another box makes the table again (the smoothing in cells is the same)."""
-    need_lamina()
+    voids()
     from dtfelib import lamina
     bare = TMP / "bare"
     bare.mkdir()
@@ -284,7 +270,7 @@ def t_fields_little_memory():
     """A grid that does not fit in memory: the table of its 2^3 block averages and of the voids in them, that of an output
     which holds these averages to the last bit; the grid itself where the blocks would be too coarse for the smoothing, or
     with --coarsen 1; refused with the memory it needs where that does not fit either."""
-    need_lamina()
+    voids()
     from dtfelib import lamina
     averaged = TMP / "AVG" / "SIM" / "snapdir_050"
     averaged.mkdir(parents=True)
@@ -326,13 +312,12 @@ def t_fields_little_memory():
 
 
 def t_fields_scripts():
-    need_lamina()
+    fields()
     import io as _io
     from contextlib import redirect_stdout
     from types import SimpleNamespace
     import plot_PDF_CDF as P
     import plot_tidal_correlation as T
-    from dtfelib import lamina, pipeline
     frame()
     fl = fields()
     P.OUTPUT_DIR = str(TMP / "fig_pdf")
@@ -351,28 +336,26 @@ def t_fields_scripts():
     with redirect_stdout(_io.StringIO()):
         out = T.analyze_snapshot("050", Z, TMP / "fig_tidal", "SIM", "ps", None, str(TMP))
     assert out is not None and out["n"] >= 10, out
-    cat = lamina.voids_of(products(), say=quiet)
-    # the old script's void axes: the eigenvector of the smallest |lambda| (major) and of the largest (minor)
-    evals, evecs = np.asarray(cat["eigenvalues"], dtype=float), np.asarray(cat["eigenvectors"], dtype=float)
-    rows = np.arange(len(evals))
-    major = evecs[rows, :, np.argmin(np.abs(evals), axis=1)]
-    major /= np.linalg.norm(major, axis=1, keepdims=True)
-    _, tvec = pipeline.eigh_at_coords(pipeline.hessian_from_field(products().phi), cat["coords"])
-    want = float(np.mean(np.clip(np.abs(np.einsum("nk,nk->n", major, tvec[:, :, 0])), 0, 1)))
-    # the axes agree to 1 - |cos| ~ 1e-8, but each void's |cos| with its own major axis moves with the transforms'
-    # rounding (FFTW against numpy's; up to 5e-5 a void on macOS arm64): the mean to 1e-4
+    # a void's long axis is the eigenvector of the smallest |lambda|
+    cat = voids()
+    evals = np.asarray(cat["eigenvalues"])
+    major = np.asarray(cat["eigenvectors"])[np.arange(len(evals)), :, np.argmin(np.abs(evals), axis=1)]
+    tidal = np.linalg.eigh(plainly()["tidal"][tuple(cat["coords"].T)])[1]
+    want = float(np.mean(np.abs(np.einsum("nk,nk->n", major, tidal[:, :, 0]))))
+    # the axes agree to 1 - |cos| ~ 1e-8, but a void's |cos| moves with the transforms' rounding (FFTW against numpy's; up to
+    # 5e-5 a void on macOS arm64): the mean to 1e-4
     assert abs(out["major_t3"]["mean"] - want) < 1e-4, (out["major_t3"]["mean"], want)
 
 
-for name, fn in (("voids_of reads lamina's catalogue as the Python catalogue's dict", t_read_and_columns),
-                 ("the same minima, contrasts and flags as products.voids(); eigenvalues to rounding", t_as_python),
+for name, fn in (("the catalogue as the scripts read it: columns, booleans, frame, settings", t_read_and_columns),
+                 ("the minima, contrasts, positions, curvatures, axes and axis ratios of the smoothed contrast", t_minima),
                  ("reused while grid and settings match; the file named by either progress line", t_reuse_and_paths),
-                 ("another smoothing gives build_void_catalog's minima", t_other_smoothing),
+                 ("another smoothing gives its own minima", t_other_smoothing),
                  ("LAMINA_VOID_GATE=ellipsoid reaches lamina as --gate ellipsoid", t_gate),
                  ("plot_contour_filter's numbers from the lamina catalogue; no grids: skipped", t_script_numbers),
                  ("lamina fields: the critical points, eigenvalue slices, contrast and potential slices and the "
-                  "potential's maxima of the Python products, to rounding", t_fields_as_python),
-                 ("lamina fields --tidal: the tidal frame at the catalogue's voids, to rounding", t_fields_tidal),
+                  "potential's maxima", t_fields),
+                 ("lamina fields --tidal: the tidal frame at the catalogue's voids", t_fields_tidal),
                  ("lamina fields reused while grid and settings match; another threshold or catalogue: built again",
                   t_fields_reuse),
                  ("lamina fields: another --box-mpc makes the table again", t_fields_other_box),

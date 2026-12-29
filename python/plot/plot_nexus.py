@@ -1,6 +1,6 @@
 """The cosmic web of a box by NEXUS+: the map of its nodes, filaments, walls and voids, what share of the matter and the space
 each holds, where the matter has folded, and in which of them the halos sit. 'lamina nexus' measures everything
-(src/analysis/tool_nexus.cc); this script draws its table, one thing per figure, each as a PNG and a PDF, and keeps the table
+(src/analysis/tools/tool_nexus.cc); this script draws its table, one thing per figure, each as a PNG and a PDF, and keeps the table
 beside them.
 
   plot_nexus.py --output grids/ps_output [--grid] [--out DIR]

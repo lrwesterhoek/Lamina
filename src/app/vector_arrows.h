@@ -7,9 +7,9 @@
 #include <string>
 #include <utility>
 
-#include "../analysis/explore_contours.h"
-#include "../analysis/explore_slice.h"
-#include "explore_canvas.h"
+#include "../analysis/explore/explore_contours.h"
+#include "../analysis/explore/vector_field.h"
+#include "explore_layers.h"
 
 namespace lamina::app {
 

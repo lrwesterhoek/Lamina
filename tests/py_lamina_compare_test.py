@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lamina compare: two grid sets of one snapshot set against each other (src/analysis/tool_compare.cc). Its report for two
+"""lamina compare: two grid sets of one snapshot set against each other (src/analysis/tools/tool_compare.cc). Its report for two
 random sets, one with empty cells, holds numpy's own numbers: the means, the empty cells and the other set's median there,
 the percentiles of |B - A| / A over every cell and over the voids, the cells below a density, the mean neighbour difference
 and the voids' scatter; for float32 and float64 grids, on one thread and on several.

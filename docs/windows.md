@@ -31,7 +31,7 @@ Install MSYS2 (https://www.msys2.org), open the **MSYS2 UCRT64** shell and insta
 
 ```bash
 pacman -S make git zip mingw-w64-ucrt-x86_64-{gcc,pkgconf,cgal,boost,hdf5,fftw,gsl,gmp,mpfr,libdeflate,tbb,blosc}
-pacman -S mingw-w64-ucrt-x86_64-{qt6-base,qt6-shadertools,vulkan-headers}          # the app
+pacman -S mingw-w64-ucrt-x86_64-{qt6-base,qt6-shadertools,qt6-svg,qt6-imageformats,vulkan-headers}   # the app
 pacman -S mingw-w64-ucrt-x86_64-python-{numpy,h5py,scipy,matplotlib,psutil}        # figures, tests
 ```
 
@@ -52,4 +52,5 @@ The Windows code is `src/posix_compat.h` (what each source includes in place of 
 macOS the system's own) and `src/win_compat.cc` (processes, stop events, memory mapping, file locks, disk space,
 memory size), with `src/win/` holding the programs' manifest (UTF-8, long paths, high-DPI). The release workflow
 (`.github/workflows/release.yml`) builds and packs the zip on GitHub's Windows runner, starts every program from it and runs the
-demo; the tests are run by hand, `bash tests/ci_suite.sh build core` in the UCRT64 shell.
+demo; the tests are run by hand, `bash tests/ci_suite.sh build core` in the UCRT64 shell. The stored commands and settings of
+the app's jobs are those of Linux and macOS (`COMMANDS` in `tests/_answers.py`): their checks are skipped on Windows.

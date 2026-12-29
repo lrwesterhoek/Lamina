@@ -535,7 +535,6 @@ void HDF5_readGadgetData(std::string filename,
 
 
     H5File *file = HDF5_openReadOnly( filename, "snapshot file" );
-    Group *group;
 
 
     HDF5_readCoordinatesBlock( file, readData, gadgetHeader, userOptions, *numberParticlesRead, message );
@@ -554,7 +553,7 @@ void HDF5_readGadgetData(std::string filename,
             if ( gadgetHeader.npart[type]<=0 ) continue;
             char buf[500];
             snprintf( buf, sizeof(buf), "/PartType%d", type );
-            group = new Group( file->openGroup(buf) );
+            Group *group = new Group( file->openGroup(buf) );
             DataSet dataset = group->openDataSet("ParticleIDs");
             HDF5_checkParticleDataset( dataset, buf, "ParticleIDs", gadgetHeader.npart[type], 0, filename.c_str() );
             HDF5_readDataset( dataset, &(readData->_particleIDs[dataOffset]), PredType::NATIVE_UINT64, file->getFileName() );
@@ -575,7 +574,7 @@ void HDF5_readGadgetData(std::string filename,
             if ( gadgetHeader.npart[type]<=0 ) continue;
             char buf[500];
             snprintf( buf, sizeof(buf), "/PartType%d", type );
-            group = new Group( file->openGroup(buf) );
+            Group *group = new Group( file->openGroup(buf) );
 
             if ( H5Lexists(group->getId(), "InitialCoordinates", H5P_DEFAULT) <= 0 )
             {
@@ -712,14 +711,12 @@ void HDF5_checkGadgetSelection(User_options const *userOptions,
     }
     if ( noParticles<=0 )
         throwError( "Please select again the particle species that you would like to read from the Gadget file. There are no particles in the current selection!" );
-#ifdef SCALAR
     int noScalars = 0;
     for (size_t i=3; i<userOptions->readParticleData.size(); ++i)
         if ( userOptions->readParticleData[i] )
             noScalars += 1;
     if ( noScalars>NO_SCALARS )
         throwError( "You asked for too many scalars to be read from the file using the input data option. Either ask for less scalar quantities or increase the number of scalar field components using the Makefile option '-DNO_SCALARS'. You asked for ", noScalars, " scalar components, but 'NO_SCALARS' is only ", NO_SCALARS, "." );
-#endif
 }
 
 
@@ -738,18 +735,14 @@ void HDF5_initializeGadget(std::string filename,
         readData->position( *noParticles );
     if ( userOptions->readParticleData[1] )
         readData->weight( *noParticles );    // weights = particle masses
-#ifdef VELOCITY
     if ( userOptions->readParticleData[2] )
         readData->velocity( *noParticles );
-#endif
-#ifdef SCALAR
     int noScalars = 0;
     for (size_t i=3; i<userOptions->readParticleData.size(); ++i)
         if ( userOptions->readParticleData[i] )
             noScalars += 1;
     if ( noScalars>0 )
         readData->scalar( *noParticles );
-#endif
 #ifdef PHASE_SPACE
     readData->lagrangianPosition( *noParticles );
     readData->_particleIDs.resize( *noParticles );  // for ID-based Lagrangian matching

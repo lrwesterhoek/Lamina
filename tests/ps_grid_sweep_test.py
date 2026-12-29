@@ -12,13 +12,15 @@
       its way, with '--interlace' and with the grids in memory; '--redshift-cone',
       '--ps-cell-streams', velocities of any size, the velocity alone, a velocity that is no number, the report of a run that does not fit
   G8  the same for the gradient, divergence, shear and vorticity, with the averages of the streams' own and the mass flux
-  G9  the same for a part of the grid ('--grid-window'), with the particles in memory or on disk
+  G9  the same for a part of the grid ('--grid-window'), with the particles in memory or on disk; a deep zoom, whose window lies inside
+      single tetrahedra
   G10 the same bytes where partitions are tessellated again at the box's end, and with the particles on disk, at once or in rounds;
       with more threads than partitions;
       the plan from a header alone: 625^3 particles on 1024^3 cells fit in 38.4 GB, two fields and six; where neither way fits
   G11 a whole box whose planes all fit is made in one ring: no more faces cut than in partitions, no tessellation kept or made twice
   G12 a small disk: a sweep given up on its way leaves it to the partitions' own particles; one that would not fit beside its output
       files goes in partitions, which write these once the particles are gone
+  G13 a hole in the initial positions with a tetrahedron across it that reaches planes already given out: in partitions
   G7  any other option with it: the same end and the same files as in partitions
 Usage: tests/ps_grid_sweep_test.py [--no-build] [--binary PS-DTFE]"""
 
@@ -158,9 +160,9 @@ def main():
     alike("G8 24 planes at a time", few[24], whole["folds"])
     check("G8 ... the fewest with gradients, where 16 or 17 are asked for", all("24 of 50 x planes in memory" in said and files == few[24][0] for files, said in few.values()))
 
-    # part of the grid ('--ps-no-diagnostics': without its '.tetTouch', which only the partitions count)
+    # part of the grid
     for grid, window in ((40, (0, 50, 0, 50, 0, 50)), (32, (75, 125, 25, 100, 50, 150)), (64, (31, 32, 0, 100, 60, 61))):
-        options = ("--grid", grid, *six, "--ps-caustics", "--ps-no-diagnostics", "--grid-window", *window)
+        options = ("--grid", grid, *six, "--ps-caustics", "--grid-window", *window)
         alike(f"G9 --grid {grid} --grid-window {' '.join(map(str, window))}", program(waves, "g9", *options), program(waves, "g9", *options, sweep=0))
     # ... narrow along each axis, in a box that moves little: most partitions stay clear of it
     calm = snapshot("calm", "--n", 48, "--crossed-waves", "--amplitude-factor", 0.4, "--jitter-frac", 0.05)
@@ -172,6 +174,14 @@ def main():
         for label, more in (("in memory", ()), ("on disk", ("--particle-store", store))):
             alike(f"G9 --grid-window {' '.join(map(str, window))}, the particles {label}",
                   program(calm, "g9", *options, *more, LAMINA_STACK_PARTITIONS="6", LAMINA_PARTICLE_STORE_KEEP_GB="0"), parts)
+
+    # ... 128 x 128 x 1 cells of 16384^3: a tetrahedron spans a thousand cells a side and more, of which the window's are a few
+    options = ("--grid", 16384, "--field", "density_a", "velocity_a", "--ps-vertex-mass", "--grid-window", *(f"{100 * c / 16384 + 0.001}" for c in (8000, 8127, 3000, 3127, 12000, 12000.5)))
+    (deep, said), (parts, _) = program(waves, "g9", *options, before=within, timeout=120), program(waves, "g9", *options, sweep=0)
+    (x, u), (y, v) = ([np.frombuffer(files.get(end, b""), np.float32).astype(float) for end in (".a_den", ".a_vel")] for files in (deep, parts))
+    near = x.size == y.size >= 128 * 128 and u.size == v.size
+    off = (np.abs(x / y - 1).max(), np.abs(u - v).max() / np.sqrt((v ** 2).mean())) if near else (np.inf, np.inf)
+    check("G9 a deep zoom: 128 x 128 x 1 cells of 16384^3", SWEEP in said and max(off) < 1e-4, f"density {off[0]:.1e}, velocity {off[1]:.1e}")
 
     # little memory: what the box's end needs of its beginning is tessellated again; the particles from the disk, a partition's at a time
     options = ("--grid", 40, *both, "gradient_a", "--ps-caustics")
@@ -236,11 +246,12 @@ def main():
                                              (40, (*both, "gradient_a", "--per-tet-gradient"), None, False, "option"), (40, (*both, "--ps-flat-tets"), None, False, "--ps-flat-tets"),
                                              (40, (*both, "--tessellation-cache", os.path.join(TMP, "cache")), None, False, "keeps no tessellation"),
                                              (40, (*both, "--partition", 2, 2, 2), None, False, ""), (40, (*both, "--max-concurrent", 2), None, False, "--max-concurrent"),
-                                             (40, (*both, "--grid-window", 0, 50, 0, 50, 0, 50), None, False, "tetTouch"), (40, (*both, "--ps-elements", "lattice-linear"), None, False, "")):
+                                             (40, (*both, "--grid-window", 0, 50, 0, 50, 0, 50), None, True, ""), (40, (*both, "--ps-diagnostics"), None, False, "tetTouch"),
+                                             (40, (*both, "--ps-tet-touch"), None, False, "tetTouch"), (40, (*both, "--ps-diagnostics", "--ps-no-diagnostics"), None, True, ""), (40, (*both, "--ps-elements", "lattice-linear"), None, False, "")):
         files, said = program(lattice if "--ps-elements" in options else waves, "g3", "--grid", grid, *options, sweep=sweep)
         told = said.split(WHY)[1].split("): in partitions")[0] if WHY in said else ""
         check(f"G3 {'one sweep' if taken else 'not the sweep'}: {grid}^3 {' '.join(map(str, options[1:]))}{'' if sweep is None else f', LAMINA_PS_SWEEP={sweep}'}",
-              ".a_den" in files and (SWEEP in said) == taken and bool(told) == bool(why) and why in told, told)
+              ".a_den" in files and (SWEEP in said) == taken and bool(told) == bool(why) and why in told and (".tetTouch" in files) == (why == "tetTouch"), told)
 
     files, said = program(waves, "g4", "--grid", 40, *both, LAMINA_RAM_GB="64", LAMINA_MEM_BUDGET_GB="0.01")
     parts, _ = program(waves, "g4", "--grid", 40, *both, sweep=0, LAMINA_RAM_GB="64", LAMINA_MEM_BUDGET_GB="0.01")
@@ -292,6 +303,38 @@ def main():
         (files, said), (parts, _) = (program(hollow, "g6", "--grid", 32, "--field", "velocity_a", sweep=s, LAMINA_SWEEP_WRITE=write) for s in (1, 0))
         check(f"G6 ... the velocity alone, {'straight to files' if write == '1' else 'the grids in memory'}: the bytes of the partitions",
               "a tetrahedron whose circumsphere" in said and files == parts and ".a_vel" in files)
+    # a ball of 3.9 spacings without particles but one at its lower end and three at the upper one: their tetrahedron reaches 5.3 spacings
+    # past its partition, where the planes foreseen end at a cell of the particles' own grid (hence 16 partitions a side)
+    step = BOX / 32
+    ball = os.path.join(TMP, "ball.hdf5")
+    shutil.copy(snapshot("still", "--n", 32, "--crossed-waves", "--amplitude-factor", 0.0005, "--jitter-frac", 0.05), ball)
+    with h5py.File(ball, "a") as f:
+        kind = f["PartType1"]
+        start = kind["InitialCoordinates"][:]
+        middle = np.array([32.5925 - 1.7 * step, 40.7, 60.3])
+        inside = np.flatnonzero(((start - middle) ** 2).sum(1) < (3.9 * step) ** 2)
+        ends = [[-3.6, 0, 0]] + [[3.6, 0.5 * np.cos(a), 0.5 * np.sin(a)] for a in (0.1, 2.2, 4.3)]
+        moved = (middle + step * np.array(ends) - start[inside[:4]]).astype(np.float32)
+        for key in ("InitialCoordinates", "Coordinates"):
+            value = kind[key][:]
+            value[inside[:4]] += moved
+            kind[key][...] = value
+        for key in list(kind):
+            value = np.delete(kind[key][:], inside[4:], 0)
+            del kind[key]
+            kind[key] = value
+        for key in ("NumPart_ThisFile", "NumPart_Total"):
+            f["Header"].attrs[key] = np.array([0, len(value), 0, 0, 0, 0])
+    options = ("--grid", 1010, 16, 16, "--field", "density_a")
+    (files, said), (parts, _) = (program(ball, "g13", *options, sweep=s, LAMINA_STACK_PLANES="48", LAMINA_STACK_PARTITIONS="16") for s in (None, 0))
+    for window in ((16.2, 16.8, 40.4, 41, 60, 60.6), (20, 116.7, 40.4, 41, 60, 60.6)):         # (a window that one end of it lies in)
+        options = ("--grid", 1010, "--field", "density_a", "--grid-window", *window)
+        (deep, told), (old, _) = (program(ball, "g13", *options, sweep=s, LAMINA_STACK_PLANES="48", LAMINA_STACK_PARTITIONS="16") for s in (None, 0))
+        x, y = (np.frombuffer(f.get(".a_den", b""), np.float32).astype(float) for f in (deep, old))
+        off = np.abs(x / y - 1).max() if x.size == y.size > 0 else np.inf
+        check(f"G13 ... --grid-window {' '.join(map(str, window))}: found all the same", SWEEP in told and off < 1e-4, f"{off:.1e}")
+    check("G13 a tetrahedron that reaches planes given out already: the bytes of the partitions", "a hole in the initial positions" in said and files == parts and ".a_den" in files)
+
     # a disk of its own for the particles (and the outputs): a small tmpfs in a namespace of the run's own, where the system gives one
     disk = os.path.join(TMP, "disk")
     os.makedirs(disk)
@@ -347,7 +390,7 @@ def main():
     swept = []
     for options in ("--box 0 50 0 100 0 100", "--face-gradient", "--interlace", "--ps-vertex-mass --mean-density 0.001", "--output-format 100", "--padding 10", "--per-tet-gradient", "--poisson 8",
                     "--ps-alpha-shape 20", "--ps-caustics --ps-caustic-cusps", "--ps-flat-tets", "--ps-halo-release 100", "--ps-lagrangian-padding 30", "--ps-no-diagnostics", "--ps-no-diagnostics --grid-window 10 70 10 60 0 100",
-                    "--ps-no-mass-flux", "--ps-no-stream-average", "--ps-tet-touch", "--region 0 0.5 0 0.5 0 0.5", "--scalar-dataset Masses", "--subsamples 20",
+                    "--ps-no-mass-flux", "--ps-no-stream-average", "--ps-diagnostics", "--region 0 0.5 0 0.5 0 0.5", "--scalar-dataset Masses", "--subsamples 20",
                     f"--sample-points {points}", f"--scratch-dir {TMP}", "--field density", "--field dispersion_a"):
         (a, said), (b, other) = (program(waves, "g7", "--grid", 40, *both, *options.split(), sweep=s) for s in (None, 0))
         ok, off = a.keys() == b.keys() and ("~~~ ERROR ~~~" in said) == ("~~~ ERROR ~~~" in other), 0.

@@ -1,7 +1,6 @@
 // The 'Running now' tab: every DTFE / PS-DTFE run, simulation, stack and void search on this machine, wherever it was
 // started (a terminal, nohup, the app), with its progress, time left and memory; the memory strip's text comes from the same
-// reading (lamina::machine). The Qt port of tests/reference/gui/runs_view.py's RunningNow and the
-// launcher's machine poll (app.py _poll_machine).
+// reading (lamina::machine).
 #pragma once
 #include <functional>
 #include <string>
@@ -9,7 +8,7 @@
 
 #include <QWidget>
 
-#include "../analysis/machine.h"
+#include "../analysis/runs/machine.h"
 #include "looks.h"
 
 class QLabel;

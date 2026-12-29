@@ -1,0 +1,22 @@
+{
+ "places": {
+  "pointeval_stack_x x 0": {"axis_of": 0, "cells": 10, "position": 2.0, "fraction": 0.05, "index_at": 0, "grid_index": 0, "stack_index": 0},
+  "pointeval_stack_x x 3": {"axis_of": 0, "cells": 10, "position": 14.0, "fraction": 0.35, "index_at": 4, "grid_index": 5, "stack_index": 9},
+  "pointeval_stack_x x 9": {"axis_of": 0, "cells": 10, "position": 38.0, "fraction": 0.95, "index_at": 9, "grid_index": 15, "stack_index": 8},
+  "pointeval_stack_x y 0": {"axis_of": 0, "cells": 24, "position": 0.833333333333, "fraction": 0.0208333333333, "index_at": 2, "grid_index": 0, "stack_index": 0},
+  "pointeval_stack_x y 8": {"axis_of": 0, "cells": 24, "position": 14.1666666667, "fraction": 0.354166666667, "index_at": 23, "grid_index": 5, "stack_index": 12},
+  "pointeval_stack_x y 23": {"axis_of": 0, "cells": 24, "position": 39.1666666667, "fraction": 0.979166666667, "index_at": 23, "grid_index": 15, "stack_index": 5},
+  "pointeval_stack_x z 0": {"axis_of": 0, "cells": 20, "position": 4.8, "fraction": 0.12, "index_at": 0, "grid_index": 1, "stack_index": 0},
+  "pointeval_stack_x z 6": {"axis_of": 0, "cells": 20, "position": 14.4, "fraction": 0.36, "index_at": 18, "grid_index": 5, "stack_index": 19},
+  "pointeval_stack_x z 19": {"axis_of": 0, "cells": 20, "position": 35.2, "fraction": 0.88, "index_at": 19, "grid_index": 14, "stack_index": 19},
+  "exact_stack_y x 0": {"axis_of": 1, "cells": 12, "position": 1.66666666667, "fraction": 0.0416666666667, "index_at": 1, "grid_index": 0, "stack_index": 0},
+  "exact_stack_y x 4": {"axis_of": 1, "cells": 12, "position": 15.0, "fraction": 0.375, "index_at": 7, "grid_index": 6, "stack_index": 3},
+  "exact_stack_y x 11": {"axis_of": 1, "cells": 12, "position": 38.3333333333, "fraction": 0.958333333333, "index_at": 11, "grid_index": 15, "stack_index": 5},
+  "exact_stack_y y 0": {"axis_of": 1, "cells": 7, "position": 11.0, "fraction": 0.275, "index_at": 0, "grid_index": 4, "stack_index": 0},
+  "exact_stack_y y 2": {"axis_of": 1, "cells": 7, "position": 15.0, "fraction": 0.375, "index_at": 1, "grid_index": 6, "stack_index": 6},
+  "exact_stack_y y 6": {"axis_of": 1, "cells": 7, "position": 23.0, "fraction": 0.575, "index_at": 6, "grid_index": 9, "stack_index": 6},
+  "exact_stack_y z 0": {"axis_of": 1, "cells": 18, "position": 1.11111111111, "fraction": 0.0277777777778, "index_at": 1, "grid_index": 0, "stack_index": 0},
+  "exact_stack_y z 6": {"axis_of": 1, "cells": 18, "position": 14.4444444444, "fraction": 0.361111111111, "index_at": 15, "grid_index": 5, "stack_index": 16},
+  "exact_stack_y z 17": {"axis_of": 1, "cells": 18, "position": 38.8888888889, "fraction": 0.972222222222, "index_at": 17, "grid_index": 15, "stack_index": 6}
+ }
+}

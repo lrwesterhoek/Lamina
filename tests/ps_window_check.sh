@@ -24,7 +24,7 @@ WA=(--grid-window 12.5 37.5 62.5 81.25 46.875 48.4375)
 WB=(--grid-window 87.5 112.5 62.5 81.25 46.875 48.4375)
 run() { local out="$1"; shift; local t0=$SECONDS; "$@" > "$out.log" 2>&1 || { echo "FAIL: $* (see $out.log)"; exit 1; }; echo "   $(basename "$out"): $((SECONDS - t0)) s"; }
 for mode in sampled exact; do
-    EXTRA=(--subsamples 2); [ $mode = exact ] && EXTRA=(--exact --ps-tet-touch)   # (a whole-box run's .tetTouch is opt-in)
+    EXTRA=(--subsamples 2); [ $mode = exact ] && EXTRA=(--exact --ps-diagnostics)
     echo ">> $mode deposit: full run, window, seam window, --partition 2 2 2 (full and window), vertex mass + volume weighted"
     run "$TMP/${mode}_full"     "$PS_BIN" "$SNAP" "$TMP/${mode}_full"     --grid $G "${BASE[@]}" "${EXTRA[@]}"
     run "$TMP/${mode}_win"      "$PS_BIN" "$SNAP" "$TMP/${mode}_win"      --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WA[@]}"
@@ -94,13 +94,13 @@ grep -q -- "--resume: 2 of " "$TMP/winres.log" && [ ! -e "$TMP/winres.runlog.che
     && echo "  PASS '--resume' read the 2 partitions back: every output the uninterrupted window run's bytes, the checkpoint removed" \
     || { echo "  FAIL the resumed window run differs from the uninterrupted one (see $TMP/winres.log)"; exit 1; }
 echo ">> the launcher's zoom shape: grid 256x256x16, exact deposit, window = cells [64,192)x[64,192)x[8,9) (one coarse slice)"
-run "$TMP/zoom_full" "$PS_BIN" "$SNAP" "$TMP/zoom_full" --grid 256 256 16 "${BASE[@]}" --exact --ps-tet-touch   # (as above: the window writes .tetTouch)
-run "$TMP/zoom_win"  "$PS_BIN" "$SNAP" "$TMP/zoom_win"  --grid 256 256 16 "${BASE[@]}" --exact --grid-window 25 75 25 75 50 56.25
+run "$TMP/zoom_full" "$PS_BIN" "$SNAP" "$TMP/zoom_full" --grid 256 256 16 "${BASE[@]}" --exact --ps-diagnostics
+run "$TMP/zoom_win"  "$PS_BIN" "$SNAP" "$TMP/zoom_win"  --grid 256 256 16 "${BASE[@]}" --exact --ps-diagnostics --grid-window 25 75 25 75 50 56.25
 # a partition none of whose tetrahedra reach the window makes no grid (single build: the bound walk tells): the same bytes
 # as when each makes them (LAMINA_TEST_NO_EMPTY_SKIP=1)
 if ! precision_double; then
     run "$TMP/exact_noskip" env LAMINA_TEST_NO_EMPTY_SKIP=1 "$PS_BIN" "$SNAP" "$TMP/exact_noskip" --grid $G "${BASE[@]}" --exact \
-        --ps-tet-touch --partition 2 2 2 "${WA[@]}"
+        --ps-diagnostics --partition 2 2 2 "${WA[@]}"
     empty() { sed -n 's/.*--grid-window: \([0-9]*\) deposit pass(es) reached by none.*/\1/p' "$1"; }
     ne=$(empty "$TMP/exact_part.log"); ne=${ne:-0}
     [ "$ne" -gt 0 ] && [ -z "$(empty "$TMP/exact_noskip.log")" ] && same "$TMP/exact_noskip" "$TMP/exact_part" \
@@ -130,7 +130,7 @@ PART=(--partition 2 2 2)
 # (the log line names the option by its canonical name, '--grid-window:', whichever spelling the run used)
 skipped() { sed -n 's/.*--grid-window: \([0-9]*\) of \([0-9]*\) partitions never reach.*/\1/p' "$1" | head -1; }
 for mode in sampled exact; do
-    EXTRA=(--subsamples 2); [ $mode = exact ] && EXTRA=(--exact --ps-tet-touch)   # (a whole-box run's .tetTouch is opt-in)
+    EXTRA=(--subsamples 2); [ $mode = exact ] && EXTRA=(--exact --ps-diagnostics)
     for w in A B; do
         WIN=("${WA[@]}"); [ $w = B ] && WIN=("${WB[@]}")
         run "$TMP/${mode}_${w}_nocache" "$PS_BIN" "$SNAP" "$TMP/${mode}_${w}_nocache" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${PART[@]}" "${WIN[@]}"
@@ -238,8 +238,8 @@ P4=(--partition 4 4 4)
 cropped() { sed $'s/\x1b\[[0-9;]*m//g' "$1" | sed -n 's/.*--grid-window: \([0-9]*\) of \([0-9]*\) partitions cropped.*; \([0-9.]*\)% of the window.*/\1 of \2, \3%/p' | head -1; }
 run "$TMP/crop_build" "$PS_BIN" "$SNAP" "$TMP/crop_build" --grid $G "${BASE[@]}" --exact "${P4[@]}" --tessellation-cache "$CACHE4" \
     --grid-window 0 100 0 100 46.875 51.5625
-for v in "exact_stack:--exact:0 100 0 100 46.875 51.5625" "sampled_stack:--subsamples 2:0 100 0 100 46.875 51.5625" \
-         "exact_seam:--exact --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375" \
+for v in "exact_stack:--exact --ps-diagnostics:0 100 0 100 46.875 51.5625" "sampled_stack:--subsamples 2:0 100 0 100 46.875 51.5625" \
+         "exact_seam:--exact --ps-diagnostics --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375" \
          "sampled_wrap:--subsamples 2 --ps-halo-release 2:87.5 112.5 0 100 90 110"; do
     IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
     t="crop_${tag}"
@@ -266,7 +266,7 @@ echo ">> no occupancy map yet: the map a partition's tessellation makes crops it
 lateCropped() { sed $'s/\x1b\[[0-9;]*m//g' "$1" | sed -n 's/.*partitions cropped.*(\([0-9]*\) by the map their tessellation made in this run.*/\1/p' | head -1; }
 lateNone() { sed $'s/\x1b\[[0-9;]*m//g' "$1" | sed -n 's/.*made in this run, \([0-9]*\) of them reaching no window cell.*/\1/p' | head -1; }
 # the stack window reaches every partition; the seam window leaves some partitions with no window cell (cropped to one)
-for v in "stack:--exact:0 100 0 100 46.875 51.5625" "seam:--exact --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375"; do
+for v in "stack:--exact --ps-diagnostics:0 100 0 100 46.875 51.5625" "seam:--exact --ps-diagnostics --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375"; do
     IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
     ref="$TMP/crop_exact_${tag}_off"
     CACHEL="$CACHE_ROOT/p444_late_${tag}"; rm -rf "$CACHEL"; mkdir -p "$CACHEL"

@@ -1,6 +1,6 @@
 """What becomes of a snapshot's voids: how many merge into a neighbour or collapse, which ones (by their size, by how low
 their walls are, and by how dense their surroundings are), and the same slab of the universe at every time. 'lamina basins'
-cuts each snapshot into basins and follows the voids' matter (src/analysis/tool_basins.cc); this script draws its table, one
+cuts each snapshot into basins and follows the voids' matter (src/analysis/tools/tool_basins.cc); this script draws its table, one
 thing per figure, each as a PNG and a PDF, and keeps the table beside them.
 
   plot_void_basins.py --sim twin300 --snaps 8 9 10 11 [--smooth-mpc 5.9] [--beside TNG300-3-Dark]

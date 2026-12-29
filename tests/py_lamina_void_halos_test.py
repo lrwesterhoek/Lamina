@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina void-halos (src/analysis/tool_voidhalos.cc, halocat.cc) against a NumPy reference
+"""Tests for ./lamina void-halos (src/analysis/tools/tool_voidhalos.cc, halocat.cc) against a NumPy reference
 (tests/_void_halos_ref.py) on a synthetic simulation: a lognormal density grid with its snapshot header, FoF groups and
 subhalos placed where the density is high (a group catalogue in two raw-unit chunks, a merged h-free copy, and the same
 halos in SubLink trees beside rows of another snapshot):

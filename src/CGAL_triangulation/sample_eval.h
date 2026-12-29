@@ -71,15 +71,11 @@ struct SampleOutputs
     SAMPLE_EVAL_INLINE void pushZero()
     {
         if (field.density) density->push_back( Real(0.) );
-#ifdef VELOCITY
         if (field.velocity) velocity->push_back( Pvector<Real,noVelComp>::zero() );
         if (field.velocity_gradient) velocity_gradient->push_back( Pvector<Real,noGradComp>::zero() );
         if (velocity_std and field.velocity_std) velocity_std->push_back( Real(0.) );
-#endif
-#ifdef SCALAR
         if (field.scalar) scalar->push_back( Pvector<Real,noScalarComp>::zero() );
         if (field.scalar_gradient) scalar_gradient->push_back( Pvector<Real,noScalarGradComp>::zero() );
-#endif
     }
 };
 
@@ -88,36 +84,28 @@ struct SampleOutputs
 // dummy points, reported in '<output>_density.badGridPoints' and '<output>_fields.badGridPoints' by 'write'.
 struct PaddingReport
 {
-#ifdef TEST_PADDING
     vector<size_t> incompleteCells_d;   // a dummy neighbour: the density may be off
     vector<size_t> incompleteCells;     // a dummy vertex: the other fields may be off
-#endif
 
     SAMPLE_EVAL_INLINE void flag(bool const dummyNeighbor,
               bool const dummyVertex,
               size_t const index)
     {
-#ifdef TEST_PADDING
         if ( dummyNeighbor ) updateDummyGridCells( index, &incompleteCells_d );
         if ( dummyVertex ) updateDummyGridCells( index, &incompleteCells );
-#endif
     }
     SAMPLE_EVAL_INLINE void flagCell(Cell_handle &cell,
                   size_t const index)
     {
-#ifdef TEST_PADDING
         flag( hasDummyNeighbor( cell ), hasDummyVertex( cell ), index );
-#endif
     }
     void write(Field const &field,
                User_options &userOptions)
     {
-#ifdef TEST_PADDING
         if (field.density)
             showCellsContainingDummyPoints( &incompleteCells_d, userOptions, userOptions.outputFilename+"_density", "density" );
         if ( field.velocity or field.velocity_gradient or field.scalar or field.scalar_gradient )
             showCellsContainingDummyPoints( &incompleteCells, userOptions, userOptions.outputFilename+"_fields", "fields" );
-#endif
     }
 };
 
@@ -175,7 +163,6 @@ SAMPLE_EVAL_INLINE void pushPointValues(SampleOutputs &out,
         densityGrad(current, posMatrixInverse, densGrad);
         out.density->push_back( densityValue(densGrad,base,samplePoint) );
     }
-#ifdef VELOCITY
     if (field.velocity or field.velocity_gradient)
     {
         Real velGrad[NO_DIM][noVelComp];
@@ -183,20 +170,13 @@ SAMPLE_EVAL_INLINE void pushPointValues(SampleOutputs &out,
         if (field.velocity) out.velocity->push_back( velocityValue(velGrad,base,samplePoint) );
         if (field.velocity_gradient) out.velocity_gradient->push_back( velocityGradient(velGrad) );
     }
-#endif
-#ifdef SCALAR
     if (field.scalar or field.scalar_gradient)
     {
-#ifdef MY_SCALAR
-        out.scalar->push_back( customScalar(current, posMatrixInverse, base, samplePoint) );
-#else
         Real sGrad[NO_DIM][noScalarComp];
         scalarGrad( current, posMatrixInverse, sGrad );
         if (field.scalar) out.scalar->push_back( scalarValue(sGrad,base,samplePoint) );
         if (field.scalar_gradient) out.scalar_gradient->push_back( scalarGradient(sGrad) );
-#endif
     }
-#endif
 }
 
 
@@ -227,24 +207,18 @@ struct CellSums
 {
     bool const withVelocityStd;     // the outputs report velocity_std and it is selected
     Real tempD = Real(0.);
-#ifdef VELOCITY
     Pvector<Real,noVelComp> tempV = Pvector<Real,noVelComp>::zero();
     Pvector<Real,noGradComp> tempVG = Pvector<Real,noGradComp>::zero();
     std::vector<Pvector<Real,noVelComp>> tempVelocities;   // per sample, for the standard deviation only
-#endif
-#ifdef SCALAR
     Pvector<Real,noScalarComp> tempS = Pvector<Real,noScalarComp>::zero();
     Pvector<Real,noScalarGradComp> tempSG = Pvector<Real,noScalarGradComp>::zero();
-#endif
     bool dummyNeighbors = false, dummyVertices = false;
 
     SAMPLE_EVAL_INLINE CellSums(SampleOutputs const &out,
              int const NN)
         : withVelocityStd( out.velocity_std and out.field.velocity_std )
     {
-#ifdef VELOCITY
         if ( withVelocityStd ) tempVelocities.resize( NN );
-#endif
     }
 
     // adds sample 'w' at 'samplePoint' (relative to 'base') in the finite cell 'current'
@@ -261,7 +235,6 @@ struct CellSums
             densityGrad(current, posMatrixInverse, densGrad);
             tempD += densityValue(densGrad,base,samplePoint);
         }
-#ifdef VELOCITY
         if (field.velocity or field.velocity_gradient or withVelocityStd)
         {
             Real velGrad[NO_DIM][noVelComp];
@@ -270,20 +243,13 @@ struct CellSums
             if (field.velocity_gradient) tempVG += velocityGradient(velGrad);
             if (withVelocityStd) tempVelocities[w] = velocityValue(velGrad,base,samplePoint);
         }
-#endif
-#ifdef SCALAR
         if (field.scalar or field.scalar_gradient)
         {
-#ifdef MY_SCALAR
-            tempS += customScalar(current, posMatrixInverse, base, samplePoint);
-#else
             Real sGrad[NO_DIM][noScalarComp];
             scalarGrad( current, posMatrixInverse, sGrad );
             if (field.scalar) tempS += scalarValue(sGrad,base,samplePoint);
             if (field.scalar_gradient) tempSG += scalarGradient(sGrad);
-#endif
         }
-#endif
     }
 
     // averages and stores the field values
@@ -292,15 +258,11 @@ struct CellSums
     {
         Field const &field = out.field;
         if (field.density) out.density->push_back( tempD/NN );
-#ifdef VELOCITY
         if (field.velocity) out.velocity->push_back( tempV/NN );
         if (field.velocity_gradient) out.velocity_gradient->push_back( tempVG/NN );
         if (withVelocityStd) out.velocity_std->push_back( standardDeviation(tempVelocities.data(),NN) );
-#endif
-#ifdef SCALAR
         if (field.scalar) out.scalar->push_back( tempS/NN );
         if (field.scalar_gradient) out.scalar_gradient->push_back( tempSG/NN );
-#endif
     }
 };
 
@@ -325,10 +287,8 @@ SAMPLE_EVAL_INLINE void averageOverSamples(DT &dt,
     {
         sampleAt( w, samplePoint );
         Cell_handle current = locateCell( dt, samplePoint, centreCell );
-#ifdef TEST_PADDING
         if ( hasDummyNeighbor( current ) ) sums.dummyNeighbors = true;
         if ( hasDummyVertex( current ) ) sums.dummyVertices = true;
-#endif
         if ( dt.is_infinite(current) )  // infinite cell (sample outside the convex hull) -> skip
             continue;
 

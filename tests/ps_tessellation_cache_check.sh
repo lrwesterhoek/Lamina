@@ -6,7 +6,7 @@
 #   H chunked format=4, format 2 misses (and a float format 3)   I block-wise reader/writer (runs or maps) match CGAL   J symlinked or relative input name hits
 #   K libdeflate and zlib read each other's files   L concurrent writers   M dead writers' temp files removed   N canonical vertex order
 #   O other data blocks (--input-format), their mean density and a run without the padding test miss; velocities without their
-#     block are refused
+#     block are refused   P partitions that fail together end the run with one message and the error's exit code
 # Usage: tests/ps_tessellation_cache_check.sh [--no-build]
 
 set -euo pipefail
@@ -498,6 +498,19 @@ if [ -n "${victim}" ] && [ -n "${other}" ]; then
 else
     check_yes 0 "the concurrent runs left two cache files to plant temp files beside"
 fi
+
+echo ""
+echo "(P) an error in a worker thread: one whole message and exit code 1, whatever the other threads are doing"
+for f in "${CC}"/*.tess; do head -c 4096 "${f}" > "${f}.cut" && mv "${f}.cut" "${f}"; done
+good=0
+for i in $(seq 50); do
+    code=0
+    OMP_NUM_THREADS=2 "${BIN}" "${SNAP}" "${TMP}/ptc_err" --grid "${GRID}" --periodic --mpc-unit 1 --field density velocity \
+        --partition 2 2 2 --tessellation-cache "${CC}" --max-concurrent 3 > "${TMP}/ptc_err.log" 2>&1 || code=$?
+    [ "${code}" = 1 ] && [ "$(grep -c '~~~ ERROR ~~~' "${TMP}/ptc_err.log")" = 1 ] && [ ! -e "${TMP}/ptc_err.runlog.progress" ] \
+        && grep -q '~~~ ERROR ~~~.*could not be read back.*The program ended unsuccessfully!$' "${TMP}/ptc_err.log" && good=$((good + 1))
+done
+check_yes "$([ "${good}" = 50 ] && echo 1 || echo 0)" "50 runs over damaged files, three partitions at a time (${good} as they should be)"
 rm -rf "${CC}"
 
 echo ""

@@ -3,8 +3,8 @@
 # For each configuration below, the binary's plan is compared with the files a real run of the same command leaves:
 #   every 'sure' file exists at exactly the planned size, a 'maybe' file may be missing, and the run writes no file the
 #   plan does not name. Both binaries, grid and point outputs, both '_a' deposits, the face gradient's twins, caustics,
-#   dispersion, a scalar, the header and text formats, a partitioned run, the stack windows' --ps-no-diagnostics and
-#   a whole-box run's '.tetTouch' (only with --ps-tet-touch).
+#   dispersion, a scalar, the header and text formats, a partitioned run, a window, the stack windows' --ps-no-diagnostics
+#   and the '.tetTouch' of --ps-diagnostics.
 #   Then 'lamina diskplan' (the drivers' disk check) against a run followed by 'lamina meanfield' and 'lamina coarse',
 #   file by file, and its refusal text.
 # Usage: tests/output_plan_check.sh [--no-build]   (needs numpy and h5py)
@@ -83,6 +83,7 @@ for w in lines:
     want[sfx] = (size, how, why)
 if len(total) != 1 or int(total[0][1]) != sum(v[0] for v in want.values()) or int(total[0][2]) != len(want):
     bad.append("the OUTPUT-PLAN-TOTAL line does not add up")
+whole = any("the whole grid counted" in why for _, _, why in want.values())
 # the run's files: '<root>.*' less the run's own logs and sidecars ('.runlog*')
 have = {}
 for n in os.listdir(d):
@@ -99,8 +100,8 @@ for sfx, (size, how, why) in sorted(want.items()):
     got = have[sfx]
     if how == "sure" and got != size:
         bad.append(f"{sfx}: planned {size} B, written {got} B")
-    elif how == "maybe" and "estimated" in why:
-        if not (0 < got <= size):                          # a text size: the estimate is an upper bound
+    elif how == "maybe" and (whole or "estimated" in why):
+        if not (0 < got <= size):                          # a text size, a window's cells: the plan is an upper bound
             bad.append(f"{sfx}: estimated at most {size} B, written {got} B")
     elif how == "maybe" and "streams per point" not in why and got != size:
         bad.append(f"{sfx}: planned {size} B (maybe), written {got} B")
@@ -131,7 +132,8 @@ case_ ps_caustics "${PS_BIN}" --field density_a velocity_a --ps-caustics
 case_ ps_no_diagnostics "${PS_BIN}" --field density_a velocity_a --ps-caustics --exact --ps-no-diagnostics
 precision_double || case_ ps_map "${PS_BIN}" --field density_a --ps-map
 precision_double || case_ ps_annihilation "${PS_BIN}" --ps-annihilation
-case_ ps_tet_touch "${PS_BIN}" --field density_a velocity_a --exact --ps-tet-touch
+case_ ps_diagnostics "${PS_BIN}" --field density_a velocity_a --exact --ps-diagnostics
+case_ ps_window "${PS_BIN}" --field density_a velocity_a --exact --ps-caustics --grid-window 0 25 0 25 0 25
 case_ ps_dispersion "${PS_BIN}" --field density_a dispersion_a dispersion
 case_ ps_scalar "${PS_BIN}" --field density_a scalar_a scalarGradient_a --scalar-dataset Potential
 case_ ps_points "${PS_BIN}" --field density_a --sample-points "${PTS}" --pts-den-grad --pts-vel-grad --ps-caustics \
@@ -163,7 +165,7 @@ case_ dtfe_cic "${DTFE_BIN}" --field density_a velocity_a --cic
 case_ dtfe_partitioned "${DTFE_BIN}" --field "${ALL_A[@]}" --partition 2 2 2
 case_ dtfe_header_format "${DTFE_BIN}" --field density_a -o 100
 
-# 'lamina diskplan' (src/analysis/disk_plan.h): the plan for a run and its after-steps against what the run, then
+# 'lamina diskplan' (src/analysis/jobs/disk_plan.h): the plan for a run and its after-steps against what the run, then
 # 'lamina meanfield' and 'lamina coarse' leave (the drivers' steps). The output sits beside a 'combined_099.hdf5', where
 # the mean-field step finds the box.
 LAM="${ROOT}/lamina"

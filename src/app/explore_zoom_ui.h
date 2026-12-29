@@ -1,10 +1,10 @@
-// The Explore tab's zoom (tests/reference/gui/explore_zoom.py ZoomMixin, reviewed: choices 31-33 of 15 Dec): the Zoom page --
+// The Explore tab's zoom: the Zoom page --
 // what a rectangle dragged on the map does (Magnify the picture, or Exact cell averages: DTFE / PS-DTFE run again on
-// the region, square cells (31), as thick as the map's slab (33)), the cells across, Evaluate and the state line, for the
+// the region, square cells, as thick as the map's slab), the cells across, Evaluate and the state line, for the
 // map and the nested zoom (explore_nested_ui.cc) alike -- the exact run's thread, the steps zoomed on the map with their
-// values, the zooms kept for a second look and the zoom on screen. The map's colours stay on the zoom (32) unless
+// values, the zooms kept for a second look and the zoom on screen. The map's colours stay on the zoom unless
 // the Range is 'this zoom'.
-// Point values (choice 34): the loaded tessellation (explore_server_ui.h) evaluated at 2 x 2 points per pixel.
+// Point values: the loaded tessellation (explore_server_ui.h) evaluated at 2 x 2 points per pixel.
 #pragma once
 #include <QObject>
 
@@ -24,17 +24,17 @@
 
 #include <boost/json.hpp>
 
-#include "../analysis/explore_zoom.h"
+#include "../analysis/explore/explore_zoom.h"
 #include "view_line.h"
 
 class QButtonGroup;
+class QFormLayout;
 class QLabel;
 class QPushButton;
 class QRadioButton;
 class QSpinBox;
 class QLayout;
 class QTimer;
-class QVBoxLayout;
 class QWidget;
 
 namespace lamina::app {
@@ -44,7 +44,7 @@ class ServerPanel;
 inline constexpr const char* kZoomViewText = "Magnify";
 inline constexpr const char* kZoomPointText = "Point values";
 inline constexpr const char* kZoomExactText = "Exact cell averages";
-inline constexpr int kZoomResDefault = 4096;            // explore.ZOOM_RES_DEFAULT
+inline constexpr int kZoomResDefault = 4096;            // points or cells along the longer side
 // An exact zoom's plan and what it takes: files looked at, and the program asked for its memory. Found on any thread;
 // 'missed' on one that is not the window's: a file is needed that only that one may open (HDF5), so it has to ask itself
 struct ExactAsk {
@@ -66,7 +66,7 @@ double zoom_keep_bytes();                               // the memory the zooms 
 bool start_ok(QWidget* owner, const std::string& title, explore::Takes takes, bool is_long,
               const std::function<std::optional<double>()>& memory = {});
 
-// the map's colours when the region was dragged (choice 32): the range in the bar's units and what it belongs to
+// the map's colours when the region was dragged: the range in the bar's units and what it belongs to
 struct ZoomColours {
     std::string field, component;
     bool log = false;
@@ -80,7 +80,7 @@ struct ZoomShot {
     std::shared_ptr<const explore::OutputSet> out;
     explore::ZoomRegion region;              // a0, a1: the region as gridded (Mpc; cells without a box)
     int64_t i0 = 0;                          // the slab's first cell along the axis (zoom_plane's centre: index - i0)
-    int sub = 1;                             // a point zoom's points per pixel along each side (34)
+    int sub = 1;                             // a point zoom's points per pixel along each side
     std::string thinned;                     // what a point zoom's cap took away
     bool exact = true, memo = false, mass_weighted_map = false, ps = false;
     bool other_cells = false;                // point values, of an output made with lattice cells
@@ -118,7 +118,7 @@ struct ZoomStep {
 class ZoomPanel : public QObject {
 public:
     // the rows go on 'page' (the Zoom tab)
-    ZoomPanel(QVBoxLayout* page, QWidget* owner);
+    ZoomPanel(QFormLayout* page, QWidget* owner);
     ~ZoomPanel() override;
 
     boost::json::object state() const;       // what is remembered: the kind, the cells per side
@@ -160,9 +160,9 @@ public:
     std::optional<ViewLine::Run> run() const;          // what runs (or waits for its tessellation), as the line over the map says it
     void cancel();
     void load_ended();                       // the load a point zoom waited for failed or was cancelled
-    // a zoom window carried from another output (explore_zoom._carry_zoom): shown on 'o' from memory (an exact zoom
+    // a zoom window carried from another output: shown on 'o' from memory (an exact zoom
     // first when 'exact_first'), else, with 'points', point values when its tessellation is loaded here; never an exact
-    // run. false: neither (the caller magnifies the grid instead: Luuk's choice of 16 Dec)
+    // run. false: neither (the caller magnifies the grid instead)
     bool carry(std::shared_ptr<const explore::OutputSet> o, const explore::ZoomRegion& z, bool exact_first, bool points = true,
                std::optional<ZoomColours> colours = std::nullopt);
     bool carrying() const { return running_ && carried_; }   // the point values of a carried window are on their way
@@ -173,7 +173,7 @@ public:
     void drop_kept_line();                         // a kept window's line goes, another stays
     void set_evaluate(const std::string& why);     // why Evaluate does nothing now ('': it does)
     void set_nested(bool on);                      // the nested zoom in the map's place: its rows, its own line
-    void add_nested(QLayout* rows, QLabel* line);  // ... which GridPanel fills
+    void add_nested(const QString& label, QLayout* row, QLabel* line);  // ... which GridPanel fills
     void set_away(const std::string& why);         // another view in the map's place: nothing to drag on ('': there is)
     void need_tessellation();                // Point values are chosen: its group opens where it does not load by itself
     void head_for();                         // this page is open with Point values chosen: a ready tessellation loaded ahead
@@ -235,7 +235,8 @@ private:
     std::string away_;
     std::string no_evaluate_;
     QLabel* state_ = nullptr;
-    QWidget* nested_rows_ = nullptr;
+    QFormLayout* form_;
+    QLayout* nested_row_ = nullptr;
     QLabel* nested_line_ = nullptr;
     QTimer* tick_ = nullptr;
     std::string run_text_;
@@ -267,11 +268,11 @@ private:
 };
 
 // the key of a zoom kept in memory: the output AS IT IS ON DISK (its files' names, times, sizes and its sidecar), the
-// slice, the region, the cells and the kind (explore_zoom._memo_key, _file_stamp), and the snapshot and the initial
+// slice, the region, the cells and the kind, and the snapshot and the initial
 // conditions chosen by hand (ServerPanel::chosen)
 std::string zoom_memo_key(const explore::OutputSet& o, const explore::ZoomRegion& z, bool exact,
                           const std::pair<std::string, std::string>& chosen);
-// the zoom's plane of a field in the map's layout (rows: rest[0]) and units (explore_zoom._zoom_plane): nullopt when
+// the zoom's plane of a field in the map's layout (rows: rest[0]) and units: nullopt when
 // the zoom has no such field
 std::optional<explore::Plane> zoom_field_plane(const ZoomShot& s, const std::string& name, const std::string& component);
 

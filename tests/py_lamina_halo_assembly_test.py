@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina halo-assembly (src/analysis/tool_haloassembly.cc, halo_branches.cc, halo_env.cc) on the synthetic
+"""Tests for ./lamina halo-assembly (src/analysis/tools/tool_haloassembly.cc, halo_branches.cc, halo_env.cc) on the synthetic
 simulation of tests/_halo_sim.py, against Python's own numbers:
   * the halos (centrals from the catalogue chunks, the trees, or groups through their central subhalo);
   * per halo from its SubLink main branch, walked here from the tree files: the formation redshift (and the lower limits

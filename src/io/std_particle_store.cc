@@ -30,7 +30,6 @@ static std::string stdStoreRefusal(User_options const &u)
     if ( not u.sweepOptions() ) return "only an Exact run over a whole periodic box, in one sweep on the CPU, works on a part of them at a time";
     if ( u.inputFileType != 105 ) return "the input is no Gadget HDF5 snapshot";
     if ( u.interlace ) return "'--interlace' takes the particles twice";
-    if ( u.transformToRedshiftSpaceOn ) return "the particles are changed after they are read";
     if ( not snapshotStraight( u ) ) return "it holds no scalar field";
     return "";
 }
@@ -64,9 +63,7 @@ bool stdOpenParticleStore(User_options *userOptions)
 
     auto const store = std::make_shared<StdParticleStore>();
     StdParticleStore &S = *store;
-#ifdef VELOCITY
     S.velocities = u.readParticleData[2] and u.needsVelocities();
-#endif
     if ( u.readParticleData[1] )
     {
         for (SnapshotSegment const &s : segs) S.weights = S.weights or s.mass == 0. or Real( s.mass ) != Real( segs[0].mass );
@@ -75,9 +72,9 @@ bool stdOpenParticleStore(User_options *userOptions)
     size_t const record = S.record();
     StdMemoryPlan plan;
     if ( not stdMemoryPlan( u, N, record, plan ) or not ( S.weight > 0.f ) ) return refused( "a sweep takes 10^4 to 2^32 particles with a mass, in a box that is not thin" );
-    // (over the budget from the disk too: only where partitions would be so as well, and by more)
+    // (over the budget from the disk too: only where partitions would take still more)
     bool const passes = plan.inMemory > plan.budget, slow = not passes and plan.gain > 1.1;
-    if ( not named and not slow and not ( passes and ( plan.onDisk <= plan.budget or ( plan.partitions > plan.budget and plan.onDisk < plan.partitions ) ) ) ) return false;
+    if ( not named and not slow and not ( passes and ( plan.onDisk <= plan.budget or plan.onDisk < plan.partitions ) ) ) return false;
 
     // the folder: the one named, else '--scratch-dir', the output's folder or $TMPDIR, the first with room beside the output files
     double const bytes = double( N ) * double( record );
@@ -287,7 +284,6 @@ bool stdOpenParticleStore(User_options *userOptions)
             at += uint64_t( m ) * record;
         }
         if ( int const e = writing.valid() ? writing.get() : 0 ) bad = std::strerror( e );
-        in.stop();
     }
     nonFinitePositions( badPos, N, "position", u.inputFilename );
     if ( not bad.empty() ) return diskFails( "a write to '" + dir + "' failed: " + bad );

@@ -49,13 +49,13 @@ for d in o o_ps o_d o_ps_d o_2d o_ps_2d; do
 done
 
 # the scripts the jobs run (drivers, downloads) and the Python the figures and analyses use
-mkdir -p "$DEST/scripts" "$DEST/python" "$DEST/src/analysis" "$DEST/tests"
+mkdir -p "$DEST/scripts" "$DEST/python" "$DEST/src/analysis/jobs" "$DEST/tests"
 for f in config.sh legacy_env.sh h5py_python.sh run_dtfe.sh run_ps_dtfe.sh run_ps_pipeline.sh download_snapshots.sh; do
     cp "$REPO/scripts/$f" "$DEST/scripts/$f"
 done
 ( cd "$REPO/python" && tar cf - --exclude='__pycache__' --exclude='*.pyc' --exclude='./figures' --exclude='./cache' \
     --exclude='*.egg-info' . ) | ( cd "$DEST/python" && tar xf - )
-cp "$REPO/src/analysis/figure_sets.json" "$DEST/src/analysis/"
+cp "$REPO/src/analysis/jobs/figure_sets.json" "$DEST/src/analysis/jobs/"
 for f in README.md LICENSE COPYRIGHT AUTHORS CITATION.cff; do [ -f "$REPO/$f" ] && cp "$REPO/$f" "$DEST/"; done
 cp -R "$REPO/docs" "$DEST/docs"
 

@@ -1,10 +1,9 @@
-"""lamina job plots (src/analysis/jobs_plot.cc, figure_sets.json) against the launcher's Python (tests/reference/gui/runspec_plot.py
-and runspec.py's FIGURE_SETS), which the Qt app replaces: the same Plots job worked out from the same saved settings.
-  * the table: src/analysis/figure_sets.json has the scripts, options, choices, defaults and limits of runspec's
-    FIGURE_SETS, VOID_HALO_OPTS and constants (_figure_sets_table.py; its texts are its own), and 'lamina job
-    figure-sets' prints it;
+"""lamina job plots (src/analysis/jobs/jobs_plot.cc, figure_sets.json): what a Plots job runs, worked out from its saved settings,
+against stored answers (tests/golden/answers/py_lamina_plot_job_test.json.xz, _answers.py).
+  * the table: every name and tip of src/analysis/jobs/figure_sets.json belongs to a choice, and 'lamina job figure-sets' prints it;
+  * each set on its defaults, and each option of each set by itself at another value;
   * options: what the host radius, the publication panels, the boxes' smoothing and the void link give;
-  * random: several hundred random Plots jobs (figure sets, snapshots, estimator, prefix, smoothing, every option of
+  * random: several hundred Plots jobs drawn at random (figure sets, snapshots, estimator, prefix, smoothing, every option of
     every set with defaults, odd values and words that are no numbers) over a temp data root with PS-DTFE and DTFE
     grids, point-evaluated slices, image planes, caustic classes and merger trees on some snapshots: the settings as
     kept, whether it may start, every step (command, environment, its shell line), the exported script and the image
@@ -13,28 +12,22 @@ and runspec.py's FIGURE_SETS), which the Qt app replaces: the same Plots job wor
 Usage:  python3 tests/py_lamina_plot_job_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import os
-import random
-import re
 import subprocess
 from pathlib import Path
 
+import _job_reports
+from _answers import COMMANDS, Answers
 from _app_golden import AppGolden, plain_env
-from _harness import REPO, Skip, check, plain_machine_env, setup, summary
+from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_plotjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_plotjob_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 NOW = "2026-01-02 03:04"
 
-import runspec as rs  # noqa: E402
-import runspec_plot as rp  # noqa: E402
-import _figure_sets_table as FT  # noqa: E402
-import _job_reports  # noqa: E402
-
-import _reference_patches  # noqa: E402
-
-_reference_patches.apply(TMP)
-
+TABLE = json.loads((REPO / "src" / "analysis" / "jobs" / "figure_sets.json").read_text("utf-8"))
+ENV = plain_env(TMP)
+answers = Answers("py_lamina_plot_job_test", TMP, packed=True)
 ROOT = TMP / "data root"
 SIM = "TNG50-3-Dark"
 
@@ -71,139 +64,84 @@ def make_root():
 
 
 make_root()
-words = AppGolden("py_lamina_plot_job_test", TMP, alike=[s["title"] for s in json.loads(FT.TABLE.read_text("utf-8"))["sets"]]
+words = AppGolden("py_lamina_plot_job_test", TMP, alike=[s["title"] for s in TABLE["sets"]]
                   + ["ps_output", "myrun", "my run", "a/b", "output"])
-SETS = [fs.key for fs in rs.FIGURE_SETS]
+SETS = [s["key"] for s in TABLE["sets"]]
 
 
-def lamina_job(specs, env=None):
+def lamina_job(specs, env=ENV):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
-    pr = subprocess.run([str(LAMINA), "job", "plots", "--python", rs.PYTHON, "--now", NOW],
-                        input=json.dumps(specs), capture_output=True, text=True, timeout=120,
-                        env=env or {**plain_machine_env(), "LAMINA_REPO": str(REPO)})
+    pr = subprocess.run([str(LAMINA), "job", "plots", "--python", "/opt/python/bin/python3", "--now", NOW],
+                        input=json.dumps(specs), capture_output=True, text=True, timeout=120, env=env)
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
 
 
-def py_report(d):
-    s = rp.PlotSpec.from_dict(json.loads(json.dumps(d)))
-    steps = s.steps()
-    summ = rs.job_summary("plots", s)
-    script = re.sub(r"(# exported by Lamina on )\d{4}-\d\d-\d\d \d\d:\d\d", r"\g<1>" + NOW,
-                    rs.export_script(steps, summ))
-    return {"dict": s.to_dict(), "problems": [list(p) for p in s.problems()], "steps": [_job_reports.step_json(st) for st in steps],
-            "script": script, "summary": summ, "plane_sidecars": [str(p) for p in rs.plane_sidecars(s.sim_path())]}
-
-
-def compare(specs):
-    _job_reports.compare("plots", specs, lamina_job(specs), py_report)
+def compare(key, specs):
+    got = lamina_job(specs)
+    _job_reports.hold(answers, key, specs, got)
 
 
 def t_table():
-    have = json.loads(FT.TABLE.read_text("utf-8"))
-    _job_reports.same(FT.structure(have), json.loads(json.dumps(FT.structure(FT.table(rs)))))
-    for o in [o for s in have["sets"] for o in s["opts"]] + have["void_halo_opts"]:
+    for o in [o for s in TABLE["sets"] for o in s["opts"]] + TABLE["void_halo_opts"]:
         values = {"false", "true"} if o["kind"] == "bool" else set(o["choices"])
         assert set(o.get("names", {})) <= values and set(o.get("tips", {})) <= values, (o["key"], o.get("names"), o.get("tips"), values)
         assert "zero" not in o or o["kind"] in ("int", "float") and (o["limits"] or [0])[0] == 0, o
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
     pr = subprocess.run([str(LAMINA), "job", "figure-sets"], capture_output=True, text=True, timeout=60,
-                        env={**plain_machine_env(), "LAMINA_REPO": str(REPO)})
-    assert pr.returncode == 0 and json.loads(pr.stdout) == have, pr.stderr
+                        env=ENV)
+    assert pr.returncode == 0 and json.loads(pr.stdout) == TABLE, pr.stderr
 
 
-check("figure_sets.json: the scripts, options, choices, defaults and limits of runspec's figure sets; lamina job "
-      "figure-sets prints it", t_table)
-
-
-def random_value(rng, o):
-    pick = lambda xs: xs[rng.randrange(len(xs))]      # noqa: E731
-    if rng.random() < 0.35:
-        return o.default
-    if o.kind == "bool":
-        return pick([True, False])
-    if o.kind == "snapshot":
-        return pick([0, 4, 33, 50, 99, 67])
-    if o.kind in ("simulation", "sims"):
-        return pick(["", SIM, "TNG100-3-Dark", "nosuch"] + ["TNG50-3-Dark, TNG100-3-Dark"] * (o.kind == "sims"))
-    if o.kind in ("run", "box_set", "file"):
-        return pick(["", str(ROOT / "TNG50" / SIM), str(ROOT / "a plane.bin"), str(ROOT / "missing.h5"), SIM])
-    if o.kind == "int":
-        return pick([0, 1, 2, 5, 33, 99, -1, 40, 2_000_000, int(o.default) * 2 if isinstance(o.default, int) else 3])
-    if o.kind == "float":
-        return pick([0.0, 0.5, 1.0, 2.1625, -1.0, 10.0, 0.1, 3])
-    if o.kind == "choice":
-        return pick(list(o.choices) + ["nosuch"])
-    if o.kind == "multi":
-        ch = list(o.choices)
-        return ",".join(rng.sample(ch, rng.randrange(0, len(ch) + 1)))
-    if o.kind == "plane":
-        return pick(["", "", str(ROOT / "a plane.bin"), str(ROOT / "missing.bin")])
-    return pick(["", "2 4", "2, 4 8", "a b", "1.5 3", "0", "-1 2", "x", " 3 ", "10 5 3", "1e1 2", "nan",
-                 "density sheet", "0 0.5 1", "TNG50-3-Dark, TNG100-3-Dark", "12345 678"])
-
-
-def random_spec(rng):
-    pick = lambda xs: xs[rng.randrange(len(xs))]      # noqa: E731
-    d = {}
-    if rng.random() < 0.95:
-        d["data_root"] = pick([str(ROOT)] * 8 + ["", str(TMP / "missing")])
-    if rng.random() < 0.95:
-        d["sim"] = pick([SIM] * 6 + ["TNG100-3-Dark", "", "nosuch"])
-    if rng.random() < 0.9:
-        d["snapshots"] = rng.sample([4, 33, 50, 99, 67], rng.randrange(0, 5))
-    if rng.random() < 0.95:
-        n = pick([1, 1, 2, 3, 5, 0])
-        d["sets"] = rng.sample(sorted(SETS), n) + (["nosuch"] if rng.random() < 0.05 else [])
-    if rng.random() < 0.6:
-        d["method"] = pick(["auto", "ps", "dtfe"])
-    if rng.random() < 0.4:
-        d["prefix"] = pick(["", "myrun", "ps_output", "my run", "a/b"])
-    if rng.random() < 0.4:
-        d["smooth"] = pick([0.0, 1.5, -1.0, 2])
-    if rng.random() < 0.3:
-        d["figures_root"] = pick([str(TMP / "figs"), str(REPO / "python" / "figures")])
-    if rng.random() < 0.85:
-        opts = {}
-        for key in d.get("sets", []):
-            if key not in rs.FIGURE_SET:
-                continue
-            o = {}
-            for opt in rs.FIGURE_SET[key].opts:
-                if rng.random() < 0.6:
-                    o[opt.key] = random_value(rng, opt)
-            opts[key] = o
-        d["options"] = opts
-    return d
+check("figure_sets.json: names, tips and limits belong to the options' values; lamina job figure-sets prints it", t_table)
 
 
 def t_defaults():
-    specs = [{"data_root": str(ROOT), "sim": SIM, "snapshots": [4, 33, 50, 99], "sets": [k]} for k in SETS]
-    specs += [{"data_root": str(ROOT), "sim": SIM, "snapshots": [4, 99], "sets": SETS}, {}]
-    compare(specs)
+    for k in SETS:
+        compare(k, [{"data_root": str(ROOT), "sim": SIM, "snapshots": [4, 33, 50, 99], "sets": [k]}])
+    compare("all sets, and an empty job", [{"data_root": str(ROOT), "sim": SIM, "snapshots": [4, 99], "sets": SETS}, {}])
 
 
-check("every figure set on its defaults, all sets at once, an empty job", t_defaults)
+answers.check("every figure set on its defaults, all sets at once, an empty job", t_defaults, windows=COMMANDS)
 
 
-def random_jobs():
-    rng = random.Random(20261215)
-    return [random_spec(rng) for _ in range(400)]
+def another(o):
+    """A value of an option that is not its default."""
+    kind, default = o["kind"], o["default"]
+    if kind == "bool":
+        return not default
+    if kind in ("choice", "multi"):
+        return next(c for c in o["choices"] if c != default)
+    if kind in ("int", "float"):
+        lo, hi = (o["limits"] or (0, 1e9))[:2]
+        return next(v for v in (default + 1, default / 2) if lo <= v <= hi)
+    return {"snapshot": 50, "simulation": "TNG100-3-Dark", "sims": "TNG100-3-Dark"}.get(
+        kind, "2 4" if kind in ("text", "snapshots") else str(ROOT / "a plane.bin"))
+
+
+def t_each_option():
+    for s in TABLE["sets"]:
+        for o in s["opts"]:
+            compare(f"{s['key']}.{o['key']}", [{"data_root": str(ROOT), "sim": SIM, "snapshots": [4, 33], "sets": [s["key"]],
+                                                "options": {s["key"]: {o["key"]: another(o)}}}])
+
+
+answers.check("each option of each figure set by itself, at a value that is not its default", t_each_option, windows=COMMANDS)
 
 
 def t_random():
-    compare(random_jobs())
+    compare("random", _job_reports.stored_jobs(answers, "random"))
 
 
-check("400 random Plots jobs: settings, whether they may start, steps, script", t_random)
+answers.check("400 random Plots jobs: settings, whether they may start, steps, script", t_random, windows=COMMANDS)
 words.check("what the app says of the random jobs",
-            lambda: _job_reports.say_jobs(words, "plots", lamina_job(random_jobs(), plain_env(TMP))))
+            lambda: _job_reports.say_jobs(words, "plots", lamina_job(_job_reports.stored_jobs(answers, "random"))))
 
 
 def t_options():
-    """What an option of a set does to the command and the checks, whatever the reference says."""
+    """What an option of a set does to the command and the checks."""
     base = {"data_root": str(ROOT), "sim": SIM, "snapshots": [4], "figures_root": str(TMP / "figs")}
 
     def job(sets, options=None, **kw):
@@ -220,6 +158,8 @@ def t_options():
         got = after(job(["panels"], {"panels": {"panels": value, "image": image}})[0], "--panels")
         assert (got and got[:len(want)] == want and [w for w in got if w in ("density", "sheet", "streams")] == want) \
             if want else got is None, (value, image, got)
+    for key, length in (("fields", "1.5"), ("voidpop", "3")):       # the maps' smoothing, the voids'
+        assert after(job([key], smooth_maps_mpc=1.5, smooth_mpc=3)[0], "--smooth-mpc")[:1] == [length], key
     here = {"crossbox": {"sims": SIM}}
     fine = job(["voidpop"], smooth=2.0)[1]                  # (what is said of any job on this root)
     assert job(["crossbox", "voidpop"], here, smooth=2.0)[1] == fine and not _job_reports.blocked(fine), fine
@@ -230,7 +170,7 @@ def t_options():
     assert "merger trees" in said[0] and "particles" not in said[0] and "particles" in said[1] and "merger trees" not in said[1], said
 
 
-check("the satellites' host radius, the panels with and without the sheet, the boxes' own smoothing, the trees asked for",
+check("the satellites' host radius, the panels with and without the sheet, the maps', the voids' and the boxes' own smoothing, the trees asked for",
       t_options)
 
 
@@ -250,7 +190,7 @@ def t_needs():
     touch(sims["whole"] / "combined_ics.hdf5")
     options = {"panels": {"plane": str(sims["whole"] / "pointeval_plane_a.bin")}, "voidpairs": {"other_prefix": "ps_output"},
                "phasehalos": {"accretion": True}, "haloassembly": {"web": "caustic"}, "crossbox": {"sims": "Needs-2"}}
-    table = {s["key"]: s for s in json.loads(FT.TABLE.read_text("utf-8"))["sets"]}
+    table = {s["key"]: s for s in TABLE["sets"]}
     for key in SETS:
         jobs = [{"data_root": str(ROOT), "sim": sim, "snapshots": [17, 99], "sets": [key], "options": options} for sim in ("Needs-1", "Needs-2")]
         jobs[0]["options"] = {**options, "crossbox": {"sims": "Needs-1"}}

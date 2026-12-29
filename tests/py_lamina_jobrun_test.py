@@ -1,14 +1,13 @@
-"""The launcher's run panel in C++ (src/analysis/jobrun.cc; the Qt app's run panel, src/app/run_panel.cc) against the
-launcher's Python (tests/reference/gui/app_run.py RunMixin, runspec.parse_progress), which the Qt app replaces.
+"""The app's run panel and queue (src/analysis/jobs/jobrun.cc, src/app/run_panel.cc) against stored answers
+(tests/golden/answers/py_lamina_jobrun_test.json.xz, _answers.py) and by what they must do.
   * progress: thousands of random output lines built from the pieces the run scripts, wget, lamina merge and lamina
     stack print (partition progress, snapshots, downloads, merge chunks, problem words, the pipeline's plan, a
     simulation's header, a stack's slices) and from near misses of each: what 'lamina job progress' reads in each line,
     the line as the log keeps it (progress fragments taken out) and whether it is blank;
-  * the app: the same jobs run by the Qt app (lamina-app --run-steps) and by the PySide6 launcher (MainWindow._begin):
-    steps that print progress, fail, are skipped after a failed step, cannot start, write a run log (the run-log
+  * the app: jobs run by it (lamina-app --run-steps): steps that print progress, fail, are skipped after a failed step, cannot start, write a run log (the run-log
     contract: '.partial', then the log or '.failed'), and a step stopped mid-run; the commands run, the progress bar's
     numbers and the run-log files; saved queues: which jobs run, their commands and states;
-  * the app alone: the running job in the status bar, closing during a job, the log's problem lines, a refused demo;
+  * the running job in the status bar, closing during a job, the log's problem lines, a refused demo;
   * words: the log, the status, the labels, the banners and the Queue tab of all these, as in
     tests/golden/app/py_lamina_jobrun_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_jobrun_test.py      (exit 0 = pass; needs ./lamina, the app part needs ./lamina-app)"""
@@ -24,21 +23,17 @@ import threading
 import time
 from pathlib import Path
 
+from _answers import COMMANDS, Answers
 from _app_golden import AppGolden, plain_env, plain_home
 from _harness import REPO, Skip, check, hide_dtfe_runs, setup, summary
 
-TMP = Path(setup("lamina_jobrun_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_jobrun_", paths=("python", "tests"), mpl_agg=True))
 hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 plain_home(TMP)                          # (nor what its owner's home folder holds)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 
-import _job_reports  # noqa: E402
-import runspec as rs  # noqa: E402
-import _reference_patches  # noqa: E402
-
-_reference_patches.apply(TMP)
 
 PIECES = [
     "[partitions 3/10 | 30%] elapsed 1m 2s, ETA ~5m 3s", "[partitions 3/10 | 30%] elapsed 1m 2s, ETA 5m",
@@ -79,10 +74,6 @@ def random_text(rng):
     return "".join(x + rng.choice(seps) for x in parts)
 
 
-def as_json(x):
-    return json.loads(json.dumps(x))
-
-
 def lamina_progress(what):
     out = subprocess.run([str(LAMINA), "job", "progress"], input=json.dumps(what), capture_output=True, text=True)
     assert out.returncode == 0, out.stderr[-400:]
@@ -93,14 +84,10 @@ def t_progress():
     rng = random.Random(7)
     texts = [random_text(rng) for _ in range(4000)] + PIECES
     got = lamina_progress(texts)
-    bad = []
     for t, g in zip(texts, got):
-        want = {"info": as_json(rs.parse_progress(t)), "strip": rs.PROGRESS.sub("", t),
-                "blank": not rs.PROGRESS.sub("", t).strip()}
-        if g != want:
-            bad.append((t, g, want))
-    assert not bad, f"{len(bad)} differ: {bad[:3]!r}"
-    hits = {k: sum(1 for t in texts if k in rs.parse_progress(t)) for k in
+        assert g["blank"] == (not g["strip"].strip()), (t, g)
+    answers.hold("progress", [[g["info"], *([g["strip"]] if g["strip"] != t else [])] for t, g in zip(texts, got)])
+    hits = {k: sum(k in g["info"] for g in got) for k in
             ("snapshot", "total", "snapshot_finished", "downloaded", "chunk", "problem", "planned", "sim", "slices")}
     assert min(hits.values()) > 20, hits
     print(f"        lines with each: {hits}")
@@ -193,56 +180,19 @@ def app_texts(tmp, name, tab, steps, stop_when, env=None):
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
-def python_texts(qa, w, tmp, name, tab, steps, stop_when):
-    import time
-    from PySide6.QtCore import QEventLoop, QTimer
-    import app as A
-
-    def spin(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
-
-    st = [rs.Step(s["label"], s["argv"], dict(s.get("env", {})), tee=s.get("tee", ""), after=s.get("after", ""))
-          for s in steps]
-    w._last_log_path = ""
-    if tab == "grids":
-        w._begin(st, A.GRIDS, rs.RunSpec(sim="TNG-A", snapshots=[1, 2]), None)
-    else:
-        w._begin(st, A.PLOTS, rs.PlotSpec(sets=[]), None)
-    t0 = time.time()
-    stopped = False
-    while w._job_t0 is not None and time.time() - t0 < 120:
-        if stop_when and not stopped and stop_when in w.log.toPlainText():
-            w.stop_run()
-            stopped = True
-        spin(50)
-    b = w.bar
-    return {"log": w.log.toPlainText(), "bar": [b.minimum(), b.maximum(), b.value()], "last_log_path": w._last_log_path}
+def fresh(name, files):
+    for f in (Path(f"{p}{suffix}") for p in files for suffix in ("", ".partial", ".failed")):
+        f.unlink(missing_ok=True)
+    if name == "run log failed":
+        files[0].write_text("OLD")
 
 
-def t_app(qa, w, tmp):
-    bad = []
+def t_app(tmp):
     for name, tab, steps, stop_when, files in jobs(tmp):
-        for p in files:
-            for suffix in ("", ".partial", ".failed"):
-                Path(str(p) + suffix).unlink(missing_ok=True)
-        if files and name == "run log failed":
-            files[0].write_text("OLD")
+        fresh(name, files)
         got = app_texts(tmp, name, tab, steps, stop_when)
-        got_files = files_of(files)
-        for p in files:
-            for suffix in ("", ".partial", ".failed"):
-                Path(str(p) + suffix).unlink(missing_ok=True)
-        if files and name == "run log failed":
-            files[0].write_text("OLD")
-        want = python_texts(qa, w, tmp, name, tab, steps, stop_when)
-        want_files = files_of(files)
-        got, want = ({"commands": commands(d["log"]), "bar": d["bar"][:3], "last_log_path": d["last_log_path"]} for d in (got, want))
-        if got != want or got_files != want_files:
-            bad.append((name, {k: (got[k], want[k]) for k in got if got[k] != want[k]},
-                        (got_files, want_files) if got_files != want_files else ""))
-    assert not bad, "\n".join(repr(b) for b in bad)
+        got = {"commands": commands(got["log"]), "bar": got["bar"][:3], "last_log_path": got["last_log_path"], "files": files_of(files)}
+        answers.hold(f"job: {name}", got)
 
 
 def panel_lines(d):
@@ -443,31 +393,22 @@ def random_entries(rng, root):
 
 
 def lamina_queue(entries, env):
-    pr = subprocess.run([str(LAMINA), "job", "queue", "--python", rs.PYTHON], input=json.dumps(entries),
+    pr = subprocess.run([str(LAMINA), "job", "queue", "--python", sys.executable], input=json.dumps(entries),
                         capture_output=True, text=True, timeout=300, env=env)
     assert pr.returncode == 0, pr.stderr[-500:]
     return json.loads(pr.stdout)
 
 
 def t_queue_entries(tmp):
-    import app  # noqa: F401  (the launcher's app module loaded, as the queue tab runs in it)
     entries = random_entries(random.Random(11), queue_root(tmp))
     got = lamina_queue(entries, {**os.environ, "LAMINA_REPO": str(REPO)})
-    want = []
-    for e in entries:
-        try:
-            want.append(rs.QueuedJob.from_dict(e))
-        except (TypeError, ValueError):
-            want.append(None)
-    assert [g["ok"] for g in got["entries"]] == [j is not None for j in want], "which entries read"
-    read = [j for j in want if j is not None]
-    for g, j in zip([g for g in got["entries"] if g["ok"]], read):
-        a, b = g["dict"], as_json(j.to_dict())
-        assert (a["kind"], a["title"], a["state"]) == (b["kind"], b["title"], b["state"]), (a, b)
-        diff = _job_reports.settings_differ({a["kind"]: a["spec"]}, {b["kind"]: b["spec"]})
-        assert not diff, (a["title"], diff[:3])
-    assert got["next_waiting"] == rs.next_waiting(read), got["next_waiting"]
-    print(f"        {len(read)} of {len(entries)} entries read")
+    read = [g["dict"] for g in got["entries"] if g["ok"]]
+    answers.hold("saved queue: which entries are read", [g["ok"] for g in got["entries"]])
+    for i, d in enumerate(read):
+        answers.hold(f"saved queue: {i}", d)
+    waiting = [i for i, d in enumerate(read) if d["state"] == "waiting"]
+    assert got["next_waiting"] == waiting[0], (got["next_waiting"], waiting[:3])
+    return f"{len(read)} of {len(entries)} entries read"
 
 
 def t_queue_kept(tmp):
@@ -565,44 +506,6 @@ def queue_jobs(root):
             ("not started", mixed, {"start": False})]
 
 
-def python_queue(qa, w, entries, opts):
-    import time
-    from PySide6.QtCore import QEventLoop, QTimer
-
-    def spin(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
-
-    w.queue = []
-    for e in entries:
-        try:
-            w.queue.append(rs.QueuedJob.from_dict(json.loads(json.dumps(e))))
-        except (TypeError, ValueError):
-            pass
-    w.q_stop_on_fail.setChecked(opts.get("stop_on_fail", True))
-    w.q_wait.setChecked(opts.get("wait", False))
-    w._wait_poll_ms = 200
-    w.log.clear()
-    w.status.setText("Idle")
-    w._refresh_queue()
-
-    def texts():
-        return {"states": [j.state for j in w.queue]}
-    out = {"before": texts()}
-    if opts.get("start", True):
-        w.start_queue()
-        t0, idle = time.time(), 0
-        while idle < 4 and time.time() - t0 < 300:
-            idle = idle + 1 if (not w._queue_running and w.proc is None and w._job_t0 is None) else 0
-            spin(50)
-    out["after"] = texts()
-    out["commands"] = commands(w.log.toPlainText())
-    w.queue = []
-    w._refresh_queue()
-    return out
-
-
 def app_queue(tmp, entries, opts, env):
     f = tmp / "queue.json"
     f.write_text(json.dumps({"queue": entries, "wait": False, **opts}))
@@ -612,19 +515,15 @@ def app_queue(tmp, entries, opts, env):
 
 
 def native_env():
-    return dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO), PYTHON=rs.PYTHON)
+    return dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO), PYTHON=sys.executable)
 
 
-def t_queue_runs(qa, w, tmp):
-    bad = []
+def t_queue_runs(tmp):
     for name, entries, opts in queue_jobs(queue_root(tmp)):
         d = app_queue(tmp, entries, opts, native_env())
         got = {k: {"states": [r["state"] for r in d[k]["rows"]]} for k in ("before", "after")}
         got["commands"] = commands(d["panel"]["log"])
-        want = python_queue(qa, w, entries, opts)
-        if got != want:
-            bad.append((name, {p: (got[p], want[p]) for p in got if got[p] != want[p]}))
-    assert not bad, "\n".join(repr(b)[:3000] for b in bad)
+        answers.hold(f"queue: {name}", got)
 
 
 def t_queue_run_words(tmp):
@@ -722,31 +621,24 @@ def t_queue_by_itself(tmp):
         assert go(name, [{"add": grids}, idle], bin_=pgrep.parent, wait=True) == [[W], ["skipped"]]
 
 
-def t_custom_sidecar(qa, w, tmp):
-    """The first-run demo queued as a Custom job: generated, run, and its settings kept beside the outputs
-    ('demo.gui.json', written at the start and again at the end): the Qt app's file == the launcher's."""
+def t_custom_sidecar(tmp):
+    """The first-run demo queued as a Custom job: generated, run, and its settings kept beside the outputs ('demo.gui.json', written at
+    the start and again at the end)."""
     out = tmp / "demo out"
-    # (queued by this version, with the steps after the run; the averages of the streams' own gradients, which the launcher's wrote)
-    demo = {**rs.demo_spec(out).to_dict(), "after_steps": True, "stream_twins": "all"}
+    snap = str(out / "crossed_waves_32.hdf5")
+    demo = {"input_file": snap, "demo_file": snap, "demo_n": 32, "mpc_unit": 1.0, "estimator": "ps", "lagrangian": "file", "grid": 64,
+            "fields": ["density_a", "velocity_a", "dispersion_a", "divergence_a"], "vertex_mass": False, "caustics": True,
+            "output_dir": str(out), "output_name": "demo", "after_steps": True, "stream_twins": "all"}
     entries = [{"kind": "custom", "spec": demo, "title": "demo", "state": "waiting", "note": ""}]
-    side = out / "demo.gui.json"
-    got = {}
-    for who in ("app", "python"):
-        shutil.rmtree(out, ignore_errors=True)
-        if who == "app":
-            app_queue(tmp, entries, {"stop_on_fail": True}, native_env())
-        else:
-            python_queue(qa, w, entries, {"stop_on_fail": True})
-        assert side.is_file(), who
-        got[who] = (json.loads(side.read_text()), sorted(p.name for p in out.iterdir()))
-    assert got["app"][1] == got["python"][1], got
-    diff = _job_reports.settings_differ({"custom": got["app"][0]}, {"custom": got["python"][0]})
-    assert not diff, diff
-    return f"{len(got['app'][1])} files"
+    shutil.rmtree(out, ignore_errors=True)
+    app_queue(tmp, entries, {"stop_on_fail": True}, native_env())
+    side, files = json.loads((out / "demo.gui.json").read_text()), sorted(p.name for p in out.iterdir())
+    answers.hold("the demo as a queued job", {"settings": side, "files": files})
+    return f"{len(files)} files"
 
 
 def t_copies_job(tmp):
-    """The Runs tab's 'Make missing files…', its copies, as a queued job (lamina-only, no launcher twin): lamina coarse, then lamina
+    """The Runs tab's 'Make missing files…', its copies, as a queued job (lamina's own): lamina coarse, then lamina
     bricks with the drivers' 100 GB floor (here --keep-free-gb is met by asking for a tiny grid on the test disk, so
     the copy is written whatever the disk holds: a refusal is a note, not a failure)."""
     import numpy as np
@@ -769,34 +661,21 @@ def t_copies_job(tmp):
 def app_part():
     if not APP.is_file():
         raise Skip("./lamina-app is not built (make lamina-app)")
-    try:
-        from PySide6.QtWidgets import QApplication
-    except ImportError as e:
-        raise Skip(f"PySide6 is not importable ({e})")
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    os.environ["LAMINA_GUI_NO_NOTIFY"] = "1"
-    import app as A
-    qa = QApplication.instance() or QApplication([])
-    w = A.MainWindow(rs.RunSpec(), remember=False, plots=rs.PlotSpec(sets=[]))
-    w.show()
-    qa.processEvents()
     tmp = TMP / "app"
     tmp.mkdir(exist_ok=True)
-    check("160 saved queue entries: the same ones read, with the launcher's settings and state (lamina job queue)",
-          lambda: t_queue_entries(tmp), required=True)
+    answers.check("160 saved queue entries: which are read, their settings and states (lamina job queue)", lambda: t_queue_entries(tmp),
+                  required=True, windows=COMMANDS)
     check("a queued job of the Grids tab keeps every setting; an older version's runs as it did", lambda: t_queue_kept(tmp), required=True)
     check("a queued job with a Device: it runs on the CPU, and says so where it asked for the GPU", lambda: t_queue_device(tmp), required=True)
     check("TNG's own fields as a queued job of the Runs tab", lambda: t_tng_job(tmp), required=True)
     words.check("what the Queue tab says of them", lambda: t_queue_words(tmp), required=True)
-    check("4 saved queues run by the Qt app and by the launcher: skipped and empty jobs, a failing job with and without "
-          "'stop on fail', a missing data folder, a job left running; the states and the commands run",
-          lambda: t_queue_runs(qa, w, tmp), required=True)
+    answers.check("5 saved queues run: skipped and empty jobs, a failing job with and without 'stop on fail', a missing data folder, a job "
+                  "left running; the states and the commands run", lambda: t_queue_runs(tmp), required=True, windows=COMMANDS)
     words.check("what the Queue tab, the log and the status say of them before and after", lambda: t_queue_run_words(tmp), required=True)
     words.check("jobs added to an idle, a busy and a paused queue: which run, and what the tab and the status say",
                 lambda: t_queue_by_itself(tmp), required=True)
-    check("11 jobs through the Qt app's run panel and the PySide6 launcher's: the same commands, progress bar, newest "
-          "run log and run-log files (kept, failed, cannot be written, stopped mid-run)", lambda: t_app(qa, w, tmp),
-          required=True)
+    answers.check("11 jobs through the run panel: the commands, the progress bar, the newest run log and the run-log files (kept, failed, "
+                  "cannot be written, stopped mid-run)", lambda: t_app(tmp), required=True, windows=COMMANDS)
     words.check("what the run panel says of them: log, status, counts, banner", lambda: t_panel_words(tmp), required=True)
     words.check("a job while Explore is shown: name, bar, time left and Stop in the status bar, Stop in the Run menu; the window "
           "closed: a question, then every program of the job ended first", lambda: t_stop_anywhere(tmp), required=True, windows=None)
@@ -809,21 +688,21 @@ def app_part():
     words.check("the log's next problem and the status text's link: the lines the status counts", lambda: t_problems(tmp),
                 required=True, windows=None)
     words.check("the demo refused: why, and it does not open after the next job", lambda: t_demo_refused(tmp), required=True, windows=None)
-    check("the demo as a queued Custom job: generated and run, its settings sidecar beside the outputs and the files "
-          "it wrote (the Qt app == the launcher)", lambda: t_custom_sidecar(qa, w, tmp), required=True)
+    answers.check("the demo as a queued Custom job: generated and run, its settings beside the outputs and the files it wrote",
+                  lambda: t_custom_sidecar(tmp), required=True, windows=COMMANDS)
     check("the Runs tab's 'Make missing files…', its copies, as a queued job: lamina coarse, then lamina bricks with the 100 GB "
           "floor", lambda: t_copies_job(tmp), required=True)
-    w.close()
 
 
 words = AppGolden("py_lamina_jobrun_test", TMP, mask=[(r"\(pid \d+\)", "(pid <n>)"), (r"(could not start [^:]*): .*", r"\1: (the system's words)")],
                   alike=["TNG50-3-Dark"])
+answers = Answers("py_lamina_jobrun_test", TMP, packed=True)
 
 
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
-    check("4000 random output texts: the same progress, log line and blankness as runspec", t_progress)
+    answers.check("4000 random output texts: the progress read in each and the line as the log keeps it", t_progress)
     words.check("the times of a running and of a finished job", t_clock)
     try:
         app_part()

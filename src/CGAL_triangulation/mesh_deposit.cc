@@ -486,6 +486,10 @@ struct Worker
         double const heavy = 1e5 * grid.mean;
         struct Sum : meshFaces::Joined<true, false, false> { Weighted dense; };
         Edges<Sum> edges( edgeRoom, verts.size() );
+#if defined( __GNUC__ ) && !defined( __clang__ )
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"   // (slopes is read where 'swept' is set, W where W.on is)
+#endif
         auto const cut = [&](Pair const &pair)
         {
             size_t const i = pair.face >> 2;
@@ -544,6 +548,9 @@ struct Worker
                 Sweep<SS>::join( E.dense, sign, W );
             }
         };
+#if defined( __GNUC__ ) && !defined( __clang__ )
+#pragma GCC diagnostic pop
+#endif
         for (Pair const &p : closed) cut( p );
         for (Pair const &p : opened) cut( p );
         for (size_t e = 0; e < edges.n; ++e)
@@ -1210,27 +1217,36 @@ Report run(Mesh const &mesh, Grid const &grid, Target const &target, int const m
     return all;
 }
 
-void halveTall(Mesh &mesh, int const axis, long const tall)
+void halveTall(Mesh &mesh, int const axis, long const tall, std::function<bool(SweepBlock const &)> const &wanted)
 {
     size_t const n = mesh.tets(), limit = Limits::cells( 0 );
-    auto const over = [&](uint32_t const t)
+    enum { FITS = -1, OUTSIDE = -2 };                // ... else the axis along which it is halved
+    auto const over = [&](uint32_t const t) -> int
     {
-        long first[3], cells[3];
-        boxOf( mesh, &t, 1, first, cells );
-        return cells[axis] > tall ? axis : size_t( cells[0] ) * size_t( cells[1] ) * size_t( cells[2] ) <= limit ? -1
-               : cells[0] >= cells[1] && cells[0] >= cells[2] ? 0 : cells[1] >= cells[2] ? 1 : 2;
+        SweepBlock box{ size_t( t ), 1u, {}, {} };
+        long const (&cells)[3] = box.cells;
+        boxOf( mesh, &t, 1, box.first, box.cells );
+        if ( cells[axis] <= tall && size_t( cells[0] ) * size_t( cells[1] ) * size_t( cells[2] ) <= limit ) return FITS;
+        if ( wanted && !wanted( box ) ) return OUTSIDE;
+        return cells[axis] > tall ? axis : cells[0] >= cells[1] && cells[0] >= cells[2] ? 0 : cells[1] >= cells[2] ? 1 : 2;
     };
+    std::vector<uint32_t> gone;                      // the places of those left out: the next halves take them
     std::unordered_map<uint64_t, uint32_t> middle;   // an edge's middle, once: the halves share their faces
     std::vector<uint32_t> todo;
     for (size_t t0 = 0; t0 < n; ++t0)
     {
-        if ( over( uint32_t( t0 ) ) < 0 ) continue;
+        if ( over( uint32_t( t0 ) ) == FITS ) continue;
         todo.assign( 1, uint32_t( t0 ) );
         while ( !todo.empty() )
         {
             uint32_t const t = todo.back();
             int const d = over( t );
-            if ( d < 0 ) { todo.pop_back(); continue; }
+            if ( d < 0 )
+            {
+                if ( d == OUTSIDE ) gone.push_back( t );
+                todo.pop_back();
+                continue;
+            }
             // the edge that reaches farthest along d is halved (ties by the vertices' numbers)
             uint32_t v[4];
             for (int c = 0; c < 4; ++c) v[c] = mesh.tet[4 * size_t( t ) + c];
@@ -1253,12 +1269,30 @@ void halveTall(Mesh &mesh, int const axis, long const tall)
                 }
             if ( made.second && !mesh.rho.empty() ) mesh.rho.push_back( 0.5 * ( mesh.rho[v[a]] + mesh.rho[v[b]] ) );
             uint32_t const m = made.first->second;
+            uint32_t const half = gone.empty() ? uint32_t( mesh.tets() ) : gone.back();
+            if ( gone.empty() )
+            {
+                mesh.tet.resize( mesh.tet.size() + 4 );
+                if ( !mesh.mass.empty() ) mesh.mass.push_back( 0. );
+                if ( !mesh.bits.empty() ) mesh.bits.push_back( 0 );
+            }
+            else gone.pop_back();
             mesh.tet[4 * size_t( t ) + b] = m;       // this one keeps a, the new one b
-            for (int c = 0; c < 4; ++c) mesh.tet.push_back( c == a ? m : v[c] );
-            if ( !mesh.mass.empty() ) { mesh.mass[t] *= 0.5; mesh.mass.push_back( mesh.mass[t] ); }
-            if ( !mesh.bits.empty() ) mesh.bits.push_back( mesh.bits[t] );
-            todo.push_back( uint32_t( mesh.tets() - 1 ) );
+            for (int c = 0; c < 4; ++c) mesh.tet[4 * size_t( half ) + c] = c == a ? m : v[c];
+            if ( !mesh.mass.empty() ) mesh.mass[half] = mesh.mass[t] *= 0.5;
+            if ( !mesh.bits.empty() ) mesh.bits[half] = mesh.bits[t];
+            todo.push_back( half );
         }
+    }
+    // the places still empty: closed from the end
+    std::sort( gone.begin(), gone.end(), std::greater<uint32_t>() );
+    for (uint32_t const t : gone)
+    {
+        size_t const last = mesh.tets() - 1;
+        std::copy_n( &mesh.tet[4 * last], 4, &mesh.tet[4 * size_t( t )] );
+        mesh.tet.resize( 4 * last );
+        if ( !mesh.mass.empty() ) { mesh.mass[t] = mesh.mass[last]; mesh.mass.pop_back(); }
+        if ( !mesh.bits.empty() ) { mesh.bits[t] = mesh.bits[last]; mesh.bits.pop_back(); }
     }
 }
 

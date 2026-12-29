@@ -1,7 +1,7 @@
-"""How the Explore tab draws a plane, in C++ (src/analysis/explore_view.cc, `lamina explore view`) against the
-launcher's tests/reference/gui/grids.py: the colour tables, the log scale and the colour range from percentiles (NaN, the
-infinities, zeros and negatives, symmetric maps, fixed ranges), the colours themselves, the periodic
-2D smoothing, and the round ticks of the axes and the colour bar with their labels.
+"""How the Explore tab draws a plane (src/analysis/explore/explore_view.cc, `lamina explore view`). Against matplotlib, numpy and scipy:
+the colour tables, the log scale and the colour range from percentiles (NaN, the infinities, zeros and negatives, symmetric
+maps, fixed ranges), the colours themselves, the 2D smoothing. Against stored answers
+(tests/golden/answers/py_lamina_explore_view_test.json.xz, _answers.py): the round ticks of the axes and the colour bar with their labels.
 Usage:  python3 tests/py_lamina_explore_view_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import math
@@ -12,12 +12,14 @@ from pathlib import Path
 
 import numpy as np
 
+from _answers import Answers
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_view_", paths=("python", "python/plot", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_view_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
-import grids as G  # noqa: E402
+
+answers = Answers("py_lamina_explore_view_test", TMP, packed=True)
 
 CMAPS = ["viridis", "magma", "inferno", "cividis", "plasma", "RdBu_r", "coolwarm", "gray", "gray_r", "tab10"]
 
@@ -50,6 +52,34 @@ def view(reqs):
     return json.loads(pr.stdout)
 
 
+def table(cmap):
+    """A colour table's 256 colours, of matplotlib."""
+    import matplotlib
+    return (matplotlib.colormaps[cmap](np.linspace(0, 1, 256))[:, :3] * 255 + 0.5).astype(np.uint8)
+
+
+def scaled(v, log):
+    """What a map shows: log10 of the values above 0, the rest at the least of them."""
+    if not log:
+        return v
+    return np.log10(np.where(v > 0, v, np.where(np.isnan(v), np.nan, v[v > 0].min() if (v > 0).any() else 1.0)))
+
+
+def value_range(data, clip, symmetric, given=None):
+    """The ends of the colours: percentiles of the finite values, or the ends given."""
+    finite = data[np.isfinite(data)]
+    lo, hi = given or (np.percentile(finite, clip) if finite.size else (0.0, 1.0))
+    if symmetric:                                             # (all percentiles 0: the largest value)
+        m = max(abs(lo), abs(hi)) or (np.abs(finite).max() if finite.size and not given else 0.0) or 1.0
+        lo, hi = -m, m
+    return [float(lo), float(hi) if hi > lo else float(lo) + 1.0]
+
+
+def colours(data, cmap, ends):
+    at = np.clip((data - ends[0]) / (ends[1] - ends[0]) * 255.0, 0, 255)
+    return table(cmap)[np.where(np.isfinite(at), at, 0).astype(np.uint8)]
+
+
 def random_values(rng, n):
     kind = rng.choice(["normal", "lognormal", "zeros", "const", "mixed", "ints", "tiny"])
     if kind == "normal":
@@ -76,21 +106,22 @@ def random_values(rng, n):
 
 
 def t_streams_colours():
-    """Lamina's own colour map: six flat bands over 0 to 12, the same colours in the plot script."""
-    import plot_explore_figure as F
+    """Lamina's own colour map: six flat bands over 0 to 12."""
     t = np.asarray(view([{"op": "lut", "cmap": "streams"}])[0]).reshape(-1, 3)
-    want = [[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in F.STREAMS]
+    want = [[20, 22, 28], [43, 76, 140], [42, 157, 143], [233, 196, 106], [244, 128, 60], [214, 40, 57]]
     band = ((np.arange(256) + 0.5) / 256 * 6).astype(int)
-    assert len(want) == 6 and (t == np.asarray(want)[band]).all()
+    assert (t == np.asarray(want)[band]).all()
     return "one flat colour for 1, 3, 5, 7, 9 and 11 or more streams"
 
 
 def t_colour():
     rng = random.Random(7)
     reqs, want = [], []
-    for cm in CMAPS + ["no such map"]:
+    for cm in CMAPS:
         reqs.append({"op": "lut", "cmap": cm})
-        want.append(G.lut(cm).ravel().tolist())
+        want.append(table(cm).ravel().tolist())
+    reqs.append({"op": "lut", "cmap": "no such map"})
+    want.append(np.repeat(np.arange(256), 3).tolist())        # (a ramp of greys)
     for _ in range(600):
         n = rng.choice([1, 2, 7, 64, 300])
         v = random_values(rng, n)
@@ -100,11 +131,13 @@ def t_colour():
         vr = rng.choice([None, None, (rng.uniform(-3, 0), rng.uniform(0, 3)), (2.0, 2.0), (0.0, 0.0)])
         reqs.append({"op": "colorize", "values": [enc(x) for x in v], "cmap": cm, "log": log, "symmetric": sym,
                      "clip": list(clip), "nodata": False, **({"vrange": list(vr)} if vr else {})})
-        rgb, (a, b) = G.colorize(v.copy(), cm, log, clip, sym, vr)
+        data = scaled(v, log)
+        a, b = value_range(data, clip, sym, vr)
+        rgb = colours(data, cm, (a, b))
         want.append({"rgb": rgb.ravel().tolist(), "vmin": a, "vmax": b})
         reqs.append({"op": "value_range", "values": [enc(x) for x in v], "log": log, "symmetric": sym,
                      "clip": list(clip), "nodata": False})
-        want.append(list(G.value_range(v.copy(), log, clip, sym)))
+        want.append(value_range(data, clip, sym))
     got = view(reqs)
     bad, ulp_pixels, ulp_maps = [], 0, 0
     for i, (g, w) in enumerate(zip(got, want)):
@@ -127,9 +160,7 @@ def t_colour():
             continue
         # numpy's log10 (its own SIMD code on x86) and libm's differ by an ulp in some values: a pixel whose colour
         # index sits on a bin edge may then fall in the next bin -- allowed there only
-        v = np.array([dec(x) for x in r["values"]])
-        log = r["log"]
-        data = G._scaled(v, log)
+        data = scaled(np.array([dec(x) for x in r["values"]]), r["log"])
         f = (data - w["vmin"]) / (w["vmax"] - w["vmin"]) * 255.0
         gp, wp = np.asarray(g["rgb"]).reshape(-1, 3), np.asarray(w["rgb"]).reshape(-1, 3)
         diff = np.flatnonzero(np.any(gp != wp, axis=1))
@@ -173,8 +204,7 @@ def t_nodata():
         assert close_pair([dec(g_log["vmin"]), dec(g_log["vmax"])], list(want))
         px = np.asarray(g_log["rgb"]).reshape(-1, 3)
         assert g_log["nodata"] == int(none.sum()) and (px[none] == grey).all(), (g_log["nodata"], int(none.sum()))
-        rgb, _ = G.colorize(np.where(none, np.nan, v), cm, True, (1.0, 99.0), False, tuple(want))
-        rgb = rgb.reshape(-1, 3)
+        rgb = colours(scaled(np.where(none, np.nan, v), True), cm, want)
         same_px = (px[~none] == rgb[~none]).all(axis=1)
         assert same_px.mean() > 0.99, same_px.mean()     # (numpy's log10: an ulp on bin edges)
         lin = np.asarray(g_lin["rgb"]).reshape(-1, 3)
@@ -198,7 +228,7 @@ def t_smooth():
             want.append((ndimage.gaussian_filter(a, sigma, mode="reflect") if sigma > 0 else a).ravel())
             continue
         reqs.append({"op": "smooth", "rows": r, "cols": c, "values": a.ravel().tolist(), "sigma": sigma})
-        want.append(G.smoothed(a.copy(), sigma).ravel())
+        want.append((ndimage.gaussian_filter(a, sigma, mode="wrap") if sigma > 0 else a).ravel())
     got = view(reqs)
     worst = max(float(np.max(np.abs(np.asarray(g) - w) / np.maximum(1e-300, np.max(np.abs(w)))))
                 for g, w in zip(got, want))
@@ -291,8 +321,7 @@ def t_downscale():
 
 def t_ticks():
     rng = random.Random(11)
-    reqs, want = [], []
-    spans = []
+    reqs, spans = [], []
     for _ in range(1500):
         lo = rng.choice([0.0, rng.uniform(-1, 1) * 10.0 ** rng.randint(-6, 6), float(rng.randint(-50, 50))])
         hi = lo + rng.choice([rng.uniform(0, 1) * 10.0 ** rng.randint(-7, 7), 0.0, -1.0, float(rng.randint(1, 600))])
@@ -300,26 +329,21 @@ def t_ticks():
     spans += [(math.nan, 1.0), (0.0, math.inf), (0.0, 16.0), (0.0, 512.0), (-0.5, 3.5), (0.0, 1.0), (1e-300, 2e-300)]
     for lo, hi in spans:
         n = rng.choice([1, 3, 5, 7, 0])
-        integer = rng.random() < 0.3
-        reqs.append({"op": "ticks", "lo": enc(lo), "hi": enc(hi), "n": n, "integer": integer})
-        t = G.nice_ticks(lo, hi, n, integer)
-        want.append(t)
-        reqs.append({"op": "tick_text", "values": [enc(v) for v in t], "ticks": [enc(v) for v in t]})
-        want.append([G.tick_text(v, t) for v in t])
+        reqs.append({"op": "ticks", "lo": enc(lo), "hi": enc(hi), "n": n, "integer": rng.random() < 0.3})
         log = rng.random() < 0.5 and max(abs(lo), abs(hi)) < 300     # (10 ** 400 overflows in Python)
         reqs.append({"op": "colorbar", "lo": enc(lo), "hi": enc(hi), "log": log, "n": max(n, 1)})
-        want.append([[v, s] for v, s in G.colorbar_ticks(lo, hi, log, max(n, 1))])
         reqs.append({"op": "nice_length", "span": enc(hi - lo), "frac": rng.choice([0.2, 0.25, 0.1])})
-        want.append(G.nice_length(hi - lo, reqs[-1]["frac"]))
-    for k in range(-15, 16):
-        reqs.append({"op": "decade", "k": k})
-        want.append(G.decade_text(k))
     got = view(reqs)
-    norm = lambda x: [norm(y) for y in x] if isinstance(x, list) else dec(x) if isinstance(x, (int, float)) or \
-        x in ("nan", "inf", "-inf") else x  # noqa: E731
-    bad = [(reqs[i], g, w) for i, (g, w) in enumerate(zip(got, want)) if norm(g) != (w if not isinstance(w, list)
-                                                                                     else norm(w))]
-    assert not bad, f"{len(bad)} of {len(want)} differ: {bad[:3]}"
+    texts = [{"op": "tick_text", "values": t, "ticks": t} for t in got[::3]] + [{"op": "decade", "k": k} for k in range(-15, 16)]
+    said = view(texts)
+    rows = []                                                    # (places as parts of their range: a tick of a narrow one far from 0 counts too)
+    for i, (lo, hi) in enumerate(spans):
+        def part(v):
+            return (v - lo) / (hi - lo)
+        ticks, bar, length = got[3 * i:3 * i + 3]
+        rows.append([lo, hi, [part(v) for v in ticks], [[part(v), s] for v, s in bar], length / (hi - lo) if length else length, said[i]])
+    answers.hold("ranges", rows)
+    answers.hold("decades", said[len(spans):])
     return f"{len(spans)} ranges: ticks, labels, colour bars, scale bars; decades"
 
 
@@ -327,18 +351,18 @@ def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
     check("the colour map of the number of streams is the plot script's", t_streams_colours, required=True)
-    check("colour tables, log scales, ranges and colours of 600 random maps (NaN, infinities, zeros, symmetric, fixed "
-          "ranges) == grids.colorize / value_range", t_colour, required=True)
+    check("colour tables == matplotlib's; log scales, ranges and colours of 600 random maps (NaN, infinities, zeros, symmetric, "
+          "fixed ranges) == numpy's", t_colour, required=True)
     check("log maps: cells <= 0 and NaN grey, out of the colour range", t_nodata, required=True)
     check("pictures shrunk by area (no moire)", t_downscale, required=True)
-    check("2D smoothing of 80 random planes: wrapped == grids.smoothed, mirrored == scipy reflect", t_smooth,
+    check("2D smoothing of 80 random planes: wrapped == scipy wrap, mirrored == scipy reflect", t_smooth,
           required=True)
     check("a colour range's planes smoothed by 2D FFT == scipy wrap at rounding level; NaN declined", t_smooth_fft,
           required=True)
     check("colour ranges of more than 2^20 values (one-pass selection) == numpy's percentiles", t_large_range,
           required=True)
-    check("round ticks, tick labels, colour-bar ticks (log and linear) and scale-bar lengths of 1500 random ranges == "
-          "grids.py", t_ticks, required=True)
+    answers.check("round ticks, tick labels, colour-bar ticks (log and linear) and scale-bar lengths of 1500 random ranges",
+                  t_ticks, required=True)
     return summary()
 
 

@@ -30,6 +30,7 @@
 #include <CGAL/Cartesian_converter.h>
 #include <CGAL/Exact_rational.h>
 #include "../engine_note.h"
+#include "../thread_count.h"
 #include <atomic>
 #include <thread>
 #if defined(PARALLEL_TRIANGULATION)
@@ -38,7 +39,6 @@
 #if defined(PARALLEL_TRIANGULATION) && NO_DIM==3
 #include <tbb/task_arena.h>
 #include <cstdlib>
-#include "../thread_count.h"
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -62,19 +62,6 @@ void dtfeReleaseTessellationMemory()
 #endif
 }
 
-// Interpolation functions defined in separate compilation units.
-void interpolateGrid(DT &dt, User_options &userOptions, Quantities *quantities);
-void interpolateRedshiftCone(DT &dt, User_options &userOptions, Quantities *quantities);
-void interpolateUserSampling(DT &dt, vector<Sample_point> &samples, User_options &userOptions, Quantities *quantities);
-void interpolateGrid_averaged_1(DT &dt, User_options &userOptions, Quantities *quantities);
-void interpolateGrid_averaged_2(DT &dt, User_options &userOptions, Quantities *quantities);
-void interpolateRedshiftCone_averaged_2(DT &dt, User_options &userOptions, Quantities *quantities);
-void interpolateUserSampling_averaged_2(DT &dt, vector<Sample_point> &samples, User_options &userOptions, Quantities *quantities);
-#ifdef PHASE_SPACE
-// mayClearDT: this call is the triangulation's LAST use and dt is internally owned -> the
-// deposit may free it early (right after its last read) instead of at partition scope end.
-void interpolateGrid_phaseSpace(DT &dt, User_options &userOptions, Quantities *quantities, Field &field, int nSub, bool mayClearDT = false);
-#endif
 // --sample-points point evaluation, both binaries (ps_point_eval.cc): PS build = one stream
 // per folded tetrahedron; standard build = the Eulerian DTFE interpolant, 0/1 coverage.
 #include "../ps_point_eval.h"
@@ -85,18 +72,6 @@ void interpolateGrid_phaseSpace(DT &dt, User_options &userOptions, Quantities *q
 #include "ps_vertex_order.h"
 #include "ps_cell_filter.h"
 #endif
-#ifdef PHASE_SPACE
-void interpolatePoints_phaseSpace(DT &dt, User_options &userOptions);   // ps_point_eval.cc
-#else
-void interpolatePoints_standard(DT &dt, User_options &userOptions);    // ps_point_eval.cc
-#endif
-[[noreturn]] void psServe(DT &dt, User_options &userOptions);          // ps_serve.cc (--serve)
-bool psOccupancyAfterBuild(DT &dt, User_options &partOpts);           // ps_serve.cc (partition maps, late window crop)
-#ifdef PHASE_SPACE
-bool psWriteFlatMesh(DT &dt, User_options &opts, std::string &why);   // ps_serve.cc ('--flat-mesh' in a grid run)
-bool psLoadFlatWindow(DT &dt, User_options const &opts, std::string &why);   // ... (a --grid-window partition from its flat mesh)
-#endif
-
 
 void delaunayTriangulation(DT *dt,
                            vector<Particle_data> *p,
@@ -202,7 +177,7 @@ bool buildTessellation(vector<Particle_data> *p,
 #endif
 
     // Skip the padding test under PS-DTFE: dummy points use Eulerian coords, which corrupt the Lagrangian triangulation.
-#if defined(TEST_PADDING) && !defined(PHASE_SPACE)
+#ifndef PHASE_SPACE
     if ( userOptions.testPaddedBoundaries )
     {
         t.start();
@@ -353,9 +328,7 @@ static void voronoiDensityGrid(DT &dt, User_options &userOptions, Quantities *uQ
     std::vector<Real> density( cells, Real(0.) );
     if ( dt.dimension() < NO_DIM ) cells = 0;       // too few particles for one tetrahedron: no Voronoi cell has an end
     else voronoiVolumes( dt );
-#ifdef TEST_PADDING
     vector<size_t> incomplete;                      // nearest to a particle whose Voronoi cell reaches the padding's edge
-#endif
     Vertex_handle nearest = dt.finite_vertices_begin();
     for (size_t i=0; i<cells; ++i)
     {
@@ -374,15 +347,11 @@ static void voronoiDensityGrid(DT &dt, User_options &userOptions, Quantities *uQ
 #endif
         vertexData &info = nearest->info();
         double const volume = info.volumeAccumulator();
-#ifdef TEST_PADDING
         if ( info.hasDummyNeighbor() ) updateDummyGridCells( i, &incomplete );
         if ( info.isDummy() ) continue;
-#endif
         if ( volume > 0. ) density[i] = Real( double( info.weight() ) / ( volume * double( userOptions.averageDensity ) ) );
     }
-#ifdef TEST_PADDING
     showCellsContainingDummyPoints( &incomplete, userOptions, userOptions.outputFilename+"_density", "density" );
-#endif
     if ( userOptions.uField.density ) uQuantities->density = density;
     if ( userOptions.aField.density ) aQuantities->density = std::move( density );
     message << "Done.\n" << MESSAGE::Flush;
@@ -422,15 +391,13 @@ void DTFE_interpolation(vector<Particle_data> *p,
 
 
     // approxPSD: form the phase-space density f_i = rho_i (spatial density) * g_i (velocity-space density, in scalar(0)).
-#if defined(SCALAR) && !defined(PHASE_SPACE)
+#ifndef PHASE_SPACE
     if ( userOptions.approxPSD )
     {
         for (DT::Finite_vertices_iterator vIT = dt.finite_vertices_begin();
              vIT != dt.finite_vertices_end(); ++vIT)
         {
-#ifdef TEST_PADDING
             if ( vIT->info().isDummy() ) continue;
-#endif
             Real rho = vIT->info().density();
             Real g   = vIT->info().scalar(0);
             if ( rho > Real(0.) && g > Real(0.) )
@@ -608,9 +575,7 @@ static void mergeSamePlace(DT &dt, size_t const n, PointOf const &point, DataOf 
     {
         for (int d = 0; d < NO_DIM; ++d) if ( point( a )[d] != point( b )[d] ) return point( a )[d] < point( b )[d];
         if ( data( a ).weight() != data( b ).weight() ) return data( a ).weight() < data( b ).weight();
-#ifdef VELOCITY
         for (int d = 0; d < noVelComp; ++d) if ( data( a ).velocity( d ) != data( b ).velocity( d ) ) return data( a ).velocity( d ) < data( b ).velocity( d );
-#endif
         return false;
     } );
     size_t merged = 0;
@@ -619,33 +584,21 @@ static void mergeSamePlace(DT &dt, size_t const n, PointOf const &point, DataOf 
         for (j = i + 1; j < n and samePlace( order[i], order[j] ); ) ++j;
         if ( j == i + 1 ) continue;
         double m = 0.;
-#ifdef VELOCITY
         double v[noVelComp] = {};
-#endif
-#ifdef SCALAR
         double s[noScalarComp] = {};
-#endif
         for (size_t k = i; k < j; ++k)
         {
             Data_structure &p = data( order[k] );
             m += double( p.weight() );
-#ifdef VELOCITY
             for (int d = 0; d < noVelComp; ++d) v[d] += double( p.weight() ) * double( p.velocity( d ) );
-#endif
-#ifdef SCALAR
             for (int d = 0; d < noScalarComp; ++d) s[d] += double( p.weight() ) * double( p.scalar( d ) );
-#endif
         }
         merged += j - i - 1;
         if ( not ( m > 0. ) ) continue;
         vertexData &vertex = dt.nearest_vertex( point( order[i] ) )->info();
         vertex.weight() = Real( m );
-#ifdef VELOCITY
         for (int d = 0; d < noVelComp; ++d) vertex.velocity( d ) = Real( v[d] / m );
-#endif
-#ifdef SCALAR
         for (int d = 0; d < noScalarComp; ++d) vertex.scalar( d ) = Real( s[d] / m );
-#endif
     }
     message << merged << " particle(s) at another one's place, their mass added to it.\n" << MESSAGE::Flush;
 }
@@ -851,15 +804,11 @@ static void vertexDensityStarSums(DT &dt, User_options &userOptions, Real const 
         __int128 q = 0;
         bool const ok = fxShare( canonicalTetVolume( cell ) * scale, cap, q );
         if ( not ok ) ++overCap;
-#ifdef TEST_PADDING
         bool const dummyCell = hasDummyVertex( cell );
-#endif
         for (int v = 0; v <= NO_DIM; ++v)
         {
             vertexData &info = cell->vertex(v)->info();
-#ifdef TEST_PADDING
             if ( dummyCell ) info.setDummyNeighbor();
-#endif
             int64_t const high = info.volumeHighLimb();
             if ( high == STAR_HULL or high == STAR_DOUBLE ) continue;   // out of the sums / the double sum below
             if ( ok ) info.setVolumeLimbs( info.volumeLimbs() + q );
@@ -908,9 +857,7 @@ static void vertexDensityStarSums(DT &dt, User_options &userOptions, Real const 
                                                                          : fxToReal<double>( info.volumeLimbs(), K );
         info.setVolumeLimbs( 0 );
         info.volumeAccumulator() = acc;   // the double scratch, as the other path leaves it
-#ifdef TEST_PADDING
         if ( info.isDummy() ) continue;
-#endif
         if ( acc < 0. ) { info.setDensity( 0. ); continue; }   // convex hull: density undefined
         info.setDensity( acc > 0. ? Real( double(info.weight()) * double(factor) / acc ) : Real(0.) );
     }
@@ -944,8 +891,8 @@ void vertexDensity(DT & dt,
         warning << "Because there are less than " << NO_DIM+1 << " vertices in the Delaunay triangulation there is no cell and hence there is no information that can be used to compute the density associated to each vertex. All vertex density values will be initialized to 0.\n" << MESSAGE::EndWarning;
         return;
     }
-    Real const factor = (NO_DIM+1.) / userOptions.averageDensity;  // mass-conservation normalization; NO_DIM+1 = vertices per Delaunay cell
 #ifndef PHASE_SPACE
+    Real const factor = (NO_DIM+1.) / userOptions.averageDensity;  // mass-conservation normalization; NO_DIM+1 = vertices per Delaunay cell
     // the exact star sums (vertexDensityStarSums above); the double sums below otherwise
     if ( userOptions.runUnits.starSums( double( userOptions.averageDensity ) ) )
     {
@@ -1004,15 +951,11 @@ void vertexDensity(DT & dt,
             else
                 vol = double( eulerianVolume( cell ) );
 #endif
-#ifdef TEST_PADDING
             bool const dummyCell = delaunayVolume && hasDummyVertex( cell );
-#endif
             for (int v = 0; v <= NO_DIM; ++v)
             {
                 vertexData &info = cell->vertex(v)->info();
-#ifdef TEST_PADDING
                 if ( dummyCell ) info.setDummyNeighbor();
-#endif
                 double &acc = info.volumeAccumulator();
                 if ( acc >= 0. ) acc += vol;       // hull vertices (-1) stay out
             }
@@ -1024,9 +967,7 @@ void vertexDensity(DT & dt,
     for (DT::Finite_vertices_iterator vIT = dt.finite_vertices_begin(); vIT != dt.finite_vertices_end(); ++vIT)
     {
         vertexData &info = vIT->info();
-#ifdef TEST_PADDING
         if ( info.isDummy() ) continue;
-#endif
         double const acc = info.volumeAccumulator();
         if ( acc < 0. ) { info.setDensity( 0. ); continue; }   // convex hull: density undefined
 #ifdef PHASE_SPACE
@@ -1042,22 +983,18 @@ void vertexDensity(DT & dt,
     for (DT::Finite_vertices_iterator vIT = dt.finite_vertices_begin(); vIT != dt.finite_vertices_end(); ++vIT)
     {
         vertexData &info = vIT->info();
-#ifdef TEST_PADDING
         if ( info.isDummy() ) continue;
-#endif
         double const volEuler = info.volumeAccumulator();
         if ( volEuler < 0. ) continue;             // hull: density already 0
         info.setDensity( volEuler > 0. ? Real( double(userOptions.averageDensity) * double(info.density()) / volEuler ) : Real(0.) );
     }
-#else
-    (void)factor;
 #endif
 
     message << "Done.\n" << MESSAGE::Flush;
 }
 
 
-#if defined(VELOCITY) && defined(SCALAR) && !defined(PHASE_SPACE)
+#ifndef PHASE_SPACE
 // Estimates each particle's velocity-space density g_i via a Delaunay tessellation in velocity
 // coordinates, storing it in scalar(0). Used by --approx-phase-space-density to form f_i = rho_i * g_i.
 void computeVelocitySpaceDensity(vector<Particle_data> &particles,

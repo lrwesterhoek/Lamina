@@ -1,6 +1,6 @@
 // Gadget's binary snapshots (SnapFormat 1 and 2, either byte order), read record by record. One reader for DTFE and
 // PS-DTFE ('--input-format 101', io/gadget_reader_binary.cc; the initial positions of '--ps-lagrangian-input',
-// input_output.cc) and for lamina (analysis/tool_quijote.cc). Standard library only; a file that cannot be read is
+// input_output.cc) and for lamina (analysis/tools/tool_quijote.cc). Standard library only; a file that cannot be read is
 // thrown as a std::runtime_error in words.
 //
 // A file is a run of Fortran records, each its length in bytes (4 bytes) before and after the data: the 256-byte
@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -63,6 +64,33 @@ inline int format_of(std::string const &path, bool *swapped = nullptr)
     return 0;
 }
 
+inline void swap_bytes(Header &h)
+{
+    swap_bytes( h.npart, 6 ); swap_bytes( h.mass, 6 ); swap_bytes( &h.time, 1 ); swap_bytes( &h.redshift, 1 );
+    swap_bytes( &h.flag_sfr, 1 ); swap_bytes( &h.flag_feedback, 1 ); swap_bytes( h.npart_total, 6 );
+    swap_bytes( &h.flag_cooling, 1 ); swap_bytes( &h.num_files, 1 ); swap_bytes( &h.box, 1 );
+    swap_bytes( &h.omega0, 1 ); swap_bytes( &h.omega_lambda, 1 ); swap_bytes( &h.hubble, 1 );
+    swap_bytes( &h.flag_age, 1 ); swap_bytes( &h.flag_metals, 1 ); swap_bytes( h.npart_total_high, 6 );
+    swap_bytes( &h.flag_entropy, 1 );
+}
+
+// A file's header alone, its records not looked at (nullopt: no binary Gadget file, or cut short)
+inline std::optional<Header> header_of(std::string const &path)
+{
+    bool swapped = false;
+    int const format = format_of( path, &swapped );
+    if ( format == 0 ) return std::nullopt;
+    std::ifstream f( path, std::ios::binary );
+    f.seekg( format == 1 ? 0 : 16 );                          // (format 2: a record of 8 bytes with the name before it)
+    uint32_t before = 0, after = 0;
+    Header h;
+    f.read( reinterpret_cast<char *>(&before), 4 );
+    f.read( reinterpret_cast<char *>(&h), sizeof(h) );
+    if ( not f.read( reinterpret_cast<char *>(&after), 4 ) ) return std::nullopt;
+    if ( swapped ) swap_bytes( &before, 1 ), swap_bytes( &after, 1 ), swap_bytes( h );
+    return before == 256u and after == 256u ? std::optional<Header>( h ) : std::nullopt;
+}
+
 class Reader
 {
 public:
@@ -82,15 +110,7 @@ public:
         if ( mark( at ) != 256u or mark( at + 4 + 256 ) != 256u ) fail( "its header record is not 256 bytes long: the file is damaged" );
         f_.seekg( at + 4 );
         f_.read( reinterpret_cast<char *>(&h_), sizeof(h_) );
-        if ( swapped_ )
-        {
-            swap_bytes( h_.npart, 6 ); swap_bytes( h_.mass, 6 ); swap_bytes( &h_.time, 1 ); swap_bytes( &h_.redshift, 1 );
-            swap_bytes( &h_.flag_sfr, 1 ); swap_bytes( &h_.flag_feedback, 1 ); swap_bytes( h_.npart_total, 6 );
-            swap_bytes( &h_.flag_cooling, 1 ); swap_bytes( &h_.num_files, 1 ); swap_bytes( &h_.box, 1 );
-            swap_bytes( &h_.omega0, 1 ); swap_bytes( &h_.omega_lambda, 1 ); swap_bytes( &h_.hubble, 1 );
-            swap_bytes( &h_.flag_age, 1 ); swap_bytes( &h_.flag_metals, 1 ); swap_bytes( h_.npart_total_high, 6 );
-            swap_bytes( &h_.flag_entropy, 1 );
-        }
+        if ( swapped_ ) swap_bytes( h_ );
         for (int t = 0; t < 6; ++t)
             if ( h_.npart[t] < 0 ) fail( "its header gives a negative number of particles: the file is damaged" );
         at += 4 + 256 + 4;

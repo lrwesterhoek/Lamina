@@ -1,12 +1,11 @@
-"""The 3D view's volume data in C++ (src/analysis/volume3d.cc, `lamina explore volume`) against the launcher's
-tests/reference/gui/volume3d.py and volume_gl.py: the window's cells averaged down (plain means, components, the curl, the
-exact fold flag, the dispersion over the block's mass; whole box, periodic windows across a face,
-uneven blocks), the levels, their counts and range, the coarse copy, level slopes and percentiles, the default range,
-the transfer function with contour shells, the basin flood, the GPU's empty-space blocks and half cube, and the slice
-plan of the QPainter fallback. Then the ray-march (choice 46), which has no Python original: the CPU's reference
-(raymarch_cpu) gives every ray the opacity of its own path through the cube, at any detail, angle and perspective, and
-keeps cells without a value out of the colours; the GPU's picture (lamina-app --volume-check: Metal on macOS, Vulkan
-here under Xvfb) matches the reference.
+"""The 3D view's volume data ('lamina explore volume', src/analysis/explore/volume3d.cc): the window's cells averaged down = the plain
+sums numpy makes of the grid (means, components, the curl, the exact fold flag, the dispersion over the block's mass; whole box,
+periodic windows across a face, uneven blocks); the levels, their counts and range, the coarse copy, level slopes and
+percentiles, the default range, the transfer function with contour shells, the basin flood, the GPU's empty-space blocks and
+half cube, and the slice plan of the QPainter fallback: their definitions where one is a line of numpy, all of it as stored.
+Then the ray-march: the CPU's reference (raymarch_cpu) gives every ray the opacity of its own path through the cube,
+at any detail, angle and perspective, and keeps cells without a value out of the colours; the GPU's picture (lamina-app
+--volume-check: Metal on macOS, Vulkan here under Xvfb) matches the reference.
 Usage:  python3 tests/py_lamina_volume3d_test.py      (exit 0 = pass; needs ./lamina, ./lamina-app for the GPU)"""
 import json
 import math
@@ -17,17 +16,17 @@ from pathlib import Path
 
 import numpy as np
 
+import _explore_runs
+from _answers import Answers, checks, digest
 from _harness import REPO, Skip, check, gpu_env, setup, summary
 
-TMP = Path(setup("lamina_volume3d_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_volume3d_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
+answers = Answers("py_lamina_volume3d_test", TMP, packed=True)
 
-import grids as G  # noqa: E402
-import view3d as V  # noqa: E402
-import volume3d as VOL  # noqa: E402
-import volume_gl as VGL  # noqa: E402
+from dtfelib import io  # noqa: E402
 
 
 def enc(v):
@@ -93,7 +92,7 @@ def build():
 
 
 ROOT = build()
-OUTS = {Path(o.root).name + "@" + Path(o.root).parent.parent.name: o for _t, o in G.find_outputs(str(ROOT), [])}
+OUTS = {Path(root).name + "@" + Path(root).parent.parent.name: o for root, o in _explore_runs.runs(LAMINA, ROOT).items()}
 
 
 def tool(reqs):
@@ -112,13 +111,13 @@ def cases():
     out = []
     rng = random.Random(5)
     for key, o in OUTS.items():
-        box_lo, box_hi = np.asarray(o.lo, float), np.asarray(o.lo + o.length, float)
+        box_lo, box_hi = np.asarray(o.lo, float), np.asarray(o.lo, float) + o.length
         L = float(o.length[0])
         wins = [(box_lo, box_hi), (box_lo + 0.6 * L, box_lo + 1.25 * L), (box_lo + 0.1 * L, box_lo + 0.43 * L)]
-        for nm in o.fields():
-            if nm in o.derived_fields():
-                continue
-            comps = G.components(nm, o.ncomp(nm), o.dim)
+        for nm in o.fields:
+            if nm not in o.files:
+                continue                     # (a field no grid of which is stored: t_computed)
+            comps = o.per_field[nm]["components"]
             for comp in comps[:2] + (["norm"] if "norm" in comps else []):
                 for lo, hi in wins:
                     for det in (128, 8, 7, 5):
@@ -127,31 +126,72 @@ def cases():
     return out
 
 
+def block_edges(count, m):
+    """m + 1 edges cutting 'count' cells into m blocks as equal as whole cells allow"""
+    return np.round(np.linspace(0, count, min(m, count) + 1)).astype(int)
+
+
+def window(o, lo, hi, detail):
+    """The window's cells per axis (periodic) and the edges of its blocks"""
+    cell = np.asarray(o.length, float) / o.n
+    i0 = np.floor((np.asarray(lo) - o.lo) / cell + 1e-9).astype(int)
+    i1 = np.minimum(np.ceil((np.asarray(hi) - o.lo) / cell - 1e-9).astype(int), i0 + o.n)
+    return [np.arange(a, b) % o.n for a, b in zip(i0, i1)], [block_edges(b - a, detail) for a, b in zip(i0, i1)]
+
+
+def block_sums(a, edges):
+    for axis, e in enumerate(edges):
+        a = np.add.reduceat(a, e[:-1], axis=axis)
+    return a
+
+
+def averaged(o, name, comp, lo, hi, detail):
+    """The window's block means as float64 sums give them: a scalar, a component or the length of a vector, the vorticity as the
+    curl it is half of, the fold flag exactly, the dispersion over the mass with the spread of the block's velocities."""
+    cells, edges = window(o, lo, hi, detail)
+    get = lambda nm: np.asarray(o.grid(nm)).astype(float)[np.ix_(*cells)]                                       # noqa: E731
+    size = block_sums(np.ones([len(c) for c in cells]), edges)
+    if name == "caustic" and "streams" in o.files:
+        fold = io.caustic_is_fold(o.grid("caustic_class"), streams=o.grid("streams"), hidden=o.grid("hidden_streams"))
+        return block_sums(fold[np.ix_(*cells)].astype(float), edges) / size
+    a = get(name)
+    if name == "dispersion" and size.size < a.size:
+        rho, v = get("density"), get("velocity")
+        mass = block_sums(rho, edges)
+        for c in range(3):
+            mean = block_sums(rho * v[..., c], edges) / np.where(mass > 0, mass, 1)
+            for axis, e in enumerate(edges):
+                mean = np.repeat(mean, np.diff(e), axis=axis)
+            a = a + (v[..., c] - mean) ** 2
+        mean = np.maximum(block_sums(rho * a, edges) / np.where(mass > 0, mass, 1), 0)
+        return np.where(mass > 0, mean, block_sums(get(name), edges) / size) * o.factor(name)
+    if name == "vorticity":                                 # (stored as W_xy, W_xz, W_yz, half of -w_z, w_y, -w_x)
+        a = 2 * np.stack([-a[..., 2], a[..., 1], -a[..., 0]], -1)
+    if a.ndim == 4:
+        a = a[..., "xyz".index(comp)] if comp in ("x", "y", "z") else np.sqrt((a * a).sum(axis=-1))
+    return block_sums(a, edges) / size * o.factor(name)
+
+
 def t_average():
-    """The averaged window bit for bit (float32): plain, component, curl, fold flag, classes, mass-weighted dispersion."""
+    """The averaged window (float32): plain, component, curl, fold flag, classes, mass-weighted dispersion."""
     cs = cases()
-    reqs = [{"op": "average", "output": str(OUTS[k].root), "name": nm, "component": comp, "lo": enc(lo),
-             "hi": enc(hi), "detail": d, "out": str(TMP / f"avg{i}.f32")} for i, (k, nm, comp, lo, hi, d) in enumerate(cs)]
-    got = tool(reqs)
-    bad, kinds, ulps = [], set(), 0
+    got = tool([{"op": "average", "output": str(OUTS[k].root), "name": nm, "component": comp, "lo": enc(lo),
+                 "hi": enc(hi), "detail": d, "out": str(TMP / f"avg{i}.f32")} for i, (k, nm, comp, lo, hi, d) in enumerate(cs)])
+    kinds = {}
     for i, ((k, nm, comp, lo, hi, d), g) in enumerate(zip(cs, got)):
-        w = VOL.average_window(OUTS[k], nm, comp, lo, hi, d)
-        want = np.asarray(w["values"], dtype=np.float32)
+        o = OUTS[k]
+        want = averaged(o, nm, comp, lo, hi, d)
         mine = np.fromfile(TMP / f"avg{i}.f32", dtype=np.float32).reshape(g["shape"])
-        kinds.add(nm)
-        if mine.shape != want.shape or not np.allclose(dec(g["lo"]), w["lo"], atol=1e-12) or \
-                list(g["cells"]) != list(w["cells"]):
-            bad.append((k, nm, comp, d, "shape", mine.shape, want.shape))
-            continue
-        same = (mine == want) | (np.isnan(mine) & np.isnan(want))
-        if not same.all():
-            # an ulp at most (float64 sums in another order), in few cells
-            diff = np.abs(mine.view(np.int32).astype(np.int64) - want.view(np.int32).astype(np.int64))
-            if diff.max() > 1 or (~same).mean() > 0.01:
-                bad.append((k, nm, comp, d, "values", int(diff.max()), float((~same).mean())))
-            ulps += int((~same).sum())
-    assert not bad, f"{len(bad)} of {len(cs)} differ; first: {bad[:3]}"
-    return f"{len(cs)} windows, fields {sorted(kinds)}, {ulps} cells an ulp apart"
+        cells, _ = window(o, lo, hi, d)
+        assert g["cells"] == [len(c) for c in cells] and mine.shape == want.shape, (k, nm, comp, d, g, want.shape)
+        at = np.asarray(o.lo) + np.floor((np.asarray(lo) - o.lo) / o.length * o.n + 1e-9) * o.length / o.n
+        assert np.allclose(dec(g["lo"]), at, atol=1e-9) and np.allclose(dec(g["hi"]) - at, np.array(g["cells"]) * o.length / o.n, atol=1e-9), g
+        off = np.abs(mine - want) / max(1e-30, np.abs(want).max())
+        assert np.array_equal(np.isnan(mine), np.isnan(want)) and np.nanmax(off) < 2e-7, (k, nm, comp, lo, hi, d, float(np.nanmax(off)))
+        kinds.setdefault(f"{k} {nm} {comp}", {})[f"{i}: {d} cells a side"] = checks(mine)
+    for name, of in kinds.items():
+        answers.hold(f"average: {name}", of, 1e-6)
+    return f"{len(cs)} windows, fields {sorted({c[1] for c in cs})}"
 
 
 def t_large_window():
@@ -187,197 +227,174 @@ def t_large_window():
     return f"{t:.2f} s"
 
 
-def py_prep(k, nm, comp, lo, hi, d, log):
-    return VOL.prepare(VOL.average_window(OUTS[k], nm, comp, lo, hi, d), log)
-
-
 def t_levels():
     """levels, counts, range, coarse copy, slopes, percentiles, default range and visible fraction."""
-    cs = [c for c in cases() if c[1] in ("density", "velocity", "velDiv")][:40]
-    reqs, logs = [], []
-    for i, (k, nm, comp, lo, hi, d) in enumerate(cs):
-        log = nm == "density"
-        sym = nm == "velDiv"
-        logs.append((log, sym))
-        reqs.append({"op": "prepare", "output": str(OUTS[k].root), "name": nm, "component": comp, "lo": enc(lo),
-                     "hi": enc(hi), "detail": d, "log": log, "symmetric": sym, "out": str(TMP / f"q{i}.u8")})
+    cs = [c for c in cases() if c[1] in ("density", "velocity", "velDiv", "divergence")][:40]
+    reqs = [{"op": "prepare", "output": str(OUTS[k].root), "name": nm, "component": comp, "lo": enc(lo), "hi": enc(hi), "detail": d,
+             "log": nm == "density", "symmetric": nm == "divergence", "out": str(TMP / f"q{i}.u8")} for i, (k, nm, comp, lo, hi, d) in enumerate(cs)]
     got = tool(reqs)
-    bad, off = [], 0
-    for i, ((k, nm, comp, lo, hi, d), (log, sym), g) in enumerate(zip(cs, logs, got)):
-        p = py_prep(k, nm, comp, lo, hi, d, log)
-        q = np.fromfile(TMP / f"q{i}.u8", dtype=np.uint8).reshape(p["shape"])
-        if not np.allclose(dec(g["qrange"]), p["qrange"], rtol=1e-13, atol=1e-13):
-            bad.append((k, nm, d, "qrange", g["qrange"], p["qrange"]))
-            continue
-        ne = q != p["fine"]["q"]
-        off += int(ne.sum())
-        if ne.mean() > 1e-3 or (np.abs(q.astype(int) - p["fine"]["q"].astype(int)).max() > 1):
-            bad.append((k, nm, d, "levels", float(ne.mean())))
-        if np.abs(np.array(g["counts"]) - p["counts"]).sum() > 2 * ne.sum():
-            bad.append((k, nm, d, "counts"))
-        if p["coarse"] is None:
-            ok = g["coarse_shape"] is None
-        else:
-            qc = np.fromfile(str(TMP / f"q{i}.u8") + ".coarse", dtype=np.uint8).reshape(p["coarse"]["shape"])
-            ok = (qc != p["coarse"]["stacks"][0]).mean() <= 1e-3
-        if not ok:
-            bad.append((k, nm, d, "coarse"))
-        sl = VOL.level_slopes(dict(p, slopes=None, fine=dict(p["fine"], q=q)))
-        gs = dec(g["slopes"])
-        if not (np.array_equal(np.isnan(gs), np.isnan(sl)) and np.allclose(gs[~np.isnan(sl)], sl[~np.isnan(sl)],
-                                                                         rtol=1e-6)):
-            bad.append((k, nm, d, "slopes"))
-        pc = dict(p, counts=np.array(g["counts"]))
-        dr = VOL.default_range(pc, nm, sym)
-        if not np.allclose(dec(g["default_range"]), dr, rtol=1e-12, atol=1e-12):
-            bad.append((k, nm, d, "default_range", g["default_range"], dr))
-        if abs(dec(g["visible"]) - VOL.visible_fraction(pc, dr[0], sym)) > 1e-12:
-            bad.append((k, nm, d, "visible"))
-        for pct, gv in zip((0.0, 10.0, 50.0, 70.0, 99.9, 100.0), g["percentiles"]):
-            if abs(dec(gv) - VOL.percentile_level(pc["counts"], p["levels"], pct)) > 1e-12:
-                bad.append((k, nm, d, "pct", pct))
-    assert not bad, f"{len(bad)} differ; first: {bad[:4]}"
-    return f"{len(cs)} cubes, {off} cells a level apart"
+    means = tool([dict(r, op="average", out=r["out"] + ".mean") for r in reqs])
+    for i, ((k, nm, comp, lo, hi, d), r, g, m) in enumerate(zip(cs, reqs, got, means)):
+        what = f"{i}: {k} {nm} {comp}, {d} cells a side"
+        mean = np.fromfile(r["out"] + ".mean", dtype=np.float32).astype(float)
+        q = np.fromfile(r["out"], dtype=np.uint8)
+        qlo, qhi = dec(g["qrange"])
+        some = mean > 0 if r["log"] else np.isfinite(mean)
+        v = np.log10(mean[some]) if r["log"] else mean[some]
+        assert np.isclose(qlo, v.min(), rtol=1e-6) and np.isclose(qhi, v.max(), rtol=1e-6), (what, qlo, qhi, v.min(), v.max())
+        step = (qhi - qlo) / 254                                    # level 1 the least, 255 the greatest: the nearest one
+        assert np.abs(q[some] - 1 - (v - qlo) / step).max() <= 0.501 and np.all(q[~some] <= 1), (what, "level")
+        counts, levels = np.array(g["counts"]), qlo + (np.arange(256) - 1) * step
+        assert np.array_equal(counts, np.bincount(q, minlength=256)), (what, "counts")
+        q = q.reshape(m["shape"]).astype(float)
+        if min(q.shape) >= 3:                                       # the mean |gradient| of the cells of each level
+            mid = q[1:-1, 1:-1, 1:-1].astype(int).ravel()
+            steep = 0.5 * np.sqrt(sum((np.roll(q, -1, a) - np.roll(q, 1, a))[1:-1, 1:-1, 1:-1] ** 2 for a in range(3))).ravel()
+            slopes = np.bincount(mid, steep, 256)[1:] / np.where((n := np.bincount(mid, minlength=256)[1:]) > 0, n, math.nan) * step
+            assert np.allclose(dec(g["slopes"])[1:], slopes, rtol=1e-6, equal_nan=True), (what, "slopes", dec(g["slopes"]), slopes)
+        at = lambda pct: float(levels[1 + np.searchsorted(np.cumsum(counts[1:]), pct / 100 * counts[1:].sum())])  # noqa: E731
+        assert np.allclose(dec(g["percentiles"]), [at(p) for p in (0, 10, 50, 70, 99.9, 100)], atol=1e-9), (what, g["percentiles"])
+        first = 0.0 if r["log"] and at(99.9) > 0 else at(70)        # a density from the mean on, another field from its 70th percentile
+        want = [0.3 * max(-qlo, qhi), 0.9 * max(-qlo, qhi)] if r["symmetric"] else [first, at(99.9) if at(99.9) > first else levels[-1]]
+        assert np.allclose(dec(g["default_range"]), want, atol=1e-9), (what, g["default_range"], want)
+        seen = counts[1:][(np.abs(levels[1:]) if r["symmetric"] else levels[1:]) >= dec(g["default_range"])[0] - 1e-9].sum() / counts[1:].sum()
+        assert abs(dec(g["visible"]) - seen) < 1e-9, what
+        coarse = None if g["coarse_shape"] is None else np.fromfile(r["out"] + ".coarse", dtype=np.uint8).reshape(g["coarse_shape"]).astype(float)
+        answers.hold(f"levels {what}", {"range": dec(g["qrange"]), "levels": checks(q), "slopes": dec(g["slopes"]),
+                                        "coarse": None if coarse is None else checks(coarse)}, 1e-6)
+    return f"{len(cs)} cubes"
 
 
 def t_transfer():
-    """the transfer function (log and linear, symmetric, gamma, exponent, shells) and its clear run, uint16 exact."""
+    """the transfer function (log and linear, symmetric, gamma, exponent, shells) and its clear run."""
     rng = random.Random(9)
-    reqs, want = [], []
+    reqs = []
     for _ in range(60):
         qlo, qhi = sorted([rng.uniform(-4, 3), rng.uniform(-4, 3)])
-        levels = VOL.level_values((qlo, qhi + 0.1))
+        levels = qlo + (np.arange(256) - 1) / 254 * (qhi + 0.1 - qlo)
+        levels[0] = -math.inf
         lo, hi = sorted([rng.uniform(qlo, qhi), rng.uniform(qlo, qhi)])
         sym = rng.random() < 0.3
-        cols = np.array([[rng.randrange(256) for _ in range(3)] for _ in range(256)], dtype=np.uint8)
+        cols = [[rng.randrange(256) for _ in range(3)] for _ in range(256)]
         op, ex, gm = rng.uniform(0.003, 1), rng.uniform(0.2, 4), rng.choice([1.0, 1.6, 2.5])
         shells = None
         if rng.random() < 0.5:
-            shells = tuple((rng.uniform(qlo, qhi), rng.randrange(256), rng.randrange(256), rng.randrange(256),
-                            rng.uniform(0.01, 0.3), rng.uniform(0.01, 0.2)) for _ in range(rng.randint(1, 4)))
-        lut = VOL.transfer(levels, lo, hi, op, ex, cols, sym, gm, shells)
+            shells = [[rng.uniform(qlo, qhi), rng.randrange(256), rng.randrange(256), rng.randrange(256),
+                       rng.uniform(0.01, 0.3), rng.uniform(0.01, 0.2)] for _ in range(rng.randint(1, 4))]
         reqs.append({"op": "transfer", "levels": enc(levels), "lo": lo, "hi": hi, "opacity": op, "exponent": ex,
-                     "colours": cols.tolist(), "symmetric": sym, "gamma": gm,
-                     "shells": [list(s) for s in shells] if shells else None})
-        want.append((VGL._lut_rgba16(lut), VGL.clear_levels(lut)))
-    got = tool(reqs)
-    bad = 0
-    for g, (w, cl) in zip(got, want):
-        a = np.array(g["lut"], dtype=np.int64)
-        if np.abs(a - w.astype(np.int64)).max() > 1 or tuple(g["clear"]) != tuple(cl):
-            bad += 1
-    assert not bad, f"{bad} of {len(want)} tables differ"
-    return f"{len(want)} tables"
+                     "colours": cols, "symmetric": sym, "gamma": gm, "shells": shells})
+    for i, (r, g) in enumerate(zip(reqs, tool(reqs))):
+        lut = np.array(g["lut"])
+        no, runs, start = lut[:, 3] == 0, [], None
+        for j in range(1, 257):                                     # the longest run of levels without a colour, the first of equals
+            if j < 256 and no[j]:
+                start = j if start is None else start
+            elif start is not None:
+                runs.append((start, j - 1))
+                start = None
+        assert tuple(g["clear"]) == max(runs, key=lambda x: (x[1] - x[0], -x[0]), default=(256, 256)), (i, g["clear"], runs)
+        if not r["shells"] and not r["symmetric"]:                  # a sample's opacity: none below the range, all of it above
+            assert np.all(no[1:][np.array(r["levels"][1:]) < r["lo"]]) and abs(lut[-1, 3] - 65535 * (1 - (1 - r["opacity"]) ** r["exponent"])) <= 1, (i, lut[-1])
+        answers.hold(f"transfer {i}", {"clear": g["clear"], "table": checks(lut)}, 1e-7)
+    return f"{len(reqs)} tables"
 
 
 def t_gpu_side():
-    """basin flood, empty-space blocks, the half cube: from the same levels, exactly."""
+    """basin flood, empty-space blocks, the half cube, from the same levels."""
     cs = [c for c in cases() if c[1] == "density" and c[5] in (128, 8)][:8]
     reqs = []
     for i, (k, nm, comp, lo, hi, d) in enumerate(cs):
-        base = {"output": str(OUTS[k].root), "name": nm, "component": comp, "lo": enc(lo), "hi": enc(hi), "detail": d,
-                "log": True}
-        reqs.append(dict(base, op="prepare", out=str(TMP / f"g{i}.u8")))
-        reqs.append(dict(base, op="occupancy", out=str(TMP / f"o{i}.u8")))
-        reqs.append(dict(base, op="mip", out=str(TMP / f"m{i}.u8")))
-        centre = 0.5 * (np.asarray(lo) + np.asarray(hi))
-        reqs.append(dict(base, op="basin", centre=enc(centre), top=-0.2, out=str(TMP / f"b{i}.u8")))
+        base = {"output": str(OUTS[k].root), "name": nm, "component": comp, "lo": enc(lo), "hi": enc(hi), "detail": d, "log": True}
+        for op, more in (("average", {}), ("prepare", {}), ("occupancy", {}), ("mip", {}), ("basin", {"centre": enc(0.5 * (lo + hi)), "top": -0.2})):
+            reqs.append(dict(base, op=op, out=str(TMP / f"{op}{i}.u8"), **more))
     got = tool(reqs)
-    bad, basins = [], 0
+    read = lambda op, i, shape: np.fromfile(TMP / f"{op}{i}.u8", dtype=np.uint8).reshape(shape)                  # noqa: E731
+    basins = 0
     for i, (k, nm, comp, lo, hi, d) in enumerate(cs):
-        g = got[4 * i:4 * i + 4]
-        p = py_prep(k, nm, comp, lo, hi, d, True)
-        q = np.fromfile(TMP / f"g{i}.u8", dtype=np.uint8).reshape(p["shape"])
-        prep = dict(p, fine=dict(p["fine"], q=q), levels=dec(g[0]["levels"]), qrange=tuple(dec(g[0]["qrange"])))
-        rmx, rmn = VGL.occupancy_rows(q)
-        occ = VGL.occupancy(rmx, rmn)
-        mine = np.fromfile(TMP / f"o{i}.u8", dtype=np.uint8).reshape(occ.shape)
-        if not np.array_equal(mine, occ):
-            bad.append((k, d, "occupancy"))
+        mean, prep, _, halved, flood = got[5 * i:5 * i + 5]
+        q, B = read("prepare", i, mean["shape"]), 4
+        nb = [-(-m // B) for m in q.shape]
+        occ = read("occupancy", i, (*nb, 2))
+        for b in np.ndindex(*nb):           # a block's greatest and least level, a cell past it on every side; 0 has no value
+            part = q[tuple(slice(max(0, x * B - 1), (x + 1) * B + 1) for x in b)]
+            assert occ[b][0] == part.max() and occ[b][1] == min(part[part > 0], default=0), (k, d, b, occ[b])
+        qlo, qhi = dec(prep["qrange"])
+        value = np.where(q > 0, 10 ** (qlo + (q.astype(float) - 1) / 254 * (qhi - qlo)), math.nan)
+        stored = {"mip": None, "basin": None}
         if min(q.shape) >= 2:
-            half = VGL.mip_levels(q, prep["levels"], prep["qrange"], True)
-            mh = np.fromfile(TMP / f"m{i}.u8", dtype=np.uint8).reshape(half.shape)
-            if (mh != half).mean() > 1e-3:
-                bad.append((k, d, "mip", float((mh != half).mean())))
-        centre = 0.5 * (np.asarray(lo) + np.asarray(hi))
-        b = VOL.basin(prep, centre, -0.2)
-        if (b is None) != (g[3] is None):
-            bad.append((k, d, "basin none", b is None, g[3]))
-        elif b is not None:
+            half = read("mip", i, halved)
+            stored["mip"] = checks(half.astype(float))
+            edges = [block_edges(m, (m + 1) // 2) for m in q.shape]          # 2^3 cells: the mean of their values
+            near = 1 + (np.log10(block_sums(value, edges) / block_sums(np.ones(q.shape), edges)) - qlo) / (qhi - qlo) * 254
+            assert half.shape == near.shape and np.all(half[np.isnan(near)] == 0), (k, d, "half cube")
+            assert np.abs(half - near)[np.isfinite(near)].max(initial=0) < 0.501, (k, d, "half cube")
+        if flood is not None:
             basins += 1
-            mb = np.fromfile(TMP / f"b{i}.u8", dtype=np.uint8).reshape(b.shape).astype(bool)
-            if not np.array_equal(mb, b):
-                bad.append((k, d, "basin"))
-    assert not bad, f"{len(bad)} differ; first: {bad[:4]}"
+            inside = read("basin", i, q.shape).astype(bool)
+            assert inside.any() and np.log10(value[inside]).max() < -0.2, (k, d, "basin")
+            stored["basin"] = checks(inside)
+        answers.hold(f"levels of {i}: {k}, {d} cells a side", stored, 1e-6)
+    assert basins, "no basin among them"
     return f"{len(cs)} cubes, {basins} basins"
 
 
 def t_plan():
     """slice_plan (orthographic and perspective parts, orders, transforms, first slices) and part_ids."""
     rng = random.Random(4)
-    reqs, want = [], []
+    plans, moves = [], []
     for _ in range(40):
         lo = np.array([rng.uniform(-10, 10) for _ in range(3)])
         hi = lo + np.array([rng.uniform(5, 50) for _ in range(3)])
-        shape = tuple(rng.randint(3, 40) for _ in range(3))
-        c = V.Camera(scale=1.0, yaw=rng.uniform(-180, 180), pitch=rng.uniform(-89, 89), width=rng.randint(100, 400),
-                     height=rng.randint(100, 400), perspective=rng.random() < 0.6)
-        c.bounds = (lo, hi)
-        c.fit(lo, hi)
-        if c.perspective and rng.random() < 0.5:
-            for _ in range(rng.randint(1, 6)):
-                c.zoom(2.0, rng.uniform(0, c.width), rng.uniform(0, c.height))
-        cj = {"target": enc(c.target), "scale": c.scale, "yaw": c.yaw, "pitch": c.pitch, "width": c.width,
-              "height": c.height, "perspective": c.perspective}
-        reqs.append({"op": "plan", "cam": cj, "lo": enc(lo), "hi": enc(hi), "shape": list(shape), "ids": [37, 23]})
-        want.append((VOL.slice_plan(c, lo, hi, shape), VOL.part_ids(VOL.slice_plan(c, lo, hi, shape), 37, 23),
-                     VGL.geometry(c, lo, hi, shape)))
-    got = tool(reqs)
-    bad = []
-    for g, (p, ids, geo) in zip(got, want):
-        ok = g["axis"] == p["axis"] and abs(dec(g["exponent"]) - p["exponent"]) <= 1e-12 * abs(p["exponent"])
-        ok = ok and len(g["parts"]) == len(p["parts"])
-        for gp, wp in zip(g["parts"], p["parts"]):
-            ok = ok and gp["axis"] == wp["axis"] and gp["sign"] == wp["sign"] and list(gp["order"]) == list(wp["order"])
-            ok = ok and np.allclose(dec(gp["transforms"]), wp["transforms"], rtol=1e-9, atol=1e-9)
-            ok = ok and list(gp["size"]) == list(wp["size"])
-            ok = ok and ((gp["first"] is None) == (wp["first"] is None))
-            if ok and wp["first"] is not None:
-                ok = gp["first"][0] == wp["first"][0] and abs(dec(gp["first"][1]) - wp["first"][1]) < 1e-12
-        if ids is None:
-            ok = ok and g["ids"] == []
+        shape = [rng.randint(3, 40) for _ in range(3)]
+        c = {"target": [0, 0, 0], "scale": 1.0, "yaw": rng.uniform(-180, 180), "pitch": rng.uniform(-89, 89), "width": rng.randint(100, 400),
+             "height": rng.randint(100, 400), "perspective": rng.random() < 0.6, "bounds": [enc(lo), enc(hi)]}
+        steps = [{"do": "fit", "lo": enc(lo), "hi": enc(hi)}]
+        if c["perspective"] and rng.random() < 0.5:
+            steps += [{"do": "zoom", "factor": 2.0, "x": rng.uniform(0, c["width"]), "y": rng.uniform(0, c["height"])} for _ in range(rng.randint(1, 6))]
+        moves.append({"op": "moves", "cam": c, "steps": steps})
+        plans.append({"op": "plan", "cam": c, "lo": enc(lo), "hi": enc(hi), "shape": shape, "ids": [37, 23]})
+    p = subprocess.run([str(LAMINA), "explore", "view3d"], input=json.dumps(moves), capture_output=True, text=True, timeout=60)
+    for r, g in zip(plans, json.loads(p.stdout)):               # (the camera's own moves: py_lamina_view3d_test.py)
+        r["cam"] = {k: v for k, v in dict(r["cam"], **g[-1]).items() if k != "bounds"}
+    for i, (r, g) in enumerate(zip(plans, tool(plans))):
+        for part in g["parts"]:
+            step = np.diff(part["order"])                       # its slices back to front: up the axis, or down it
+            assert np.all(step == 1) or np.all(step == -1), (i, part["order"])
+        geo = g["geometry"]
+        if r["cam"]["perspective"]:                             # a pixel's part: the axis its ray crosses most cells along, up or down it
+            y, x = np.mgrid[0:23, 0:37] + 0.5
+            D = np.array(dec(geo["q0"]))[:, None, None] - dec(geo["eye"])[:, None, None] + x * r["cam"]["width"] / 37 * \
+                dec(geo["qx"])[:, None, None] + y * r["cam"]["height"] / 23 * dec(geo["qy"])[:, None, None]
+            axis = np.abs(D).argmax(axis=0)
+            assert np.array_equal(np.reshape(g["ids"], (23, 37)), 2 * axis + (np.take_along_axis(D, axis[None], 0)[0] < 0)), i
         else:
-            ok = ok and np.array_equal(np.array(g["ids"]).reshape(ids.shape), ids)
-        for kk in ("q0", "qx", "qy", "eye", "dir"):
-            ok = ok and np.allclose(dec(g["geometry"][kk]), geo[kk], rtol=1e-10, atol=1e-10)
-        if not ok:
-            bad.append((g["axis"], p["axis"]))
-    assert not bad, f"{len(bad)} of {len(want)} plans differ"
-    return f"{len(want)} plans"
+            assert g["ids"] == [], i
+        first = [[-1, -1] if p["first"] is None else p["first"] for p in g["parts"]]
+        answers.hold(f"plan {i}", {"axis": g["axis"], "exponent": g["exponent"], "ids": checks(g["ids"]) if g["ids"] else [],
+                                   "geometry": digest([dec(geo[k]) for k in ("q0", "qx", "qy", "eye", "dir")]),
+                                   "parts": [[p["axis"], p["sign"], p["order"][0], p["size"], f, digest(dec(p["transforms"]))]
+                                             for p, f in zip(g["parts"], first)]}, 1e-8)
+    return f"{len(plans)} plans"
 
 
 def t_edges():
     """block_edges = np.round(np.linspace(0, count, m + 1)) (half to even)."""
-    reqs, want = [], []
-    for count in (1, 2, 5, 7, 24, 33, 100, 1023, 1024, 4096):
-        for m in (1, 2, 3, 5, 7, 8, 128, 160, 512, 1024, 5000):
-            reqs.append({"op": "edges", "count": count, "m": m})
-            want.append(VOL.block_edges(count, m).tolist())
-    got = tool(reqs)
-    bad = [(r, g, w) for r, g, w in zip(reqs, got, want) if g != w]
-    assert not bad, f"{len(bad)} differ; first {bad[0]}"
-    return f"{len(want)} edge sets"
+    reqs = [{"op": "edges", "count": count, "m": m} for count in (1, 2, 5, 7, 24, 33, 100, 1023, 1024, 4096)
+            for m in (1, 2, 3, 5, 7, 8, 128, 160, 512, 1024, 5000)]
+    for r, g in zip(reqs, tool(reqs)):
+        assert g == block_edges(r["count"], r["m"]).tolist(), (r, g)
+    return f"{len(reqs)} edge sets"
 
 
 def t_computed():
-    """Choice 48: a field the run stored no grid of (the mean-field shear of a PS-DTFE output with a velocity) has a
+    """a field the run stored no grid of (the mean-field shear of a PS-DTFE output with a velocity) has a
     volume: at its own cells every plane = the map's plane of it (lamina explore slice), averaged down = the block
     means of those."""
     o = OUTS["ps_output@TNG50-3-Dark"]
-    assert "shear" in o.derived_fields(), o.derived_fields()
+    assert "shear" in o.fields and "shear" not in o.files, o.fields
     n = int(o.n)
-    lo, hi = list(map(float, o.lo)), list(map(float, o.lo + o.length))
-    comps = G.components("shear", o.ncomp("shear"), 3)
+    lo, hi = list(map(float, o.lo)), list(map(float, np.asarray(o.lo) + o.length))
+    comps = o.per_field["shear"]["components"]
     done = 0
     for comp in comps[:2] + (["norm"] if "norm" in comps else []):
         reqs = [{"output": str(o.root), "name": "shear", "axis": 0, "index": i, "component": comp, "gradient": "mean"}
@@ -402,12 +419,12 @@ def t_computed():
 
 
 check("block edges", t_edges)
-check("averaged windows (every rule) bit for bit", t_average)
+answers.check("averaged windows (every rule) = the plain block sums", t_average)
 check("a small window of a 4096^3 grid", t_large_window, windows="a file of 275 GB with holes, which it fills")
-check("levels, counts, range, coarse copy, slopes, default range", t_levels)
-check("transfer function and its clear run", t_transfer)
-check("basin, empty-space blocks, half cube", t_gpu_side)
-check("slice plan and part ids (QPainter fallback), GPU geometry", t_plan)
+answers.check("levels, counts, range, coarse copy, slopes, default range", t_levels)
+answers.check("transfer function and its clear run", t_transfer)
+answers.check("basin, empty-space blocks, half cube", t_gpu_side)
+answers.check("slice plan and part ids (QPainter fallback), GPU geometry", t_plan)
 
 # ---------------------------------------------------------------------------------------------- the ray-march (46)
 def smooth_colours():
@@ -487,8 +504,8 @@ def t_march():
 
 
 def t_surfaces():
-    """Contour shells as surfaces (choice 49): a radial field's shells are spheres; a ray through one crosses it twice
-    (alpha 1 - (1 - a)^2), one past it never; two shells nested; in a region (choice 50) only the crossings inside its
+    """Contour shells as surfaces: a radial field's shells are spheres; a ray through one crosses it twice
+    (alpha 1 - (1 - a)^2), one past it never; two shells nested; in a region only the crossings inside its
     blocks count."""
     m, R0 = 48, 30.0
     i = np.indices((m, m, m)).astype(float) + 0.5

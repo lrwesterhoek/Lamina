@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""'lamina veldiv' (the velocity divergence against the density contrast) against the Python plot_velDiv_den
-computed it with (tests/_veldiv_ref.py, on dtfelib's FieldSet), on synthetic snapshot folders (z = 0.5):
+"""'lamina veldiv' (the velocity divergence against the density contrast) against numpy and scipy on the same grids, on synthetic
+snapshot folders (z = 0.5):
   * a standard-DTFE output (its stored divergence): the slopes over every cell and over the linear regime, the
     residual spread, the theory's slope and the cell counts exactly; the Pearson coefficient to float32 rounding;
     the scatter sample (numpy's default_rng(seed).choice: its partial-shuffle and Floyd branches) and the middle
@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
+from _plain_sums import background
 
 TMP = Path(setup("lamina_veldiv_", paths=("python", "python/plot", "tests"), mpl_agg=True))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
@@ -83,42 +84,43 @@ def table(snapdir, *extra, name="t.h5", seed=42, sample=100000):
 
 
 def reference(snapdir, method, mean_field=True, sigma=0.0, seed=42, sample=100000):
-    import _veldiv_ref as R
+    from scipy.ndimage import gaussian_filter
     from scipy.stats import pearsonr
-    from dtfelib import FieldSet, spectra
+    from dtfelib import FieldSet
     fs = FieldSet(snapdir, method=method)
     density = fs.density(units="mean")
-    div = fs.load("divergence", mean_field=mean_field)
-    delta, div = R.process_fields(density, div, sigma)
-    full, _, _ = R.compute_regression(delta, div, 1e-3)
-    slope, dreg, vreg = R.compute_regression(delta, div, 1e-3, delta_range=LINEAR)
-    R.RNG = np.random.default_rng(seed)
-    ds, vs = R.sample_scatter_data(dreg, vreg, sample, delta_range=LINEAR)
-    cp = spectra.get_cosmology_params(Z, 67.74, 0.3089, 0.6911)
-    return {"full": full, "slope": slope, "n_full": int(np.sum(np.abs(delta) > np.float32(1e-3))),
-            "n_lin": len(dreg), "pearson": float(pearsonr(dreg, vreg)[0]),
-            "rms": float(np.std(vreg - slope * dreg)), "ds": ds, "vs": vs, "delta": delta, "div": div,
-            "residual": div - slope * delta, "theory": cp["slope_theory"], "mean": np.mean(density)}
+    delta, div = (density - np.mean(density)) / np.mean(density), fs.load("divergence", mean_field=mean_field)
+    if sigma:
+        delta, div = (gaussian_filter(f, sigma, mode="wrap") for f in (delta, div))
+
+    def fit(mask):                      # the slope of a line through the origin
+        x, y = delta[mask], div[mask]
+        return x, y, np.sum(x * y) / np.sum(x ** 2)
+    some = np.abs(delta) > 1e-3
+    x, y, slope = fit(some & (delta >= LINEAR[0]) & (delta <= LINEAR[1]))
+    drawn = np.random.default_rng(seed).choice(x.size, size=sample, replace=False) if x.size > sample else slice(None)
+    a, hubble, f = background(Z)
+    return {"full": fit(some)[2], "slope": slope, "n_full": some.sum(), "n_lin": x.size, "pearson": pearsonr(x, y)[0],
+            "rms": np.std(y - slope * x), "ds": x[drawn], "vs": y[drawn], "delta": delta, "div": div,
+            "residual": div - slope * delta, "theory": -a * hubble * f, "mean": np.mean(density)}
 
 
-def same(t, ref, exact_div=True):
+def same(t, ref):
     assert t["@slope_full"] == float(ref["full"]), (t["@slope_full"], ref["full"])
     assert t["@slope"] == float(ref["slope"]), (t["@slope"], ref["slope"])
     assert t["@n_linear"] == ref["n_lin"] and t["@n_full"] == ref["n_full"], (t["@n_linear"], ref["n_lin"])
     assert abs(t["@pearson_r"] - ref["pearson"]) < 2e-6, (t["@pearson_r"], ref["pearson"])
     assert t["@residual_rms"] == ref["rms"], (t["@residual_rms"], ref["rms"])
-    assert abs(t["@slope_theory"] / ref["theory"] - 1) < 1e-13, (t["@slope_theory"], ref["theory"])
+    assert abs(t["@slope_theory"] / ref["theory"] - 1) < 1e-7, (t["@slope_theory"], ref["theory"])
     assert t["@density_mean"] == float(ref["mean"])
     assert np.array_equal(t["sample_delta"], ref["ds"].astype(float)), "the scatter sample's contrasts"
     assert np.array_equal(t["sample_divergence"], ref["vs"].astype(float)), "the scatter sample's divergences"
-    from dtfelib import gridtools as dtfe
     for ax in (0, 1, 2):
-        assert np.array_equal(t[f"delta_slice{ax}"], dtfe.extract_2d_slice(ref["delta"], ax)), f"delta plane {ax}"
-        assert np.array_equal(t[f"divergence_slice{ax}"], dtfe.extract_2d_slice(ref["div"], ax)), f"div plane {ax}"
-        assert np.array_equal(t[f"residual_slice{ax}"], dtfe.extract_2d_slice(ref["residual"], ax)), f"res {ax}"
+        for name, key in (("delta", "delta"), ("divergence", "div"), ("residual", "residual")):
+            assert np.array_equal(t[f"{name}_slice{ax}"], ref[key].take(N // 2, axis=ax)), f"{name} plane {ax}"
 
 
-def t_dtfe_as_python():
+def t_dtfe():
     need_lamina()
     t = table(DT, "--estimator", "dtfe", sample=20000)
     ref = reference(DT, "dtfe", sample=20000)
@@ -144,8 +146,7 @@ def t_ps_mean_field():
     assert t["@face_gradient"] == 0 and "FFT divergence" in t["@divergence_source"]
     ref = reference(PS, "ps")
     for ax in (0, 1, 2):
-        err = np.max(np.abs(t[f"divergence_slice{ax}"] - np.asarray(ref["div"], float)[tuple(
-            slice(None) if a != ax else N // 2 for a in range(3))]))
+        err = np.max(np.abs(t[f"divergence_slice{ax}"] - ref["div"].take(N // 2, axis=ax).astype(float)))
         assert err < 1e-3, f"the mean-field divergence differs by {err:.1e} km/s/Mpc"
     assert abs(t["@slope"] / float(ref["slope"]) - 1) < 1e-5 and t["@n_linear"] == ref["n_lin"]
     import subprocess
@@ -176,26 +177,25 @@ def t_header_cosmology():
     what it lacks); the options override it. The measured numbers do not move."""
     need_lamina()
     import h5py
-    from dtfelib.spectra import get_cosmology_params
     d = TMP / "COS" / "snapdir_050"
     make_output(d, "output", 1)
     with h5py.File(d / "combined_050.hdf5", "a") as f:
         f["Header"].attrs["Omega0"], f["Header"].attrs["OmegaLambda"] = 0.25, 0.75
         f["Header"].attrs["HubbleParam"] = 0.72
     t = table(d, "--estimator", "dtfe", name="cos.h5", sample=1000)
-    cp = get_cosmology_params(Z, 72.0, 0.25, 0.75)
+    a, hubble, f = background(Z, 72.0, 0.25, 0.75)
     assert t["@cosmology"] == "header" and (t["@omega_m"], t["@omega_lambda"], t["@hubble_h"]) == (0.25, 0.75, 0.72)
-    assert abs(t["@slope_theory"] / cp["slope_theory"] - 1) < 1e-13 and t["@H_z"] == cp["H_z"], (t["@slope_theory"], cp)
+    assert abs(t["@slope_theory"] / (-a * hubble * f) - 1) < 1e-7 and abs(t["@H_z"] / hubble - 1) < 1e-14, (t["@slope_theory"], t["@H_z"])
     base = table(DT, "--estimator", "dtfe", name="cos_base.h5", sample=1000)
-    assert base["@cosmology"] == "header+planck2015" and abs(
-        base["@slope_theory"] / get_cosmology_params(Z)["slope_theory"] - 1) < 1e-13, base["@cosmology"]
+    a, hubble, f = background(Z)
+    assert base["@cosmology"] == "header+planck2015" and abs(base["@slope_theory"] / (-a * hubble * f) - 1) < 1e-7, base["@cosmology"]
     for k in ("@slope", "@slope_full", "@pearson_r", "@residual_rms"):
         assert t[k] == base[k], k
     t = table(d, "--estimator", "dtfe", "--h0", "67.74", "--omega-m", "0.3089", "--omega-lambda", "0.6911",
               name="cos_opt.h5", sample=1000)
     assert t["@cosmology"] == "options" and t["@slope_theory"] == base["@slope_theory"], t["@cosmology"]
     t = table(d, "--estimator", "dtfe", "--h0", "70", name="cos_h0.h5", sample=1000)
-    assert t["@cosmology"] == "options+header" and t["@H_z"] == get_cosmology_params(Z, 70.0, 0.25, 0.75)["H_z"]
+    assert t["@cosmology"] == "options+header" and abs(t["@H_z"] / background(Z, 70.0, 0.25, 0.75)[1] - 1) < 1e-14
 
 
 def t_script():

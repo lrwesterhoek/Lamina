@@ -1,5 +1,5 @@
 """The velocity distribution of the dark matter at chosen points: every stream there as a dot, at its velocity, its area after its
-density; one figure per point. 'lamina stream-velocities' measures them (src/analysis/tool_stream_velocities.cc); this script draws
+density; one figure per point. 'lamina stream-velocities' measures them (src/analysis/tools/tool_stream_velocities.cc); this script draws
 its table, each point as a PNG and a PDF, and keeps the table beside them.
 
   plot_stream_velocities.py --output grids/ps_output --at X Y Z [--at X Y Z ...] [--axes x y] [--out DIR]

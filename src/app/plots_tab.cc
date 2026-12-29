@@ -7,6 +7,7 @@
 #include <tuple>
 #include <utility>
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -17,16 +18,19 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QPainter>
 #include <QPointer>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStyledItemDelegate>
 #include <QVBoxLayout>
 
-#include "../analysis/jobqueue.h"
-#include "../analysis/jobs_detail.h"
-#include "../analysis/machine.h"
-#include "../analysis/util.h"
+#include "../analysis/jobs/jobqueue.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/runs/machine.h"
+#include "../analysis/base/util.h"
+#include "app_style.h"
 #include "folders.h"
 #include "job_tabs.h"
 #include "run_panel.h"
@@ -105,16 +109,51 @@ protected:
         else QListWidget::keyPressEvent(e);
     }
 };
+
+// The headings with the arrow of the app's other sections in place of the text's own ('▾ ', '▸ '), laid out as the rows with a tick
+class FoldRows : public CheckDelegate {
+public:
+    using CheckDelegate::CheckDelegate;
+    void paint(QPainter* p, const QStyleOptionViewItem& option, const QModelIndex& ix) const override {
+        if (ix.data(kGroupRole).toString().isEmpty()) return CheckDelegate::paint(p, option, ix);
+        QStyleOptionViewItem o = option;
+        initStyleOption(&o, ix);
+        const QStyle* style = o.widget ? o.widget->style() : QApplication::style();
+        const QRect arrow = style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &o, o.widget);
+        const int margin = style->pixelMetric(QStyle::PM_FocusFrameHMargin, nullptr, o.widget) + 1;
+        const QRect room = style->subElementRect(QStyle::SE_ItemViewItemText, &o, o.widget).adjusted(margin, 0, -margin, 0);
+        const QString text = o.fontMetrics.elidedText(o.text, Qt::ElideRight, room.width());
+        o.text.clear();                                          // (the row's own look: focused)
+        o.features &= ~QStyleOptionViewItem::ViewItemFeatures(QStyleOptionViewItem::HasCheckIndicator);
+        style->drawControl(QStyle::CE_ItemViewItem, &o, p, o.widget);
+        const QColor ink = o.palette.color(QPalette::Active, QPalette::Text);
+        AppStyle::chevron(p, QRectF(arrow).center(), ix.data().toString().startsWith(QString::fromUtf8("▾")) ? AppStyle::Way::down : AppStyle::Way::right, ink);
+        p->save();
+        p->setFont(o.font);
+        p->setPen(ink);
+        p->drawText(room, Qt::AlignLeft | Qt::AlignVCenter, text);
+        p->restore();
+    }
+
+protected:
+    void initStyleOption(QStyleOptionViewItem* o, const QModelIndex& ix) const override {
+        CheckDelegate::initStyleOption(o, ix);
+        if (ix.data(kGroupRole).toString().isEmpty()) return;
+        o->text = o->text.mid(2);
+        o->features |= QStyleOptionViewItem::HasCheckIndicator;
+    }
+};
 }  // namespace
 
 QWidget* JobTabs::build_plots_tab() {
-    auto* col = new QVBoxLayout;
+    auto* col = boxes();
     auto* g = new QGroupBox("Figure sets");
     auto* v = new QVBoxLayout(g);
     auto* list = new FoldList;
     fig_list_ = list;
     fig_list_->setObjectName("figure_sets");
     fig_list_->setTextElideMode(Qt::ElideRight);
+    fig_list_->setItemDelegate(new FoldRows(fig_list_));
     const auto& table = jobs::figure_table();
     std::string group;
     for (const auto& fs : table.sets) {
@@ -297,7 +336,6 @@ QWidget* JobTabs::figure_control(const jobs::FigureSet& fs, const jobs::FigureOp
 QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
     auto* page = new QWidget;
     auto* f = new FormLayout(page);
-    f->setContentsMargins(kGroupMargin, kGroupMargin, kGroupMargin, kGroupMargin);
     auto* about = new QLabel(qs(fs.about));
     about->setWordWrap(true);
     f->addRow(about);
@@ -632,7 +670,7 @@ void JobTabs::fill_plot_choices() {
         return disk_.of<std::vector<std::string>>("choices", (box_sets ? "box sets\x1f" : "runs\x1f") + root, [root, box_sets] { return lists::run_folders(root, box_sets); });
     };
     std::vector<std::string> sims = sims_ ? sims_->names : std::vector<std::string>{};
-    std::sort(sims.begin(), sims.end(), jobs::sim_less);
+    std::sort(sims.begin(), sims.end(), sim_less);
     if (there) fill_prefixes(pl_prefix_, there->prefixes);
     std::optional<std::optional<std::vector<std::string>>> run_dirs, set_dirs;
     const bool moved = !choices_root_.empty() && choices_root_ != root && !sims.empty();      // another data folder: its own simulations

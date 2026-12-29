@@ -15,6 +15,7 @@
 # the .pkg and System Settings > Privacy & Security offers "Open Anyway". The app it installs then opens normally
 # (an installer's files carry no quarantine). Runs on the macOS version it was built on and newer (Homebrew's
 # libraries are built for it).
+
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION=""; PYRT=""; OUT="$REPO/dist"; BUILD=1

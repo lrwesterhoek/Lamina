@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "../analysis/jobs.h"
+#include "../analysis/jobs/jobs.h"
 
 namespace lamina::app::lists {
 

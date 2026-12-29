@@ -88,9 +88,7 @@ struct ParticleFacts
                 }
 #else
                 for (size_t j = 0; j < noVelComp; ++j) f.vmax = std::max( f.vmax, std::fabs( double( q.velocity( int(j) ) ) ) );
-#ifdef SCALAR
                 for (size_t j = 0; j < noScalarComp; ++j) f.smax = std::max( f.smax, std::fabs( double( q.scalar( int(j) ) ) ) );
-#endif
 #endif
             }
             std::lock_guard<std::mutex> const turn( one );

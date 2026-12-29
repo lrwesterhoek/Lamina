@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One manifest per output ('<prefix>.manifest.json', src/analysis/manifest.h) in place of the per-step stamps:
+"""One manifest per output ('<prefix>.manifest.json', src/analysis/runs/manifest.h) in place of the per-step stamps:
   * 'lamina meanfield' and 'lamina coarse' write their records as its "meanfield" and "coarse" sections (no
     '<prefix>.meanfield.json', no 'coarse<L>/<prefix>.coarse.json'), each step keeping the other's, also when both run
     at once; lamina and dtfelib.io read them;
@@ -19,13 +19,14 @@ import sys
 import time
 from pathlib import Path
 
+from _copies import coarse_copies
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_manifest_", paths=("python",), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 PS = REPO / ("PS-DTFE-double" if os.environ.get("LAMINA_TEST_PRECISION") == "double" else "PS-DTFE")
 
-from dtfelib import records as IO  # noqa: E402
+from dtfelib import io as IO  # noqa: E402
 
 SNAPDIR = TMP / "snapdir_099"
 ROOT = SNAPDIR / "ps_output"
@@ -79,9 +80,7 @@ def t_steps_write_sections():
     assert not list(SNAPDIR.glob("coarse*/*.coarse.json")), "an old per-level stamp was written"
     vel = SNAPDIR / "ps_output.a_vel"
     assert set(IO.mean_field_files(vel, box())) == {"divergence", "shear", "vorticity", "gradient"}
-    assert IO.mean_field_stamp_path(vel) == IO.manifest_path(ROOT)
-    assert "a_den" in IO.coarse_files(ROOT, 8) and "a_vel" in IO.coarse_files(ROOT, 4)
-    assert IO.coarse_stamp_path(ROOT, 8) == IO.manifest_path(ROOT)
+    assert "a_den" in coarse_copies(ROOT, 8) and "a_vel" in coarse_copies(ROOT, 4)
     # up to date: neither step writes again, and lamina reads the same records
     t = IO.manifest_path(ROOT).stat().st_mtime_ns
     assert "up to date" in lam("meanfield", ROOT).stdout and "up to date" in lam("coarse", ROOT, "--levels", "8", "4").stdout
@@ -89,9 +88,9 @@ def t_steps_write_sections():
     # a changed density: the coarse copies made from it are not vouched for; the mean-field grids still are
     time.sleep(0.01)
     os.utime(SNAPDIR / "ps_output.a_den")
-    assert "a_den" not in IO.coarse_files(ROOT, 8) and IO.mean_field_files(vel, box())
+    assert "a_den" not in coarse_copies(ROOT, 8) and IO.mean_field_files(vel, box())
     lam("coarse", ROOT, "--levels", "8", "4")
-    assert "a_den" in IO.coarse_files(ROOT, 8) and "meanfield" in manifest()
+    assert "a_den" in coarse_copies(ROOT, 8) and "meanfield" in manifest()
 
 
 def t_old_stamps():
@@ -104,8 +103,7 @@ def t_old_stamps():
     (SNAPDIR / "coarse8" / "ps_output.coarse.json").write_text(json.dumps(m["coarse"]["8"], indent=1) + "\n")
     IO.manifest_path(ROOT).unlink()
     vel = SNAPDIR / "ps_output.a_vel"
-    assert len(IO.mean_field_files(vel, box())) == 4 and "a_den" in IO.coarse_files(ROOT, 8)
-    assert IO.mean_field_stamp_path(vel).name == "ps_output.meanfield.json"
+    assert len(IO.mean_field_files(vel, box())) == 4 and "a_den" in coarse_copies(ROOT, 8)
     assert "up to date" in lam("meanfield", ROOT).stdout
     shown = json.loads(lam("manifest", ROOT).stdout)
     assert shown["meanfield"]["(read from)"].endswith("ps_output.meanfield.json"), shown
@@ -113,20 +111,19 @@ def t_old_stamps():
     # the coarse copies' step moves the record of copies that are up to date into the manifest; the mean-field one its own when it writes
     copy = SNAPDIR / "coarse8" / "ps_output.a_den"
     t = copy.stat().st_mtime_ns
-    assert IO.coarse_stamp_path(ROOT, 8) == SNAPDIR / "coarse8" / "ps_output.coarse.json"
     assert "up to date" in lam("coarse", ROOT, "--levels", "8").stdout and copy.stat().st_mtime_ns == t
     assert not (SNAPDIR / "coarse8" / "ps_output.coarse.json").exists() and manifest()["coarse"] == {"8": m["coarse"]["8"]}
-    assert IO.coarse_stamp_path(ROOT, 8) == IO.manifest_path(ROOT) and (SNAPDIR / "ps_output.meanfield.json").exists()
+    assert (SNAPDIR / "ps_output.meanfield.json").exists()
     lam("meanfield", ROOT, "--extra", "helicity")
     assert not (SNAPDIR / "ps_output.meanfield.json").exists() and "helicity" in manifest()["meanfield"]["fields"]
     # a stamp beside the manifest is the later one, file by file: a run's, whose copies replaced those of the same grids
     record = manifest()["coarse"]["8"]
     os.utime(SNAPDIR / "ps_output.a_streams")
-    assert "a_streams" not in IO.coarse_files(ROOT, 8)
+    assert "a_streams" not in coarse_copies(ROOT, 8)
     st = (SNAPDIR / "ps_output.a_streams").stat()
     later = {**record, "files": {"a_streams": {**record["files"]["a_streams"], "size": st.st_size, "mtime_ns": st.st_mtime_ns}}}
     (SNAPDIR / "coarse8" / "ps_output.coarse.json").write_text(json.dumps(later))
-    assert set(IO.coarse_files(ROOT, 8)) == set(record["files"])
+    assert coarse_copies(ROOT, 8) == set(record["files"])
     assert "up to date" in lam("coarse", ROOT, "--levels", "8").stdout
     assert not (SNAPDIR / "coarse8" / "ps_output.coarse.json").exists()
     assert manifest()["coarse"]["8"] == {**record, "files": {**record["files"], **later["files"]}}

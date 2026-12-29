@@ -1,4 +1,4 @@
-/* The particle-mesh force of 'lamina twin --code pm' (src/analysis/pm_force.cc) and its transforms (batch_fft.cc) against
+/* The particle-mesh force of 'lamina twin --code pm' (src/analysis/sim/pm_force.cc) and its transforms (batch_fft.cc) against
  * FFTW in double precision; compiled and run by tests/pm_force_check.sh.
  *   lines:  BatchFft at the lengths a mesh can have (every radix with a kernel, larger primes, 1), forward and backward;
  *           no pass without a kernel but for the primes above 13
@@ -17,8 +17,8 @@
 #include <fftw3.h>
 #include <omp.h>
 
-#include "batch_fft.h"
-#include "pm_force.h"
+#include "../src/analysis/base/batch_fft.h"
+#include "../src/analysis/sim/pm_force.h"
 
 using namespace lamina;
 using cplx = std::complex<double>;

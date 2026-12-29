@@ -17,10 +17,9 @@ from dtfelib.cli import make_parser, no_grids, use_data_root, snapshot_ladder
 from dtfelib import figures as style
 
 FIGURE_ROOT = Path(config.figures_path("void_population"))
-PCT = (16, 50, 84)   # band percentiles
 SIZE_FUNCTION_RV = "delta08"     # the R_v definition of the size function (names.R_V_DEFINITIONS): the
                                  # theory's radius is where the enclosed contrast reaches DELTA_V_NONLINEAR = -0.8
-RAW_RV = "delta08raw"            # the enclosed -0.8 radius on the RAW density about the same centres (dtfelib.raw_radius):
+RAW_RV = "delta08raw"            # the enclosed -0.8 radius on the RAW density about the same centres:
 SIZE_RV_CHOICES = ("crossing", "delta08", "ridge", RAW_RV)
 # Why the size function is NOT a test of Vdn with either -0.8 radius, said in the log for the definition drawn
 # (TNG100-3-Dark z = 0, 0.5, 1, 2 and TNG300-3-Dark z = 0, 1, catalogues at 10 / 5 / 3 cells):
@@ -31,18 +30,18 @@ SIZE_FUNCTION_CAVEAT = {
     # it measured/Vdn at 8 Mpc (z = 0) is 0.8-0.9 at 10, 5 and 3 cells
     RAW_RV: "not a test of Vdn: the median radius follows the smoothing",
 }
-SIZE_FUNCTION_MODEL = "vdn"      # theory.void_size_function's model ('vdn' or 'svdw')
+SIZE_FUNCTION_MODEL = "vdn"      # lamina population --model ('vdn' or 'svdw')
 RATIO_HALF_WIDTH = 0.25
 RATIO_SHOWN = (1e-3, 1e3)        # the ratio panel's range (a high-z ratio is astronomically large: printed, not drawn)
-SIZE_SMOOTH_CELLS = 5.0          # the size function's catalogue smoothing in cells (--size-smooth): at the
-# The size function at FIXED radius (--size-fixed-r): the raw -0.8 radius (dtfelib.raw_radius) of
-# the distinct UNGATED voids from catalogues at several smoothings, compared only where every smoothing is complete.
+SIZE_SMOOTH_CELLS = 5.0          # the size function's catalogue smoothing in cells (--size-smooth)
+# The size function at FIXED radius (--size-fixed-r): the raw -0.8 radius of the distinct UNGATED voids from catalogues at
+# several smoothings, compared only where every smoothing is complete.
 FIXED_R_RECENTRE = False                 # re-centre each void on the raw density before its -0.8 sphere is grown
-                                         # (raw_radius RE-CENTRING; --fixed-r-recentre / --fixed-r-no-recentre;
-                                         # the png/npz say the non-default choice: '_rc' / '_norc')
-FIXED_R_DISTINCT = "catalogue"           # which voids are distinct: 'catalogue' (catalog.distinct_mask, the smoothed
-                                         # field's deepest minimum first) or 'raw' (raw_sphere_distinct, the largest raw
-                                         # -0.8 sphere first); --fixed-r-distinct, the non-default tags '_draw' / '_dcat'
+                                         # (--fixed-r-recentre / --fixed-r-no-recentre; the png/npz say the non-default
+                                         # choice: '_rc' / '_norc')
+FIXED_R_DISTINCT = "catalogue"           # which voids are distinct: 'catalogue' (the smoothed field's deepest
+                                         # minimum first) or 'raw' (the largest raw -0.8 sphere first);
+                                         # --fixed-r-distinct, the non-default tags '_draw' / '_dcat'
 FIXED_R_DISTINCT_CHOICES = ("catalogue", "raw")
 FIXED_R_SNAPS = (99, 67, 50, 33)         # z = 0, 0.5, 1, 2 (--panel-snaps overrides)
 FIXED_R_SMOOTH_CELLS = (10.0, 5.0, 3.0)  # the catalogues' smoothings (--fixed-r-smooth; --fixed-r-smooth-mpc in Mpc)
@@ -50,9 +49,6 @@ FIXED_R_MIN_SIGMA = 3.0                  # the common range starts at this many 
                                          # most smoothed catalogue are missing (each smoothing finds voids down to ~2 sigma)
 FIXED_R_MIN_COUNT = 5                    # ... and ends where the scarcest smoothing still has this many voids above R:
                                          # beyond, the box holds too few voids for a comparison (the box-limited end)
-FIXED_R_MIN_WIDTH = 1.15                 # ... and spans at least this factor in R, else it is empty (TNG300 z = 2 gave
-                                         # 6.49-6.59 Mpc with 2 and 5 voids: a 'range' that tests nothing; TNG100
-                                         # z = 0.5, 6.49-7.85 Mpc with 10-24 voids, still tests)
 FIXED_R_NSUB = 3                         # bootstrap: the box cut into NSUB^3 sub-cubes, resampled with replacement
 FIXED_R_NBOOT = 500                      # (sample variance of a clustered population, beside Poisson's sqrt N)
 FIXED_R_CONSISTENT = 2.0                 # 'consistent with Vdn': |ratio - 1| within this many errors at every smoothing

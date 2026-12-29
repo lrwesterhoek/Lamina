@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""'lamina phi-voids' (the potential's maxima among the voids) against the Python plot_phi_delta computed it with
-(tests/_phi_delta_ref.py, on pipeline.SnapshotProducts' smoothed contrast and potential), on a synthetic snapshot
-folder (lognormal density, a header at z = 0.5):
-  * the potential's maxima as SnapshotProducts.phi_maxima and 'lamina fields'; the catalogue's void centres;
+"""'lamina phi-voids' (the potential's maxima among the voids) on a synthetic snapshot folder (lognormal density, a header at
+z = 0.5), against NumPy's transforms in double, SciPy's tree and rank correlation (_plain_sums):
+  * the potential's maxima and values, those of 'lamina fields'; the catalogue's void centres;
   * the match (distances, fraction, median separation) and its band over the same uniform positions (numpy's
-    default_rng(seed), draw for draw) exactly; the contrast at the maxima, its float32 mean and the Spearman rank
-    correlation exactly, the p-value to the t distribution's rounding;
-  * the stacked shell profile and its band over the same random cells to the float32 transforms' rounding, the same
-    significant radius; --slices: the contrast's and the potential's planes at the maxima;
+    default_rng(seed), draw for draw) exactly; the contrast at the maxima, its mean and the Spearman rank correlation;
+  * the stacked shell profile and its band over the same random cells, the significant radius; --slices: the contrast's and the
+    potential's planes at the maxima;
   * the default rule, a maximum in a void when within --match-rv times that void's radius R_v of its centre, against
-    a brute-force numpy match (every maximum to every void), its band over the same uniform positions, the matched
-    void (smallest d / R_v), the completeness over the voids with an R_v; --match-cells keeps the Python's rule;
+    a brute-force match (every maximum to every void), its band over the same uniform positions, the matched
+    void (smallest d / R_v), the completeness over the voids with an R_v; --match-cells: a distance in cells;
   * other settings reach the table; the seed moves only the random bands;
-  * the profile against a brute-force one in double (numpy transforms, the window at every mode) round a dense core whose
-    high modes the smoothing does not empty: every value to 2e-7 of the contrast's rms, at one thread and at two; round
-    spheres much wider than the box, to 1e-5 of the band;
+  * the profile round a dense core whose high modes the smoothing does not empty, the window at every mode: every value to
+    2e-7 of the contrast's rms, at one thread and at two; round spheres much wider than the box, to 1e-5 of the band;
   * the maxima taken from the catalogue are those searched here when the catalogue has none; a grid that does not fit in
     memory: the table of its 2^3 block averages, the voids in the same cells, a match distance given in the grid's own;
   * plot_phi_delta draws the table: its figures and its stats table, the numbers from lamina.
@@ -25,14 +22,14 @@ from pathlib import Path
 
 import numpy as np
 
+import _plain_sums as plain
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_phivoids_", paths=("python", "python/plot", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_phivoids_", paths=("python", "python/plot"), mpl_agg=True))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
 os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache")
-os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "pycache")      # the Python products' caches: never the real cache folder
 N, SIGMA, FOOTPRINT, BOX, Z = 64, 3.0, 5, 64.0, 0.5
 SNAP = TMP / "SIM" / "snapdir_050"
 DRAWS, RMAX, SHELLS, MATCH = 300, 12.0, 16, 6.0
@@ -67,12 +64,6 @@ def frame():
     config.SMOOTHING_SIGMA_MPC = SIGMA * BOX / N
 
 
-def products():
-    from dtfelib import pipeline
-    frame()
-    return pipeline.products(50, sim="SIM", method="ps", data_root=str(TMP))
-
-
 def need_lamina():
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built (make lamina)")
@@ -83,7 +74,7 @@ def quiet(*_):
 
 
 def table(*extra, seed=92, name="t.h5", match=MATCH, draws=DRAWS, rmax=RMAX, shells=SHELLS):
-    """The table under the Python's rule (--match-cells 'match'), or with match=None lamina's default rule."""
+    """The table with the match within 'match' cells (--match-cells), or with match=None by the voids' radii, the default."""
     from dtfelib import lamina
     out = TMP / name
     rule = [] if match is None else ["--match-cells", repr(match)]
@@ -107,34 +98,27 @@ def by_radius(pts, centres, radii, f):
     return np.where(inside, j, -1), np.where(inside, best, np.nan)
 
 
-def reference(t, seed=92, match=MATCH, draws=DRAWS, rmax=RMAX, shells=SHELLS):
-    """The old script's numbers (analyze_snapshot) from SnapshotProducts and the table's own catalogue."""
-    import _phi_delta_ref as R
+def reference(t, seed=92, match=MATCH, draws=DRAWS):
+    """What the table should hold beside its catalogue's voids: the match within 'match' cells and its band over uniform positions,
+    the contrast at the potential's maxima, the profile and its band."""
     from scipy.spatial import cKDTree
     from scipy.stats import spearmanr
-    from dtfelib import lamina
-    p = products()
-    R.FIELD_RESOLUTION, R.CELL_SIZE = p.fs.grid_n, p.fs.meta.box_mpc / p.fs.grid_n
-    R.MATCH_DIST_CELLS, R.NULL_DRAWS, R.PROFILE_RMAX_MPC, R.PROFILE_NBINS = match, draws, rmax, shells
-    cat = lamina.read_catalogue(t["@catalogue"])
-    pm = p.phi_maxima()
-    phi_coords, phi_values = np.asarray(pm["coords"], dtype=int), np.asarray(pm["values"], dtype=float)
-    void_coords = np.asarray(cat["coords"], dtype=int)
-    delta = p.delta_smoothed
-    rng = np.random.default_rng(seed)
-    tree = cKDTree(void_coords.astype(float), boxsize=R.FIELD_RESOLUTION)
-    out = {"phi_coords": phi_coords, "phi_values": phi_values, "void_coords": void_coords, "tree": tree,
-           "delta": delta, "phi": p.phi}
-    out["stats"] = R.match_statistics(phi_coords.astype(float), tree, len(void_coords))
-    out["null"] = R.null_statistics(len(phi_coords), tree, rng)
-    pc = phi_coords % R.FIELD_RESOLUTION
-    dam = delta[pc[:, 0], pc[:, 1], pc[:, 2]]
-    out["delta_at_max"] = dam
-    out["dmean"] = float(np.mean(dam))
-    out["frac_neg"] = float(np.mean(dam < 0))
-    out["spear"] = spearmanr(phi_values, dam)
-    out["radii"], out["profile"], out["lo"], out["hi"] = R.stacked_profiles(delta, phi_coords, rng)
-    out["r_sig"] = R.significant_radius(out["radii"], out["profile"], out["lo"])
+    delta = plain.smoothed(np.fromfile(SNAP / "ps_output.a_den", np.float32).reshape(N, N, N), SIGMA)
+    phi = plain.potential(delta, BOX)
+    at = np.argwhere(plain.minima(-phi, FOOTPRINT))
+    centres = np.argwhere(plain.minima(delta, FOOTPRINT))
+    tree = cKDTree(centres.astype(float), boxsize=N)
+    d, near = tree.query(at.astype(float), k=2)
+    out = {"at": at, "centres": centres, "delta": delta, "phi": phi, "d": d, "near": near[:, 0]}
+    drawn = tree.query(np.random.default_rng(seed).uniform(0, N, (draws * len(at), 3)))[0].reshape(draws, -1)
+    out["null_fractions"], out["null_medians_mpc"] = (drawn <= match).mean(axis=1), np.median(drawn, axis=1) * BOX / N
+    for name, x in (("frac", out["null_fractions"]), ("med", out["null_medians_mpc"])):
+        out[f"{name}_lo"], out[f"{name}_hi"] = np.percentile(x, [2.5, 97.5])
+    out["delta_at_max"] = delta[tuple(at.T)]
+    out["spearman"] = spearmanr(phi[tuple(at.T)], out["delta_at_max"])
+    out.update(brute_profile(t, delta, seed, draws)[0])
+    below = np.append(out["profile"] < out["profile_lo"], False)           # (to the first shell above the band)
+    out["r_sig"] = t["radii_mpc"][np.argmin(below) - 1] if below[0] else np.nan
     return out
 
 
@@ -150,66 +134,64 @@ def main_table():
 
 def t_points():
     need_lamina()
-    from dtfelib import pipeline
+    from dtfelib import lamina
     t, ref = main_table()
-    assert t["@n_phi"] == len(ref["phi_coords"]) > 3, (t["@n_phi"], len(ref["phi_coords"]))
-    assert np.array_equal(t["phi_maxima_coords"], ref["phi_coords"]), "the potential's maxima"
-    err = float(np.max(np.abs(t["phi_maxima_values"] / ref["phi_values"] - 1)))
+    assert t["@n_phi"] == len(ref["at"]) > 3, (t["@n_phi"], len(ref["at"]))
+    assert np.array_equal(t["phi_maxima_coords"], ref["at"]), "the potential's maxima"
+    err = float(np.max(np.abs(t["phi_maxima_values"] / ref["phi"][tuple(ref["at"].T)] - 1)))
     assert err < 1e-6, f"the potential at its maxima differs by {err:.1e}"
-    fl = pipeline.fields_of(products(), say=quiet)
+    frame()
+    fl = lamina.fields_at("SIM", "050", "ps", None, TMP, say=quiet)
     assert np.array_equal(fl["phi_maxima_coords"], t["phi_maxima_coords"]), "not the maxima 'lamina fields' finds"
     assert np.array_equal(fl["phi_maxima_values"], t["phi_maxima_values"]), "not the potential 'lamina fields' has"
-    assert t["@n_voids"] == len(ref["void_coords"]) > 3 and np.array_equal(t["void_coords"], ref["void_coords"])
+    assert t["@n_voids"] == len(ref["centres"]) > 3 and np.array_equal(t["void_coords"], ref["centres"])
     assert t["@cell_mpc"] == BOX / N and t["@n_grid"] == N and t["@box_mpc"] == BOX
 
 
-def t_match_as_python():
+def t_match():
     need_lamina()
     t, ref = main_table()
-    s, nl = ref["stats"], ref["null"]
-    assert np.array_equal(t["distances_cells"], s["distances_cells"]), "the nearest-void distances"
-    assert np.array_equal(t["matched"].astype(bool), s["matched"]), "the matched maxima"
-    assert t["@match_fraction"] == s["match_fraction"] and t["@median_sep_mpc"] == s["median_sep_mpc"]
-    assert 0 < s["match_fraction"] < 1, f"a match fraction of {s['match_fraction']} tests little"
+    d, near = ref["d"][:, 0], ref["near"]
+    assert np.array_equal(t["distances_cells"], d), "the nearest-void distances"
+    assert np.array_equal(t["matched"].astype(bool), d <= MATCH), "the matched maxima"
+    assert t["@match_fraction"] == np.mean(d <= MATCH) and t["@median_sep_mpc"] == np.median(d) * BOX / N
+    assert 0 < t["@match_fraction"] < 1, f"a match fraction of {t['@match_fraction']} tests little"
     # the nearest void's index: only where two voids are equally near may cKDTree name another one
-    d = ref["tree"].query(ref["phi_coords"].astype(float), k=2)[0]
-    ties = d[:, 0] == d[:, 1]
-    same = t["void_index"] == s["void_index"]
-    assert np.all(same | ties), "a nearest void differs where none ties"
+    same = t["void_index"] == near
+    assert np.all(same | (d == ref["d"][:, 1])), "a nearest void differs where none ties"
     if np.all(same):
-        assert t["@completeness"] == s["completeness"], "the completeness"
-    assert np.array_equal(t["null_fractions"], nl["fractions"]), "the null's match fractions"
-    assert np.array_equal(t["null_medians_mpc"], nl["medians_mpc"]), "the null's median separations"
+        assert t["@completeness"] == len(np.unique(near[d <= MATCH])) / len(ref["centres"]), "the completeness"
+    for k in ("null_fractions", "null_medians_mpc"):
+        assert np.array_equal(t[k], ref[k]), k
     for k in ("frac_lo", "frac_hi", "med_lo", "med_hi"):
-        assert t[f"@{k}"] == nl[k], f"{k}: {t[f'@{k}']} vs {nl[k]}"
+        assert t[f"@{k}"] == ref[k], f"{k}: {t[f'@{k}']} vs {ref[k]}"
 
 
-def t_contrast_as_python():
+def t_contrast():
     need_lamina()
     t, ref = main_table()
-    assert np.array_equal(t["delta_at_max"], ref["delta_at_max"].astype(float)), "the contrast at the maxima"
-    assert t["@delta_at_max_mean"] == ref["dmean"] and t["@frac_neg"] == ref["frac_neg"]
-    r, pv = float(ref["spear"].statistic), float(ref["spear"].pvalue)
-    assert t["@spear_r"] == r, f"Spearman r {t['@spear_r']} vs {r}"
+    x = ref["delta_at_max"]
+    assert np.array_equal(t["delta_at_max"], x.astype(float)), "the contrast at the maxima"
+    assert abs(t["@delta_at_max_mean"] / x.mean(dtype=float) - 1) < 1e-6 and t["@frac_neg"] == np.mean(x < 0)
+    r, pv = ref["spearman"]
+    assert abs(t["@spear_r"] - r) < 1e-14, f"Spearman r {t['@spear_r']} vs {r}"
     assert abs(t["@spear_p"] / pv - 1) < 1e-9, f"Spearman p {t['@spear_p']} vs {pv}"
 
 
-def t_profile_as_python():
+def t_profile():
     need_lamina()
     t, ref = main_table()
-    assert np.array_equal(t["radii_mpc"], ref["radii"]), "the profile's radii"
-    scale = float(np.std(ref["delta"]))
-    for k, want in (("profile", ref["profile"]), ("profile_lo", ref["lo"]), ("profile_hi", ref["hi"])):
-        err = float(np.max(np.abs(t[k] - want))) / scale
-        assert err < 1e-5, f"{k} differs by {err:.1e} of the contrast's spread"
-    assert np.isfinite(ref["r_sig"]) == np.isfinite(t["@r_sig"]) and (
-        not np.isfinite(ref["r_sig"]) or t["@r_sig"] == ref["r_sig"]), (t["@r_sig"], ref["r_sig"])
+    assert np.allclose(t["radii_mpc"], np.arange(1, SHELLS + 1) * RMAX / SHELLS, rtol=1e-15), "the profile's radii"
+    for k in ("profile", "profile_lo", "profile_hi"):
+        err = float(np.max(np.abs(t[k] - ref[k]))) / float(np.std(ref["delta"]))
+        assert err < 1e-6, f"{k} differs by {err:.1e} of the contrast's spread"
+    assert t["@r_sig"] == ref["r_sig"] or np.isnan(t["@r_sig"]) and np.isnan(ref["r_sig"]), (t["@r_sig"], ref["r_sig"])
 
 
 def t_slices():
     need_lamina()
     t, ref = main_table()
-    zs = np.unique(ref["phi_coords"][:, 2])
+    zs = np.unique(ref["at"][:, 2])
     assert np.array_equal(t["slice_z"], zs), "the planes' z"
     assert t["delta_slices"].dtype == np.float32 and t["delta_slices"].shape == (len(zs), N, N)
     for k, z in enumerate(zs):
@@ -224,11 +206,11 @@ def t_options():
     assert t["@seed"] == 7 and t["@match_cells"] == 9.0 and t["@null_draws"] == 120 and len(t["radii_mpc"]) == 9
     assert t["@match_rule"] == "cells" and np.isnan(t["@match_rv"]) and "match_void" not in t
     assert "delta_slices" not in t, "planes without --slices"
-    ref = reference(t, seed=7, match=9.0, draws=120, rmax=10.0, shells=9)
-    assert t["@match_fraction"] == ref["stats"]["match_fraction"]
-    assert np.array_equal(t["null_fractions"], ref["null"]["fractions"])
-    err = float(np.max(np.abs(t["profile_lo"] - ref["lo"]))) / float(np.std(ref["delta"]))
-    assert err < 1e-5, f"the profile's band differs by {err:.1e}"
+    ref = reference(t, seed=7, match=9.0, draws=120)
+    assert t["@match_fraction"] == np.mean(ref["d"][:, 0] <= 9.0)
+    assert np.array_equal(t["null_fractions"], ref["null_fractions"])
+    err = float(np.max(np.abs(t["profile_lo"] - ref["profile_lo"]))) / float(np.std(ref["delta"]))
+    assert err < 1e-6, f"the profile's band differs by {err:.1e}"
 
 
 def t_match_by_radius():
@@ -328,7 +310,6 @@ def brute_profile(t, d, seed, draws):
 def t_profile_truth():
     need_lamina()
     from dtfelib import lamina
-    from scipy import ndimage
     root, sigma, draws, shells, seed = dense_snapshot(), 8.0, 60, 12, 5
     args = ["--smooth-cells", repr(sigma), "--footprint", "5", "--seed", str(seed), "--null-draws", str(draws),
             "--shells", str(shells), "--slices"]
@@ -338,8 +319,7 @@ def t_profile_truth():
         ts.append(lamina.read_table(TMP / f"dense{threads}.h5"))
     t = ts[0]
     rho = np.fromfile(str(root) + ".a_den", np.float32).reshape(N, N, N)
-    mean = rho.mean()
-    d = ndimage.gaussian_filter((rho - mean) / mean, sigma, mode="wrap")
+    d = plain.smoothed(rho, sigma)
     assert len(t["phi_maxima_coords"]) > 0, "no maximum"
     assert np.array_equal(t["delta_slices"][0], d[:, :, t["slice_z"][0]]), "the smoothed contrast"
     want, k, kz, f = brute_profile(t, d, seed, draws)

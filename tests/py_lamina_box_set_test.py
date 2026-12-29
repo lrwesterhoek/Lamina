@@ -1,4 +1,4 @@
-"""lamina box-set (src/analysis/tool_box_set.cc): many boxes with different seeds, run and analysed as one set, on 48^3
+"""lamina box-set (src/analysis/tools/tool_box_set.cc): many boxes with different seeds, run and analysed as one set, on 48^3
 boxes whose initial conditions come from a stand-in for monofonIC (a Gaussian field of the seed, written by this test).
   * the plan (--plan) runs nothing; settings that make no box are refused.
   * two boxes: every box's seed, size and tables; the combined table's numbers against the boxes' own catalogues (the

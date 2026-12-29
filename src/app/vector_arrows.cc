@@ -4,7 +4,7 @@
 #include <cmath>
 #include <numeric>
 
-#include "../analysis/explore_view.h"
+#include "../analysis/explore/explore_view.h"
 
 namespace lamina::app {
 namespace ex = lamina::explore;

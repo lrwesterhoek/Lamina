@@ -9,9 +9,9 @@
 #include <iterator>
 #include <thread>
 
-#include "../analysis/json_get.h"
-#include "../analysis/presets3d.h"
-#include "../analysis/util.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/explore/presets3d.h"
+#include "../analysis/base/util.h"
 #include "volume_rhi.h"
 
 namespace lamina::app {
@@ -54,7 +54,7 @@ bool same_in_strips(const QImage& whole, Draw&& draw) {
     stop = true;
     try {
         draw(&stop);
-    } catch (const vol::Cancelled&) {
+    } catch (const lamina::Cancelled&) {
     }
     stop = false;
     return same && draw(&stop) == whole;
@@ -85,7 +85,7 @@ json::object one_cube(VolumeGpu& gpu, const json::object& c, int index) {
     const auto table = vol::march_table(p->levels, num(c.at("range").as_array()[0]), num(c.at("range").as_array()[1]),
                                         num(c.at("opacity")), cols, jget::flag(c, "symmetric"));
     gpu.set_table(table);
-    // choice 49-50: {"surfaces": [{level, rgb, alpha}], "region": {blocks: [0/1 ...], nb, f}}
+    // {"surfaces": [{level, rgb, alpha}], "region": {blocks: [0/1 ...], nb, f}}
     vol::Surfaces sf;
     sf.full_shape = shape;
     if (const auto* sv = c.if_contains("surfaces"))

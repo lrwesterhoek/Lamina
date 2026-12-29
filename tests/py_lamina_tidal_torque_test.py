@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina tidal-torque (src/analysis/tool_tidaltorque.cc) on the Zel'dovich universe of tests/_tidal_sim.py,
+"""Tests for ./lamina tidal-torque (src/analysis/tools/tool_tidaltorque.cc) on the Zel'dovich universe of tests/_tidal_sim.py,
 against Python's own numbers:
   * the halos (FoF groups through their central subhalo, or the centrals themselves) and their particle ranges;
   * per halo the final spin, the Lagrangian patch found by ParticleID in the initial conditions (raw ckpc/h, or an

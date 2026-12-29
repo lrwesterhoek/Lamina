@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The tree solver's forces (src/analysis/treepm.cc, 'lamina zoom') against an exact Ewald sum over all particles and
+# The tree solver's forces (src/analysis/sim/treepm.cc, 'lamina zoom') against an exact Ewald sum over all particles and
 # their periodic images, for clustered particles of three masses (tests/treepm_force_check.cpp); its GPU's (Metal on
 # Apple silicon) where there is one, and on Linux the GPU's kernels run on the CPU (tests/treepm_gpu_emulated.cc), also
 # when that GPU gives up on the way and the CPU takes over.

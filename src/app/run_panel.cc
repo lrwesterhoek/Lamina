@@ -17,7 +17,6 @@
 #include <QListWidgetItem>
 #include <QClipboard>
 #include <QDesktopServices>
-#include <QFontDatabase>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -42,30 +41,20 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
-#include "../analysis/free_later.h"
-#include "../analysis/machine.h"
-#include "../analysis/proc.h"
-#include "../analysis/runlog.h"
+#include "../analysis/base/free_later.h"
+#include "../analysis/runs/machine.h"
+#include "../analysis/base/proc.h"
+#include "../analysis/runs/runlog.h"
 #include "../env_knobs.h"
+#include "app_style.h"
 #include "text.h"
+#include "view_line.h"
+#include "widgets.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
 
 namespace {
-
-QFont mono() {
-    QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    f.setPointSize(11);
-    return f;
-}
-
-QLabel* note(const QString& text = {}) {
-    auto* l = new QLabel(text);
-    l->setWordWrap(true);
-    l->setStyleSheet("color: gray");
-    return l;
-}
 
 // {pid: start time as ps prints it} for the live ones; nullopt when ps cannot say
 std::optional<std::map<int64_t, std::string>> start_times(const std::vector<int64_t>& pids) {
@@ -157,9 +146,11 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     cmd_box_ = new QWidget;
     auto* cb = new QVBoxLayout(cmd_box_);
     cb->setContentsMargins(0, 0, 0, 0);
-    auto* head = new QHBoxLayout;
+    auto* head = beside();
     cmd_title_ = new QLabel("");
-    cmd_title_->setStyleSheet("font-weight: bold");
+    cmd_title_->setFont(AppStyle::title_font());
+    cmd_title_->setIndent(sizes::kTitleIn);
+    cmd_title_->setMinimumHeight(ViewLine::first_height(fontMetrics()));      // (beside the tab bar)
     head->addWidget(cmd_title_, 1);
     copy_btn_ = new QPushButton("Copy");
     connect(copy_btn_, &QPushButton::clicked, this, [this] { if (on_copy_commands) on_copy_commands(); });
@@ -176,15 +167,19 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     cb->addLayout(head);
     cmd_view_ = new QPlainTextEdit;
     cmd_view_->setReadOnly(true);
-    QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    f.setPointSize(11);
-    cmd_view_->setFont(f);
+    cmd_view_->setFont(mono());
     cmd_view_->setMaximumHeight(130);
     cb->addWidget(cmd_view_);
     cmd_box_->setVisible(false);
     v->addWidget(cmd_box_);
 
-    v->addWidget(new QLabel("<b>Checks</b>"));
+    auto* checks = new QLabel("Checks");
+    checks->setFont(AppStyle::title_font());
+    checks->setIndent(sizes::kTitleIn);
+    checks->setMinimumHeight(ViewLine::first_height(fontMetrics()) + sizes::kInside - sizes::kRow);      // (beside the tab bar)
+    checks->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
+    checks->setContentsMargins(0, 0, 0, sizes::kInside - sizes::kRow);
+    v->addWidget(checks);
     checks_ = new CheckList;
     checks_->setMaximumHeight(110);
     checks_->setWordWrap(true);
@@ -192,7 +187,7 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     estimate_ = note();
     v->addWidget(estimate_);
 
-    auto* buttons = new QHBoxLayout;
+    auto* buttons = beside();
     run_btn_ = new QPushButton("Run");
     run_btn_->setDefault(true);
     queue_btn_ = new QPushButton("Add to queue");
@@ -211,12 +206,13 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     connect(stop_btn_, &QPushButton::clicked, this, [this] { stop_shown(); });
     connect(status_, &QLabel::linkActivated, this, [this] { next_problem(true); });
 
-    auto* prog = new QHBoxLayout;
+    auto* prog = beside();
     snap_label_ = new QLabel("");
     bar_ = new QProgressBar;
     bar_->setRange(0, 1);
     bar_->setValue(0);
     bar_->setFormat("");
+    count_ = new QLabel("");
     clock_ = new QLabel("");
     clock_->setStyleSheet("color: gray");
     clock_timer_ = new QTimer(this);
@@ -224,19 +220,21 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     connect(clock_timer_, &QTimer::timeout, this, [this] {
         if (!run_) return;
         run_->tick();
-        clock_->setText(qs(run_->panel().clock));
+        show_words();
         if (on_progress) on_progress();
     });
     prog->addWidget(snap_label_);
     prog->addWidget(bar_, 1);
+    prog->addWidget(count_);
     prog->addWidget(clock_);
     v->addLayout(prog);
+    show_words();
 
     const auto banner = [v](const char* colour) {
-        Banner b{new QFrame, new QLabel, new QHBoxLayout};
-        b.frame->setFrameShape(QFrame::StyledPanel);
+        Banner b{new QFrame, new QLabel, beside()};
         b.frame->setObjectName("banner");       // (its colour for itself only: a label is a QFrame too)
-        b.frame->setStyleSheet(QString("QFrame#banner { background: rgba(%1, 0.08); }").arg(colour));
+        b.frame->setStyleSheet(QString("QFrame#banner { background: rgba(%1, 0.10); border: 1px solid rgba(%1, 0.35); border-radius: %2px; }")
+                                   .arg(colour).arg(sizes::kBoxRound));
         auto* bl = new QVBoxLayout(b.frame);
         b.text->setWordWrap(true);
         b.text->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -257,7 +255,6 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     follow_end(log_);
     log_page_ = new QWidget;
     auto* page = new QVBoxLayout(log_page_);
-    page->setContentsMargins(0, 0, 0, 0);
     page->addLayout(build_log_buttons());
     page->addWidget(log_, 1);
     results_->addTab(log_page_, "Log");
@@ -283,8 +280,7 @@ RunPanel::~RunPanel() {
 }
 
 QLayout* RunPanel::build_log_buttons() {
-    auto* h = new QHBoxLayout;
-    h->setContentsMargins(4, 4, 4, 0);
+    auto* h = beside();
     find_ = new QLineEdit;
     find_->setPlaceholderText("Find in the log");
     find_->setClearButtonEnabled(true);
@@ -394,12 +390,19 @@ QString RunPanel::status_text() const {
     return Qt::mightBeRichText(t) ? QTextDocumentFragment::fromHtml(t).toPlainText() : t;
 }
 
+// beside the bar; without any it is as wide as the rest
+void RunPanel::show_words() {
+    snap_label_->setText(run_ ? qs(run_->panel().snap_label) : QString());
+    clock_->setText(run_ ? qs(run_->panel().clock) : QString());
+    count_->setText(run_ ? bar_->text() : QString());                                 // ('chunks 24/64')
+    for (QLabel* l : {snap_label_, count_, clock_}) l->setVisible(!l->text().isEmpty());
+}
+
 void RunPanel::apply() {
     if (!run_) return;
     const auto& p = run_->panel();
     status_->setText(qs(p.status));
-    snap_label_->setText(qs(p.snap_label));
-    clock_->setText(qs(p.clock));
+    show_words();
     const bool busy = running();
     run_btn_->setEnabled(!busy);
     stop_btn_->setEnabled(busy);
@@ -717,10 +720,10 @@ void RunPanel::notify(const std::string& title, const std::string& text) {
 // ---------------------------------------------------------------------------------------------------- the queue
 namespace {
 QColor state_color(const std::string& state) {
-    if (state == "running") return QColor("#1565c0");
-    if (state == "done") return QColor("#2e7d32");
-    if (state == "failed") return QColor("#c62828");
-    if (state == "stopped" || state == "skipped") return QColor("#b26a00");
+    if (state == "running") return QColor(colours::kGoing);
+    if (state == "done") return QColor(colours::kDone);
+    if (state == "failed") return QColor(colours::kWrong);
+    if (state == "stopped" || state == "skipped") return QColor(colours::kLookOut);
     return QColor("gray");
 }
 }  // namespace
@@ -729,6 +732,7 @@ QWidget* RunPanel::build_queue_tab() {
     auto* w = new QWidget;
     auto* v = new QVBoxLayout(w);
     q_list_ = new QListWidget;
+    q_list_->setItemDelegate(new SignRows(q_list_));
     connect(q_list_, &QListWidget::currentRowChanged, this, [this](int r) { show_queued(r); });
     v->addWidget(q_list_, 2);
     queue_timer_ = new QTimer(this);

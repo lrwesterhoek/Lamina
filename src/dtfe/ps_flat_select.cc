@@ -76,6 +76,31 @@ struct PSLagrangianBins
         } );
     }
 
+    // the numbers, in rising order, of all particles in the cells that reach into [lo, hi] (at any whole number of periods, and with
+    // room for the rounding of a Real); false where they are no small part of all
+    bool near(double const (&lo)[3], double const (&hi)[3], std::vector<uint32_t> &out) const
+    {
+        out.clear();
+        long first[3], n[3];
+        for (int d = 0; d < 3; ++d)
+        {
+            double const slack = 1e-3 * width[d] + 1e-6 * std::max( std::fabs( lo[d] ), std::fabs( hi[d] ) );
+            first[d] = long( std::floor( ( lo[d] - slack - base[d] ) / width[d] ) );
+            n[d] = std::min( cells[d], long( std::floor( ( hi[d] + slack - base[d] ) / width[d] ) ) - first[d] + 1 );
+        }
+        if ( 4 * n[0] * n[1] * n[2] > cells[0] * cells[1] * cells[2] ) return false;
+        auto const cell = [&](int const d, long const i) { long const m = ( first[d] + i ) % cells[d]; return size_t( m < 0 ? m + cells[d] : m ); };
+        for (long i = 0; i < n[0]; ++i)
+            for (long j = 0; j < n[1]; ++j)
+                for (long k = 0; k < n[2]; ++k)
+                {
+                    size_t const c = ( cell( 0, i ) * size_t( cells[1] ) + cell( 1, j ) ) * size_t( cells[2] ) + cell( 2, k );
+                    out.insert( out.end(), index.begin() + long( start32[c] ), index.begin() + long( start32[c+1] ) );
+                }
+        std::sort( out.begin(), out.end() );
+        return true;
+    }
+
     // every particle, periodic copies as exact shifts, whose Lagrangian position lies in [lo, hi), into the partition's arrays
     template <class List>
     void select(List const &p, double const (&lo)[3], double const (&hi)[3], PSFlatPartition &F) const

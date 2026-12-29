@@ -1,12 +1,10 @@
-"""Explore's flow lines in C++ (src/analysis/explore_flow.cc, `lamina explore flow`), reviewed against the launcher's
-tests/reference/gui/flow.py, which they replace. Where they keep flow.py's rules they must equal it: numpy's default_rng jitter of
-the seeds (SeedSequence + PCG64), the flow grid averaged by volume (block means, units, the trilinear sample, the .npy
-kept in the cache: the same file names, each side reads the other's), the snapshots a line runs through and why there
-are none, the steps in a, path lines and streaklines from flow.py's even seed lattice, with the canvas's opacity bands
-and arrowheads. Where they changed (Luuk's choices, 15 Dec): the flow grid averaged by mass (sum rho v / sum rho, against
-numpy), seeds placed by mass (their share of the window's mass), and evenly spaced streamlines (Jobard & Lefer) checked
-by what they must do: follow the flow, keep their spacing, fill the window, close around a vortex, stay straight in a
-uniform flow; each line's per-point flow across the slice and speed.
+"""Explore's flow lines (src/analysis/explore/explore_flow.cc, `lamina explore flow`). Against numpy: the default_rng jitter of the seeds
+(SeedSequence + PCG64), the flow grid averaged by volume and by mass (sum rho v / sum rho), the .npy of it kept in the cache.
+Against stored answers (tests/golden/answers/py_lamina_explore_flow_test.json, _answers.py): the trilinear sample, the
+snapshots a line runs through and which outputs have none, the steps in a, path lines and streaklines from an even seed
+lattice, with the canvas's opacity bands and arrowheads. By what they must do: seeds placed by mass (their share of the
+window's mass) and evenly spaced streamlines (Jobard & Lefer), which
+follow the flow, keep their spacing, fill the window, close around a vortex, stay straight in a uniform flow; each line's per-point flow across the slice and speed.
 Usage:  python3 tests/py_lamina_explore_flow_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import os
@@ -17,27 +15,23 @@ from pathlib import Path
 
 import numpy as np
 
+from _answers import Answers, checks
 from _app_golden import AppGolden
+from _explore_runs import runs
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_flow_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_flow_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 
-import flow as F  # noqa: E402
-import grids as G  # noqa: E402
 
 words = AppGolden("py_lamina_explore_flow_test", TMP)
+answers = Answers("py_lamina_explore_flow_test", TMP)
 
 FLOW_N = 16
-F.FLOW_N = FLOW_N
-F.SLAB_BYTES = 40000          # several slabs per grid
-F.CACHE_MIN_BYTES = 100000    # the 32^3 grids are kept
-PY_CACHE = TMP / "py_cache"
 CPP_CACHE = TMP / "cpp_cache"
-F.CACHE_DIR = str(PY_CACHE)
 SETTINGS = {"flow_n": FLOW_N, "slab_bytes": 40000, "cache_min_bytes": 100000, "cache_dir": str(CPP_CACHE),
-            "weighting": "volume", "seeding": "area"}         # flow.py's rules
+            "weighting": "volume", "seeding": "area"}         # (several slabs a grid; the 32^3 grids are kept)
 MASS = dict(SETTINGS, weighting="mass", seeding="mass", cache_dir=str(TMP / "cpp_mass_cache"))
 
 
@@ -134,8 +128,9 @@ def eq(a, b):
 
 ROOT, DIRS = build(TMP)
 ARGS = ["flow", "--root", str(ROOT)] + [x for d in DIRS for x in ("--dir", d)]
-OUTS = [o for _t, o in G.find_outputs(str(ROOT), DIRS)]
-BY_ROOT = {str(o.root): o for o in OUTS}
+BY_ROOT = runs(LAMINA, ROOT, DIRS) if LAMINA.is_file() else {}
+OUTS = list(BY_ROOT.values())
+SERIES = dict(zip(BY_ROOT, lamina(ARGS, [{"op": "series", "output": o.root} for o in OUTS]))) if OUTS else {}
 
 
 def t_seeds():
@@ -146,65 +141,50 @@ def t_seeds():
         hi = lo + rng.uniform(0.5, 80, 2)
         count, seed = int(rng.integers(1, 40)), int(rng.choice([0, 1, 2, 7, 12345, 2 ** 40 + 3, 2 ** 52 + 5]))
         reqs.append({"op": "seeds", "lo": lo.tolist(), "hi": hi.tolist(), "count": count, "seed": seed})
-        want.append(F.seed_points(lo, hi, count, rng_seed=seed))
+        t = (np.arange(count) + 0.5) / count                         # a lattice, shaken by up to a quarter of its spacing
+        jit = np.random.default_rng(seed).uniform(-0.25, 0.25, (2, count, count)) / count
+        want.append(np.column_stack([(lo[0] + (t[:, None] + jit[0]) * (hi[0] - lo[0])).ravel(),
+                                     (lo[1] + (t[None] + jit[1]) * (hi[1] - lo[1])).ravel()]))
     got = lamina(ARGS, reqs)
     for r, g, w in zip(reqs, got, want):
         assert eq(arr(g["seeds"]), w), (r, arr(g["seeds"])[:3], w[:3])
     return f"{len(reqs)} seed lattices bit-equal (numpy's SeedSequence + PCG64)"
 
 
+def blocks(cube, m):
+    """The sums over the blocks of cells of a cube that make m a side."""
+    f = len(cube) // m
+    return cube.reshape(m, f, m, f, m, f, *cube.shape[3:]).sum(axis=(1, 3, 5))
+
+
 def t_grid():
     rng = np.random.default_rng(5)
-    reqs, want = [], []
+    reqs = []
     for o in OUTS:
-        why = F.flow_why(o)
-        pts = None
-        if not why:
-            lo, ln = np.asarray(o.lo, float)[: o.dim], np.asarray(o.length, float)[: o.dim]
-            pts = np.concatenate([lo + rng.uniform(-0.3, 1.3, (200, o.dim)) * ln,
-                                  lo + (np.arange(4)[:, None] / 4.0) * ln])        # outside the box, at its faces
-        reqs.append(dict(SETTINGS, op="grid", output=str(o.root), values=True,
-                         points=[] if pts is None else pts.ravel().tolist()))
-        if why:
-            want.append({"error": why})
-            continue
-        g = F.flow_grid(o)
-        c = F.cosmology(o)
-        want.append({"m": g.m, "vmax": g.vmax, "a": g.a, "periodic": g.periodic, "source": g.source,
-                     "samples": g.sample(pts).ravel(), "values": g.v.ravel().astype(float),
-                     "cosmo": [c["H0"], c["Om"], c["OL"]], "level": F.flow_level(o.n)})
+        lo, ln = np.array(o.lo)[: o.dim], np.array(o.length)[: o.dim]
+        pts = [] if SERIES[o.root]["why"] else np.concatenate([lo + rng.uniform(-0.3, 1.3, (200, o.dim)) * ln,
+                                                               lo + (np.arange(4)[:, None] / 4.0) * ln]).ravel().tolist()      # outside the box, at its faces
+        reqs.append(dict(SETTINGS, op="grid", output=o.root, values=True, points=pts))
     got = lamina(ARGS, reqs)
-    kept = 0
-    for r, g, w in zip(reqs, got, want):
-        if "error" in w:
-            assert g.get("error"), (r["output"], w["error"])
-            continue
-        assert "error" not in g, (r["output"], g["error"])
-        for k in ("m", "periodic", "source", "level"):
-            assert g[k] == w[k], (r["output"], k, g[k], w[k])
-        for k in ("vmax", "a"):
-            assert num(g[k]) == w[k], (r["output"], k, g[k], w[k])
-        assert eq([num(x) for x in g["cosmo"]], w["cosmo"]), (r["output"], g["cosmo"], w["cosmo"])
-        assert eq([num(x) for x in g["values"]], w["values"]), (r["output"], "values")
-        assert eq([num(x) for x in g["samples"]], w["samples"]), (r["output"], "samples")
-    py_files = sorted(p.name for p in PY_CACHE.glob("*.npy"))
-    cpp_files = sorted(p.name for p in CPP_CACHE.glob("*.npy") if not p.name.endswith(".rho.npy"))
-    assert py_files and py_files == cpp_files, (py_files, cpp_files)
-    for name in py_files:                          # each side's file is the other's, to the byte
-        assert (PY_CACHE / name).read_bytes() == (CPP_CACHE / name).read_bytes(), name
-        kept += 1
-    # C++ reads Python's file (its own removed), Python reads C++'s
-    for p in CPP_CACHE.glob("*.npy"):
-        if not p.name.endswith(".rho.npy"):
-            p.write_bytes((PY_CACHE / p.name).read_bytes())
-    again = lamina(ARGS, reqs)
-    assert all(a.get("values") == b.get("values") for a, b in zip(again, got))
+    answers.hold("grids", [{"output": r["output"], **({"error": True} if "error" in g else {k: g[k] for k in ("m", "periodic", "source", "level", "a", "cosmo", "vmax")}
+                            | {k: checks([num(x) for x in g[k]]) for k in ("values", "samples")})} for r, g in zip(reqs, got)])
+    # the grid of 32^3 cells: its volume means, kept in a file that the next run reads
+    o, g = next((o, g) for o, g in zip(OUTS, got) if o.n == 32 and "error" not in g)
+    mean = (blocks(np.asarray(o.grid("velocity"), float), FLOW_N) / 8).astype(np.float32)
+    kept, = (p for p in CPP_CACHE.glob("*.npy") if not p.name.endswith(".rho.npy"))
+    v, factor = np.load(kept), np.float32(o.factor("velocity"))
+    assert v.dtype == np.float32 and np.allclose(v, mean, rtol=1e-6, atol=1e-6 * np.abs(mean).max()), np.abs(v - mean).max()
+    assert eq([num(x) for x in g["values"]], (v * factor).ravel()), "the file is not the grid"
+    np.save(kept, 2 * v)
+    again = lamina(ARGS, [reqs[OUTS.index(o)]])[0]
+    assert eq([num(x) for x in again["values"]], (2 * v * factor).ravel()), "the file was not read"
+    np.save(kept, v)
     # without a cache_dir: lamina's own cache (LAMINA_CACHE_DIR/flow), as its void catalogues
     own = Path(os.environ["LAMINA_CACHE_DIR"]) / "flow"
     lamina(ARGS, [{k: v for k, v in r.items() if k != "cache_dir"} for r in reqs])
-    own_files = sorted(p.name for p in own.glob("*.npy") if not p.name.endswith(".rho.npy"))
-    assert own_files == py_files, ("not in lamina's cache", own_files, py_files)
-    return f"{len(reqs)} outputs: values, samples, units, sources equal; {kept} cached flow grids identical files"
+    own_files = [p.name for p in own.glob("*.npy") if not p.name.endswith(".rho.npy")]
+    assert own_files == [kept.name], ("not in lamina's cache", own_files, kept)
+    return f"{len(reqs)} outputs: values, samples, units, sources; the flow grid kept in a file"
 
 
 def t_cache_cap():
@@ -213,8 +193,8 @@ def t_cache_cap():
     grid read from the cache counts as used then."""
     cap_dir = TMP / "cap_cache"
     shutil.rmtree(cap_dir, ignore_errors=True)
-    o = next(o for o in OUTS if o.n == 32 and not F.flow_why(o))
-    base = dict(SETTINGS, op="grid", output=str(o.root), cache_dir=str(cap_dir))
+    o = next(o for o in OUTS if o.n == 32 and not SERIES[o.root]["why"])
+    base = dict(SETTINGS, op="grid", output=o.root, cache_dir=str(cap_dir))
     lamina(ARGS, [base])
     mine = sorted(p.name for p in cap_dir.glob("*.npy"))
     assert mine, "nothing kept"
@@ -242,102 +222,43 @@ def t_cache_cap():
 
 
 def t_series():
-    reqs = [{"op": "series", "output": str(o.root)} for o in OUTS] + [{"op": "series", "output": ""}]
-    got = lamina(ARGS, reqs)
-    for r, g, o in zip(reqs, got, OUTS + [None]):
-        want = [str(b.root) for b in F.series(o, OUTS)] if o is not None else []
-        assert g["series"] == want, (r["output"], g["series"], want)
-        for k, why in (("gap", F.series_gap(o, OUTS)), ("why", F.flow_why(o)), ("why_across", F.flow_why(o, across=True))):
-            assert bool(g[k]) == bool(why), (r["output"], k, g[k], why)
-    return f"{len(reqs)} outputs: the series, and which have none or a gap, or no flow"
+    got = lamina(ARGS, [{"op": "series", "output": o.root} for o in OUTS] + [{"op": "series", "output": ""}])
+    answers.hold("series", [dict(g, **{k: bool(g[k]) for k in ("gap", "why", "why_across")}) for g in got])
+    return f"{len(got)} outputs: the series, and which have none or a gap, or no flow"
 
 
 def t_words():
     """Why an output has no flow lines, or none across the redshifts."""
-    got = lamina(ARGS, [{"op": "series", "output": str(o.root)} for o in OUTS] + [{"op": "series", "output": ""}])
+    got = lamina(ARGS, [{"op": "series", "output": o.root} for o in OUTS] + [{"op": "series", "output": ""}])
     for k, what in (("why", "no flow lines"), ("why_across", "no flow across redshifts"), ("gap", "a gap in the redshifts")):
         words.messages(what, [g[k] for g in got if g[k]])
 
 
 def t_steps():
     rng = np.random.default_rng(8)
-    reqs, want = [], []
+    reqs = []
     for o in OUTS:
-        chain = F.series(o, OUTS)
+        chain = [BY_ROOT[b] for b in SERIES[o.root]["series"]]
         if len(chain) < 2:
             continue
-        zs = [float(b.redshift) for b in chain]
         for _ in range(6):
-            z0, z1 = rng.choice(zs, 2, replace=False)
-            run = F.between(chain, z0, z1)
-            flow = F.Flow([F.flow_grid(b) for b in run], F.cosmology(o))
+            z0, z1 = rng.choice([b.redshift for b in chain], 2, replace=False)
             a0, a1 = 1 / (1 + z0), 1 / (1 + z1)
             ar = float(rng.uniform(min(a0, a1) - 0.05, max(a0, a1) + 0.05))
-            lo, ln = np.asarray(o.lo, float)[: o.dim], np.asarray(o.length, float)[: o.dim]
-            pts = lo + rng.uniform(0, 1, (30, o.dim)) * ln
-            reqs.append(dict(SETTINGS, op="steps", output=str(o.root), z0=float(z0), z1=float(z1), a0=a0, a1=a1,
+            pts = np.array(o.lo)[: o.dim] + rng.uniform(0, 1, (30, o.dim)) * np.array(o.length)[: o.dim]
+            reqs.append(dict(SETTINGS, op="steps", output=o.root, z0=float(z0), z1=float(z1), a0=a0, a1=a1,
                              a_rate=ar, points=pts.ravel().tolist()))
-            want.append((flow.steps(a0, a1), flow.k, flow.hmin, flow.rate(pts, ar).ravel()))
     got = lamina(ARGS, reqs)
-    for r, g, (st, k, hmin, rate) in zip(reqs, got, want):
-        assert "error" not in g, g
-        assert eq([num(x) for x in g["steps"]], st), (r, len(g["steps"]), len(st))
-        assert eq([num(x) for x in g["k"]], k), (r, g["k"], k)
-        assert num(g["hmin"]) == hmin
-        assert eq([num(x) for x in g["rate"]], rate), r
-    return f"{len(reqs)} runs between redshifts: steps, 1/(a^2 H), the rate dx/da equal"
-
-
-def python_compute(r):
-    o = BY_ROOT[r["output"]]
-    req = {"mode": r["mode"], "output": o, "axis": r["axis"], "rest": r["rest"], "position": r["position"],
-           "window": (r["lo"], r["hi"]), "count": r["count"], "chain": F.series(o, OUTS),
-           "other": BY_ROOT.get(r.get("other", ""))}
-    try:
-        res = F.compute(req)
-    except Exception as e:      # noqa: BLE001
-        return {"error": f"{e}"}
-    lo, hi = np.asarray(r["lo"], float), np.asarray(r["hi"], float)
-    res["bands"] = F.bands(res["lines"], r["mode"], lo, hi)
-    res["head_fractions"] = F.head_fractions(res["heads"], lo, hi)
-    return res
-
-
-def compare_compute(r, g, w):
-    if "error" in w:
-        assert "error" in g, (r, "C++ drew lines where Python raised", w["error"])
-        return 0
-    assert "error" not in g, (r, g["error"])
-    assert len(g["lines"]) == len(w["lines"]), (r, len(g["lines"]), len(w["lines"]))
-    for i, (gl, wl) in enumerate(zip(g["lines"], w["lines"])):
-        assert eq(arr(gl), np.asarray(wl, float)), (r, "line", i, len(gl), len(wl))
-    gh = np.array([[num(v) for v in h] for h in g["heads"]], float).reshape(-1, 5)
-    assert eq(gh, np.asarray(w["heads"], float).reshape(-1, 5)), (r, "heads")
-    assert g["grids"] == w["grids"] and g["snapshots"] == w["snapshots"], (g["grids"], w["grids"])
-    assert eq([num(x) for x in g["z"]], [np.nan if x is None else float(x) for x in w["z"]]), (g["z"], w["z"])
-    if w["dots"] is None:
-        assert g["dots"] is None
-    else:
-        assert eq(arr(g["dots"]), w["dots"])
-    for k in ("moved", "out_of_plane", "z_other"):
-        if k in w:
-            assert num(g[k]) == float(w[k]), (r, k, g[k], w[k])
-    assert len(g["bands"]) == len(w["bands"]), (r, "bands")
-    for gb, (alpha, segs) in zip(g["bands"], w["bands"]):
-        assert num(gb["alpha"]) == alpha
-        assert eq(np.array([[num(v) for v in s] for s in gb["segments"]], float).reshape(-1, 4),
-                  np.asarray(segs).reshape(-1, 4)), (r, "band segments")
-    gf = np.array([[num(v) for v in h] for h in g["head_fractions"]], float).reshape(-1, 5)
-    assert eq(gf, np.asarray(w["head_fractions"], float).reshape(-1, 5)), (r, "head fractions")
-    return len(w["lines"])
+    answers.hold("steps", [dict(g, steps=checks(g["steps"]), rate=checks(g["rate"])) for g in got])
+    return f"{len(reqs)} runs between redshifts: steps, 1/(a^2 H), the rate dx/da"
 
 
 def compute_requests(rng, modes):
     reqs = []
     for o in OUTS:
-        if F.flow_why(o):
+        if SERIES[o.root]["why"]:
             continue
-        chain = F.series(o, OUTS)
+        chain = [BY_ROOT[b] for b in SERIES[o.root]["series"]]
         lo3, ln3 = np.asarray(o.lo, float), np.asarray(o.length, float)
         for mode in modes:
             others = [b for b in chain if b is not o] if mode != "stream" else [None]
@@ -351,8 +272,8 @@ def compute_requests(rng, modes):
                 hi = [lo3[rest[0]] + max(f0[1], f0[0] + 0.2) * ln3[rest[0]],
                       lo3[rest[1]] + max(f1[1], f1[0] + 0.2) * ln3[rest[1]]]
                 pos = float(lo3[axis] + rng.uniform(0, 1) * ln3[axis]) if o.dim == 3 else 0.0
-                reqs.append(dict(SETTINGS, op="compute", mode=mode, output=str(o.root),
-                                 other="" if other is None else str(other.root), axis=axis, rest=rest,
+                reqs.append(dict(SETTINGS, op="compute", mode=mode, output=o.root,
+                                 other="" if other is None else other.root, axis=axis, rest=rest,
                                  position=pos, lo=lo, hi=hi, count=int(rng.choice([3, 6, 12, 25]))))
     return reqs
 
@@ -361,22 +282,29 @@ def t_paths():
     rng = np.random.default_rng(21)
     reqs = compute_requests(rng, ("path", "streak"))
     got = lamina(ARGS, reqs)
-    lines = sum(compare_compute(r, g, python_compute(r)) for r, g in zip(reqs, got))
-    return f"{len(reqs)} requests, {lines} path lines and streaklines bit-equal (bands, heads, dots, medians too)"
+
+    def table(rows):
+        """Rows of numbers of any length: how long each is, and all of them."""
+        flat = [np.ravel([num(v) for v in np.ravel(row)]) if len(row) else np.zeros(0) for row in rows]
+        return [checks(list(map(len, flat))), checks(np.concatenate(flat))] if flat else []
+
+    answers.hold("lines", [{"error": True} if "error" in g else {
+        **{k: g[k] for k in ("grids", "snapshots", "z", "moved", "out_of_plane", "z_other") if k in g},
+        **{k: table(g[k] or []) for k in ("lines", "heads", "dots", "head_fractions")},
+        "alphas": [b["alpha"] for b in g["bands"]], "bands": table([b["segments"] for b in g["bands"]])} for g in got])
+    return f"{len(reqs)} requests, {sum(len(g.get('lines', ())) for g in got)} path lines and streaklines (bands, heads, dots, medians too)"
 
 
 def t_mass_grid():
     o = next(o for o in OUTS if o.n == 32)          # the 32^3 output: 2^3 blocks
-    g = lamina(ARGS, [dict(MASS, op="grid", output=str(o.root), values=True, points=[])])[0]
-    vel = np.fromfile(o.files["velocity"].path, np.float32).reshape(32, 32, 32, 3).astype(float)
-    rho = np.fromfile(o.files["density"].path, np.float32).reshape(32, 32, 32).astype(float)
-    b = lambda a: a.reshape(16, 2, 16, 2, 16, 2, *a.shape[3:]).sum(axis=(1, 3, 5))       # noqa: E731
-    want = (b(vel * rho[..., None]) / b(rho)[..., None]).astype(np.float32) * np.float32(o.velocity_factor("velocity"))
+    g = lamina(ARGS, [dict(MASS, op="grid", output=o.root, values=True, points=[])])[0]
+    vel, rho = (np.asarray(o.grid(k), float) for k in ("velocity", "density"))
+    want = (blocks(vel * rho[..., None], 16) / blocks(rho, 16)[..., None]).astype(np.float32) * np.float32(o.factor("velocity"))
     got = np.array([num(x) for x in g["values"]], float).reshape(want.shape)
     err = np.max(np.abs(got - want) / (np.abs(want) + 1e-3))
     assert err < 1e-5, err
     assert "by mass" in g["source"], g["source"]
-    vol = lamina(ARGS, [dict(SETTINGS, op="grid", output=str(o.root), values=True, points=[])])[0]
+    vol = lamina(ARGS, [dict(SETTINGS, op="grid", output=o.root, values=True, points=[])])[0]
     moved = np.max(np.abs(got - np.array([num(x) for x in vol["values"]]).reshape(want.shape)))
     assert moved > 1.0, moved          # the weighting changes these noisy blocks by km/s
     return f"mass-weighted 2^3 blocks == numpy's sum(rho v) / sum(rho) to {err:.1e}; {moved:.1f} km/s from the volume mean"
@@ -385,7 +313,7 @@ def t_mass_grid():
 def t_mass_seeds():
     o = BY_ROOT[str(Path(DIRS[1]) / "uniform")]
     for count in (5, 12):
-        r = dict(MASS, op="mass_seeds", output=str(o.root), axis=2, rest=[0, 1], position=0.0, lo=[2.0, 3.0],
+        r = dict(MASS, op="mass_seeds", output=o.root, axis=2, rest=[0, 1], position=0.0, lo=[2.0, 3.0],
                  hi=[18.0, 17.0], count=count, seed=0)
         a, b = lamina(ARGS, [r, r])
         assert a == b, "not the same every time"
@@ -397,13 +325,13 @@ def t_mass_seeds():
         want = (np.exp(2.0) - 1.0) / (np.exp(2.0) - np.exp(-2.0))
         got = float(np.mean(xs > 0))
         assert abs(got - want) < 1.5 / count, (got, want)
-    lamina(ARGS, [dict(r, seeding="area", op="mass_seeds", output=str(BY_ROOT[str(Path(DIRS[0]) / "plane_a")].root))])
+    lamina(ARGS, [dict(r, seeding="area", op="mass_seeds", output=str(Path(DIRS[0]) / "plane_a"))])
     return f"seeds follow the mass ({got:.2f} of them where {want:.2f} of the mass is), the same every time"
 
 
 def stream(name, count=10, lo=(0.5, 0.5), hi=(19.5, 19.5), seeding="area"):
     o = BY_ROOT[str(Path(DIRS[1]) / name)]
-    r = dict(MASS, op="compute", mode="stream", output=str(o.root), axis=2, rest=[0, 1], position=0.0,
+    r = dict(MASS, op="compute", mode="stream", output=o.root, axis=2, rest=[0, 1], position=0.0,
              lo=list(lo), hi=list(hi), count=count, seeding=seeding)
     g = lamina(ARGS, [r])[0]
     assert "error" not in g and g["seeding"] == seeding, g
@@ -492,8 +420,8 @@ def t_resolution():
     again = lamina(ARGS, [dict(r, hold_bytes=1) for r in base[:2]])
     for a, b in zip(held, again):
         assert all(eq(arr(la), arr(lb)) for la, lb in zip(a["lines"], b["lines"]))
-    o = next(o for o in OUTS if o.n == 32 and not F.flow_why(o))
-    r0 = dict(SETTINGS, op="compute", mode="stream", output=str(o.root), axis=2, rest=[0, 1],
+    o = next(o for o in OUTS if o.n == 32 and not SERIES[o.root]["why"])
+    r0 = dict(SETTINGS, op="compute", mode="stream", output=o.root, axis=2, rest=[0, 1],
               position=float(o.lo[2] + 0.4 * o.length[2]), lo=[float(o.lo[0]), float(o.lo[1])],
               hi=[float(o.lo[0] + o.length[0]), float(o.lo[1] + o.length[1])], count=8)
     d, same, full, mass = lamina(ARGS, [r0, dict(r0, resolution=FLOW_N), dict(r0, resolution=32), dict(r0, resolution=32, seeding="mass")])
@@ -579,8 +507,7 @@ def p_build(tmp, counted=False):
             g["Coordinates"] = (x[o] / L * P_BOX).astype(np.float32)
             g["ParticleIDs"] = ids[o]
             g["Velocities"] = (vpec[o] / np.sqrt(a)).astype(np.float32)
-    outs = [o for _t, o in G.find_outputs(str(root), [])]
-    return root, {round(float(o.redshift), 3): str(o.root) for o in outs}, (ids, x0, sv)
+    return root, {round(o.redshift, 3): o.root for o in runs(LAMINA, root).values()}, (ids, x0, sv)
 
 
 def p_read(path):
@@ -894,13 +821,13 @@ def t_window_particles():
 
 
 def main():
-    check("seeds: numpy's default_rng jitter (lamina explore flow seeds == flow.seed_points)", t_seeds)
-    check("the flow grid: block averages, units, samples, the cached .npy shared with Python", t_grid)
+    check("seeds: a lattice shaken by numpy's default_rng (lamina explore flow seeds)", t_seeds)
+    answers.check("the flow grid: block averages, units, samples, the .npy kept in the cache", t_grid)
     check("the flow grids kept on disk within their size cap, the least recently used let go first", t_cache_cap)
-    check("the snapshots a line runs through, and why there are none (series, series_gap, flow_why)", t_series)
+    answers.check("the snapshots a line runs through, and whether there are none", t_series)
     words.check("why there are none, in words", t_words)
-    check("the time steps and the rate dx/da between snapshots (Flow.steps, Flow.rate)", t_steps)
-    check("path lines and streaklines, opacity bands and arrowheads (flow.compute == C++)", t_paths)
+    answers.check("the time steps and the rate dx/da between snapshots", t_steps)
+    answers.check("path lines and streaklines, opacity bands and arrowheads", t_paths)
     check("the flow grid averaged by mass (sum rho v / sum rho)", t_mass_grid)
     check("seeds placed by mass", t_mass_seeds)
     check("evenly spaced streamlines: follow the flow, keep apart, fill the window, close around a vortex", t_even_streamlines)

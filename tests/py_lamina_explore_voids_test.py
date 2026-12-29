@@ -1,9 +1,9 @@
-"""The Explore map's voids in C++ (src/analysis/explore_voids.cc, `lamina explore voids`) against the launcher's
-tests/reference/gui/grids.py and explore_voids.py, which it replaces: for a real 'lamina voids --json' catalogue of a made-up
+"""The Explore map's voids (src/analysis/explore/explore_voids.cc, `lamina explore voids`) against stored answers
+(tests/golden/answers/py_lamina_explore_voids_test.json.xz, _answers.py): for a real 'lamina voids --json' catalogue of a made-up
 grid and for made-up catalogues (rows without an ellipsoid, no eigenvalues, a non-periodic region, no 'deep', needles,
 extrema), the ellipsoids drawn at half the depth, the ellipsoid sample, every slice's outlines (spheres, ellipsoid
 sections, dashed radii, centre marks; image pixels and a saved figure's Mpc frame) within a Sizes range, picks, the
-field extrema drawn with them, scale_ellipse and the inspector's texts.
+field extrema drawn with them, stretched ellipses and the inspector's texts.
 Usage:  python3 tests/py_lamina_explore_voids_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import os
@@ -13,16 +13,16 @@ from pathlib import Path
 
 import numpy as np
 
+from _answers import Answers, checks
 from _app_golden import AppGolden
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_voids_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_voids_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
-import grids as G  # noqa: E402
-import explore_voids as EV  # noqa: E402
 
 words = AppGolden("py_lamina_explore_voids_test", TMP)
+answers = Answers("py_lamina_explore_voids_test", TMP, packed=True)
 TEXTS = ("info_short", "info", "ellipsoid")
 
 
@@ -96,85 +96,6 @@ def fake_catalogue(tmp, name, rng, n=60, periodic=True, deep=True, eig=True, box
     return path
 
 
-def processed(path):
-    """explore_voids._voids_done's reading of the JSON."""
-    res = json.loads(path.read_text().strip().splitlines()[-1])
-    res["_centres"] = np.asarray(res["centres_mpc"], dtype=np.float64).reshape(-1, 3)
-    res["_r_v"] = np.array([np.nan if v is None else v for v in res["r_v_mpc"]], dtype=np.float64)
-    res["_shown"] = np.asarray(res["distinct"], dtype=bool)
-    res["_r_eff"] = np.array([np.nan if v is None else v for v in res["r_eff_mpc"]], dtype=np.float64)
-    res["_r_ell"] = G.drawn_ellipsoids(res)["r"]
-    res["_shown_ell"] = G.ellipsoid_sample(res)
-    return res
-
-
-def python_rows(res, radius, lo, hi):
-    keep = np.asarray(res["_shown_ell" if radius == "_r_ell" and "_shown_ell" in res else "_shown"], dtype=bool).copy()
-    r = np.asarray(res[radius], dtype=np.float64)
-    with np.errstate(invalid="ignore"):
-        if lo > 0:
-            keep &= r >= lo
-        if hi > 0:
-            keep &= r <= hi
-    return np.nonzero(keep)[0]
-
-
-def python_set(res, rows, shape, dashed):
-    d = G.drawn_ellipsoids(res)
-    M = d["M"][rows]
-    other = (res["_r_v"][rows] if shape == "ellipsoid" else res["_r_eff"][rows]) if dashed else None
-    return {"rows": rows, "centres": res["_centres"][rows], "box": float(res["box_mpc"]), "shape": shape,
-            "periodic": bool(res.get("periodic", True)), "r_v": res["_r_v"][rows], "M": M,
-            "reach": np.sqrt(np.einsum("kij,kij->ki", M, M)), "other": other}
-
-
-def plain(x):
-    if isinstance(x, dict):
-        return {k: plain(v) for k, v in x.items()}
-    if isinstance(x, (list, tuple, np.ndarray)):
-        return [plain(v) for v in x]
-    if isinstance(x, (np.bool_, bool)):
-        return bool(x)
-    if isinstance(x, (np.integer,)):
-        return int(x)
-    if isinstance(x, (float, np.floating)):
-        return float(x)
-    return x
-
-
-def python_one(path, req):
-    res = processed(path)
-    d = G.drawn_ellipsoids(res)
-    out = {"semi": plain(d["semi"]), "ok": plain(d["ok"]), "r": plain(d["r"]), "shown_ell": plain(res["_shown_ell"]),
-           "shown": plain(res["_shown"]), "slices": [], "scale": [list(G.scale_ellipse(*a)) for a in req.get("scale", [])]}
-    for s in req["slices"]:
-        axis = s["axis"]
-        rest = [b for b in range(3) if b != axis]
-        radius = s.get("radius") or ("_r_ell" if s["shape"] == "ellipsoid" else "_r_v")
-        rows = python_rows(res, radius, s["rmin"], s["rmax"])
-        v = python_set(res, rows, s["shape"], s["dashed"])
-        args = (axis, s["position"], rest, s["lo"], s["hi"])
-        ov = G.void_overlay(v, *args, s["n0"], s["n1"], s["half"], v["periodic"])
-        om = G.void_overlay_mpc(v, *args, s["half"], v["periodic"])
-        picks = [[G.outline_pick(x, y, ov["circles"] + ov["dashed"], ov["ellipses"], ov["marks"], 3.0),
-                  G.void_at(ov["circles"], x, y)] for x, y in s["picks"]]
-        kind = EV.FIELD_EXTREMA.get(s["field"])
-        e = (res.get("extrema") or {}).get(kind) if kind else None
-        extrema = None
-        if e and e.get("centres_mpc"):
-            c = np.asarray(e["centres_mpc"], dtype=np.float64).reshape(-1, 3)
-            if kind == "single_stream_regions":
-                extrema = {"regions": G.void_circles(c, np.asarray(e["radius_mpc"], float), float(res["box_mpc"]),
-                                                     *args, s["n0"], s["n1"], v["periodic"]), "points": []}
-            else:
-                extrema = {"regions": [], "points": G.void_marks(c, np.full(len(c), float(res.get("sigma_mpc") or 0)),
-                                                                 float(res["box_mpc"]), *args, s["n0"], s["n1"],
-                                                                 s["half"], v["periodic"])}
-        out["slices"].append({"rows": plain(rows), "overlay": plain(ov), "mpc": plain(om), "picks": picks,
-                              "extrema": plain(extrema), "reach": plain(v["reach"])})
-    return out
-
-
 def requests(path, rng, box):
     slices = []
     for _ in range(14):
@@ -196,55 +117,6 @@ def requests(path, rng, box):
     return {"catalogue": str(path), "slices": slices, "scale": scale}
 
 
-def same_angle(a, b, rx, ry):
-    if abs(rx - ry) <= 1e-6 * max(abs(rx), 1e-300):
-        return True                                     # a circle: any angle
-    d = (a - b) % 180.0
-    return min(d, 180.0 - d) <= 1e-6
-
-
-def close(a, b, path=""):
-    """'' when equal (floats to 1e-9 relative), else where they differ; ellipses compared with angles mod 180."""
-    if isinstance(a, dict) and isinstance(b, dict):
-        if a.keys() != b.keys():
-            return f"{path}: keys {sorted(a)} != {sorted(b)}"
-        for k in a:
-            if k == "scale":        # (rx, ry, angle): an angle is the same ellipse mod 180 (an eigenvector's sign)
-                if len(a[k]) != len(b[k]):
-                    return f"{path}.scale: {len(a[k])} != {len(b[k])}"
-                for i, (e, f) in enumerate(zip(a[k], b[k])):
-                    why = close(e[:2], f[:2], f"{path}.scale[{i}]")
-                    if why or not same_angle(float(e[2]), float(f[2]), float(f[0]), float(f[1])):
-                        return why or f"{path}.scale[{i}] angle {e[2]} != {f[2]}"
-                continue
-            if k == "ellipses" and isinstance(a[k], list) and isinstance(b[k], list):
-                if len(a[k]) != len(b[k]):
-                    return f"{path}.ellipses: {len(a[k])} != {len(b[k])}"
-                for i, (e, f) in enumerate(zip(a[k], b[k])):
-                    why = close(e[:4] + e[5:], f[:4] + f[5:], f"{path}.ellipses[{i}]")
-                    if why or not same_angle(float(e[4]), float(f[4]), float(f[2]), float(f[3])):
-                        return why or f"{path}.ellipses[{i}] angle {e[4]} != {f[4]}"
-                continue
-            why = close(a[k], b[k], f"{path}.{k}")
-            if why:
-                return why
-        return ""
-    if isinstance(a, list) and isinstance(b, list):
-        if len(a) != len(b):
-            return f"{path}: length {len(a)} != {len(b)}"
-        for i, (x, y) in enumerate(zip(a, b)):
-            why = close(x, y, f"{path}[{i}]")
-            if why:
-                return why
-        return ""
-    if isinstance(a, bool) or isinstance(b, bool) or a is None or b is None or isinstance(a, str):
-        return "" if a == b else f"{path}: {a!r} != {b!r}"
-    x, y = float(a), float(b)
-    if np.isnan(x) and np.isnan(y):
-        return ""
-    return "" if abs(x - y) <= 1e-9 * max(1.0, abs(x), abs(y)) else f"{path}: {x!r} != {y!r}"
-
-
 def lamina_voids(reqs):
     pr = subprocess.run([str(LAMINA), "explore", "voids"], input=json.dumps(reqs), capture_output=True, text=True,
                         timeout=300)
@@ -263,6 +135,22 @@ def numbers_in(x):
     return x
 
 
+def outline(x):
+    """An answer to store: each ellipse (half axes a, b, angle t) by its matrix, which no choice of the angle changes, and a
+    list of rows of numbers as _answers.checks has it."""
+    def matrix(a, b, t):
+        c, s = np.cos(np.radians(t)), np.sin(np.radians(t))
+        return [a * a * c * c + b * b * s * s, a * a * s * s + b * b * c * c, (a * a - b * b) * c * s]
+
+    if isinstance(x, dict):
+        return {k: outline([[*e[:2], *matrix(*e[2:5]), *e[5:]] for e in v] if k == "ellipses" else [matrix(*e) for e in v] if k == "scale" else v)
+                for k, v in x.items()}
+    if isinstance(x, list) and x and all(isinstance(row, list) and row and not isinstance(row[0], (list, dict)) for row in x):
+        rows = [[np.nan if v is None else v for v in row] for row in x]
+        return [len(x), checks(np.concatenate(rows))] if not any(isinstance(v, str) for row in rows for v in row) else x
+    return [outline(v) for v in x] if isinstance(x, list) else x
+
+
 def t_voids(tmp):
     rng = np.random.default_rng(9)
     cats = [(real_catalogue(tmp), 50.0)]
@@ -270,18 +158,13 @@ def t_voids(tmp):
                      ("noeig", {"eig": False}), ("small", {"n": 14, "box": 20.0})):
         cats.append((fake_catalogue(tmp, name, rng, **kw), kw.get("box", 100.0)))
     reqs = [requests(p, rng, box) for p, box in cats]
-    want = [python_one(p, r) for (p, _b), r in zip(cats, reqs)]
     got = [{k: v for k, v in numbers_in(g).items() if k not in TEXTS} for g in lamina_voids(reqs)]
-    bad = []
-    for (p, _b), g, w in zip(cats, got, want):
-        why = "error: " + g["error"] if "error" in g else close(g, w, p.name)
-        if why:
-            bad.append(why)
-    assert not bad, "\n".join(bad)[:4000]
-    n_out = sum(len(s["overlay"][k]) for w in want for s in w["slices"] for k in ("circles", "ellipses", "marks", "dashed"))
-    picks = sum(p[0] is not None for w in want for s in w["slices"] for p in s["picks"])
-    real = want[0]
-    return (f"{len(cats)} catalogues (the real one: {len(real['ok'])} minima, {sum(real['shown_ell'])} drawn as "
+    assert not any("error" in g for g in got), [g.get("error") for g in got]
+    for (p, _b), g in zip(cats, got):
+        answers.hold(p.stem, outline(g), 1e-6 if p.stem == "catalogue" else 1e-9)         # (the search's own sums in the real one)
+    n_out = sum(len(s["overlay"][k]) for g in got for s in g["slices"] for k in ("circles", "ellipses", "marks", "dashed"))
+    picks = sum(p[0] is not None for g in got for s in g["slices"] for p in s["picks"])
+    return (f"{len(cats)} catalogues (the real one: {len(got[0]['ok'])} minima, {sum(got[0]['shown_ell'])} drawn as "
             f"ellipsoids), {n_out} outlines and marks, {picks} picks hit")
 
 
@@ -293,22 +176,20 @@ def t_words(tmp):
         words.say(f"void {k}", [got["info_short"][k], *got["info"][k].split("<br>"), f"ellipsoid: {got['ellipsoid'][k]}"])
 
 
-def t_applicable(tmp):
-    """voids_applicable and the search's block size (the lamina branch)."""
-    import explore as E   # noqa: F401  (EV._explore() imports it)
-    rows = []
-    for n in (64, 256, 512, 1024, 2048):
-        for s in (0.5, 2.0, 5.0, 10.0, 40.0):
-            for free in (None, 3.0, 8.0, 30.0, 200.0):
-                rows.append((n, s, free))
-    want = [[None, EV.lamina_coarsening(n, s, free)] for n, s, free in rows]      # (no search yet, so no time)
-    req = [{"n": n, "sigma": s, "free": free} for n, s, free in rows]
+def block_size(rows):
+    """The cells averaged into one a side before a search, (n, sigma in cells, free GB) each."""
     pr = subprocess.run([str(LAMINA), "explore", "view"], input=json.dumps(
-        [{"op": "void_search", **r} for r in req]), capture_output=True, text=True, timeout=120)
+        [{"op": "void_search", "n": n, "sigma": s, "free": free} for n, s, free in rows]), capture_output=True, text=True, timeout=120)
     assert pr.returncode == 0, pr.stderr[-500:]
-    got = json.loads(pr.stdout)
-    bad = [(r, g, w) for r, g, w in zip(rows, got, want) if close(g, w)]
-    assert not bad, bad[:5]
+    said = json.loads(pr.stdout)
+    assert not any(time for time, _block in said), said                      # (no search yet, so no time)
+    return [block for _time, block in said]
+
+
+def t_applicable(tmp):
+    rows = [(n, s, free) for n in (64, 256, 512, 1024, 2048) for s in (0.5, 2.0, 5.0, 10.0, 40.0) for free in (None, 3.0, 8.0, 30.0, 200.0)]
+    got = block_size(rows)
+    answers.hold("block size", {f"{n}^3, {s:g} cells, {free} GB": k for (n, s, free), k in zip(rows, got)})
     return f"{len(rows)} grids, smoothings and free memories"
 
 
@@ -354,8 +235,7 @@ def t_memory(tmp):
                 ram = min(ram, float(Path(limit).read_text()))
         plan = 0.6 * ram / 1e9
         rows = [(n, s) for n in (512, 1024, 2048) for s in (10.0, 20.0, 40.0)]
-        for (n, s), got in zip(rows, asked(rows)):
-            k = EV.lamina_coarsening(n, s, plan)
+        for (n, s), got, k in zip(rows, asked(rows), block_size([(n, s, plan) for n, s in rows])):
             m, c = n / k, s / k
             per_cell = 28 if 0.008 * m**2 > 40 * max(c, 0.5) ** 3 else 20   # 8 more with many minima
             assert np.isclose(got[0], per_cell * m**3 / 2 ** 30), (n, s, k, got)
@@ -392,10 +272,10 @@ def t_memory(tmp):
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
-    check("a real and five made-up catalogues: drawn ellipsoids, the ellipsoid sample, every slice's outlines in pixels "
-          "and Mpc, picks, extrema, scale_ellipse (lamina explore voids == grids.py)", lambda: t_voids(TMP), required=True)
+    answers.check("a real and five made-up catalogues: drawn ellipsoids, the ellipsoid sample, every slice's outlines in pixels "
+                  "and Mpc, picks, extrema, stretched ellipses (lamina explore voids)", lambda: t_voids(TMP), required=True)
     words.check("the inspector's texts of a void", lambda: t_words(TMP), required=True)
-    check("lamina's block size for a void search (== explore_voids.py)", lambda: t_applicable(TMP), required=True)
+    answers.check("the block size for a void search", lambda: t_applicable(TMP), required=True)
     words.check("a void search's time, from the searches before", lambda: t_search_time(TMP), windows=None, required=True)
     check("the memory asked for before a search is what the search takes", lambda: t_memory(TMP), required=True)
     return summary()

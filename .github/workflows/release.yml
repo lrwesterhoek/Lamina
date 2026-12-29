@@ -132,7 +132,7 @@ jobs:
           install: make git zip wget ca-certificates coreutils sed grep gawk findutils gzip
           pacboy: >-
             gcc:p pkgconf:p cgal:p boost:p hdf5:p fftw:p gsl:p gmp:p mpfr:p libdeflate:p tbb:p blosc:p
-            qt6-base:p qt6-shadertools:p vulkan-headers:p uv:p python:p
+            qt6-base:p qt6-shadertools:p qt6-svg:p qt6-imageformats:p vulkan-headers:p uv:p python:p
       - name: A Python for the figures
         run: scripts/package/bundle_python.sh "$RUNNER_TEMP/pyrt" 3.12
       # builds for x86-64-v3, packs, checks every program starts from the folder and runs the demo from it

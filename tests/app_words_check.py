@@ -14,10 +14,12 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FIGURES = "src/analysis/figure_sets.json"
-SOURCES = ("src/app/*.cc", "src/app/*.h", *(f"src/analysis/{f}" for f in (
-    "job*.cc", "job*.h", "explore_*.cc", "explore_*.h", "sim_jobs.cc", "launcher_text.cc", "runlog.cc", "machine.cc",
-    "run_layout.cc", "volume3d.cc", "presets3d.cc", "caustic_skeleton.cc")))
+FIGURES = "src/analysis/jobs/figure_sets.json"
+SOURCES = ("src/app/*.cc", "src/app/*.h", "src/app/drive/*.cc", *(f"src/analysis/{f}" for f in (
+    "jobs/job*.cc", "jobs/job*.h", "jobs/sim_jobs.cc", "jobs/launcher_text.cc", "runs/runlog.cc", "runs/machine.cc", "runs/run_layout.cc",
+    "base/disk_speed.cc", *(f"explore/{e}" for e in (
+        "explore_*.cc", "explore_*.h", "coarse_preview.cc", "cube_*.cc", "derivative_planes.cc", "grid_planes.cc", "grid_reads.cc",
+        "gauss3d.cc", "running_loads.cc", "smoothed_cube.cc", "vector_field.cc", "whole_loads.cc", "work_turns.cc", "volume3d.cc", "presets3d.cc", "caustic_skeleton.cc")))))
 PROGRAMS = ("src/**/*.cc", "src/**/*.h", "src/*.cpp")      # (where else a typed number in a golden file can come from)
 
 N = r"(?<![\w.,^/%-])~?\d[\d.,]*(?:\s?(?:-|–|to|or)\s?\d[\d.,]*)?"

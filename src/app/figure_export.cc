@@ -2,7 +2,7 @@
 #include "figure_export.h"
 
 #include "../posix_compat.h"
-#include "../analysis/ascii.h"
+#include "../analysis/base/ascii.h"
 
 #include <algorithm>
 #include <cctype>

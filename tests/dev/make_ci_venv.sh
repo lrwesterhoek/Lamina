@@ -10,4 +10,4 @@ if [ -z "$PY311" ] && command -v uv >/dev/null 2>&1; then PY311="$(uv python fin
 "$PY311" -m venv "$DIR"
 "$DIR/bin/pip" install --quiet --upgrade pip
 "$DIR/bin/pip" install --quiet numpy==1.26.4 scipy==1.11.4 matplotlib==3.6.3 h5py
-"$DIR/bin/python" -c 'import sys, numpy, scipy, matplotlib, h5py; print(f"{sys.executable}: numpy {numpy.__version__}, scipy {scipy.__version__}, matplotlib {matplotlib.__version__}, h5py {h5py.__version__}, PySide6 {PySide6.__version__}")'
+"$DIR/bin/python" -c 'import sys, numpy, scipy, matplotlib, h5py; print(f"{sys.executable}: numpy {numpy.__version__}, scipy {scipy.__version__}, matplotlib {matplotlib.__version__}, h5py {h5py.__version__}")'

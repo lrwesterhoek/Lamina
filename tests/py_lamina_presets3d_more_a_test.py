@@ -1,4 +1,4 @@
-"""Two more presets of the 3D view (src/analysis/presets3d.cc), on a small box made here:
+"""Two more presets of the 3D view (src/analysis/explore/presets3d.cc), on a small box made here:
   * Formation time of walls: one wave whose strength changes along its crest, so that the wall's folding is known at every
     place: each corner's colour is the redshift numpy finds from D(folded) = D(now) / l1, the bar's ticks stand where they
     should, the line of what folds now runs along the wall's two edges, at another snapshot the times stay the same;
@@ -11,7 +11,6 @@ Usage:  python3 tests/py_lamina_presets3d_more_a_test.py      (exit 0 = pass; ne
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -459,7 +458,5 @@ def t_saved():
 
 if __name__ == "__main__":
     for t in (t_ages, t_ages_later, t_cluster_measured, t_infall, t_catalogue, t_why_not, t_gpu, t_app, t_app_follows, t_saved):
-        if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
-            continue
         check(t.__name__, t)
     raise SystemExit(summary())

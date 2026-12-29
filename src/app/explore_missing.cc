@@ -11,11 +11,12 @@
 #include <cstdio>
 #include <map>
 
-#include "../analysis/fieldset.h"
-#include "../analysis/run_times.h"
-#include "../analysis/tng_columns.h"
-#include "../analysis/util.h"
+#include "../analysis/grids/fieldset.h"
+#include "../analysis/runs/run_times.h"
+#include "../analysis/grids/tng_columns.h"
+#include "../analysis/base/util.h"
 #include "../gb_units.h"
+#include "app_style.h"
 #include "folders.h"
 #include "widgets.h"
 
@@ -103,11 +104,12 @@ void MissingPresets::open() {
     d->setWindowTitle("Missing for presets");
     auto* col = new QVBoxLayout(d);
     auto* name = new QLabel(qs(title_of(*of_)));
-    name->setStyleSheet("font-weight: bold");
+    name->setFont(AppStyle::title_font());
     col->addWidget(name);
     auto* grid = new QGridLayout;
-    grid->setColumnStretch(0, 1);
-    grid->setHorizontalSpacing(24);
+    grid->setColumnMinimumWidth(0, sizes::kTickText);        // (the ticks stand in under their preset)
+    grid->setColumnStretch(1, 1);
+    grid->setHorizontalSpacing(sizes::kBeside);
     col->addLayout(grid);
     // (a file that two presets need has a tick under each, which go together)
     auto ticks = std::make_shared<std::map<std::string, std::vector<QCheckBox*>>>();
@@ -135,12 +137,11 @@ void MissingPresets::open() {
     int row = 0;
     for (const Item& i : items_) {
         if (i.preset != of) {
-            if (row) grid->setRowMinimumHeight(row++, 6);
-            grid->addWidget(new QLabel(qs(of = i.preset)), row++, 0, 1, 2);
+            if (row) grid->setRowMinimumHeight(row++, sizes::kRow);
+            grid->addWidget(new QLabel(qs(of = i.preset)), row++, 0, 1, 3);
         }
         const needs::Missing& m = i.what;
         auto* tick = new QCheckBox(qs(m.label));
-        tick->setStyleSheet("margin-left: 14px");
         // (else the job makes none)
         const double keep = m.key == "tessellation" ? kKeepFreeBytes : m.job == "tables" ? needs::keep_free(m.bytes) : 0;
         const bool room = free - m.bytes >= keep;
@@ -154,13 +155,13 @@ void MissingPresets::open() {
             for (QCheckBox* t : ticks->at(key)) t->setChecked(on);
             sum();
         });
-        grid->addWidget(tick, row, 0);
+        grid->addWidget(tick, row, 1);
         const std::string run = std::string("runs the grids again") + (m.seconds > 0 ? ", about " + times::duration(m.seconds) : "");
         auto* note = new QLabel(qs(!m.why.empty() ? m.why : m.job == "grids" ? run : m.bytes > 0 ? gb::disk(m.bytes) : ""));
         note->setStyleSheet("color: gray");
-        grid->addWidget(note, row++, 1, Qt::AlignRight);
+        grid->addWidget(note, row++, 2, Qt::AlignRight | Qt::AlignVCenter);
     }
-    col->addSpacing(8);
+    col->addSpacing(sizes::kBetween - sizes::kRow);
     col->addWidget(total);
     col->addWidget(bb);
     connect(bb, &QDialogButtonBox::accepted, d, &QDialog::accept);

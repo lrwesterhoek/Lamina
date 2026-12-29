@@ -11,8 +11,9 @@
 #include <QDialog>
 #include <QLabel>
 
-#include "../analysis/jobqueue.h"
-#include "../analysis/sim_jobs.h"
+#include "../analysis/jobs/jobqueue.h"
+#include "../analysis/jobs/sim_jobs.h"
+#include "sign_text.h"
 
 class QFormLayout;
 class QLineEdit;
@@ -45,23 +46,17 @@ private:
 QString needs_text(const QString& said);
 QString refusal(const QString& said);                // why it will not run, as the line under the rows says a mistake
 
-// The text of a form's row, as high as it needs at its width. (Not a QLabel that says so itself: a QFormLayout of Qt 6 with
-// such a row gives another row no height once rows have been hidden.)
-class RowText : public QLabel {
+// The text of a form's row, as high as it needs at its width
+class RowText : public SignLabel {
 public:
     explicit RowText(const char* name);
-    void set(const QString& text);
-    bool hasHeightForWidth() const override { return false; }
-    QSize sizeHint() const override;
-    QSize minimumSizeHint() const override { return {80, sizeHint().height()}; }
-
-protected:
-    void resizeEvent(QResizeEvent* e) override;
+    QSize sizeHint() const override { return {400, heightForWidth(400)}; }
+    QSize minimumSizeHint() const override { return {80, fontMetrics().height()}; }
 };
 
 class SimWindow : public QDialog {
 public:
-    // the run panel's side (app_main.cc); 'going': 'running' or 'waiting' (in the queue) for a run's folder, else ''
+    // the run panel's side (main_window.cc); 'going': 'running' or 'waiting' (in the queue) for a run's folder, else ''
     std::function<bool(const jobqueue::Built&)> start_job;
     std::function<void(const jobqueue::Built&)> queue_job;
     std::function<bool()> busy;
@@ -102,16 +97,19 @@ protected:
     void say(const QString& message, std::function<bool()> holds = nullptr);
     void say_queued(const jobqueue::Built& b);
     void fit(bool shrink = false);                   // as high as its texts need
+    int needed();                                    // ... at its present width
     bool event(QEvent* e) override;
     void showEvent(QShowEvent* e) override;
+    void resizeEvent(QResizeEvent* e) override;
 
     QVBoxLayout* column_;
 
 private:
     jobqueue::Built built() const;
-    QLabel* line_ = nullptr;
+    SignLabel* line_ = nullptr;
     QPushButton *run_ = nullptr, *queue_ = nullptr;
     std::vector<QPushButton*> left_, finished_only_;
+    bool seen_ = false;                              // it has been shown
     QString message_;
     std::function<bool()> message_holds_;
 };

@@ -37,6 +37,7 @@
 #include <cmath>
 #include <vector>
 #include <algorithm>
+#include <functional>
 #include <utility>
 
 #include "define.h"
@@ -68,7 +69,8 @@ void insertParticlesInBox(std::vector<Particle_data> &p,
 #ifdef PHASE_SPACE
 // Select particles whose Lagrangian position lies in the padded box (PS-DTFE partitions are Lagrangian),
 // generating periodic images on the fly (deferred copies, no whole-box array); shifting lagPos and pos
-// by the same eulerLen[] offset matches DTFE()'s global copy generator bit-for-bit.
+// by the same eulerLen[] offset matches DTFE()'s global copy generator bit-for-bit. 'near', where there is one, spares it the scan of
+// all particles: the numbers, in rising order, of at least all with Lagrangian positions in [lo, hi] (false: it has no short list).
 void findParticlesInBoxLagrangianPeriodic(std::vector<Particle_data> &p,
                                           std::vector<Particle_data> *output,
                                           Box const &paddedBox,
@@ -76,7 +78,8 @@ void findParticlesInBoxLagrangianPeriodic(std::vector<Particle_data> &p,
                                           bool const periodic,
                                           int verboseLevel,
                                           Real const *lagExtent = nullptr,
-                                          size_t const noAll = 0)
+                                          size_t const noAll = 0,
+                                          std::function<bool(double const (&lo)[NO_DIM], double const (&hi)[NO_DIM], std::vector<uint32_t> &)> const &near = nullptr)
 {
     MESSAGE::Message message( verboseLevel );
     message << "Finding particles (with on-the-fly periodic images) with Lagrangian positions in box " << paddedBox.print() << " ... " << MESSAGE::Flush;
@@ -98,6 +101,7 @@ void findParticlesInBoxLagrangianPeriodic(std::vector<Particle_data> &p,
     }
     output->reserve( guess );
 
+    std::vector<uint32_t> list;
     size_t const noOffsets = periodic ? (NO_DIM==2 ? 9 : 27) : 1;
     for (size_t n=0; n<noOffsets; ++n)
     {
@@ -129,23 +133,26 @@ void findParticlesInBoxLagrangianPeriodic(std::vector<Particle_data> &p,
             if ( miss ) continue;
         }
 
-        for (vectorIterator it=p.begin(); it!=p.end(); ++it)
+        auto const take = [&](Particle_data const &one)
         {
-            bool inside = true;
             for (size_t i=0; i<NO_DIM; ++i)
             {
-                Real const shiftedLag = it->lagPos[i] + off[i];
-                if ( shiftedLag<paddedBox.coords[2*i] or shiftedLag>paddedBox.coords[2*i+1] )
-                { inside = false; break; }
+                Real const shiftedLag = one.lagPos[i] + off[i];
+                if ( shiftedLag<paddedBox.coords[2*i] or shiftedLag>paddedBox.coords[2*i+1] ) return;
             }
-            if (inside)
-            {
-                Particle_data copy = *it;
-                for (int d=0; d<NO_DIM; ++d)
-                { copy.lagPos[d] += off[d]; copy.pos[d] += off[d]; }
-                output->push_back( copy );
-            }
+            Particle_data copy = one;
+            for (int d=0; d<NO_DIM; ++d)
+            { copy.lagPos[d] += off[d]; copy.pos[d] += off[d]; }
+            output->push_back( copy );
+        };
+        double lo[NO_DIM], hi[NO_DIM];
+        for (int d=0; d<NO_DIM; ++d)
+        {
+            lo[d] = double( paddedBox.coords[2*d] ) - double( off[d] );
+            hi[d] = double( paddedBox.coords[2*d+1] ) - double( off[d] );
         }
+        if ( near and near( lo, hi, list ) ) for (uint32_t const i : list) take( p[i] );
+        else for (Particle_data const &one : p) take( one );
     }
 
     message << "Done.\n"
@@ -807,7 +814,7 @@ void parallelGrid(size_t const noAvailableProcessors,
         size_t temp = nApprox;
         for (int i3=0; i3<=x3; ++i3)
         {
-            if ( (n-temp)>=0 and (n-temp)<diff )  //if temp<n and temp is closer to n than previous estimate, update these values as best choice
+            if ( temp<=n and (n-temp)<diff )  //if temp<n and temp is closer to n than previous estimate, update these values as best choice
             {
                 diff = n-temp;
                 j2 = i2;

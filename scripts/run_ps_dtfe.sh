@@ -14,7 +14,7 @@
 #   (LAMINA_RESUME=0 starts over); <prefix>.runlog.lock refuses a second driver on the snapshot.
 
 set -uo pipefail
-# The batch driver is 'lamina run ps' (src/analysis/tool_run.cc): the options, knobs, outputs and logs above are
+# The batch driver is 'lamina run ps' (src/analysis/tools/tool_run.cc): the options, knobs, outputs and logs above are
 # its. This script hands its arguments over untouched ('make lamina' builds it; LAMINA_BIN names another lamina).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"   # the binaries and lamina live one level up

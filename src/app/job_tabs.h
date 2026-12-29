@@ -17,9 +17,9 @@
 #include <QStringList>
 #include <QWidget>
 
-#include "../analysis/jobqueue.h"
-#include "../analysis/jobs.h"
-#include "../analysis/runlog.h"
+#include "../analysis/jobs/jobqueue.h"
+#include "../analysis/jobs/jobs.h"
+#include "../analysis/runs/runlog.h"
 #include "job_lists.h"
 #include "looks.h"
 #include "shown_job.h"
@@ -172,7 +172,7 @@ public:
     // its own-file page
     void load_run_settings(const runlog::RunRecord& rec);
     std::optional<jobqueue::Built> run_again(const runlog::RunRecord& rec, const std::vector<std::string>& more, std::string& why) const;
-    // a failure banner's button (app_run._banner_action): job_kind is the kind of the job that failed
+    // a failure banner's button: job_kind is the kind of the job that failed
     void banner_action(const std::string& job_kind, const std::string& action);
     // a check line's link (check_list.h): the place it leads to, with the row or the tick the line is about; nothing starts
     void open_place(const std::string& to, const std::string& line);
@@ -181,7 +181,7 @@ public:
     // the data folder chosen in Settings
     void set_data_root(const std::string& root);
     std::string data_root_text() const;
-    // the first-run demo (app_menus.start_demo): the own-file page set to demo_spec
+    // the first-run demo: the own-file page set to demo_spec
     void load_demo(const jobs::CustomSpec& demo);
     // a job ended: a merged simulation appears everywhere (Data), new outputs, slices and planes
     void after_job(const std::string& job_kind);
@@ -280,6 +280,8 @@ private:
     void browse_file(QLineEdit* edit, const QString& title);
     void settings_at(int page, const std::string& row = "");
     void show_root_row();
+    void follow_page(int page);                      // (its scroll bar comes and goes)
+    void line_up_top();
     struct Marked {
         std::string question;          // the words that tell it from others (DiskAnswers)
         std::function<jobs::OnDisk(const std::string&)> of;       // what of its output a snapshot has, by its folder
@@ -359,7 +361,7 @@ private:
     QTabBar* tab_bar_;
     QTabWidget* tabs_;
     // data panel
-    QWidget* data_box_;
+    QWidget *data_box_, *data_room_;                     // (with the margins around it)
     QFormLayout* data_form_;
     ChoiceRadios* source_;             // the Grids tab's input: "tng" (the GRIDS page) or "file" (OWN)
     QLayout *root_row_, *snap_buttons_, *file_row_;

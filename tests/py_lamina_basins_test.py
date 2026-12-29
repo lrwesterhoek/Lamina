@@ -1,4 +1,4 @@
-"""lamina basins (src/analysis/tool_basins.cc) against a NumPy reference.
+"""lamina basins (src/analysis/tools/tool_basins.cc) against a NumPy reference.
 A random displacement field moves a 32^3 lattice of particles; its larger and smaller amplitudes are the later and the
 earlier snapshots, a cloud-in-cell grid each. Checked for every snapshot: the basins (steepest descent of the smoothed
 contrast), each void's heir, who lives on in it, the shares and volumes, the core's volume change, shift and contrast, the

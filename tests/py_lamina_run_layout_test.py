@@ -1,4 +1,4 @@
-"""One layout for every run (src/analysis/run_layout.h, tool_runs_grids.cc) and how Explore lists them (explore_runs.cc),
+"""One layout for every run (src/analysis/runs/run_layout.h, tool_runs_grids.cc) and how Explore lists them (explore_runs.cc),
 on a made-up data folder with every kind of run in it, new and old places, and on a small twin that is really run.
   * lamina runs list: every set of grids is found, wherever in its run it lies, one simulation per run, by kind of
     simulation, box and particles (finest first), redshift and grid; grids of solver files, reduced copies and

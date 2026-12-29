@@ -10,7 +10,6 @@
 #include <cstdlib>
 #include <future>
 #include <memory>
-#include <mutex>
 
 namespace snapshotrows
 {
@@ -115,16 +114,6 @@ inline hsize_t snapshotBlockRows()
     return n > 0 ? hsize_t( n ) : hsize_t( 1 ) << 21;
 }
 
-/* Any thread may end the run with an error while another is inside HDF5, which exit() takes down. A reader's calls hold
-   this gate, and a handler registered after HDF5's own, so that it runs before them, waits for the one under way and lets no
-   other start (recursive: a reader may end the run itself). (Never freed: exit() destroys statics.) */
-inline std::recursive_mutex &snapshotReadGate() { static std::recursive_mutex *const gate = new std::recursive_mutex; return *gate; }
-inline void snapshotReadsEndAtExit()
-{
-    static int const once = std::atexit( []() { snapshotReadGate().lock(); } );
-    (void)once;
-}
-
 /* The chosen datasets of every segment, block by block in the snapshot's order (file after file, species after species: the
    general reader's order). The block after the one in use is read on a thread of its own, so the disk works while the caller
    does. No other thread may call HDF5 meanwhile (its library is not thread-safe). */
@@ -149,8 +138,6 @@ public:
 
     SnapshotReader(std::vector<SnapshotSegment> const &s, std::vector<Column> const &c) : segs( s ), columns( c ), rows( snapshotBlockRows() )
     {
-        snapshotReadsEndAtExit();   // (the headers are read: HDF5's handlers are registered)
-        std::lock_guard<std::recursive_mutex> gate( snapshotReadGate() );
         name.assign( segs.size(), std::vector<std::string>( columns.size() ) );
         for (size_t i = 0; i < segs.size(); ++i)   // every shape before any row: a bad file ends the run here
         {
@@ -182,18 +169,13 @@ public:
             delete file;
         }
     }
-    ~SnapshotReader() { stop(); }
-    SnapshotReader(SnapshotReader const &) = delete;
-    SnapshotReader &operator=(SnapshotReader const &) = delete;
-
-    // waits for the read under way and closes the files: before the run ends inside a loop over next() (exit() takes HDF5
-    // down, and the read thread must not be in it then)
-    void stop()
+    ~SnapshotReader()
     {
         if ( pending.valid() ) pending.wait();
-        std::lock_guard<std::recursive_mutex> gate( snapshotReadGate() );
         closeSegment();
     }
+    SnapshotReader(SnapshotReader const &) = delete;
+    SnapshotReader &operator=(SnapshotReader const &) = delete;
 
     // the next block, valid until the next call; null at the end
     Block const *next()
@@ -238,7 +220,6 @@ private:
     }
     std::string read(Block &b)
     {
-        std::lock_guard<std::recursive_mutex> gate( snapshotReadGate() );
         b.n = 0;
         if ( seg < segs.size() and lo >= segs[seg].rows ) { closeSegment(); ++seg; lo = 0; }
         if ( seg >= segs.size() ) return "";

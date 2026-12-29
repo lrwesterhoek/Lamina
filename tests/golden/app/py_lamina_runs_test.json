@@ -209,8 +209,8 @@
   "  [ ] Coarse",
   "  text < 0.1 GB",
   "text 2,000 GB free",
-  "button Add to queue  (grey)",
   "button Cancel",
+  "button Add to queue  (grey)",
   "text Move 5 files (< 0.1 GB) of ps_output in",
   "  | <TMP>/root/TNG/TNG100-3-Dark/snapdir_099",
   "  | to the Trash?",
@@ -241,8 +241,8 @@
   "  [ ] Fast-read",
   "  text < 0.1 GB",
   "text 2,000 GB free",
-  "button Add to queue  (grey)",
-  "button Cancel"
+  "button Cancel",
+  "button Add to queue  (grey)"
  ],
  "the Runs tab: its Voids column": [
   "no catalogue: none",
@@ -266,8 +266,8 @@
   "    tip: Would leave less than 100 GB free",
   "  text < 0.1 GB",
   "text 50.0 GB free",
-  "button Add to queue  (grey)",
-  "button Cancel"
+  "button Cancel",
+  "button Add to queue  (grey)"
  ],
  "the Runs tab: the missing files of several runs": [
   "text 2 runs",
@@ -312,8 +312,8 @@
   "  [ ] Fast-read",
   "  text < 0.1 GB",
   "text 2,000 GB free",
-  "button Add to queue  (grey)",
   "button Cancel",
+  "button Add to queue  (grey)",
   "Void catalogue: TNG50-3-Dark snapshot 067 (PS-DTFE, ps_output)",
   "Mean-field grids: TNG50-3-Dark snapshot 067 (ps_output) (+ potential φ, Q-criterion)",
   "Void catalogue: TNG50-3-Dark snapshot 033 (PS-DTFE, ps_output)"

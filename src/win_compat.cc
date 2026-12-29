@@ -9,6 +9,7 @@
 #ifdef _WIN32
 
 #include "posix_compat.h"
+#include "env_knobs.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -293,8 +294,7 @@ int spawn_impl(pid_t* pid, const char* file, bool search, const posix_spawn_file
         const std::string kind = wrapper_kind(exe);
         if (!kind.empty()) {
             const std::string repo = dir_of(dir_of(exe));
-            const char* lb = std::getenv("LAMINA_BIN");
-            const std::string lamina = spawn_resolve(lb && *lb ? lb : repo + "/lamina", false);
+            const std::string lamina = spawn_resolve(Env::text("LAMINA_BIN", repo + "/lamina"), false);
             if (lamina.empty()) return ENOENT;
             std::vector<std::string> n = {lamina, "run", kind, "--as", args[0], "--"};
             n.insert(n.end(), args.begin() + 1, args.end());

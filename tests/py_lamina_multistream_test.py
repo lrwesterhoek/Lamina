@@ -1,4 +1,4 @@
-"""lamina multistream (src/analysis/tool_multistream.cc, sheet_count.cc): the share of the volume with three streams or more,
+"""lamina multistream (src/analysis/tools/tool_multistream.cc, sheet_count.cc): the share of the volume with three streams or more,
 counted at points, against NumPy, which looks for every tetrahedron around every point.
   * a wave along one axis: the streams at a point are the lattice's steps that cover it.
   * waves along three axes on a lattice, and from a glass: every tetrahedron of the sheet.

@@ -12,6 +12,8 @@
 
 #include <algorithm>
 
+#include "app_style.h"
+
 namespace lamina::app {
 
 namespace {
@@ -21,10 +23,9 @@ constexpr int kRowsShown = 3;                           // of the table; more of
 AnswerStrip::AnswerStrip(QWidget* parent) : QWidget(parent) {
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(0, 0, 0, 0);
-    v->setSpacing(4);
     auto line = [&](QWidget*& row, QLabel*& text) {
         row = new QWidget;
-        auto* h = new QHBoxLayout(row);
+        auto* h = beside(row);
         h->setContentsMargins(0, 0, 0, 0);
         text = new QLabel;
         text->setWordWrap(true);

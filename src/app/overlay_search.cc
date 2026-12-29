@@ -17,10 +17,10 @@
 #include <unistd.h>
 #endif
 
-#include "../analysis/explore_data.h"
-#include "../analysis/machine.h"
-#include "../analysis/proc.h"
-#include "../analysis/util.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/runs/machine.h"
+#include "../analysis/base/proc.h"
+#include "../analysis/base/util.h"
 #include "../memory_budget.h"
 #include "explore_voids_ui.h"
 

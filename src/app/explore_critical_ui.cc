@@ -1,4 +1,5 @@
 #include "explore_critical_ui.h"
+#include "app_style.h"
 #include "explore_rows.h"
 #include "overlay_style.h"
 #include "text.h"
@@ -19,7 +20,6 @@
 #include <QPushButton>
 #include <QThreadPool>
 #include <QTimer>
-#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -28,12 +28,13 @@
 #include <filesystem>
 #include <map>
 
-#include "../analysis/critical.h"
-#include "../analysis/explore_data.h"
-#include "../analysis/explore_view.h"
-#include "../analysis/json_get.h"
-#include "../analysis/npstats.h"
-#include "../analysis/util.h"
+#include "../analysis/voids/critical.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_view.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/base/npstats.h"
+#include "../analysis/base/util.h"
+#include "../env_knobs.h"
 
 namespace lamina::app {
 
@@ -154,7 +155,7 @@ std::string crit_field(const std::string& f) {
 }
 
 // ---------------------------------------------------------------------------------------------- the distributions
-// The PDF and CDF of nu per kind of the points drawn (explore_critical.CritDistDialog), painted: 40 bins over the
+// The PDF and CDF of nu per kind of the points drawn, painted: 40 bins over the
 // 0.5-99.5 percentiles (padded 5%), a CDF step per kind, a legend with the counts and means.
 struct Distributions {
     struct Kind {
@@ -378,15 +379,10 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
     tick_->setToolTip(kTip);
     auto* row = new WrapRow;
     for (int k = 0; k < 4; k++) {
-        auto* b = new QToolButton;
-        b->setText(QString::fromUtf8(kKindGlyph[k]) + " " + kKindLabel[k]);
-        b->setCheckable(true);
+        auto* b = new QCheckBox(QString::fromUtf8(kKindGlyph[k]) + " " + kKindLabel[k]);
         b->setChecked(true);
         const auto& c = look::kCritical[size_t(k)].rgb;
-        b->setStyleSheet(QString("QToolButton:checked { font-weight: bold } QToolButton:checked:enabled { color: rgb(%1,%2,%3) }")
-                             .arg(c[0])
-                             .arg(c[1])
-                             .arg(c[2]));
+        b->setProperty(AppStyle::kInk, QColor(c[0], c[1], c[2]));      // (of its marks)
         row->addWidget(b);
         kind_[size_t(k)] = b;
     }
@@ -437,7 +433,7 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
         request();
         redraw();
     });
-    for (auto* b : kind_) connect(b, &QToolButton::toggled, this, redraw);
+    for (auto* b : kind_) connect(b, &QCheckBox::toggled, this, redraw);
     connect(box_, &QCheckBox::toggled, this, redraw);
     connect(persist_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, redraw);
     connect(smooth_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, redraw] {
@@ -567,13 +563,13 @@ void CritPanel::request() {
     start_search(now_);
 }
 
-// Luuk's choice of 16 Dec (item 4): the critical points of the map shown (its field, at the voids' smoothing) found
+// the critical points of the map shown (its field, at the voids' smoothing) found
 // while they are not ticked, so that ticking them draws at once (lamina critical keeps them on disk too); while they are
 // ticked, those of the map's next smoothing the way it was last stepped, of the next output and of the smoothing on the
 // other side. On a lower priority, only when nothing else searches, no DTFE run is going and they fit the free memory
 // with room to spare.
 bool CritPanel::ahead(std::shared_ptr<const ex::OutputSet> next, double step) {
-    if (!out_ || !why_not().empty() || std::getenv("LAMINA_NO_OVERLAYS_AHEAD")) return false;
+    if (!out_ || !why_not().empty() || Env::flag("LAMINA_NO_OVERLAYS_AHEAD")) return false;
     std::vector<Target> wanted;
     if (!tick_->isChecked()) {
         wanted.push_back(now_);

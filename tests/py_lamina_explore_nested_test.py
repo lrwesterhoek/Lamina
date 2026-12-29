@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""The figure grid's nested zoom geometry in C++ ('lamina explore nested', src/analysis/explore_nested.*) against
-tests/reference/gui/explore_grid.py: the steps' snake order, a dragged rectangle made a square, a step's region snapped to whole
-cells of its grid (square and oblong grids, a parent narrower than one cell), the plane sampled over a square, the
-regions step by step, the gaps, the squares and lines between the panels -- equal, not just close, on many random cases.
+"""The figure grid's nested zoom geometry ('lamina explore nested', src/analysis/explore/explore_nested.*) against stored answers
+(tests/golden/answers/py_lamina_explore_nested_test.json.xz, _answers.py) on many random cases: the steps' snake order, a dragged
+rectangle made a square, a step's region snapped to whole cells of its grid (square and oblong grids, a parent narrower than
+one cell), the plane sampled over a square, the regions step by step, the gaps, the squares and lines between the panels.
 The panels' labels: tests/golden/app/py_lamina_explore_nested_test.json.
 Usage:  python3 tests/py_lamina_explore_nested_test.py   (needs make lamina; exit 0 = pass)"""
 
@@ -13,14 +13,16 @@ from pathlib import Path
 
 import numpy as np
 
+from _answers import Answers
 from _app_golden import AppGolden
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, setup, summary
 
-TMP = Path(setup("lamina_explore_nested_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_nested_", paths=("python", "tests"), mpl_agg=True))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 RNG = np.random.default_rng(7)
 words = AppGolden("py_lamina_explore_nested_test", TMP)
+answers = Answers("py_lamina_explore_nested_test", TMP, packed=True)
 
 
 def nested(reqs):
@@ -35,110 +37,75 @@ def nested(reqs):
     return out
 
 
-def EG():
-    import explore  # noqa: F401  (explore imports explore_grid: in this order, as the launcher does)
-    import explore_grid
-    return explore_grid
+def random_squares(n):
+    """n random rectangles, and the squares made of them."""
+    rects = [list(map(float, sorted(RNG.random(2)) + sorted(RNG.random(2)))) for _ in range(n)]
+    squares = nested([{"op": "square", "rect": q} for q in rects])
+    return rects, squares
 
 
 def t_order_square_gap():
-    eg = EG()
     dims = [(r, c) for r in range(1, 5) for c in range(1, 5)]
-    rects = [sorted(RNG.random(2)) + sorted(RNG.random(2)) for _ in range(200)]
-    rects += [[0.4, 0.4, 0.2, 0.2], [0.0, 1.0, 0.0, 1.0], [0.9, 1.0, 0.0, 0.05]]
+    rects = [[0.4, 0.4, 0.2, 0.2], [0.0, 1.0, 0.0, 1.0], [0.9, 1.0, 0.0, 0.05]]
     gaps = [(z, m, T) for z in (True, False) for m in (True, False) for T in (1, 16, 100, 256, 1023, 1024, 4096)]
-    out = nested([{"op": "order", "rows": r, "cols": c} for r, c in dims]
-                 + [{"op": "square", "rect": list(map(float, q))} for q in rects]
-                 + [{"op": "gap", "zoom": z, "merged": m, "T": T} for z, m, T in gaps])
-    k = 0
-    for r, c in dims:
-        assert out[k] == eg.zoom_order(r, c), (r, c, out[k])
-        k += 1
-    for q in rects:
-        assert tuple(out[k]) == eg.zoom_square(*map(float, q)), (q, out[k])
-        k += 1
-    for z, m, T in gaps:
-        want = eg.grid_gap({"zoom": {"x": 1} if z else None, "merged": m}, T)
-        assert out[k] == want, (z, m, T, out[k], want)
-        k += 1
+    order = nested([{"op": "order", "rows": r, "cols": c} for r, c in dims])
+    square = nested([{"op": "square", "rect": q} for q in rects])
+    gap = nested([{"op": "gap", "zoom": z, "merged": m, "T": T} for z, m, T in gaps])
+    answers.hold("order", {f"{r} x {c}": o for (r, c), o in zip(dims, order)})
+    more = random_squares(200)
+    answers.hold("square", [[*q, *o] for q, o in zip(rects + more[0], square + more[1])])
+    answers.hold("gap", [[*g, o] for g, o in zip(gaps, gap)])
 
 
 def t_regions():
-    eg = EG()
     cases = []
-    for _ in range(600):
+    rels = random_squares(600)[1] + [[1 / 3, 2 / 3, 1 / 3, 2 / 3]]
+    for rel in rels[:-1]:
         a, b = sorted(RNG.random(2)), sorted(RNG.random(2))
-        parent = (float(a[0]), float(a[1]), float(b[0]), float(b[1]))
+        parent = list(map(float, (*a, *b)))
         if RNG.random() < 0.2:                       # a tiny parent: narrower than one cell
             u = float(RNG.random() * 0.99)
-            parent = (u, u + 0.001, u, u + 0.002)
-        rel = eg.zoom_square(*map(float, sorted(RNG.random(2)) + sorted(RNG.random(2))))
+            parent = [u, u + 0.001, u, u + 0.002]
         n0 = int(RNG.choice([4, 8, 16, 33, 64, 256, 1024, 4096]))
         n1 = n0 if RNG.random() < 0.6 else int(RNG.choice([8, 17, 48, 512, 2048]))
-        cases.append((parent, rel, (n0, n1) if RNG.random() < 0.9 else None))
-    cases.append(((0, 1, 0, 1), eg.ZOOM_DEFAULT, (16, 16)))
-    out = nested([{"op": "region", "parent": list(p), "rel": list(r), "shape": list(s) if s else None}
-                  for p, r, s in cases])
-    for (p, r, s), o in zip(cases, out):
-        reg, cells = eg.zoom_region(p, r, s)
-        assert tuple(o["region"]) == tuple(reg), (p, r, s, o, reg)
-        assert (o["cells"] is None) == (cells is None) and (cells is None or tuple(o["cells"]) == tuple(cells)), \
-            (p, r, s, o, cells)
-    rels_sets = []
+        cases.append({"op": "region", "parent": parent, "rel": rel, "shape": [n0, n1] if RNG.random() < 0.9 else None})
+    cases.append({"op": "region", "parent": [0, 1, 0, 1], "rel": rels[-1], "shape": [16, 16]})
+    out = nested(cases)
+    answers.hold("region", [[*o["region"], *(o["cells"] or [])] for o in out])
+    steps = []
     for _ in range(40):
         n = int(RNG.integers(1, 9))
-        rels_sets.append([None] + [None if RNG.random() < 0.3 else
-                                   eg.zoom_square(*map(float, sorted(RNG.random(2)) + sorted(RNG.random(2))))
-                                   for _ in range(n - 1)])
-    out = nested([{"op": "regions", "rels": [None if x is None else list(x) for x in rels]} for rels in rels_sets])
-    for rels, o in zip(rels_sets, out):
-        assert [tuple(x) for x in o] == [tuple(x) for x in eg.zoom_regions(rels)], (rels, o)
+        steps.append([None] + [None if RNG.random() < 0.3 else q for q in random_squares(n - 1)[1]])
+    out = nested([{"op": "regions", "rels": rels} for rels in steps])
+    answers.hold("regions", out)
 
 
 def t_sample():
-    eg = EG()
     cases = []
     for _ in range(30):
         n0, n1 = int(RNG.integers(1, 40)), int(RNG.integers(1, 40))
         plane = RNG.standard_normal((n0, n1))
         a, b = sorted(RNG.random(2)), sorted(RNG.random(2))
-        cases.append((plane, (float(a[0]), float(a[1]), float(b[0]), float(b[1])), int(RNG.integers(1, 30))))
-    out = nested([{"op": "sample", "plane": p.ravel().tolist(), "n0": p.shape[0], "n1": p.shape[1],
-                   "region": list(r), "res": res} for p, r, res in cases])
-    for (p, r, res), o in zip(cases, out):
-        want = eg.sample_region(p, r, res)
-        assert np.array_equal(np.asarray(o).reshape(res, res), want), (r, res)
+        cases.append({"op": "sample", "plane": plane.ravel().tolist(), "n0": n0, "n1": n1, "region": list(map(float, (*a, *b))), "res": int(RNG.integers(1, 30))})
+    out = nested(cases)
+    answers.hold("sample", [np.array(o) for o in out])
 
 
 def t_links():
-    eg = EG()
-    reqs, wants = [], []
+    reqs = []
     for _ in range(80):
         rows, cols = int(RNG.integers(1, 4)), int(RNG.integers(1, 4))
-        order = eg.zoom_order(rows, cols)
         T = int(RNG.choice([64, 256, 1000, 1024]))
-        regions, items = [None] * (rows * cols), [None] * (rows * cols)
-        reg = (0.0, 1.0, 0.0, 1.0)
-        for k, cell in enumerate(order):
-            if k:
-                reg = eg.zoom_region(reg, eg.zoom_square(*map(float, sorted(RNG.random(2)) + sorted(RNG.random(2)))),
-                                     (64, 64))[0]
+        order, gap, steps = nested([{"op": "order", "rows": rows, "cols": cols}, {"op": "gap", "zoom": True, "merged": False, "T": T},
+                                    {"op": "regions", "rels": [None, *random_squares(rows * cols - 1)[1]]}])
+        regions = [None] * (rows * cols)
+        for cell, reg in zip(order, steps):
             if RNG.random() < 0.85:
                 regions[cell] = reg
-                items[cell] = {"img": np.zeros((T, T)), "region": reg}
-        if not any(items):
-            continue
-        req = {"zoom": {"order": order}, "cols": cols, "rows": rows, "merged": False}
-        gap = eg.grid_gap(req, T)
-        reqs.append({"op": "links", "order": order, "cols": cols, "T": T, "gap": gap,
-                     "regions": [None if r is None else list(r) for r in regions]})
-        wants.append(eg.grid_zoom_links(req, items, max_tile=T))
+        if any(regions):
+            reqs.append({"op": "links", "order": order, "cols": cols, "T": T, "gap": gap, "regions": regions})
     out = nested(reqs)
-    for o, w in zip(out, wants):
-        assert [tuple(x) for x in o["rects"]] == [tuple(x) for x in w["rects"]], (o, w)
-        assert [tuple(x) for x in o["lines"]] == [tuple(x) for x in w["lines"]], (o, w)
-        assert [tuple(x) for x in o["tiles"]] == [tuple(x) for x in w["tiles"]], (o, w)
-        assert (o["T"], o["gap"]) == (w["T"], w["gap"])
+    answers.hold("links", out)
 
 
 def t_labels():
@@ -150,9 +117,9 @@ def t_labels():
 
 
 if __name__ == "__main__":
-    check("explore nested: order, square, gap", t_order_square_gap)
-    check("explore nested: regions on whole cells", t_regions)
-    check("explore nested: sampled squares", t_sample)
-    check("explore nested: links", t_links)
+    answers.check("explore nested: order, square, gap", t_order_square_gap)
+    answers.check("explore nested: regions on whole cells", t_regions)
+    answers.check("explore nested: sampled squares", t_sample)
+    answers.check("explore nested: links", t_links)
     words.check("explore nested: the steps' labels", t_labels)
     raise SystemExit(summary())

@@ -12,12 +12,12 @@
 #include <QLocale>
 #include <QProcess>
 #include <QPushButton>
-#include <QResizeEvent>
 #include <QStringList>
 #include <QRegularExpression>
 #include <QVBoxLayout>
 
-#include "../analysis/jobs.h"
+#include "../analysis/jobs/jobs.h"
+#include "app_style.h"
 #include "widgets.h"
 #include "wrap_row.h"
 
@@ -120,22 +120,10 @@ RowText::RowText(const char* name) {
     setAlignment(Qt::AlignLeft | Qt::AlignTop);
 }
 
-void RowText::set(const QString& text) {
-    setText(text);
-    updateGeometry();
-}
-
-QSize RowText::sizeHint() const { return {400, std::max(fontMetrics().height(), heightForWidth(width()))}; }
-
-void RowText::resizeEvent(QResizeEvent* e) {
-    QLabel::resizeEvent(e);
-    if (e->size().width() != e->oldSize().width()) updateGeometry();
-}
-
 // ---------------------------------------------------------------- the window
 SimWindow::SimWindow(QWidget* parent, const QString& title) : QDialog(parent) {
     setWindowTitle(title);
-    column_ = new QVBoxLayout(this);
+    column_ = boxes(this);
 }
 
 QLabel* SimWindow::add_text() {
@@ -174,7 +162,7 @@ jobqueue::Built SimWindow::built() const {
 
 void SimWindow::add_footer(const std::vector<QPushButton*>& left, const std::vector<QPushButton*>& finished) {
     left_ = left, finished_only_ = finished;
-    line_ = new QLabel;
+    line_ = new SignLabel;
     line_->setObjectName("line");
     line_->setWordWrap(true);
     line_->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -193,7 +181,7 @@ void SimWindow::add_footer(const std::vector<QPushButton*>& left, const std::vec
         say_queued(b);
     });
     auto* close = make_button("close", "Close", "", [this] { reject(); });
-    auto* row = new QHBoxLayout;
+    auto* row = beside();
     for (QPushButton* b : left) row->addWidget(b);
     row->addStretch(1);
     for (QPushButton* b : {close, queue_, run_}) row->addWidget(b);
@@ -244,7 +232,7 @@ void SimWindow::refresh() {
     const bool other = busy && busy();
     if (can && other) lines << "Another job is running: use Add to queue";
     if (!message_.isEmpty()) lines << message_;
-    line_->setText(lines.join('\n'));
+    line_->say(lines.join('\n'));
     run_->setEnabled(can && !other && start_job);
     queue_->setEnabled(can && queue_job);
     for (QPushButton* b : finished_only_) b->setVisible(f.finished && now.empty() && (f.next.empty() || std::find(f.next.begin(), f.next.end(), b) != f.next.end()));
@@ -263,11 +251,25 @@ void SimWindow::say(const QString& message, std::function<bool()> holds) {
     refresh();
 }
 
+int SimWindow::needed() {
+    // (from the inside out: a box says its new height only once its own rows are laid out)
+    const auto inside = findChildren<QWidget*>();
+    for (auto w = inside.rbegin(); w != inside.rend(); ++w)
+        if ((*w)->layout()) (*w)->layout()->activate();
+    layout()->activate();
+    const int h = layout()->totalHeightForWidth(width());
+    return h < 0 ? layout()->totalSizeHint().height() : h;
+}
+
 void SimWindow::fit(bool shrink) {
-    for (int i = 0; i < 2; ++i) layout()->activate();       // (a second time for the row texts, whose width the first one sets)
-    int h = layout()->totalHeightForWidth(width());
-    if (h < 0) h = layout()->totalSizeHint().height();
-    if (h > height() || (shrink && h < height())) resize(width(), h);
+    const int h = needed();
+    setMinimumHeight(h);                             // (and higher when it is made so narrow that its texts wrap: resizeEvent)
+    if (shrink && h < height()) resize(width(), h);
+}
+
+void SimWindow::resizeEvent(QResizeEvent* e) {
+    QDialog::resizeEvent(e);
+    if (e->size().width() != e->oldSize().width()) setMinimumHeight(needed());
 }
 
 bool SimWindow::event(QEvent* e) {
@@ -279,6 +281,7 @@ bool SimWindow::event(QEvent* e) {
 void SimWindow::showEvent(QShowEvent* e) {
     look_again();
     refresh();
+    if (!std::exchange(seen_, true)) fit(true);      // (its first texts asked for more room, before their width was known)
     QDialog::showEvent(e);
 }
 

@@ -1,5 +1,4 @@
-// The job tabs (job_tabs.h): the left pane, what is on disk, the reactions to a change and the refresh, as
-// tests/reference/gui/app.py and app_tabs.py do them.
+// The job tabs (job_tabs.h): the left pane, what is on disk, the reactions to a change and the refresh.
 #include "job_tabs.h"
 
 #include <algorithm>
@@ -29,6 +28,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSpinBox>
 #include <QHeaderView>
@@ -40,17 +40,19 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
-#include "../analysis/jobqueue.h"
-#include "../analysis/jobs_detail.h"
-#include "../analysis/launcher_text.h"
-#include "../analysis/preset_needs.h"
-#include "../analysis/run_layout.h"
-#include "../analysis/tng_columns.h"
-#include "../analysis/util.h"
+#include "../analysis/jobs/jobqueue.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/jobs/launcher_text.h"
+#include "../analysis/jobs/preset_needs.h"
+#include "../analysis/runs/run_layout.h"
+#include "../analysis/grids/tng_columns.h"
+#include "../analysis/base/util.h"
 #include "folders.h"
 #include "run_logs.h"
 #include "run_panel.h"
 #include "setup_dialog.h"
+#include "app_style.h"
+#include "view_line.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -62,12 +64,12 @@ const char* const kTabNames[5] = {"data", "grids", "custom", "plots", "explore"}
 namespace {
 
 QColor check_color(const std::string& level) {
-    if (level == "error" || level == "later") return QColor("#c62828");
-    if (level == "warning") return QColor("#b26a00");
-    if (level == "ok") return QColor("#2e7d32");
+    if (level == "error" || level == "later") return QColor(colours::kWrong);
+    if (level == "warning") return QColor(colours::kLookOut);
+    if (level == "ok") return QColor(colours::kDone);
     return QColor("gray");
 }
-const QColor kOkColor("#2e7d32"), kMergedColor("#2e7d32"), kChunksColor("#b26a00");
+const QColor kOkColor(colours::kDone), kMergedColor(colours::kDone), kChunksColor(colours::kLookOut);
 
 std::string n3(int64_t n) { return jobs::detail::snap3(n); }
 std::string plural(int64_t n) { return n != 1 ? "s" : ""; }
@@ -100,12 +102,20 @@ JobTabs::JobTabs(RunPanel* panel, QSettings* settings, QWidget* parent)
     });
     auto* lv = new QVBoxLayout(this);
     lv->setContentsMargins(0, 0, 0, 0);
+    lv->setSpacing(0);
     tab_bar_ = new QTabBar;
     tab_bar_->setDrawBase(false);
-    const int align = style()->styleHint(QStyle::SH_TabBar_Alignment, nullptr, tab_bar_);
-    lv->addWidget(tab_bar_, 0, Qt::Alignment(align) | Qt::AlignTop);
-    data_box_ = build_data_panel();
-    lv->addWidget(data_box_);             // (its rows' height at this width: the tabs under it take the rest)
+    auto* bar = beside();           // (beside the line over Explore's picture)
+    bar->setContentsMargins(sizes::kInside, sizes::kInside, sizes::kInside, 0);
+    bar->addWidget(tab_bar_);
+    bar->addStretch(1);
+    bar->addSpacerItem(new QSpacerItem(0, ViewLine::first_height(fontMetrics())));
+    lv->addLayout(bar);
+    data_box_ = build_data_panel();        // (its rows' height at this width: the tabs under it take the rest)
+    data_room_ = new QWidget;
+    auto* top = new QVBoxLayout(data_room_);
+    top->addWidget(data_box_);
+    lv->addWidget(data_room_);
     tabs_ = new QTabWidget;
     tabs_->addTab(app::scroll(build_data_tab()), "Data");
     tabs_->addTab(app::scroll(build_grids_tab()), "Grids");
@@ -122,6 +132,7 @@ JobTabs::JobTabs(RunPanel* panel, QSettings* settings, QWidget* parent)
         if (i == OWN) continue;                 // (the Grids tab's other page)
         tab_bar_->addTab(tabs_->tabText(i));
     }
+    for (int i = 0; i < tabs_->count(); i++) follow_page(i);
     connect(tab_bar_, &QTabBar::currentChanged, this, [this](int b) { tabs_->setCurrentIndex(page_of_bar(b)); });
     connect(tabs_, &QTabWidget::currentChanged, this, [this](int page) {
         if (page == GRIDS || page == OWN) {
@@ -130,6 +141,7 @@ JobTabs::JobTabs(RunPanel* panel, QSettings* settings, QWidget* parent)
         }
         const QSignalBlocker block(tab_bar_);
         tab_bar_->setCurrentIndex(bar_of_page(page));
+        line_up_top();
     });
     source_->on_changed.push_back([this] { tabs_->setCurrentIndex(source_->value() == "file" ? OWN : GRIDS); });
     lv->addWidget(tabs_, 1);
@@ -187,6 +199,20 @@ void JobTabs::set_explore(QWidget* controls) {
     tabs_->removeTab(EXPLORE);
     delete old;
     tabs_->insertTab(EXPLORE, app::scroll(controls), "Explore");
+    follow_page(EXPLORE);
+}
+
+// The box over the tabs ends where the boxes of the page do: left of the page's scroll bar, while that takes room
+void JobTabs::line_up_top() {
+    const auto* page = qobject_cast<QScrollArea*>(tabs_->currentWidget());
+    const QScrollBar* bar = page ? page->verticalScrollBar() : nullptr;
+    const bool room = bar && bar->maximum() > bar->minimum() && !bar->style()->styleHint(QStyle::SH_ScrollBar_Transient, nullptr, bar);
+    data_room_->layout()->setContentsMargins(sizes::kInside, sizes::kInside, sizes::kInside + (room ? bar->sizeHint().width() : 0),
+                                             sizes::kBetween - sizes::kInside);
+}
+void JobTabs::follow_page(int page) {
+    if (const auto* area = qobject_cast<QScrollArea*>(tabs_->widget(page))) connect(area->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this] { line_up_top(); });
+    line_up_top();
 }
 
 void JobTabs::start() {
@@ -211,7 +237,6 @@ void JobTabs::start() {
     checkable(snap_list_);
     checkable_view(d_table_);
     checkable(p_sims_);
-    checkable(fig_list_);
     fit_forms(this);
     grow_fields(this);
     snap_list_->addItem("099");                              // (room for eight like it, until the disk has said which there are)
@@ -333,7 +358,7 @@ void JobTabs::fill_sims() {
     for (const auto& s : jobs::tng_simulations())
         if (!jobs::detail::contains(sims, s)) (sims_ && jobs::detail::contains(sims_->begun, s) ? here : others).push_back(s);
     for (auto* part : {&here, &others}) {
-        std::sort(part->begin(), part->end(), jobs::sim_less);
+        std::sort(part->begin(), part->end(), sim_less);
         if (part == &others && !here.empty() && !others.empty()) d_sim_->insertSeparator(d_sim_->count());
         for (const auto& s : *part) d_sim_->addItem(qs(s));
     }
@@ -355,7 +380,7 @@ void JobTabs::fill_more_sims() {
     const size_t ticked = order.size();
     for (const auto& s : sims)
         if (s != sim && !jobs::detail::contains(order, s)) order.push_back(s);
-    std::stable_sort(order.begin() + long(ticked), order.end(), jobs::sim_less);
+    std::stable_sort(order.begin() + long(ticked), order.end(), sim_less);
     for (size_t i = 0; i < order.size(); i++) {
         auto* it = new QListWidgetItem(qs(order[i]));
         it->setData(Qt::UserRole, qs(order[i]));
@@ -586,6 +611,7 @@ void JobTabs::fill_data_table() {
             std::vector<QTableWidgetItem*> cells = {first, new QTableWidgetItem(z ? zt : "?"),
                                                     new QTableWidgetItem(qs(state_text(st.chunks, st.merged, st.of))),
                                                     new QTableWidgetItem(qs(state_text(st.gc_chunks, st.gc_merged, st.gc_of)))};
+            cells[1]->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
             const std::pair<int64_t, bool> states[4] = {{0, false}, {0, false}, {st.chunks, st.merged},
                                                          {st.gc_chunks, st.gc_merged}};
             for (int c = 0; c < 4; c++) {
@@ -685,7 +711,7 @@ void JobTabs::show_root_row() {
     const bool shown = tab == DATA || (tab != OWN && no_sims_);
     root_name_->set_full_text(root_.empty() ? QString("none") : qs(root_));
     data_form_->setRowVisible(root_row_, shown);
-    data_box_->setVisible(shown || tab != EXPLORE);      // (its only row)
+    data_room_->setVisible(shown || tab != EXPLORE);     // (its only row)
 }
 
 void JobTabs::own_file_changed() {

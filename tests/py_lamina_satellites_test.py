@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina satellites (src/analysis/tool_satellites.cc) on the designed orbits of tests/_satellite_sim.py,
+"""Tests for ./lamina satellites (src/analysis/tools/tool_satellites.cc) on the designed orbits of tests/_satellite_sim.py,
 against Python's own numbers from the tree files:
   * the hosts (FoF centrals with an M200 of --host-min-particles) and their satellites: FoF members, and distinct
     halos less massive than a host within --x-max of its R200 (the nearest in units of R200), the particle cut on the

@@ -35,13 +35,15 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
-#include "../analysis/ascii.h"
-#include "../analysis/jobs.h"
-#include "../analysis/json_get.h"
-#include "../analysis/proc.h"
-#include "../analysis/run_layout.h"
-#include "../analysis/run_plan.h"
-#include "../analysis/util.h"
+#include "../analysis/base/ascii.h"
+#include "../analysis/base/h5util.h"
+#include "../analysis/jobs/jobs.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/base/proc.h"
+#include "../analysis/runs/run_layout.h"
+#include "../analysis/jobs/run_plan.h"
+#include "../analysis/base/util.h"
+#include "app_style.h"
 #include "missing_files.h"
 #include "run_logs.h"
 #include "wrap_row.h"
@@ -89,8 +91,8 @@ namespace {
 struct StateLook {
     const char *text, *colour;
 };
-constexpr StateLook kStates[] = {{"✔ ok", "#2e7d32"}, {"⚠ out of date", "#b26a00"}, {"✖ failed", "#c62828"}, {"⏸ resumable", "#b26a00"},
-                                 {"▶ running", "#2e7d32"}};       // (in the order of RunState)
+constexpr StateLook kStates[] = {{"✔ ok", colours::kDone}, {"⚠ out of date", colours::kLookOut}, {"✖ failed", colours::kWrong}, {"⏸ resumable", colours::kLookOut},
+                                 {"▶ running", colours::kDone}};       // (in the order of RunState)
 
 // 'PS-DTFE Exact, curved cells, per-stream, window, slice, caustics, GPU, double': from the command of its log, else as far as
 // the settings file beside the grids tells
@@ -148,8 +150,8 @@ std::shared_ptr<ex::OutputSet> place_of(const rl::RunRecord& r, const std::strin
     double box = run->box;
     if (r.snap) {
         const std::string file = dir + "/combined_" + snap3(*r.snap) + ".hdf5";
-        o->redshift = ex::header_value(file, "Redshift");
-        if (const auto b = box > 0 ? std::nullopt : ex::header_value(file, "BoxSize")) box = *b / 1000;
+        o->redshift = h5::file_value(file, "Redshift");
+        if (const auto b = box > 0 ? std::nullopt : h5::file_value(file, "BoxSize")) box = *b / 1000;
     }
     if (box > 0) o->box = ex::Box{{0, 0, 0}, {box, box, box}};
     return o;
@@ -292,7 +294,7 @@ std::pair<std::string, std::string> void_state_of(const std::string& density, co
 }
 
 // the state again only when the grid, the folder beside it or the catalogue cache changed: the rescan otherwise starts
-// one 'lamina voids --status' process per run every time (DJ-6)
+// one 'lamina voids --status' process per run every time
 std::mutex g_void_memo_lock;
 std::map<std::string, std::pair<std::string, std::pair<std::string, std::string>>> g_void_memo;   // key -> (stamp, state)
 
@@ -374,7 +376,7 @@ std::vector<RunRow> find_rows(const std::string& root, const std::vector<std::st
 RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Folders opened, QWidget* parent)
     : QWidget(parent), data_root_(std::move(data_root)), extra_dirs_(std::move(extra_dirs)), opened_(std::move(opened)) {
     auto* v = new QVBoxLayout(this);
-    auto* top = new QHBoxLayout;
+    auto* top = beside();
     filter_ = new QLineEdit;
     filter_->setPlaceholderText("Filter, e.g. twin 1024 curved");
     filter_->setClearButtonEnabled(true);
@@ -406,6 +408,7 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Fol
     split->addWidget(detail_);
     split->setStretchFactor(0, 3);
     split->setStretchFactor(1, 2);
+    split->setHandleWidth(sizes::kRow);
     v->addWidget(split, 1);
 
     auto* btns = new WrapRow;
@@ -579,7 +582,7 @@ void RunsTab::draw(int row, size_t line) {
             it->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         if (c == C_VOIDS) {
             const std::string& s = l.void_state;
-            it->setData(Qt::ForegroundRole, s.empty() ? QVariant() : QBrush(QColor(s == "cached" ? "#2e7d32" : s == "stale" ? "#b26a00" : "gray")));
+            it->setData(Qt::ForegroundRole, s.empty() ? QVariant() : QBrush(QColor(s == "cached" ? colours::kDone : s == "stale" ? colours::kLookOut : "gray")));
             it->setToolTip(q(l.void_why));
         }
         if (c == C_STATUS) {
@@ -840,7 +843,8 @@ void RunsTab::to_trash(const std::vector<std::string>& files) {
 RunsWindow::RunsWindow(RunsTab* table, QWidget* parent) : QDialog(parent), table_(table) {
     setWindowTitle("All runs");
     auto* v = new QVBoxLayout(this);
-    v->setContentsMargins(0, 0, 0, 0);
+    constexpr int m = sizes::kWindow - sizes::kInside;       // (the table has its own)
+    v->setContentsMargins(m, m, m, m);
     v->addWidget(table);
     const int room = screen() ? screen()->availableGeometry().width() * 95 / 100 : 1400;
     resize(std::min(1400, room), 640);

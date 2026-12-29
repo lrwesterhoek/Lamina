@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""The Explore tab's exact zoom in C++ ('lamina explore zoom', src/analysis/explore_zoom.*) against
-tests/reference/gui/explore_zoom.py, with the REAL ./PS-DTFE and ./DTFE on a tiny multi-stream snapshot
-(tests/generate_ps_test_data.py --crossed-waves, 24^3 particles, a 40 Mpc box):
-  * a square region one cell thick: the same command as exact_zoom_plan's, and the same grids read back
-    (load_exact_planes) -- density, a velocity component, the divergence, the fold flag;
-  * Luuk's choice 31: a 2:1 rectangle gets square cells (res along its longer side, half as many along the shorter);
-  * choice 33: a slab of 3 cells is the average of the three one-cell zooms (density by volume, velocity by mass), the
+"""The Explore tab's exact zoom ('lamina explore zoom', src/analysis/explore/explore_zoom.*) with the REAL ./PS-DTFE and ./DTFE on a tiny
+multi-stream snapshot (tests/generate_ps_test_data.py --crossed-waves, 24^3 particles, a 40 Mpc box):
+  * a square region one cell thick: the command as stored, and the grids that command writes -- density, a velocity
+    component and its length, the divergence, the fold flag;
+  * a 2:1 rectangle gets square cells (res along its longer side, half as many along the shorter);
+  * a slab of 3 cells is the average of the three one-cell zooms (density by volume, velocity by mass), the
     fold flag the middle cell's;
   * standard DTFE: the region with its padding, square cells about the dragged centre;
   * a run on curved lattice cells (its sidecar's 'elements'): the zoom cuts the same cells in the window, without a
@@ -23,16 +22,19 @@ from pathlib import Path
 
 import numpy as np
 
+import _explore_runs
+from _answers import Answers
 from _app_golden import AppGolden, plain_env, plain_repo
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_zoom_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_zoom_", paths=("python", "tests"), mpl_agg=True))
 os.environ["LAMINA_LATTICE_CACHE_MIN_GB"] = "0"          # (t_lattice: the placed lattice is kept on a nearly full disk too)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 SIM, SNAP, N = "ZOOM-1-Dark", "099", 24
 ROOT = TMP / "root"
 words = AppGolden("py_lamina_explore_zoom_test", TMP, mask=[(r"\b[\d.]+ (s|min)\b", "<time>")])
+answers = Answers("py_lamina_explore_zoom_test", TMP)
 
 
 def need():
@@ -74,8 +76,7 @@ def plane(o, k):
 
 
 def outputs():
-    import grids as G
-    return {o.prefix: o for _t, o in G.find_outputs(ROOT)}
+    return {Path(root).name: o for root, o in _explore_runs.runs(LAMINA, ROOT).items()}
 
 
 def req(prefix, **kw):
@@ -86,39 +87,32 @@ def req(prefix, **kw):
     return r
 
 
-def t_python_parity():
-    """A square, one-cell region: Python's command and grids."""
+def t_command():
+    """A square, one-cell region: its command, and the planes shown = what that command writes."""
     build()
-    import explore  # noqa: F401  (explore_zoom is imported through it)
-    import explore_zoom as XZ
-    o = outputs()["ps_output"]
-    lo = o.lo
-    a = (float(lo[0]) + 8.0, float(lo[0]) + 24.0)
-    py = XZ.exact_zoom_plan(o, 2, 12, [0, 1], a, a, 16, None, str(TMP / "cache"), 0)
-    assert py["cmd"], py["note"]
-    me = zoom(req("ps_output", a0=list(a), a1=list(a)))[0]
-    strip = lambda c: [v for v in c if not re.search("(lamina|dtfe)-zoom-", v)]
-    assert strip(py["cmd"]) == strip(me["cmd"]), (py["cmd"], me["cmd"])
+    me = zoom(req("ps_output"))[0]
+    root = Path(me["cmd"][2])
+    command = ["WORK/zoom" if v == str(root) else v for v in me["cmd"]]
+    if sys.platform != "win32":                                  # (the stored command is that of Linux and macOS)
+        answers.hold("a square of 16 x 16 cells", command)
     assert me["grid"] == [16, 16, 1] and me["k"] == 1, (me["grid"], me["k"])
-    subprocess.run(py["cmd"], check=True, capture_output=True, timeout=900)
-    f = XZ.load_exact_planes(py["root"], py["grid"], redshift=o.redshift)
-    shutil.rmtree(Path(py["root"]).parent, ignore_errors=True)
-    den = np.squeeze(np.asarray(f.density, float), axis=2)
-    vx = np.squeeze(np.asarray(f.velocity, float), axis=2)[..., 0]
-    g = np.squeeze(np.asarray(f.velocity_gradient, float), axis=2)
-    div = g[..., 0, 0] + g[..., 1, 1] + g[..., 2, 2]
-    fold = (np.squeeze(np.asarray(f.caustic), axis=2) & 3) == 3
-    vn = np.sqrt((np.squeeze(np.asarray(f.velocity, float), axis=2) ** 2).sum(-1))
-    np.testing.assert_array_equal(plane(me, 0), den)
-    np.testing.assert_array_equal(plane(me, 1), vx)
-    assert np.allclose(plane(me, 2), div, rtol=1e-12, atol=1e-12 * np.abs(div).max())
-    np.testing.assert_array_equal(plane(me, 3), fold.astype(float))
-    assert np.allclose(plane(me, 4), vn, rtol=1e-12)
-    return f"{den.size} cells, {int(fold.sum())} fold cells, {len(me['progress'])} progress lines"
+    assert not root.parent.exists(), "the zoom left its folder"
+    root.parent.mkdir()
+    try:
+        subprocess.run(me["cmd"], check=True, capture_output=True, timeout=900)
+        read = lambda end, *more: np.fromfile(f"{root}.{end}", np.float32).astype(float).reshape(16, 16, *more)             # noqa: E731
+        v, g = read("a_vel", 3), read("a_velGrad", 9)
+        want = [read("a_den"), v[..., 0], g[..., 0] + g[..., 4] + g[..., 8], np.rint(read("causticClass")).astype(int) & 3 == 3,
+                np.sqrt((v * v).sum(-1))]
+    finally:
+        shutil.rmtree(root.parent)
+    for k, w in enumerate(want):
+        np.testing.assert_allclose(plane(me, k), w, rtol=0, atol=0 if k in (0, 1, 3) else 1e-12 * np.abs(w).max())
+    return f"{want[0].size} cells, {int(want[3].sum())} fold cells, {len(me['progress'])} progress lines"
 
 
 def t_square_cells():
-    """Choice 31: a 2:1 rectangle, square cells."""
+    """a 2:1 rectangle, square cells."""
     o = outputs()["ps_output"]
     x0 = float(o.lo[0])
     me = zoom(req("ps_output", a0=[x0 + 8.0, x0 + 24.0], a1=[x0 + 10.0, x0 + 18.0], run=False))[0]
@@ -136,7 +130,7 @@ def t_square_cells():
 
 
 def t_slab():
-    """Choice 33: a slab of 3 cells = the average of the three one-cell zooms."""
+    """a slab of 3 cells = the average of the three one-cell zooms."""
     one = zoom(*[req("ps_output", index=i, res=8) for i in (11, 12, 13)])
     three = zoom(req("ps_output", index=12, thickness=3, res=8))[0]
     assert three["k"] == 3 and three["i0"] == 11 and three["grid"] == [8, 8, 3], (three["k"], three["i0"], three["grid"])
@@ -317,61 +311,42 @@ def t_dtfe_and_gone():
     return f"DTFE mean density {den.mean():.3f}"
 
 
-def _measured_size_model(want, part, lag_pad=8.0):
-    """The launcher assumed 4.1 copies of every particle in a split; lamina pads each partition by the Lagrangian
-    padding instead (tess_cache.h split_copies; 1.44 measured on TNG300-3 as 5^3): the built vertices and the GB they add
-    follow."""
-    if not want or not want.get("n_build") or not want.get("split"):
-        return want
-    side = float(want["particles"]) ** (1.0 / 3.0)
-    copies = 1.0
-    for p in part:
-        copies *= 1.0 + 2.0 * lag_pad * p / side
-    want = dict(want)
-    want["new_gb"] *= copies / 4.1
-    return want
-
-
 def run_times():
-    """The times lamina and the app kept of their own work (src/analysis/run_times.h)."""
+    """The times lamina and the app kept of their own work (src/analysis/runs/run_times.h)."""
     f = Path(os.environ["LAMINA_CACHE_DIR"]) / "run-times.jsonl"
     return [json.loads(line) for line in f.read_text().splitlines()] if f.is_file() else []
 
 
 def t_estimate():
-    """The estimate and question before a long exact zoom (explore_zoom.exact_zoom_estimate): a 2x2x2 split with
+    """The estimate and question before a long exact zoom: a 2x2x2 split with
     nothing cached (every partition built), then after that run (loaded or skipped by occupancy), then with twins of
     another Eulerian padding beside them (counted once) and alone (loaded, nothing rebuilt). The time is that of the
     runs that went the same way, another size's is rough, and without one there is none."""
-    import explore  # noqa: F401
-    import explore_zoom as XZ
     build()
     before = os.environ["LAMINA_CACHE_DIR"]
     os.environ["LAMINA_CACHE_DIR"] = str(TMP / "est_times")      # (no times of the zooms above)
     try:
-        return estimate_steps(XZ)
+        return estimate_steps()
     finally:
         os.environ["LAMINA_CACHE_DIR"] = before
 
 
-def estimate_steps(XZ):
+def estimate_steps():
     o = outputs()["ps_output"]
     x0 = float(o.lo[0])
     a = (x0 + 8.0, x0 + 24.0)
     cache = TMP / "cache_est"
     seen = []
     for step in range(2):
-        py = XZ.exact_zoom_plan(o, 2, 12, [0, 1], a, a, 8, None, str(cache), 8)
-        shutil.rmtree(Path(py["root"]).parent, ignore_errors=True)
-        want = _measured_size_model(XZ.ZoomMixin.exact_zoom_estimate(None, py), py["partition"])
         me = zoom(req("ps_output", a0=list(a), a1=list(a), res=8, cache_dir=str(cache), server_partitions=8,
                       run=step == 0, fields=[]))[0]
-        assert me["partition"] == [2, 2, 2] and list(py["partition"]) == [2, 2, 2], (me.get("partition"), py["partition"])
+        assert me["partition"] == [2, 2, 2], me["partition"]
         e = me["estimate"]
-        for k in ("n_total", "n_skip", "n_load", "n_build", "particles", "split", "read_skipped"):
-            assert e[k] == want[k], (k, e[k], want[k])
-        assert str(e["cache_dir"]) == str(want["cache_dir"])
-        assert abs(e["new_gb"] - want["new_gb"]) <= 1e-12 + 1e-9 * want["new_gb"]
+        # built the first time, all of them there the next; a partition's particles are its own and a border of 8 spacings around
+        assert (e["n_total"], e["n_build"], e["n_load"] + e["n_skip"]) == ((8, 8, 0) if step == 0 else (8, 0, 8)), e
+        assert e["particles"] == N ** 3 and e["split"] and e["read_skipped"] == (step == 1) and e["cache_dir"] == str(cache), e
+        size = N ** 3 * (1 + 2 * 8 * 2 / N) ** 3 * 0.884 / 6.0e6 if step == 0 else 0        # (0.884 GB for 6 million vertices)
+        assert abs(e["new_gb"] - size) <= 1e-9 * size, (e["new_gb"], size)
         words.say(f"exact zoom of a snapshot in 8 partitions: the question, {'the first time' if step == 0 else 'again'}", e["text"])
         assert e["seconds"] is None and not e["asks"], e
         if step == 0:
@@ -396,16 +371,12 @@ def estimate_steps(XZ):
                 raw = src.read_bytes()
                 Path(cache / f"tess_twin{i:011d}_p-1.tess{suffix}").write_bytes(raw[:12] + twin_desc(raw[12:12 + n])
                                                                                  + raw[12 + n:])
+    first = e
     for step in range(2):
-        py = XZ.exact_zoom_plan(o, 2, 12, [0, 1], a, a, 8, None, str(cache), 8)
-        shutil.rmtree(Path(py["root"]).parent, ignore_errors=True)
-        want = XZ.ZoomMixin.exact_zoom_estimate(None, py)
         me = zoom(req("ps_output", a0=list(a), a1=list(a), res=8, cache_dir=str(cache), server_partitions=8,
                       run=step == 1, fields=[["density", ""]]))[0]
         e = me["estimate"]
-        for k in ("n_total", "n_skip", "n_load", "n_build", "read_skipped"):
-            assert e[k] == want[k], (k, e[k], want[k])
-        assert e["n_build"] == 0 and e["n_load"] + e["n_skip"] == 8, e
+        assert all(e[k] == first[k] for k in ("n_total", "n_skip", "n_load", "n_build", "read_skipped")), (first, e)
         seen.append(f"twins: {e['n_load']} loaded / {e['n_skip']} skipped" + (" (run)" if step else ""))
         if step == 0:
             for f in own:                  # only the twins left
@@ -431,10 +402,8 @@ def estimate_steps(XZ):
         raw = (cache / name).read_bytes()
         (cache / name.replace("twin", "wide")).write_bytes(raw.replace(b"\npartition=1 2,2,2,", b"\npartition=1 4,2,1,", 1))
     for want in ((2, 2, 2), (4, 2, 1)):
-        py = XZ.exact_zoom_plan(o, 2, 12, [0, 1], a, a, 8, None, str(cache), 8)
-        shutil.rmtree(Path(py["root"]).parent, ignore_errors=True)
         me = zoom(req("ps_output", a0=list(a), a1=list(a), res=8, cache_dir=str(cache), server_partitions=8, run=False, fields=[]))[0]
-        assert tuple(me["partition"]) == tuple(py["partition"]) == want, (me["partition"], py["partition"], want)
+        assert tuple(me["partition"]) == want, (me["partition"], want)
         for name in left:
             (cache / name).unlink(missing_ok=True)
     return "; then ".join(seen)
@@ -643,10 +612,10 @@ def t_qt_exact():
     lo = [float(v) for v in o.lo]
     assert abs(s["a0"][0] - (lo[0] + 6 * cell)) < 1e-6 and abs(s["a0"][1] - (lo[0] + 14 * cell)) < 1e-6, s["a0"]
     assert abs(s["a1"][0] - (lo[1] + 11 * cell)) < 1e-6 and abs(s["a1"][1] - (lo[1] + 19 * cell)) < 1e-6, s["a1"]
-    # the same plane as 'lamina explore zoom' (and so as explore_zoom.py: t_python_parity) for the region gridded
+    # the same plane as 'lamina explore zoom' (and so as its command writes it: t_command) for the region gridded
     me = zoom(req("ps_output", a0=s["a0"], a1=s["a1"], res=64, fields=[["density", ""]]))[0]
     np.testing.assert_array_equal(mplane(m), plane(me, 0))
-    # choice 32: the map's colour range; Range "this zoom": the zoom's own, gone with it and back with the next one
+    # the map's colour range; Range "this zoom": the zoom's own, gone with it and back with the next one
     span = lambda x: (x["map"]["lo"], x["map"]["hi"])
     assert span(z) == span(before) == span(out), (span(z), span(before), span(out))
     own = mplane(m)
@@ -882,7 +851,7 @@ def t_qt_folders():
 
 
 def t_qt_magnify_back_slab():
-    """Magnify (the canvas only), the steps back and forward, and choice 33 in the tab: a 3-cell slab's zoom, also from
+    """Magnify (the canvas only), the steps back and forward, and in the tab: a 3-cell slab's zoom, also from
     a comparison."""
     d = app({"set": SLICE, "dump": True}, {"drag": DRAG, "dump": True},
             {"set": {"zoom_kind_view": True}}, {"drag": [0, 0, 32, 32], "dump": True}, {"key": "Ctrl+[", "dump": True},
@@ -1051,15 +1020,17 @@ def t_qt_window():
     assert mixed["grid"]["zoom_queue"] and re.fullmatch(r"Panel 2 of 3, about [\d.]+ h left", mixed["line"]["run"] or ""), mixed["line"]
     assert last["line"]["run"] is None and last["grid"]["zoom_queue"] == 0 == last["grid"]["zoom_kept"], last["grid"]
     assert stopped["line"]["run"] is None and stopped["grid"]["zoom_text"] == "Cancelled at panel 2", stopped["grid"]["zoom_text"]
-    words.say("exact zoom beside a run: the question", re.sub(r"Time: .*\n", "", asked).splitlines())
-    words.say("a long exact zoom: the question, refused", [*long["asked_heavy"].splitlines(), refused["zoom"]["state"]])
+    # (the memory has a part of each thread: another number on another computer)
+    question = lambda text: re.sub(r"Memory: (< )?[\d.]+ GB,", "Memory: some GB,", text).splitlines()
+    words.say("exact zoom beside a run: the question", question(re.sub(r"Time: .*\n", "", asked)))
+    words.say("a long exact zoom: the question, refused", [*question(long["asked_heavy"]), refused["zoom"]["state"]])
 
 
-check("a square region one cell thick: explore_zoom.py's command, and its grids read back the same (density, "
-      "velocity, divergence, folds, speed)", t_python_parity)
+answers.check("a square region: its command, and the planes shown = the grids that command writes (density, velocity, divergence, folds, speed)",
+              t_command)
 check("the caustic class in a zoom: its own cells' classes, in the map's colours", t_class)
-check("choice 31: square cells (PS-DTFE's virtual grid, standard DTFE's region about the dragged centre)", t_square_cells)
-check("choice 33: a slab of 3 cells averages as the map does (density by volume, velocity by mass, folds from the "
+check("square cells (PS-DTFE's virtual grid, standard DTFE's region about the dragged centre)", t_square_cells)
+check("a slab of 3 cells averages as the map does (density by volume, velocity by mass, folds from the "
       "middle cell)", t_slab)
 check("an exact zoom of a slab across the face of a periodic box (PS-DTFE, DTFE)", t_slab_face)
 words.check("standard DTFE's exact zoom runs; an output without its snapshot gets a note", t_dtfe_and_gone, windows=None)
@@ -1067,7 +1038,7 @@ words.check("a run on curved lattice cells: the zoom cuts the same cells in the 
       "run's cells", t_lattice, windows=None)
 words.check("a run on the smooth sheet: the zoom cuts the same sheet, which the first zoom keeps, and gets the full run's cells", t_smooth, windows=None)
 def t_qt_carry():
-    """A zoom window carried to another output of the same box (explore_zoom._carry_zoom; Luuk's choice of 16 Dec):
+    """A zoom window carried to another output of the same box:
     with no zoom of it in memory there and no tessellation loaded, the window is shown magnified from that output's
     grid, labelled, never an exact run; back on the first output its exact zoom comes from memory; moving the slice
     keeps the window, a view of one's own lets it go."""
@@ -1097,7 +1068,7 @@ def t_qt_carry():
 
 
 def t_qt_grid_exact():
-    """The nested zoom with exact cell averages (explore_grid.py's squares evaluated again): nothing runs before Evaluate;
+    """The nested zoom with exact cell averages: nothing runs before Evaluate;
     the second panel of 1 x 2 is the middle third run again, one slice cell thick, its cells those of lamina explore
     zoom; another slice starts no run (magnified, 'press Evaluate'), the slice back shows it from the store."""
     bundle = TMP / "gbundle"
@@ -1157,12 +1128,11 @@ def t_qt_nested_from_map():
 
 def t_qt_figure_grid():
     """The figure grid opened from an evaluated zoom, a rectangle: its region of every panel's grid, magnified, in the
-    region's shape; saved by the app and by the script with the region's axes; the map again as it was evaluated."""
+    region's shape; saved with the region's axes; the map again as it was evaluated."""
     from PIL import Image
     folder = TMP / "figure_grid"
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir()
-    (folder / "matplotlibrc").write_text("")                           # (the app's font in the script too)
     bare = {"margins": "none", "match_data": True}
     st = ({"set": SLICE}, {"drag": [4.0, 7.0, 16.0, 12.0], "dump": True}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_f", "dump": True})
     raw = app(*st, {"save_bundle": {"dir": str(folder)}}, {"save": {"path": str(folder / "app.png")}},
@@ -1182,13 +1152,9 @@ def t_qt_figure_grid():
     v = np.load(folder / fig[0]["values"]).T                           # (its points in the cells of the output's own grid)
     i, j = (np.floor((a + (np.arange(m) + 0.5) / m * (b - a)) * N).astype(int) for m, a, b in ((v.shape[0], *part[:2]), (v.shape[1], *part[2:])))
     np.testing.assert_array_equal(v, np.fromfile(build() / "ps_output.a_den", np.float32).reshape(N, N, N)[np.ix_(i, j, [12])][..., 0])
-    app(*st, {"save": {"path": str(folder / "script.png")}}, LAMINA_NATIVE_FIGURES="0", PYTHON=sys.executable, MATPLOTLIBRC=folder)
-    a, b = (Image.open(folder / f"{k}.png").size for k in ("app", "script"))
-    # (matplotlib 3.10 lays the names and numbers beside the panels out up to 1% wider than 3.11, whose layout the app has)
-    assert abs(a[0] - b[0]) <= 0.02 * b[0] and abs(a[1] - b[1]) <= 8, (a, b)
+    answers.picture("a figure grid of an evaluated zoom", folder / "app.png")
     assert Image.open(folder / "bare.png").size == (2 * v.shape[0], v.shape[1]), (Image.open(folder / "bare.png").size, v.shape)
     assert back["line"]["steps"] == z["line"]["steps"] and back["map"]["zoomed"] and back["map"]["plane"] == z["map"]["plane"], back["line"]
-    return f"app {a[0]}x{a[1]}, script {b[0]}x{b[1]}"
 
 
 def t_qt_flow_zoom():
@@ -1230,7 +1196,7 @@ def t_qt_light():
 
 
 def t_qt_hires_zoom():
-    """A rectangle dragged on a hi-res slice (Luuk, 17 Dec: it said 'already at its own resolution'): the same exact
+    """A rectangle dragged on a hi-res slice (it said 'already at its own resolution'): the same exact
     zoom as on the grid slice holding the plane, at least the hi-res slice's own side per side (96 here, the zoom
     asked for 64), the menu back on the grid slice at the plane's axis and cell, the hi-res map's colours kept."""
     d = build()
@@ -1267,8 +1233,7 @@ def t_qt_hires_zoom():
 
 
 words.check("the estimate and question before a long exact zoom (nothing cached, then loaded or skipped by occupancy, then "
-      "another padding's twins counted once and loaded), as "
-      "explore_zoom.py", t_estimate, windows=None)
+      "another padding's twins counted once and loaded)", t_estimate, windows=None)
 words.check("the question before an exact zoom of a large tessellation, none like it measured; one ended by the system", t_unasked, windows=None)
 words.check("an exact zoom loads the tessellation kept whole, an earlier build's too, and the question says so", t_whole, windows=None)
 words.check("the Qt tab: an exact zoom of a dragged square (the same cells as lamina explore zoom), the map's colours kept "
@@ -1286,7 +1251,7 @@ check("the Qt tab: a thick slice across the face of a periodic box and its zoom:
 words.check("the Qt tab: the nested zoom evaluated by exact runs (the cells of lamina explore zoom), none before "
       "Evaluate nor by a slice step, from the store", t_qt_grid_exact, windows=None)
 check("the nested zoom starts with the regions zoomed on the map, their values shown again; it comes back as left", t_qt_nested_from_map)
-check("the figure grid of an evaluated zoom's region: the same part in every panel, saved by the app and the script", t_qt_figure_grid)
+answers.check("the figure grid of an evaluated zoom's region: the same part in every panel, saved", t_qt_figure_grid)
 check("the Qt tab: a zoom's flow lines seeded over the zoomed region", t_qt_flow_zoom)
 check("the Qt tab: a zoom's colours as bright as its own density is high", t_qt_light)
 words.check("the Qt tab: a rectangle dragged on a hi-res slice is zoomed with exact cell averages, at least the slice's own "

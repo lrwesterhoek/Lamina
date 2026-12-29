@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The fast-read copies ('lamina bricks', src/analysis/bricks.h): each grid '<dir>/<prefix>.<suffix>' as 32^3 bricks in
+"""The fast-read copies ('lamina bricks', src/analysis/grids/bricks.h): each grid '<dir>/<prefix>.<suffix>' as 32^3 bricks in
 '<dir>/bricks/<prefix>.<suffix>', vouched for by the manifest's "bricks" section while the grid is unchanged.
   * the file is the format bricks.h states, byte for byte (checked here from the grid with numpy, not with lamina's
     reader): bricks in C order, cells in C order inside, a cell's values together, the last brick zero-padded;

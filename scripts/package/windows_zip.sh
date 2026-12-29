@@ -15,6 +15,7 @@
 # The programs are built for x86-64-v3 (AVX2, every x86 PC since about 2015; ARCH_FLAGS overrides it): on an older
 # processor they say so and stop. The DLLs come from MSYS2 (ldd), Qt's plugins from windeployqt; the 3D view uses
 # Direct3D 11.
+
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION=""; PYRT=""; OUT="$REPO/dist"; BUILD=1
@@ -71,7 +72,11 @@ copy_dlls() {   # every DLL the given programs load from $PREFIX, into $PKG (ldd
         done
     done
 }
-copy_dlls "$PKG"/*.exe "$PKG"/platforms/*.dll
+copy_dlls "$PKG"/*.exe "$PKG"/platforms/*.dll "$PKG"/imageformats/*.dll
+# (Explore saves figures as .svg and .tif with them: src/app/figure_io.cc)
+for f in Qt6Svg.dll imageformats/qtiff.dll; do
+    [ -e "$PKG/$f" ] || { echo "error: no $f in the folder (pacman -S $MINGW_PACKAGE_PREFIX-{qt6-svg,qt6-imageformats}, then build lamina-app again)" >&2; exit 1; }
+done
 
 # bash, wget and the few commands the scripts use (scripts/download_snapshots.sh: the Data tab's downloads; any
 # run_*.sh that is not a wrapper of lamina run), from MSYS2's own /usr, in tools/usr/bin: their runtime takes tools/

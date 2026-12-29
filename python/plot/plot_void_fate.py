@@ -1,5 +1,5 @@
 """The FATE of the voids: a census over every snapshot of a box. 'lamina fate' links the voids by their member
-particles and classifies them (src/analysis/tool_fate.cc, one HDF5 table); this script draws the census, writes the
+particles and classifies them (src/analysis/tools/tool_fate.cc, one HDF5 table); this script draws the census, writes the
 per-void table and the npz."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
@@ -14,6 +14,7 @@ from dtfelib import config
 from dtfelib import settings
 from dtfelib import lamina
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, no_grids, add_snaps_arg, add_out_arg
+from dtfelib.names import LINK_VERSION
 from dtfelib import figures as style
 
 FIGURE_ROOT = Path(config.figures_path("void_fate"))
@@ -25,13 +26,11 @@ CLASS_LABELS = {"survive": "lives on", "merge": "merged", "unresolved": "lives o
                 "vanish": "vanished"}
 CLASSES = ("survive", "merge", "split", "vanish", "unresolved")     # lamina fate's class codes 0..4
 CLASS_CODE = {c: i for i, c in enumerate(CLASSES)}
-LINK_VERSION = 2         # descendants from the whole pool (lagrangian.LINK_VERSION's meaning)
 REF_SNAP = 33            # z = 2: the start of the direct link to the last snapshot (--ref-snap)
 
 
 def name_tag(method, prefix) -> str:
-    """'' for PS-DTFE's default grids, else '_<method>' or '_<prefix>' (lagrangian.link_tag's rule, which
-    plot_void_tracking's link files carry)."""
+    """'' for PS-DTFE's default grids, else '_<method>' or '_<prefix>'."""
     default_prefix = {"ps": "ps_output", "dtfe": "output"}
     p = str(prefix or "").rstrip(".")
     g = method if p in ("", default_prefix.get(method)) else p

@@ -1,7 +1,7 @@
-"""Two fields in one map (src/app/explore_tab.cc "Brightness from density") and the flow in a void's own frame, with the
+"""Two fields in one map (src/app/explore_colours.cc "Brightness from density") and the flow in a void's own frame, with the
 three presets made of them (src/app/explore_preset_maps.cc), on a small box made here whose voids and stream counts are known:
   * the brightness is numpy's from the density grid (the slice, a slab, each axis, with the smoothing of the map), the colours
-    the field's own through its colour map; the pixels on screen and of both saved pictures are their product;
+    the field's own through its colour map; the pixels on screen and of the saved picture are their product;
   * Density and streams: each count its own flat colour, the bar's words on the bands; Expanding and collapsing: red where the
     velocity spreads, blue where it closes;
   * Flow in a void: the motion taken off is the mean velocity of the cells within half the void's radius (numpy's, over the
@@ -19,13 +19,15 @@ from pathlib import Path
 
 import numpy as np
 
-from _app_golden import plain_env
+from _answers import Answers
+from _app_golden import draw_figure, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_two_fields_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
+answers = Answers("py_lamina_explore_two_fields_test", TMP)
 N, BOX = 48, 60.0
 CELL = BOX / N
 ROOT, BARE, FLAT, FINE = [TMP / k / "ps_output" for k in ("run", "bare", "flat", "fine")]
@@ -124,14 +126,10 @@ def png(path):
 
 
 def drawn(folder, name, fmt="png"):
-    """The bundle drawn by the app and by the Python script."""
-    out = []
-    for who, cmd in (("app", [str(APP), "--draw-figure"]), ("py", [sys.executable, str(REPO / "python/plot/plot_explore_figure.py")])):
-        f = TMP / f"{name}-{who}.{fmt}"
-        p = subprocess.run([*cmd, str(folder), str(f)], capture_output=True, text=True, env=plain_env(TMP, LAMINA_REPO=REPO), timeout=300)
-        assert p.returncode == 0 and f.exists(), p.stderr[-1500:] + p.stdout[-500:]
-        out.append(f)
-    return out
+    """The bundle drawn: the file."""
+    f = TMP / f"{name}.{fmt}"
+    draw_figure(TMP, folder, f)
+    return f
 
 
 # ------------------------------------------------------------------------------------------------- the brightness
@@ -213,34 +211,29 @@ def t_pixels():
     window = png(TMP / "screen.png")                              # the bar under the map: the same colours, all in one row
     ends = np.abs(window[:, :, None] - bright(table)[[8, 60, 195, 247]]).max(-1).min(1)
     assert ends.max(-1).min() <= 4, ("the bar on screen", ends.max(-1).min())
-    for f in drawn(b, "full"):
-        got = png(f)
-        k = got.shape[0] // N
-        assert got.shape[0] == got.shape[1] and k * N == got.shape[0], got.shape
-        far = np.abs(got[k // 2::k, k // 2::k] - screen(m)).max(-1)
-        assert far.max() <= 5 and np.mean(far > 1) < 0.05, (f.name, far.max(), np.mean(far > 1))
+    got = png(drawn(b, "full"))
+    k = got.shape[0] // N
+    assert got.shape[0] == got.shape[1] and k * N == got.shape[0], got.shape
+    far = np.abs(got[k // 2::k, k // 2::k] - screen(m)).max(-1)
+    assert far.max() <= 5 and np.mean(far > 1) < 0.05, (far.max(), np.mean(far > 1))
     return f"screen within {off.max():.1f} of 255"
 
 
 def t_files():
-    """The figure with its two bars as PDF and SVG by both drawers (SVG by the app where it has it)."""
-    b = bundle("one")
-    sizes = []
+    """The figure with its two bars as PNG, PDF and SVG (where the app has it)."""
+    b, files = bundle("two bars"), []
+    app({"set": {"field": "streams", "light": True}}, {"set": {"axis": 0, "index": 17}}, {"save_bundle": {"dir": str(b)}})
     for fmt in ("png", "pdf", "svg"):
         try:
-            files = drawn(b, "figure", fmt)
+            files.append(drawn(b, "figure", fmt))
         except AssertionError as e:
-            if fmt == "svg" and "svg" in str(e).lower():
-                continue
-            raise
-        sizes += [f.stat().st_size for f in files]
-        if fmt == "png":
-            for f in files:                        # under the colours: a grey bar from dark to light, at the right
-                a = png(f)
-                x = a[int(0.86 * a.shape[0]), int(0.83 * a.shape[1]):]
-                assert (np.ptp(x, axis=1) == 0).all(), f"{f.name}: colours in the density's bar"
-    assert min(sizes) > 5000, sizes
-    return f"{len(sizes)} files"
+            if fmt != "svg" or "cannot write SVG" not in str(e):
+                raise
+    a = png(files[0])                              # under the colours: a grey bar from dark to light, at the right
+    assert (np.ptp(a[int(0.86 * a.shape[0]), int(0.83 * a.shape[1]):], axis=1) == 0).all(), "colours in the density's bar"
+    assert min(f.stat().st_size for f in files) > 5000, files
+    answers.picture("the colours' bar over the density's", files[0])
+    return f"{len(files)} files"
 
 
 # ------------------------------------------------------------------------------------------------- the presets
@@ -366,7 +359,7 @@ def t_void():
     k = rgb.shape[0] // (r1 - r0)
     assert rgb.shape[0] >= 2048 and np.array_equal(rgb, screen(one["map"])[r0:r1, c0:c1].repeat(k, 0).repeat(k, 1)), (rgb.shape, k)
     np.testing.assert_allclose(p["rgb_ext"], [c0 * CELL, c1 * CELL, BOX - r1 * CELL, BOX - r0 * CELL], atol=1e-6)
-    assert [png(f).shape for f in drawn(full, "void-full")] == [rgb.shape] * 2
+    assert png(drawn(full, "void-full")).shape == rgb.shape
     # another void clicked, on a slice through it: the picture goes there
     k = 3
     at = [VOIDS[k][0] / CELL, N - VOIDS[k][1] / CELL]
@@ -440,64 +433,40 @@ def t_arrows():
     return f"{len(got)} arrows; the void moves with {', '.join(f'{q:.0f}' for q in v0)} km/s"
 
 
-LOOK = """
-import json, sys
-sys.path.insert(0, sys.argv[1])
-import figsave as FS, plot_explore_figure as P
-from matplotlib.patches import FancyBboxPatch
-from matplotlib.text import Text
-def look(fig, *a, **k):
-    fig.draw_without_rendering()
-    ax, r = fig.axes[0], fig.canvas.get_renderer()
-    box = lambda q: [round(float(v), 2) for v in q.get_window_extent(r).extents]
-    texts = [t for t in fig.findobj(Text) if t.get_text() and t.get_visible()]
-    print("LOOK" + json.dumps([box(ax), [[t.get_text(), box(t)] for t in texts if t.get_color() == "white"], [box(q) for q in ax.patches if isinstance(q, FancyBboxPatch)],
-                               [[t.get_text(), box(t)] for t in texts if t.get_rotation() == 90]]))
-FS.savefig = look
-P.main(sys.argv[1:])
-"""
-
-
 def t_column():
-    """In a figure as wide as a paper's column the two bars' labels stand apart, and the keys' words inside the map, each on
-    its dark ground."""
-    import re
+    """In a figure as wide as a paper's column the two bars' labels stand apart, and the keys' words inside the map."""
     from matplotlib.textpath import TextPath
     from PIL import Image
     b, c, i = bundle("diverging"), bundle("keys"), int(VOIDS[0][2] / CELL)
     app({"set": {"field": "divergence", "light": True, "cmap": "RdBu_r", "log": False, "index": 20}}, {"save_bundle": {"dir": str(b)}},
         {"set": {"map_preset": "void_flow"}}, {"set": {"axis": 2, "index": i, "vectors": True}}, {"save_bundle": {"dir": str(c)}})
-    seen = []
     for folder in (b, c):
         f = json.loads((folder / "figure.json").read_text())
         f["options"]["width"] = 3.4
         (folder / "figure.json").write_text(json.dumps(f))
-        across = [Image.open(x).width for x in drawn(folder, folder.name)]
-        assert all(abs(x - 3.4 * f["options"]["dpi"]) <= 1 for x in across), across
-        p = subprocess.run([sys.executable, "-c", LOOK, str(REPO / "python/plot"), str(folder), str(TMP / "look.png")], capture_output=True, text=True,
-                           env=plain_env(TMP, LAMINA_REPO=REPO), timeout=300)
-        assert p.returncode == 0, p.stderr[-2000:]
-        seen.append(json.loads(next(x for x in p.stdout.splitlines() if x.startswith("LOOK"))[4:]))
-    # the script's: the labels of the two bars, the words of the keys
-    side = {t.split()[0]: box for t, box in seen[0][3]}
-    assert side["velocity"][1] >= side["density"][3], side
-    ax, words, grounds, _ = seen[1]
-    inside = lambda q, box: q[0] >= box[0] - 1 and q[1] >= box[1] - 1 and q[2] <= box[2] + 1 and q[3] <= box[3] + 1      # noqa: E731
-    assert len(words) >= 3 and len(grounds) == 2 and all(inside(g, ax) for g in grounds), (words, grounds)       # (the arrows' own word is no part of the axes)
-    for text, box in words:
-        assert inside(box, ax) and any(inside(box, g) for g in grounds), (text, box, ax, grounds)
-    # the app's labels, from its SVG: turned texts run up from their places
+        picture = drawn(folder, folder.name)
+        assert abs(Image.open(picture).width - 3.4 * f["options"]["dpi"]) <= 1, Image.open(picture).width
+        answers.picture(f"as wide as a column: {folder.name}", picture)
     try:
-        svg = drawn(b, "labels", "svg")[0].read_text()
+        bars, keys = (drawn(x, "labels", "svg").read_text() for x in (b, c))
     except AssertionError as e:
-        if "svg" not in str(e).lower():
+        if "cannot write SVG" not in str(e):
             raise
         return "without the app's SVG"
-    at = {t: float(y) for y, t in re.findall(r'matrix\(0,-1,1,0,[^,]+,([^)]+)\)"[^>]*>\s*<text[^>]*>([^<]+)</text>', svg)}
+    # (turned texts run up from their places)
+    long = lambda t, size: TextPath((0, 0), t, size=size).get_extents().width                    # noqa: E731
+    at = {t: float(y) for y, t in re.findall(r'matrix\(0,-1,1,0,[^,]+,([^)]+)\)"[^>]*>\s*<text[^>]*>([^<]+)</text>', bars)}
     small = next(t for t in at if t.startswith("density"))
-    top = at[small] - TextPath((0, 0), small, size=10).get_extents().width
+    top = at[small] - long(small, 10)
     lines = [y for t, y in at.items() if t.startswith(("velocity", "("))]
     assert len(lines) == 2 and max(lines) < top, at
+    x0, y0, x, y, w, h = (float(v) for v in re.search(                                           # the map's frame
+        r'<g fill="none" stroke="#000000"[^>]*matrix\(1,0,0,1,([^,]+),([^)]+)\)"[^>]*>\s*<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"', keys).groups())
+    words = re.findall(r'<g fill="none" stroke="#ffffff"[^>]*matrix\(1,0,0,1,([^,]+),([^)]+)\)"[^>]*font-size="([^"]+)"[^>]*>\s*<text[^>]*>([^<]+)</text>', keys)
+    assert len(words) == 4 and w > 100, (words, w)
+    for tx, ty, size, text in words:
+        tx, ty, size = float(tx) - x0 - x, float(ty) - y0 - y, float(size)
+        assert tx >= 0 and tx + long(text, size) <= w and size <= ty <= h, (text, tx, ty, w, h)
     return f"{len(words)} words of the keys; {top - max(lines):.1f} points between the labels"
 
 
@@ -540,13 +509,13 @@ if __name__ == "__main__":
     check("the brightness of a slice, a slab and a smoothed map is numpy's from the density", t_light)
     check("the brightness of a slice evaluated at points is its own density's", t_hires)
     check("the pixels are the colours at full brightness times the density's, on screen and saved", t_pixels)
-    check("the figure with both bars, by both drawers, as PNG, PDF and SVG", t_files)
+    answers.check("the figure with both bars as PNG, PDF and SVG", t_files)
     check("Density and streams: flat colours on the counts, and their words", t_streams)
     check("Expanding and collapsing: the divergence, red where positive", t_expansion)
     check("Flow in a void: its motion, its lines, its circle, another void, another axis, none", t_void)
     check("the void's motion off a large grid in place", t_in_place)
     check("arrows in the void's frame", t_arrows)
-    check("a figure as wide as a column", t_column)
+    answers.check("a figure as wide as a column", t_column)
     check("what is remembered", t_state)
     check("where the tick and the presets are not", t_not_there)
     sys.exit(summary())

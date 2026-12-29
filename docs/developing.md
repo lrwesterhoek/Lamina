@@ -7,12 +7,11 @@
 | `src/` | The C++ programs: `DTFE.cpp` and `main.cpp`, the tessellation and deposits in `CGAL_triangulation/`, partitioned runs in `dtfe/`, readers in `io/`, the memory planner in `auto_tune/` |
 | `metal/` | The kernels of the zoom simulations' tree solver on the GPU (Metal, Apple Silicon) |
 | `python/dtfelib/` | The Python package: loaders (`FieldSet`, `PointPlane`, `PointStack`), the point server client (`Estimator`), what the figure scripts share; `dtfelib.lamina` runs `./lamina` |
-| `src/analysis/` | `./lamina` (C++20): voids and extrema, the analysis tables, slice stacks, coarse copies, hi-res slices, merges, and the app's data side |
+| `src/analysis/` | `./lamina` (C++20): voids and extrema, the analysis tables, slice stacks, coarse copies, hi-res slices, merges, and the app's data side. Its folders, each of which includes only those before it: `base/` (files, numbers, text), `runs/` (a machine, runs and their logs), `grids/` (reading, smoothing, transforms), `voids/`, `halos/`, `sim/` (the twins' solvers and initial conditions), `explore/` (what the app's maps and 3D view are made from), `jobs/` (the app's jobs and queue), `tools/` (one file a command) |
 | `src/app/` | `./lamina-app`, the desktop app (Qt 6) |
 | `python/plot/` | The figure scripts (they draw `./lamina`'s tables); `python/analyze.py` runs them |
-| `tests/reference/gui/` | The old Python launcher, kept frozen as the reference for what reaches a run: commands, settings, files, estimates |
 | `tests/golden/app/` | The app's texts, menus and order of rows as the tests see them; `tests/write_app_golden.sh` writes them again |
-| `tests/oracle/` | The old Python analysis (`dtfelib` modules) and the old launcher's `void_outlines.py`, the reference `./lamina`'s tests compare with; `tests/_harness.py` adds them to `dtfelib` |
+| `tests/golden/answers/` | What `./lamina` and the app answer (commands, settings, files, estimates, numbers) and small copies of saved figures; the same script writes them again and prints what changed |
 | `scripts/` | Install scripts and the IllustrisTNG batch drivers |
 | `tests/` | The test suites; `tests/dev/` holds the local tools CI does not run |
 | `third_party/` | r3d (exact polyhedron clipping) and metal-cpp |
@@ -31,26 +30,27 @@ check, the app's suites; `programs` and `analysis` are its two halves, which CI 
 `oldpy` (every file parses under Python 3.10), `wheel` (`dtfelib` as `pip install ./python` gives it), `variants`
 (builds without TBB, libdeflate and c-blosc, the library and its demo) and `sanitizers` (a build that stops at a memory
 error or undefined behaviour, the C++ checks and the quicker suites on it; like `variants` it compiles everything again,
-so it wants a checkout of its own). `build` and `sanitizers` also count the compiler's warnings, which may not become
-more: 0 for `lamina` and `lamina-app`, `ENGINE_WARNINGS` in the script for the engines. On a push GitHub also builds the four
-programs on a Mac, and runs none of its suites there.
+so it wants a checkout of its own). A compiler's warning of a place in the sources stops `build` (`lamina`, `lamina-app`)
+and `sanitizers` (the engines). On a push GitHub also builds the four programs on a Mac, and runs none of its suites there.
 
 ```bash
 tests/ci_suite.sh core
 ```
 
-The suites run `PYTHON` when it is set, else the first `python3` that imports numpy and h5py. `tests/dev/battery.sh` runs
-CI's stages on a Mac, and `tests/dev/ps_scaling_benchmark.sh` times PS-DTFE at 1 to 8 threads.
+The suites run `PYTHON` when it is set, else the first `python3` that imports numpy and h5py. A Python suite runs one check
+alone when its command line names it: `python3 tests/py_lamina_explore_tab_test.py t_keys`, or words of the name that the
+check prints. `tests/dev/battery.sh` runs CI's stages on a Mac, and `tests/dev/ps_scaling_benchmark.sh` times PS-DTFE at 1
+to 8 threads.
 
 ## Add a command and its figure
 
 What `lamina multistream` (commit abf5d2c) and `lamina nexus` (5ac6e95) touched:
 
-1. **The command**: `src/analysis/tool_<name>.cc` with `int run_<name>(int argc, char** argv)`. It takes its options
+1. **The command**: `src/analysis/tools/tool_<name>.cc` with `int run_<name>(int argc, char** argv)`. It takes its options
    through `cli.h` (`with_default` and `choice_of` say a default and the words an option takes, `cli_parse` refuses
    the rest) and writes one HDF5 table with `table_io.h`. What another command or the app can use goes into a file of
-   its own (`sheet_count.cc`, `void_shares.cc`).
-2. **Its place**: a line in `src/analysis/tools.h`, a row with its one-line help in `src/analysis/lamina_main.cc`, the
+   its own, in the folder of its subject (`grids/sheet_count.cc`, `voids/void_shares.cc`).
+2. **Its place**: a line in `src/analysis/tools/tools.h`, a row with its one-line help in `src/analysis/tools/lamina_main.cc`, the
    files in `LAMINA_NAMES` of the `Makefile`, and in `APP_LAMINA` where the app links them.
 3. **Its test**: `tests/py_lamina_<name>_test.py` holds the table to a few lines of NumPy on made-up data, and a
    `step` in `tests/ci_suite.sh` runs it.
@@ -58,9 +58,9 @@ What `lamina multistream` (commit abf5d2c) and `lamina nexus` (5ac6e95) touched:
    snapshot leaves its options and its loop to `dtfelib.lamina.figure_job` (`plot_tidal_torque.py`);
    `./lamina <name> --options-json` prints the options it takes from there. A script without `--sim` stands in
    `NO_SIM` of `tests/py_cli_alias_test.py`.
-5. **The Plots tab**, if it is to be there: a set in `src/analysis/figure_sets.json`, with lamina's defaults and
+5. **The Plots tab**, if it is to be there: a set in `src/analysis/jobs/figure_sets.json`, with lamina's defaults and
    choices (`tests/py_halo_options_test.py` compares them for the halo figures), and its arguments in
-   `src/analysis/jobs_plot.cc`. The app's stored texts follow with `tests/write_app_golden.sh`.
+   `src/analysis/jobs/jobs_plot.cc`. The app's stored texts follow with `tests/write_app_golden.sh`.
 6. **The documents**: how to run it in `docs/running.md`, its table in `docs/output-files.md`. A change to the numbers
    of a command that exists goes into `CHANGES.md`.
 
@@ -76,12 +76,18 @@ What `lamina multistream` (commit abf5d2c) and `lamina nexus` (5ac6e95) touched:
 - **The deposit loops are timed before and after an edit**, old and new binary alternating on an idle computer.
 - **Environment variables go through `src/env_knobs.h`**, one rule for every variable.
 - **A tool of `./lamina` that reads a whole grid asks for its memory first**, with its bytes a cell: `blocks_or_refuse` of
-  `src/analysis/util.h` refuses with the memory needed and there is, `blocks_that_fit` gives the block average that fits.
+  `src/analysis/base/util.h` refuses with the memory needed and there is, `blocks_that_fit` gives the block average that fits.
   `tests/py_lamina_grid_memory_test.py` measures each tool's peak against its bytes a cell.
+- **A command stands in stages**: its options (`options_of`, `problem_of`), a function for each thing it reads, measures
+  or compares that returns a small struct, and the writing of its tables apart; `src/analysis/tools/tool_voidhalos.cc` shows it.
+  `tests/py_shared_helpers_test.py` allows no function of more than 300 lines and no large circle of includes.
 - **What the docs name exists:** `tests/docs_drift_check.py` checks every option, variable and knob that the README
   and `docs/` name against the code, and the knob tables' defaults against the scripts.
 - **No typed number of time, speed, memory or disk in the app's texts**, and one name for each thing:
   `tests/app_words_check.py`.
+- **The app's controls come from one place.** `src/app/app_style.h` draws and measures every button, menu, field, tick, slider and
+  box, so none gets a height, a font or a style sheet of its own. A row is `beside()` or a `WrapRow`, a page `boxes()`, a form
+  `group()` or a `FormLayout`: these hold the gaps and the one column of labels. `tests/py_lamina_app_look_test.py` measures it.
 
 ## How Explore reads its grids
 
@@ -98,22 +104,23 @@ What `lamina multistream` (commit abf5d2c) and `lamina nexus` (5ac6e95) touched:
   the output before. Point values come in short requests, the first of them spread over the region.
 - A map whose whole-cube range is not known yet is drawn in provisional colours first. Contours are traced coarsely first.
 - The window's thread asks the data disk little, as each question may wait for a disk that is busy: within one step
-  (`OneLook`, `src/analysis/util.h`) a file is looked at once. A file that cannot be read now throws `Unread`, and nothing is
+  (`OneLook`, `src/analysis/base/util.h`) a file is looked at once. A file that cannot be read now throws `Unread`, and nothing is
   remembered of it.
 - When a job starts, and when memory is short, Explore lets go of what it keeps. macOS says when it is short; on Linux and
-  Windows the app looks every 1.5 s. All its caches together (`ExploreControls::register_caches`) take at most 60% of the
+  Windows the app looks every 1.5 s. All its caches together (`KeptCaches::register_caches`) take at most 60% of the
   memory, and what is quickest to make again goes first.
 - `$LAMINA_CACHE_DIR/explore` keeps the colour ranges, the snapshots' header values and what was learnt of each disk;
   `$LAMINA_CACHE_DIR/flow` keeps the block-averaged velocity grids of the flow lines, the least recently used going first.
 - Flow lines move with dx/da = v / (a² H(a)), linear in a between the snapshots and trilinear in space
-  (`src/analysis/explore_flow.cc`).
+  (`src/analysis/explore/explore_flow.cc`).
 - The grid's tetrahedra often give several critical points for one place. `lamina critical` flags the extra ones
   (`split`) and Explore leaves them out; an extremum of persistence 0.1 or more always stays.
 
 ## Developer switches
 
 Tuning and diagnostic variables of the programs, for comparisons and profiling; the user-facing ones are in
-[environment.md](environment.md).
+[environment.md](environment.md). Every one is read through `src/env_knobs.h`, so one rule holds: an empty value is an unset one,
+and 0, false, no and off turn a switch off (`LAMINA_NO_PRELOAD=0` leaves the preloading on).
 
 | variable | effect | default |
 |---|---|---|
@@ -126,7 +133,7 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `LAMINA_PARTICLE_STORE_GB` | the most of the particle store's copies on disk at a time (PS-DTFE: a round, the initial positions come on top; standard DTFE, whose store is one file, does without it where it needs more), in GB | the disk's room |
 | `LAMINA_PARTICLE_STORE_SAMPLE` | PS-DTFE: about how many particles stand for all of them in the plans of a run with the particle store | 16000000 |
 | `LAMINA_DEPOSIT_SLABS`, `LAMINA_DEPOSIT_NSLABS` | PS-DTFE's deposit in slabs along x (`1` forces, `0` forbids); their number | automatic |
-| `LAMINA_SWEEP_TASK` | standard DTFE's sweep: about how many particles a task tessellates (the same grids to rounding) | 200000 |
+| `LAMINA_SWEEP_TASK` | standard DTFE's sweep: about how many particles a task tessellates (the same grids to rounding) | 50000 |
 | `LAMINA_SWEEP_WRITE` | standard DTFE's sweep and PS-DTFE's lattice cells: `0` keeps their grids in memory and writes them at the end (the same bytes) | writes as it goes |
 | `LAMINA_TRIANGULATION_THREADS` | forces the parallel insert with this many threads (`1`: sequential) | the rule |
 | `LAMINA_CPU_PROFILE` | `1`: where PS-DTFE's deposit loop spends its time, per pass and per run (changes no output) | off |
@@ -158,7 +165,6 @@ The app's own (a switch is off unless the default says otherwise):
 | `LAMINA_BACKGROUND`, `LAMINA_NO_BACKGROUND_QOS` | `1`: `lamina` runs on a lower priority (macOS: at the utility class) with at most 4 threads, as Explore starts its searches ahead; macOS: `1`: the app's work ahead stays at the app's class | off |
 | `LAMINA_FLOW_N` | the cells a side of the flow lines' quick grid | 256 |
 | `LAMINA_PAINT_TIMES` | `1` prints each overlay's drawing time | off |
-| `LAMINA_NATIVE_FIGURES` | `0`: `python/plot/plot_explore_figure.py` draws *Save image…* | on |
 | `LAMINA_NO_PROGRAM_BUILD` | `1`: `scripts/gui.sh` does not rebuild `./PS-DTFE` and `./DTFE` when they are older than `./lamina` | off |
 
 Test hooks, set only by the suites: `LAMINA_TEST_EXACT_R3D=1` (the exact deposit clips with r3d instead of the projection),

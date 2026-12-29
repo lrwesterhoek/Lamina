@@ -141,11 +141,6 @@ DIM_BUILD_ARG =
 endif
 
 ############################# Quantities to be computed ##################################
-#------------------------ set which quantities can be computed (can save memory by leaving some out)
-# Comment this line if you don't need to compute velocity and velocity related components
-OPTIONS_COMMON += -DVELOCITY
-# Comment this line if you don't need to interpolate additional fields stored in the scalar variable
-OPTIONS_COMMON += -DSCALAR
 # number of components of the scalar variable
 OPTIONS_COMMON += -DNO_SCALARS=1
 
@@ -160,10 +155,6 @@ OPTIONS_COMMON += -DOUTPUT_FILE_DEFAULT=101
 ############################# additional compiler options ##################################
 # enable this option if to use OpenMP (share the workload between CPU cores sharing the same RAM)
 OPTIONS_COMMON += -DOPEN_MP
-# enable to check if the padding gives a complete Delaunay Tesselation of the region of interest
-OPTIONS_COMMON += -DTEST_PADDING
-# keeps the '--redshiftSpace' option registered; the shift is not implemented and the option refuses the run
-OPTIONS_COMMON += -DREDSHIFT_SPACE
 
 # Standard DTFE build: no PHASE_SPACE flag (triangulates in Eulerian space, standard density)
 OPTIONS = $(OPTIONS_COMMON)
@@ -506,7 +497,7 @@ HEADERS_2 = $(addprefix CGAL_triangulation/, CGAL_include_2D.h CGAL_include_3D.h
 # (COMPILE_FLAGS_PS: -DPHASE_SPACE) and the library (position-independent *_l objects). NAME.deps lists an object's
 # source first, then the files it is rebuilt for (under $(SRC)); the compiler's .d files complete the lists.
 IO_SOURCES = $(addprefix io/, input_output.h gadget_reader_header.cc gadget_reader_binary.cc gadget_reader_HDF5.cc text_io.cc binary_io.cc) gadget_binary.h hdf5_filters.h
-TRIANG_HEADERS = $(addprefix CGAL_triangulation/, triangulation_common.h triangulation_miscellaneous.h field_computation.h sample_eval.h padding_test.h my_function.h CGAL_include_2D.h CGAL_include_3D.h vertexData.h particle_data_traits.h) define.h particle_data.h user_options.h box.h quantities.h Pvector.h message.h math_functions.h miscellaneous.h ps_point_eval.h thread_count.h
+TRIANG_HEADERS = $(addprefix CGAL_triangulation/, triangulation_common.h triangulation_miscellaneous.h field_computation.h sample_eval.h padding_test.h CGAL_include_2D.h CGAL_include_3D.h vertexData.h particle_data_traits.h) define.h particle_data.h user_options.h box.h quantities.h Pvector.h message.h math_functions.h miscellaneous.h ps_point_eval.h thread_count.h
 # The parts of the three split units, relative to $(SRC): each root (DTFE.cpp, auto_tune.cc,
 # CGAL_triangulation/ps_interpolation.cc) includes its parts in order and is still ONE object; a part is never
 # compiled alone, so no object list may come from a glob. Set here, above the rules, because $(eval) expands NAME.deps where it runs.
@@ -531,7 +522,7 @@ random.deps                   = random.cc define.h user_options.h
 # the derived velocity fields (divergence, shear, vorticity)
 web_fields.deps               = web_fields.cc web_fields.h define.h user_options.h quantities.h message.h fftw_plans64.h
 # the coarse and the fast-read copies made with the grids (it includes the sums of 'lamina coarse')
-grid_copies.deps              = grid_copies.cc grid_copies.h field_table.h env_knobs.h output_staging.h analysis/copy_kernels.cc analysis/copy_kernels.h
+grid_copies.deps              = grid_copies.cc grid_copies.h field_table.h env_knobs.h output_staging.h analysis/base/copy_kernels.cc analysis/base/copy_kernels.h
 # the auto-tuner's model (auto_tune.h is its interface: an edit of the model rebuilds this object only)
 auto_tune.deps                = auto_tune.cc $(AUTO_TUNE_PARTS) auto_tune.h user_options.h define.h
 # --scratch-dir out-of-core backing replaces the global operator new/delete, so it goes into the programs only;
@@ -559,7 +550,7 @@ ps_point_eval.deps            = CGAL_triangulation/ps_point_eval.cc CGAL_triangu
 ps_serve.deps                 = CGAL_triangulation/ps_serve.cc CGAL_triangulation/ps_point_eval_detail.h CGAL_triangulation/ps_point_flat.h $(TRIANG_HEADERS)
 ps_mean_streams.deps          = CGAL_triangulation/ps_mean_streams.cc $(TRIANG_HEADERS)
 # '--ps-elements smooth': the smooth sheet through the particles (it includes lamina's batched Fourier transform)
-smooth_sheet.deps             = smooth_sheet.cc smooth_sheet.h env_knobs.h analysis/batch_fft.cc analysis/batch_fft.h
+smooth_sheet.deps             = smooth_sheet.cc smooth_sheet.h env_knobs.h analysis/base/batch_fft.cc analysis/base/batch_fft.h
 
 # The objects in link order (the order fixes the binaries' layout). build_info, kdtree2 and r3d have rules of their own.
 CC_STEMS     = user_options quantities NGP_interpolation CIC_interpolation TSC_interpolation PCS_interpolation SPH_interpolation interlacing random web_fields grid_copies
@@ -652,7 +643,7 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) Ma
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main cli run_times voids extrema spectral smooth3d spectrum3d catalogue_io grid_input json_impl util fieldset pointstack tool_coarse copy_kernels bricks tool_bricks disk_plan run_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate watershed tool_basins tool_voidtree void_tables void_bodies slice_marks void_targets phase_line tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton tool_skeleton_mesh scene3d presets3d tool_view3d tess_cache tool_explore preset_needs tool_tables tool_twin tool_box_set box_set_pairs set_model expansion twin_match twin_files twin_pm pm_force batch_fft derived_cube line_sums half_smooth block_reader particle_rows fof tool_antihalos tool_streams tool_stream_velocities nearest_grid tool_foldclass void_shares sheet_count tool_multistream quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so point_env tool_zoom nexus_scales nexus tool_nexus tng_columns tool_tngfields $(LAMINA_SWEEP)
+LAMINA_NAMES = lamina_main cli run_times voids extrema spectral smooth3d spectrum3d catalogue_io grid_input json_impl util fieldset pointstack tool_coarse copy_kernels bricks tool_bricks disk_plan run_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate watershed tool_basins tool_voidtree void_tables void_bodies slice_marks void_targets phase_line tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice work_turns disk_speed grid_reads cube_bytes field_values gauss3d running_loads cube_cache cache_memory whole_loads grid_planes derivative_planes smoothed_cube coarse_preview vector_field explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton tool_skeleton_mesh scene3d presets3d tool_view3d tess_cache tool_explore preset_tables preset_needs tool_tables tool_twin tool_box_set box_set_pairs set_model expansion twin_match twin_files twin_pm pm_force batch_fft derived_cube line_sums half_smooth block_reader particle_rows fof tool_antihalos tool_streams tool_stream_velocities nearest_grid tool_foldclass void_shares sheet_count tool_multistream quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so point_env tool_zoom nexus_scales nexus tool_nexus tng_columns tool_tngfields $(LAMINA_SWEEP)
 # (DTFE's sweep over the whole box, for the values at the particles: lamina tng-fields)
 LAMINA_SWEEP = std_sweep mesh_deposit flat_delaunay flat_predicates
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
@@ -677,8 +668,14 @@ $(LAMINA_OBJS): $(LAMINA_OBJ_DIR)/$(FLAGS_STAMP)
 %/$(FLAGS_STAMP):
 	@$(MKDIR_P) $(@D) && rm -f $(@D)/.flags_* && printf '%s\n' $(foreach v,BUILD_MODE ARCH_FLAGS EXTRA_FLAGS,'$(v)=$(subst ',,$($(v)))') > $@
 
-$(LAMINA_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/analysis/%.cc Makefile | $(LAMINA_OBJ_DIR)
-	$(CC) $(LAMINA_FLAGS) $(INCLUDES) -c $< -o $@
+# (src/analysis' folders; an object has its file's own name, which no two share)
+define LAMINA_RULE
+$(LAMINA_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/analysis/$(1)/%.cc Makefile | $(LAMINA_OBJ_DIR)
+	$$(CC) $$(LAMINA_FLAGS) $$(INCLUDES) -c $$< -o $$@
+endef
+$(foreach f,base runs grids voids halos sim explore jobs tools,$(eval $(call LAMINA_RULE,$(f))))
+# (dependency files written while every source lay in src/analysis itself name it there: gone, so its object is made anew)
+$(LAMINA_NAMES:%=$(SRC)/analysis/%.cc):
 
 # the sweep's objects with DTFE's own flags: CGAL's rounding for the exact predicates, FAST_FLOAT for the rest
 LAMINA_SWEEP_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++17 -DOPEN_MP $(LAMINA_OPENMP) -Wno-psabi -Wno-cpp -Wno-deprecated-declarations \
@@ -696,7 +693,7 @@ $(LAMINA_OBJ_DIR)/treepm$(OBJ_EXT): LAMINA_FLAGS += -ffp-contract=fast -fno-math
 # the program needs no file at run time
 ifeq ($(PLATFORM)-$(ARCH),macos-arm64)
 ifneq ($(wildcard third_party/metal-cpp/Metal/Metal.hpp),)
-TREEPM_KERNEL = $(SRC)/analysis/treepm_gpu_params.h metal/treepm.metal
+TREEPM_KERNEL = $(SRC)/analysis/sim/treepm_gpu_params.h metal/treepm.metal
 $(LAMINA_OBJ_DIR)/treepm_msl.h: $(TREEPM_KERNEL) Makefile | $(LAMINA_OBJ_DIR)
 	{ printf 'static const char TREEPM_MSL[] = R"MSL(\n'; cat $(TREEPM_KERNEL); printf '\n)MSL";\n'; } > $@.tmp
 	mv $@.tmp $@
@@ -727,8 +724,8 @@ $(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT): $(SRC)/win/lamina.rc $(SRC)/win/lamina.m
 # Built on lamina's library objects. Qt comes from pkg-config (Homebrew: brew install qt; Debian/Ubuntu:
 # qt6-base-dev). No moc: the app's classes use lambdas and plain callbacks, not Qt's signal macros.
 APP_OBJ_DIR = ./o_app
-APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check job_tabs_plan job_lists shown_job run_logs looks figures_tab figure_export setup_dialog stroke_fill stroke_check explore_canvas vector_arrows explore_tab overlay_search explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_runs explore_save figure_draw explore_zoom_ui explore_server_ui explore_answer_ui volume_rhi scene_rhi volume_check view3d_draw view3d_painter view3d_ui explore_3d_ui view_line explore_steps explore_tables explore_missing explore_presets_ui explore_preset_overlays explore_preset_maps explore_preset_zooms explore_preset_phase phase_chart explore_preset_grids explore_preset_pages wrap_row sim_window twin_dialog quijote_dialog zoom_dialog plots_tab quiet_work
-APP_LAMINA = cli runlog run_times machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_plan tng_columns h5util util proc json_impl run_layout explore_data explore_view explore_slice batch_fft derived_cube line_sums half_smooth block_reader particle_rows explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton scene3d presets3d void_tables preset_needs void_bodies slice_marks void_targets phase_line table_io smooth3d halocat groupcat sublink tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack copy_kernels bricks expansion theory grid_input twin_match set_model quijote
+APP_NAMES = app_main main_window $(addprefix drive/,drive dump_runs run_steps dump_windows dump_tabs explore_steps steps_map steps_outputs steps_window places) app_icon app_style runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check job_tabs_plan job_lists shown_job run_logs looks figures_tab figure_export setup_dialog stroke_fill stroke_check explore_canvas explore_canvas_strokes explore_canvas_paint explore_canvas_maker explore_canvas_keys explore_colour_bar vector_arrows explore_tab explore_hooks explore_outputs explore_colours explore_stacks explore_grid_link explore_answers explore_previews explore_ahead explore_caches explore_state explore_saving explore_map_request explore_map_ranges explore_map_coarse explore_map explore_map_arrows explore_map_titles explore_map_ahead explore_map_workers explore_full_load overlay_search explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_request explore_grid_planes explore_grid_finder explore_grid_picture explore_grid_ui explore_nested_ui explore_runs explore_save figure_draw figure_io figure_text figure_strokes figure_panel figure_overlays figure_page figure_map figure_grid explore_zoom_ui explore_server_ui explore_answer_ui volume_rhi scene_rhi volume_check view3d_draw view3d_painter view3d_ui explore_3d_ui explore_3d_make explore_3d_presets explore_3d_request explore_3d_range explore_3d_shells explore_3d_voids explore_3d_picture explore_3d_state view_line explore_zoom_steps explore_tables explore_missing explore_presets_ui explore_preset_overlays explore_preset_maps explore_preset_zooms explore_preset_phase phase_chart explore_preset_grids explore_preset_pages wrap_row sim_window twin_dialog quijote_dialog zoom_dialog plots_tab quiet_work
+APP_LAMINA = cli runlog run_times machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_plan tng_columns h5util util proc json_impl run_layout explore_data explore_view explore_slice work_turns disk_speed grid_reads cube_bytes field_values gauss3d running_loads cube_cache cache_memory whole_loads grid_planes derivative_planes smoothed_cube coarse_preview vector_field batch_fft derived_cube line_sums half_smooth block_reader particle_rows explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton scene3d presets3d void_tables preset_tables preset_needs void_bodies slice_marks void_targets phase_line table_io smooth3d halocat groupcat sublink tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack copy_kernels bricks expansion theory grid_input twin_match set_model quijote
 APP_OBJS = $(addprefix $(APP_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_NAMES)))
 QT_PKG = Qt6Widgets
 QT_PKG_CONFIG = pkg-config
@@ -755,8 +752,8 @@ else
         endif
     endif
 endif
-# Explore's native figure save (src/app/figure_draw.cc) writes .svg with Qt SVG when it is there (Homebrew's qt has it;
-# Debian/Ubuntu: qt6-svg-dev); without it an .svg save goes to the Python drawer as before.
+# Explore's saved figures (src/app/figure_io.cc) are written as .svg with Qt SVG when it is there (Homebrew's qt has it;
+# Debian/Ubuntu: qt6-svg-dev).
 ifneq ($(shell $(QT_PKG_CONFIG) --exists Qt6Svg 2>/dev/null && echo yes),)
     QT_PKG += Qt6Svg
     QT_SVG_FLAGS = -DLAMINA_HAVE_QTSVG
@@ -776,11 +773,11 @@ lamina-app$(EXE_EXT): $(APP_OBJS) $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(O
 	$(CC) $(LAMINA_FLAGS) $^ $(APP_OBJ_DIR)/build_info$(OBJ_EXT) $(QT_LIBS) $(LAMINA_LIBS) $(if $(filter windows,$(PLATFORM)),-mwindows) -o $@
 
 $(APP_OBJS): $(APP_OBJ_DIR)/$(FLAGS_STAMP)
-$(APP_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/app/%.cc Makefile | $(APP_OBJ_DIR)
+$(APP_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/app/%.cc Makefile | $(APP_OBJ_DIR)/drive
 	@[ -n "$(QT_CFLAGS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
 	$(CC) $(LAMINA_FLAGS) $(if $(filter windows,$(PLATFORM)),,-fPIC) $(QT_CFLAGS) $(INCLUDES) -c $< -o $@
 
-$(APP_OBJ_DIR):
+$(APP_OBJ_DIR)/drive:
 	@mkdir -p $@
 
 # on Windows 'make lamina lamina-app' builds lamina.exe and lamina-app.exe
@@ -790,10 +787,10 @@ lamina: lamina.exe
 lamina-app: lamina-app.exe
 endif
 
--include $(wildcard $(APP_OBJ_DIR)/*.d)
+-include $(wildcard $(APP_OBJ_DIR)/*.d $(APP_OBJ_DIR)/drive/*.d)
 
 clean:
-	$(RM_RF) $(BIN_DIR)/DTFE$(EXE_EXT) $(BIN_DIR)/PS-DTFE$(EXE_EXT) $(BIN_DIR)/DTFE-double$(EXE_EXT) $(BIN_DIR)/PS-DTFE-double$(EXE_EXT) $(BIN_DIR)/DTFE-2d*$(EXE_EXT) $(BIN_DIR)/PS-DTFE-2d*$(EXE_EXT) ./o_2d*/*$(OBJ_EXT) ./o_ps_2d*/*$(OBJ_EXT) ./o_2d*/*.d ./o_ps_2d*/*.d ./o/*$(OBJ_EXT) ./o_ps/*$(OBJ_EXT) ./o/*.d ./o_ps/*.d ./o_d/*$(OBJ_EXT) ./o_ps_d/*$(OBJ_EXT) ./o_d/*.d ./o_ps_d/*.d $(LIB_DIR)/*DTFE$(SHARED_EXT) $(BIN_DIR)/lamina$(EXE_EXT) $(LAMINA_OBJ_DIR)/*$(OBJ_EXT) $(LAMINA_OBJ_DIR)/*.d $(BIN_DIR)/lamina-app$(EXE_EXT) $(APP_OBJ_DIR)/*$(OBJ_EXT) $(APP_OBJ_DIR)/*.d
+	$(RM_RF) $(BIN_DIR)/DTFE$(EXE_EXT) $(BIN_DIR)/PS-DTFE$(EXE_EXT) $(BIN_DIR)/DTFE-double$(EXE_EXT) $(BIN_DIR)/PS-DTFE-double$(EXE_EXT) $(BIN_DIR)/DTFE-2d*$(EXE_EXT) $(BIN_DIR)/PS-DTFE-2d*$(EXE_EXT) ./o_2d*/*$(OBJ_EXT) ./o_ps_2d*/*$(OBJ_EXT) ./o_2d*/*.d ./o_ps_2d*/*.d ./o/*$(OBJ_EXT) ./o_ps/*$(OBJ_EXT) ./o/*.d ./o_ps/*.d ./o_d/*$(OBJ_EXT) ./o_ps_d/*$(OBJ_EXT) ./o_d/*.d ./o_ps_d/*.d $(LIB_DIR)/*DTFE$(SHARED_EXT) $(BIN_DIR)/lamina$(EXE_EXT) $(LAMINA_OBJ_DIR)/*$(OBJ_EXT) $(LAMINA_OBJ_DIR)/*.d $(BIN_DIR)/lamina-app$(EXE_EXT) $(APP_OBJ_DIR)/*$(OBJ_EXT) $(APP_OBJ_DIR)/*.d $(APP_OBJ_DIR)/drive/*$(OBJ_EXT) $(APP_OBJ_DIR)/drive/*.d
 
 # ---- make check: a quick test of the built 3D pair, ./DTFE and ./PS-DTFE, with no simulation data. It builds nothing
 # (a plain 'make DTFE' could change the build mode and wipe the objects). Runs tests/run_tests.py,

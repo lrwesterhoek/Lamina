@@ -14,7 +14,7 @@ BIN="$WORK/env/bin"; [ -d "$BIN" ] || BIN="$WORK/env/Scripts"      # (Windows)
 "$BIN/python" -m pip install --quiet --disable-pip-version-check "$WORK/python"
 rm -rf "$WORK/python"
 cd "$WORK"
-env -u PYTHONPATH -u LAMINA_TEST_ORACLE MPLBACKEND=Agg "$BIN/python" - <<'PY'
+env -u PYTHONPATH MPLBACKEND=Agg "$BIN/python" - <<'PY'
 import importlib, pkgutil, sys
 import h5py, numpy as np
 import dtfelib

@@ -1,4 +1,4 @@
-// The nested zoom (tests/reference/gui/explore_grid.py GridMixin, the nested zoom and its squares evaluated again): its rows on
+// The nested zoom: its rows on
 // the Zoom page (Layout, Reset the squares, the line under them), its own panels beside the figure grid's, the squares
 // taken from the map's zooms or dragged on the panels, the panels that follow the map, and the evaluations of the squares
 // -- point values from the loaded tessellation or exact cell averages from a run of the program on the square -- one after
@@ -24,8 +24,9 @@
 #include <cstdio>
 #include <tuple>
 
-#include "../analysis/explore_server.h"
-#include "../analysis/json_get.h"
+#include "../analysis/explore/explore_server.h"
+#include "../analysis/explore/explore_slice.h"
+#include "../analysis/base/json_get.h"
 #include "explore_server_ui.h"
 #include "explore_voids_ui.h"
 #include "explore_zoom_ui.h"
@@ -63,8 +64,6 @@ double shot_bytes(const ZoomShot& s) {
 // ------------------------------------------------------------------------------------------------ the controls
 void GridPanel::build_zoom() {
     auto* row = new WrapRow;
-    row->addWidget(new QLabel("Layout"));
-    row->join();
     zoom_layout_ = new QComboBox;
     for (int i = 0; i < layout_->count(); i++) zoom_layout_->addItem(layout_->itemText(i), layout_->itemData(i));
     zoom_layout_->setCurrentIndex(zoom_layout_->findData("2x2"));
@@ -74,7 +73,7 @@ void GridPanel::build_zoom() {
     zoom_line_ = new QLabel;
     zoom_line_->setWordWrap(true);
     zoom_line_->setStyleSheet("color: gray");
-    zoom->add_nested(row, zoom_line_);
+    zoom->add_nested("Layout", row, zoom_line_);
     gz_tick_ = new QTimer(this);
     gz_tick_->setInterval(500);
     connect(gz_tick_, &QTimer::timeout, this, [this] {
@@ -132,7 +131,7 @@ void GridPanel::swap(bool nested) {
     nested_ = nested;
     sync_rows();
     hold_ = hold;
-    for (QWidget* w : own_) w->setVisible(!nested);
+    for (int i : own_) form_->setRowVisible(i, !nested);
     table_->verticalHeader()->setVisible(nested);     // (its steps as numbered on the panels, around the grid)
     if (auto* box = qobject_cast<QGroupBox*>(table_->parentWidget())) box->setTitle(nested ? "Nested zoom" : "Figure grid");
     update_merge();
@@ -275,7 +274,7 @@ void GridPanel::zoom_set(int step, const ex::Square& rel) {
 }
 
 void GridPanel::zoom_drag(double x0, double y0, double x1, double y1) {
-    // (Python's integer corners r0..r1, c0..c1 are the pixels the band covers: here the band's own edges)
+    // (the square is cut at the band's own edges, not at the whole pixels it covers)
     if (!shown_ || !zoom_on() || !last_ || !last_->links) return;
     const auto [rows, cols] = dims();
     const int T = last_->links->T, gap = last_->links->gap;
@@ -412,7 +411,7 @@ std::optional<GridZoom> GridPanel::zoom_request(int rows, int cols, int axis) co
 }
 
 GridPanel::GzJob GridPanel::gz_job(const GridPanelSpec& p, const GridRequest& q, int k) const {
-    // step k's evaluation of panel p: its output, the slice the panel shows (choice 26), the region (Mpc) and its key
+    // step k's evaluation of panel p: its output, the slice the panel shows, the region (Mpc) and its key
     const ex::OutputSet& o = *p.out;
     const GridZoom& z = *q.zoom;
     GzJob j;

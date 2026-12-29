@@ -1,4 +1,4 @@
-"""lamina void-tree (src/analysis/tool_voidtree.cc, watershed.cc) against the definition: the density raised cell by cell, and
+"""lamina void-tree (src/analysis/tools/tool_voidtree.cc, watershed.cc) against the definition: the density raised cell by cell, and
 where two pools meet the one with the shallower minimum becomes part of the other.
 Checked on a random field: every void's centre, parent, wall, the wall's place and the basin behind it, the ratio, levels,
 the voids inside, the volumes and masses alone and together, --min-ratio's main voids, --max-wall, the network's density, the

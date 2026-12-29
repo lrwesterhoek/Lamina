@@ -152,8 +152,6 @@ struct Field
     // True if any scalar-related field is selected.
     bool selectedScalar()
     { return ( scalar or scalar_gradient ); }
-    void deselectScalar()
-    { scalar = false; scalar_gradient = false; }
 };
 
 
@@ -308,15 +306,14 @@ struct User_options
                           // what keeps the default off (faceGradientBlocker) -- the reason the run log's 'velocity
                           // gradient' line gives
     bool   psNoMassFlux = false;      // --ps-no-mass-flux (PS-DTFE face gradient): no momentum face sums, no '.a_massFluxDiv'
-    bool   psNoDiagnostics = false;   // --ps-no-diagnostics: no '.hidden_streams' / '.tetTouch' grids, no '.caustic' file
+    bool   psNoDiagnostics = false;   // --ps-no-diagnostics: no '.hidden_streams' grids, no '.caustic' file
     bool   psPointValues = false;     // --point-values: the plain fields hold each cell centre's own values (dtfe/ps_grid_sweep.cc, point_raster.h)
     bool   psGridSweep = false;       // DTFE(): this run goes in one sweep of the box, not in partitions (dtfe/ps_grid_sweep.cc)
     bool   psMap = false;             // --ps-map: the exact density and streams from the tetrahedra's edges (map_sweep.h)
-    bool   psTetTouch = false;        // --ps-tet-touch: '.tetTouch' in a whole-box run too (psTetTouchOut)
-    // '.tetTouch', the exact deposit's count of the tetrahedra touching each cell (a geometric diagnostic): a --grid-window
-    // run writes it unless --ps-no-diagnostics, a whole-box run only with --ps-tet-touch (4 B per cell less at a whole-box
-    // run's peak, and 4.3 GB less on disk per 1024^3 output). The exact deposit's own switch is the caller's to check.
-    bool   psTetTouchOut() const { return not psNoDiagnostics and ( psTetTouch or psWindowOn ); }
+    bool   psTetTouch = false;        // --ps-diagnostics: '.tetTouch', the exact deposit's count of the tetrahedra touching each cell
+    // whether that count is made: it keeps a run from the sweep and from the shared faces (that the deposit is the exact one is the
+    // caller's to check)
+    bool   psTetTouchOut() const { return psTetTouch and not psNoDiagnostics; }
     bool   psNoStreamAverage = false; // --ps-no-stream-average (PS-DTFE face gradient): no per-tetrahedron gradient deposit,
                           // so no '.a_velDivStreams' and no '.a_vel*Streams' twins; an axis whose faces are not both covered
                           // keeps a zero gradient (in a periodic box every face is covered)
@@ -415,8 +412,6 @@ struct User_options
     Real   randomSample;  // size of the random subsample if using only a subset of the data
     size_t poisson;       // if !=0, generate this many random particles instead of reading positions
     std::vector<std::string> additionalOptions; // extra options the user can pass to the code
-    bool   transformToRedshiftSpaceOn;          // true if transforming position to redshift space
-    std::vector<Real> transformToRedshiftSpace; // velocity coords for redshift-space transform (H=100 h km/s/Mpc)
     
     
     
@@ -483,7 +478,7 @@ struct User_options
                        bool userSampling);   // after reading input: update paddedBox/fullBoxOffset/fullBoxLength and error-check members
     void updatePadding(size_t const noParticles); // resolve the padding length (from particle count or box-relative input)
     bool needsVelocities()   // whether an output takes the particles' velocities
-    { return uField.selectedVelocity() or aField.selectedVelocity() or transformToRedshiftSpaceOn or psServe or not psSamplePointsFile.empty(); }
+    { return uField.selectedVelocity() or aField.selectedVelocity() or psServe or not psSamplePointsFile.empty(); }
 
 private:
     // the phases of readOptions(), in the order it calls them
@@ -510,7 +505,7 @@ private:
     void checkExactExtras(po::variables_map &vm);        // 'momentum_a', 'densityGradient_a': where they can be made
     void applyZoomInput(po::variables_map &vm);          // a zoom's snapshot ('lamina zoom'): every particle type, volume masses
     void readRedshiftConeOptions(po::variables_map &vm); // '--redshift-cone', '--cone-origin'
-    void readAdditionalOptions(po::variables_map &vm);   // the grid methods, '--interlace', units, '--redshiftSpace'
+    void readAdditionalOptions(po::variables_map &vm);   // the grid methods, '--interlace', units
     void applyMethodFieldRules();                        // the field choice the build and the grid method allow
     void applyRunMode();                                 // the mode's levers: the thread budget, gentle's nice (run_mode.h)
 };

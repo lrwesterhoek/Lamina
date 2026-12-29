@@ -54,6 +54,7 @@ public:
     QWidget* widget(const std::string& name) const;       // tests: view_map ..., step_0 ..., cancel
     boost::json::object dump() const;
 
+    static int first_height(const QFontMetrics& fm);       // of its buttons' row
     QSize sizeHint() const override { return minimumSizeHint(); }
     QSize minimumSizeHint() const override;
     bool hasHeightForWidth() const override { return true; }
@@ -68,7 +69,7 @@ private:
     bool one_row(int w) const;
     int buttons_width() const;
     int least_steps() const;                               // the narrowest the steps can be
-    int button_height() const;
+    int row_height() const { return first_height(fontMetrics()); }
     void arrange();
     void place_steps(const QRect& r);
     std::array<LineButton*, 4> views_{};

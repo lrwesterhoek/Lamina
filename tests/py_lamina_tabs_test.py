@@ -1,15 +1,13 @@
-"""The app's run tabs (src/analysis/launcher_text.cc; src/app/job_tabs*.cc). Against the launcher's Python
-(tests/reference/gui/presets.py, app_tabs.py, app_specs.py, app.py's refresh):
+"""The app's run tabs (src/analysis/jobs/launcher_text.cc; src/app/job_tabs*.cc). Against stored answers (_answers.py):
   * the presets applied to random jobs;
-  * the tabs: fresh windows and random jobs loaded into both: the jobs read back from the widgets, the commands, whether
-    the job may start, Check memory's records and plan, a run's settings loaded, the figures listed.
+  * the tabs, fresh and with jobs loaded: the jobs read back from the widgets, the commands, whether the job may start,
+    Check memory's records and plan, a run's settings loaded.
 Every tab, tooltip, menu and message as the owner reads it: tests/golden/app/py_lamina_tabs_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_tabs_test.py      (exit 0 = pass; needs ./lamina, the tab part needs ./lamina-app)"""
 import array
 import difflib
 import json
 import os
-import random
 import re
 import shlex
 import shutil
@@ -23,131 +21,72 @@ from _app_golden import AppGolden, outline, plain_env, plain_home, plain_repo
 from _harness import REPO, Skip, check, hide_dtfe_runs, setup, summary
 from _slow_disk import SlowDisk
 
-TMP = Path(setup("lamina_tabs_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_tabs_", paths=("python", "tests"), mpl_agg=True))
 hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 plain_home(TMP)                          # (nor what its owner's home folder holds)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 
-import presets as P  # noqa: E402
-import runspec as rs  # noqa: E402
 import _job_reports  # noqa: E402
-import _reference_patches  # noqa: E402
+from _answers import COMMANDS, Answers  # noqa: E402
 
-_reference_patches.apply(TMP)
+answers = Answers("py_lamina_tabs_test", TMP, packed=True)
 words = AppGolden("py_lamina_tabs_test", TMP, mask=[(r"(DTFE\S*) \S+ \(built [^)]*\)", r"\1 <build>")])
 TABS = ("Data", "Grids", "Grids, own file", "Plots")
-THEIRS = {0: 0, 1: 1, 2: 2, 3: 4}               # an app's tab: the launcher's; its Pipeline tab is the app's Grids tab with a new slice
-PIPELINE = 3
+PAGES = list(range(len(TABS)))
+PIPELINE = "pipeline"                    # (in the cases below: the Grids tab with a new hi-res slice)
 
 
 def t_presets():
-    rng = random.Random(9)
-    planes_dir = TMP / "planes"
-    planes_dir.mkdir(exist_ok=True)
-    planes = []
+    key = "presets applied to jobs"
+    planes = TMP / "planes"
+    planes.mkdir(exist_ok=True)
     for i, size in enumerate([24, 240, 48, 240]):
-        p = planes_dir / f"pointeval_plane_{i}.bin"
-        p.write_bytes(b"\0" * size)
-        planes.append(str(p))
-    cases = []
-    for i in range(300):
-        spec = rs.RunSpec(grid=rng.choice([128, 512, 1024]), quality=rng.choice(["exact", "fast"]),
-                          fields=rng.sample([f for f, _ in rs.PS_FIELDS], rng.randint(0, 4)),
-                          caustics=rng.random() < 0.5, slice_plane=rng.choice(["", planes[1]]))
-        d = spec.to_dict() if rng.random() < 0.7 else rs.CustomSpec(grid=rng.choice([64, 128])).to_dict()
-        name = rng.choice(list(P.BUILTIN_PRESETS) + ["mine"])
-        settings = (P.BUILTIN_PRESETS[name][1] if name != "mine" else
-                    {"grid": rng.choice([128, 128.0, 256]), "quality": "fast", "output_prefix": "other", "bogus": 1,
-                     "caustics": rng.choice([0, 1, False]), "fields": ["density_a"], "estimator": "dtfe"})
-        cases.append({"spec": d, "settings": dict(settings), "planes": rng.choice([[], planes, planes[:1]])})
+        (planes / f"pointeval_plane_{i}.bin").write_bytes(b"\0" * size)
+    cases = [answers.real(x["case"]) for x in answers.want.get(key, ())]
     pr = subprocess.run([str(LAMINA), "job", "presets"], input=json.dumps(cases), capture_output=True, text=True,
                         timeout=300, env={**os.environ, "LAMINA_REPO": str(REPO)})
     assert pr.returncode == 0, pr.stderr[-500:]
     got = json.loads(pr.stdout)
-    bad, mine = [], len(P.BUILTIN_PRESETS)                # (the names of the app's own are its texts; it has one more)
-    for c, g in zip(cases, got):
-        is_run = "estimator" in c["spec"] and "sim" in c["spec"]
-        spec = (rs.RunSpec if is_run else rs.CustomSpec).from_dict(json.loads(json.dumps(c["spec"])))
-        before = spec.to_dict()
-        changed = P.apply_preset(spec, c["settings"], c["planes"])
-        want = {"changed": changed, "capture": P.capture((rs.RunSpec if is_run else rs.CustomSpec).from_dict(
-                    json.loads(json.dumps(c["spec"])))), "names": P.preset_names(c["settings"])[mine:]}
-        g["names"] = g["names"][mine + 1:]
-        g["capture"] = {k: v for k, v in g["capture"].items() if k in want["capture"]}      # (the app keeps more: t_own_presets)
-        after = spec.to_dict()
-        gspec = g["spec"]
-        diff = {k: (gspec.get(k), after.get(k)) for k in set(after) | set(gspec) if gspec.get(k) != after.get(k)
-                and before.get(k) == c["spec"].get(k)}
-        if {k: g[k] for k in want} != want or diff:
-            bad.append((c["settings"], {k: (g[k], want[k]) for k in want if g[k] != want[k]}, diff))
-    assert not bad, f"{len(bad)} differ: {bad[:2]!r}"
+    answers.hold(key, [{"case": c, **{k: g[k] for k in ("changed", "capture", "spec")}, "names": [n for n in g["names"] if n in c["settings"]]}
+                       for c, g in zip(cases, got, strict=True)])
+    return f"{len(cases)} cases"
+
+
+def new_jobs():
+    """The settings of a new job of every tab as the first version saved them: such files stay readable."""
+    return answers.real(answers.want["new jobs"])
 
 
 # ---------------------------------------------------------------------------------------------------- the tabs
-def in_mpc(plots):
-    """The Plots tab's smoothing in cells (of 512 along the box) as the app reads it: one in Mpc for every set."""
-    if plots["smooth"] > 0:
-        own = {k: {**plots["options"].get(k, {}), "smooth_mpc": round(plots["smooth"] * 35 / 0.6774 / 512, 4)}
-               for k in plots["sets"] if any(o.key == "smooth_mpc" for o in rs.FIGURE_SET[k].opts)}
-        plots = {**plots, "smooth": 0.0, "options": {**plots["options"], **own}}
-    return plots
-
-
-def python_tabs(qa, A, jobs, which, check=None, load_run=None):
-    w = A.MainWindow(rs.RunSpec.from_dict(jobs["spec"]), remember=False,
-                     pipeline=rs.PipelineSpec.from_dict(jobs["pipeline"]), plots=rs.PlotSpec.from_dict(in_mpc(jobs["plots"])),
-                     data=rs.DataSpec.from_dict(jobs["data"]), custom=rs.CustomSpec.from_dict(jobs["custom"]))
-    w.show()
-    qa.processEvents()
-    if load_run is not None:            # the Runs tab's Load settings on one run
-        import results as R
-        for rec in R.scan_runs(load_run["root"], load_run.get("dirs", [])):
-            if str(rec.path) == load_run["path"]:
-                w._load_run_settings(rec)
-        qa.processEvents()
-    checked = {}
-    if check is not None:               # Check memory on that tab, every pass waited for
-        import time
-        w.tabs.setCurrentIndex(check)
-        qa.processEvents()
-        w.check_memory()
-        t0 = time.time()
-        while w._mcheck is not None and time.time() - t0 < 120:
-            qa.processEvents()
-            time.sleep(0.005)
-        # (without the launcher's 'gpu_built': no program has a GPU build)
-        checked = {"results": {key: {json.dumps(list(k)): {n: v for n, v in r.items() if n != "gpu_built"} for k, r in recs.items()}
-                               for key, recs in w.mem_results.items()},
-                   "plan": w.pipe.plan, "plan_key": w.pipe.plan_key, "running": w._mcheck is not None}
-    out = []
-    for i in which:
-        w.tabs.setCurrentIndex(i)
-        qa.processEvents()
-        out.append({"tab": i, "commands": commands(w.cmd_view.toPlainText()), "run": w.run_btn.isEnabled(), "queue": w.queue_btn.isEnabled(),
-                    "memory": w.mem_btn.isEnabled(), "stop": w.stop_btn.isEnabled(), "export": w.export_btn.isEnabled()})
-    w._read_widgets()
-    jobs_out = {"spec": w.spec.to_dict(), "pipeline": w.pipe.to_dict(), "plots": w.plots.to_dict(),
-                "data": w.data.to_dict(), "custom": w.custom.to_dict()}
-    w.close()
-    w.deleteLater()
-    qa.processEvents()
-    return json.loads(json.dumps({"tabs": out, "jobs": jobs_out, "check": checked}))
-
-
 def in_the_app(jobs, tab, snapshots=(4, 33, 99)):
-    """The launcher's tab as the app has it: its jobs and the number of its tab."""
-    if tab == PIPELINE:
-        return _job_reports.as_the_grids_tab(jobs, list(snapshots)), 1
-    return jobs, next(mine for mine, theirs in THEIRS.items() if theirs == tab)
+    """The jobs and the number of the tab of a case."""
+    return (_job_reports.as_the_grids_tab(jobs, list(snapshots)), 1) if tab == PIPELINE else (jobs, tab)
 
 
 def commands(text):
-    """The lines of the command view that run something, without what only the app sets."""
-    every = re.compile(r" --snaps 4 33 99$")                 # (all there are: tab_root)
-    return [every.sub("", _job_reports.APP_ENV.sub("", ln)) for ln in text.splitlines()
-            if ln.strip() and not ln.startswith(("#", "(choose "))]
+    """The lines of the command view that run something."""
+    return [ln for ln in text.splitlines() if ln.strip() and not ln.startswith(("#", "(choose "))]
+
+
+def write_settings(ini, values):
+    """Put these texts into a settings file of the app (Qt's .ini), beside what it has."""
+    lines = ini.read_text("utf-8").splitlines() if ini.is_file() else ["[General]"]
+    lines = [x for x in lines if x.partition("=")[0] not in values]
+    at = lines.index("[General]") + 1
+    lines[at:at] = ['{}="{}"'.format(k, v.replace("\\", "\\\\").replace('"', '\\"')) for k, v in values.items()]
+    ini.write_text("\n".join(lines) + "\n", "utf-8")
+
+
+def write_jobs(ini, jobs, **more):
+    write_settings(ini, {**{k: json.dumps(d) for k, d in jobs.items()}, **more})
+
+
+def read_settings(ini):
+    """The texts in a settings file of the app."""
+    pairs = (x.partition("=") for x in ini.read_text("utf-8").splitlines())
+    return {k: re.sub(r"\\(.)", r"\1", v[1:-1] if v[:1] == '"' else v) for k, _, v in pairs}
 
 
 def app_tabs(jobs, which, tmp, check=None, env=None, load_run=None, click=None, typed=None, root=None,
@@ -160,22 +99,16 @@ def app_tabs(jobs, which, tmp, check=None, env=None, load_run=None, click=None, 
                                **({} if load_run is None else {"load_run": load_run})}))
     pr = subprocess.run([str(APP), *(["--root", str(root)] if root else []), *app_args, "--dump-tabs", str(req)],
                         capture_output=True, text=True, timeout=300,
-                        env=env or {**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "PYTHON": rs.PYTHON})
+                        env=env or {**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "PYTHON": sys.executable})
     assert pr.returncode == 0, pr.stderr[-800:]
     return json.loads(pr.stdout)
 
 
-def differ(got, want, name, jobs=("spec", "plots", "data", "custom")):
-    """Where the app's jobs, commands and buttons are not the launcher's (whose Plots tab has the ticks of Grids: t_one_simulation)."""
-    got, want = ({**side, "jobs": {j: {k: v for k, v in side["jobs"][j].items() if (j, k) != ("plots", "snapshots")} for j in jobs}}
-                 for side in (got, want))
-    bad = [(f"{name}: jobs read back", *d) for d in _job_reports.settings_differ(got["jobs"], want["jobs"])[:6]]
-    for wt, gt in zip(want["tabs"], got["tabs"]):
-        p = gt["panel"]
-        mine = {"commands": commands(p["commands"]), "export": p["export"],
-                **{k: p[k]["enabled"] for k in ("run", "queue", "memory", "stop")}}
-        bad += [(f"{name}: tab {wt['tab']} {k}", mine[k], wt[k]) for k in mine if mine[k] != wt[k]]
-    return bad
+def held(got, jobs=("spec", "plots", "data", "custom")):
+    """What of a dump of the tabs reaches a run: the jobs, the commands, which buttons are on."""
+    return {"jobs": {j: got["jobs"][j] for j in jobs}, "tabs": [{"commands": commands(p["commands"]), "export": p["export"],
+                                                                 **{k: p[k]["enabled"] for k in ("run", "queue", "memory", "stop")}}
+                                                                for p in (t["panel"] for t in got["tabs"])]}
 
 
 def say_tab(key, tab, beside=None):
@@ -220,8 +153,7 @@ def tab_root(tmp):
 def tab_cases(root, own):
     sim = "TNG50-3-Dark"
     plane = str(root / "TNG50" / sim / "pointeval_plane_z8192.bin")
-    fresh = {k: c().to_dict() for k, c in (("spec", rs.RunSpec), ("pipeline", rs.PipelineSpec), ("plots", rs.PlotSpec),
-                                         ("data", rs.DataSpec), ("custom", rs.CustomSpec))}
+    fresh = new_jobs()
     for d in fresh.values():
         d["data_root"] = "" if "data_root" in d else None
     fresh = {k: {kk: vv for kk, vv in d.items() if vv is not None} for k, d in fresh.items()}
@@ -237,7 +169,7 @@ def tab_cases(root, own):
     base["custom"].update(input_file=str(own / "snap.hdf5"), sample_points=str(own / "points.bin"), grid=256)
     cases.append(("a data folder with a simulation", base))
     other = json.loads(json.dumps(base))
-    other["spec"].update(estimator="dtfe", quality="fast", grid=1024, scratch_dir="/tmp/s", output_prefix="mine",
+    other["spec"].update(estimator="dtfe", quality="fast", grid=1024, scratch_dir="/no such/scratch", output_prefix="mine",
                          start_over=True, run_mode="gentle", fields=["density_a", "dispersion_a"])
     other["custom"].update(estimator="dtfe", dim=2, periodic=False, box=[0, 25, 0, 25], window=[1, 2, 3, 4],
                            lagrangian="separate", extra_args="--foo 1", precision="double")
@@ -271,26 +203,24 @@ def find_list(o, text):
     return None
 
 
-def t_tabs(qa, A, tmp):
+def t_tabs(tmp):
+    answers.hold("new jobs", new_jobs())
     root, own = tab_root(tmp)
-    bad = []
     for name, given in tab_cases(root, own):
-        jobs, folders = _job_reports.as_the_tabs(given)
-        given = {**given, "plots": jobs["plots"]}           # (the launcher's has one list of snapshots)
-        got = app_tabs(given, list(THEIRS), tmp, folders=folders)
-        bad += differ(got, python_tabs(qa, A, jobs, list(THEIRS.values())), name)
-        mine = in_the_app(given, PIPELINE)[0]
-        bad += differ(app_tabs(mine, [1], tmp, folders=folders), python_tabs(qa, A, jobs, [PIPELINE]), f"{name}, Pipeline", ("pipeline",))
+        folders = _job_reports.as_the_tabs(given)[1]
+        got = app_tabs(given, PAGES, tmp, env=plain_env(TMP), folders=folders)      # (whichever of the 2D and double programs are built)
+        answers.hold(name, held(got))
+        mine = app_tabs(in_the_app(given, PIPELINE)[0], [1], tmp, env=plain_env(TMP), folders=folders)
+        answers.hold(f"{name}, a new hi-res slice", held(mine, ("spec", "pipeline")))
         if name == "fresh":            # every option of a figure set shows its default (a number box holds it)
             have = got["jobs"]["plots"]["options"]
-            table = json.loads((REPO / "src/analysis/figure_sets.json").read_text())["sets"]
+            table = json.loads((REPO / "src/analysis/jobs/figure_sets.json").read_text())["sets"]
             off = [(s["key"], o["key"], have[s["key"]].get(o["key"]), o["default"]) for s in table for o in s["opts"]
                    if not (s.get("old") or o.get("old")) and have[s["key"]].get(o["key"]) != o["default"]]
             assert not off, off
             shown = [o["names"]["sheet"] for s in table for o in s["opts"] if (s["key"], o["key"]) == ("panels", "panels")]
             ticks = find_list(got["tabs"][3]["page"], shown[0])
             assert [t.get("enabled", True) for t in ticks] == [True, False, True], ticks
-    assert not bad, f"{len(bad)} differences (C++, Python): " + "\n".join(repr(b)[:400] for b in bad[:24])
 
 
 def t_tabs_words(tmp):
@@ -301,11 +231,11 @@ def t_tabs_words(tmp):
         jobs["pipeline"]["slice"] = False
         if name == "fresh":
             jobs["custom"]["after_steps"] = True               # (as this version starts; without: the launcher's)
-        for tab in app_tabs(jobs, list(THEIRS), tmp, env=plain_env(TMP), folders=folders)["tabs"]:
+        for tab in app_tabs(jobs, PAGES, tmp, env=plain_env(TMP), folders=folders)["tabs"]:
             i = tab["tab"]
             key = f"{TABS[i]}: {name}"
             say_tab(key, tab, beside.get(i))
-            if len(beside) < len(THEIRS) or name == "a data folder with a simulation":
+            if len(beside) < len(PAGES) or name == "a data folder with a simulation":
                 beside[i] = key
         mine = _job_reports.as_the_grids_tab(jobs, [4, 33])
         say_tab(f"Grids, a new hi-res slice: {name}", app_tabs(mine, [1], tmp, env=plain_env(TMP), folders=folders)["tabs"][0], beside[1])
@@ -315,19 +245,15 @@ def t_in_threads(tmp):
     """A person's window asks the disk in threads and fills its lists as the answers come; the windows of the other tests here read it
     before they go on. Once all has been answered, the pages, the checks, the commands and the buttons are the same; so too after another
     simulation was chosen, and with headers that no earlier session has read."""
-    from PySide6.QtCore import QSettings
-    root, own = tab_root(tmp)
+    root, own = tab_root(tmp / "in threads")
     other = root / "TNG100" / "TNG100-3-Dark" / "snapdir_099"
     other.mkdir(parents=True, exist_ok=True)
     shutil.copy(root / "TNG50" / "TNG50-3-Dark" / "snapdir_099" / "combined_099.hdf5", other)
-    pages, steps = list(THEIRS), tmp / "threads.json"
+    pages, steps = PAGES, tmp / "threads.json"
     for k, (name, jobs) in enumerate(tab_cases(root, own)):
         ini = [tmp / f"threads {k} {how}.ini" for how in ("at once", "in threads", "at once again")]
         for f in ini:
-            s = QSettings(str(f), QSettings.IniFormat)
-            for key, d in jobs.items():
-                s.setValue(key, json.dumps(d))
-            s.sync()
+            write_jobs(f, jobs)
         env = [plain_env(TMP, LAMINA_CACHE_DIR=tmp / f"threads {k} cache {how}") for how in range(2)]
         there = {"fields": [{"simulation": "TNG100-3-Dark"}]}
         want = app_tabs(None, pages, tmp, env=env[0], app_args=["--settings", str(ini[0])], plan=True)["tabs"]
@@ -386,7 +312,6 @@ def t_data_page(tmp):
     conditions of a TNG simulation that lacks them ticked, counted and with their size, until they are unticked for it; TNG's
     own fields: the snapshots that have their columns counted, the tick kept."""
     import h5py
-    from PySide6.QtCore import QSettings
     root, _ = tab_root(tmp / "data page")
     here, there, away = "TNG50-3-Dark", "TNG100-3-Dark", "TNG300-3-Dark"
     snap = root / "TNG100" / there / "snapdir_099"
@@ -398,9 +323,7 @@ def t_data_page(tmp):
     (root / "TNG50" / "TNG50-4-Dark").mkdir(exist_ok=True)                     # (its folder only)
     ini = tmp / "data page.ini"
     ini.unlink(missing_ok=True)
-    s = QSettings(str(ini), QSettings.IniFormat)
-    s.setValue("data_root", str(root)), s.setValue("sim", here)
-    s.sync()
+    write_settings(ini, {"data_root": str(root), "sim": here})
 
     def ask(*rows, disk=2000, choose=None):
         got = app_tabs(None, [0], tmp, env=plain_env(TMP, LAMINA_FREE_DISK_GB=disk), app_args=["--settings", str(ini)], set=list(rows),
@@ -435,18 +358,18 @@ def t_data_page(tmp):
 def t_named_choices(tmp):
     """Choices of a figure script under names of their own ("names" in figure_sets.json): the page shows the names, the
     job and the saved settings hold the script's values, and a shown text an older version saved is read as its value."""
-    table = json.loads((REPO / "src/analysis/figure_sets.json").read_text())
+    table = json.loads((REPO / "src/analysis/jobs/figure_sets.json").read_text())
     names = {("panels", "panels"): {"sheet": "Shown sheet"}, ("voidprof", "sample"): {"deep": "Shown deep"}}
     for s in table["sets"]:
         for o in s["opts"]:
             o["names"] = names.get((s["key"], o["key"]), {})
     plain, repo = plain_repo(tmp), tmp / "named repo"
-    for d, own in ((".", "src"), ("src", "analysis"), ("src/analysis", "figure_sets.json")):
+    for d, own in ((".", "src"), ("src", "analysis"), ("src/analysis", "jobs"), ("src/analysis/jobs", "figure_sets.json")):
         (repo / d).mkdir(parents=True, exist_ok=True)
         for p in (plain / d).iterdir():
             if p.name != own:
                 (repo / d / p.name).symlink_to(p.resolve())
-    (repo / "src/analysis/figure_sets.json").write_text(json.dumps(table))
+    (repo / "src/analysis/jobs/figure_sets.json").write_text(json.dumps(table))
     root, own = tab_root(tmp)
     base = tab_cases(root, own)[1][1]
     for deep, sheet in (("deep", "sheet"), ("Shown deep", "Shown sheet")):
@@ -468,7 +391,7 @@ def t_own_folder(tmp):
     home, snap = tmp / "own home", tmp / "own" / "mine.hdf5"
     snap.parent.mkdir(exist_ok=True)
     snap.write_bytes(b"")
-    base = rs.CustomSpec().to_dict()
+    base = new_jobs()["custom"]
 
     def folder(root, out, *there):
         shutil.rmtree(home, ignore_errors=True)
@@ -540,7 +463,6 @@ def t_one_simulation(tmp):
     no ticks, and the first one's are there again when it is chosen again; the list an older version saved fills both; a simulation that is not in the data folder stays chosen,
     and a data folder that is gone for once loses nothing."""
     import h5py
-    from PySide6.QtCore import QSettings
     root, own = tab_root(tmp / "one simulation")
     other = root / "TNG100" / "TNG100-3-Dark" / "snapdir_099"
     other.mkdir(parents=True, exist_ok=True)
@@ -575,22 +497,17 @@ def t_one_simulation(tmp):
     old = json.loads(json.dumps(base))
     old["plots"]["snapshots"] = old["spec"]["snapshots"]
     old["data"]["sim"] = there
-    s = QSettings(str(ini), QSettings.IniFormat)
-    for k, d in old.items():
-        s.setValue(k, json.dumps(d))
-    s.sync()
+    write_jobs(ini, old)
     got = chosen(ask(None, ini=ini)["jobs"])
     assert got == [(here, [4, 33]), (here, [4, 33]), (here, [])], got
     ask(None, ini=ini, tick={"tab": 3, "snapshots": [99]})
-    s = QSettings(str(ini), QSettings.IniFormat)
-    assert s.value("sim") == here and [json.loads(s.value(k))["snapshots"] for k in ("spec", "plots")] == [[4, 33], [99]], s.value("spec")
+    s = read_settings(ini)
+    assert s["sim"] == here and [json.loads(s[k])["snapshots"] for k in ("spec", "plots")] == [[4, 33], [99]], s["spec"]
     plane = root / "TNG50" / here / "hires_plane_z64.bin"
     plane.write_bytes(bytes(24 * 64 ** 2))
     for slice_plane, sims in (("", [here, there]), (str(plane), [here])):
-        s = QSettings(str(ini), QSettings.IniFormat)
-        for k, more in (("spec", {"slice_plane": slice_plane}), ("pipeline", {"sims": sims, "slice": False})):
-            s.setValue(k, json.dumps({**json.loads(s.value(k)), **more}))
-        s.sync()
+        was = read_settings(ini)
+        write_jobs(ini, {k: {**json.loads(was[k]), **more} for k, more in (("spec", {"slice_plane": slice_plane}), ("pipeline", {"sims": sims, "slice": False}))})
         root.rename(root.with_name("away"))
         ask(None, ini=ini)
         root.with_name("away").rename(root)
@@ -604,9 +521,7 @@ def t_one_simulation(tmp):
     assert not did[1]["snapshots"] and [s[2] for s in did[2]["snapshots"]] == [True, True, False], did[2]["snapshots"]
     assert (did[2]["jobs"]["spec"]["snapshots"], did[2]["jobs"]["spec"]["slice_plane"]) == ([4, 33], str(plane)), did[2]["jobs"]["spec"]
     ics.write_bytes(b"there")                                       # ... and a session that starts without it
-    s = QSettings(str(ini), QSettings.IniFormat)
-    s.setValue("data", json.dumps(base["data"]))
-    s.sync()
+    write_jobs(ini, {"data": base["data"]})
     root.rename(away)
     did = ask(None, ini=ini, do=[{"tab": 1}, {"set": [{"grids_grid": "128"}]}, {"rename": [away, str(root)], "set": [{"grids_grid": "256"}]}, {"set": [{"simulation": there}]}])["did"]
     ics.unlink()
@@ -629,7 +544,6 @@ def t_new_slice(tmp):
     tab's settings of the maps, else the job of before; what the last version's Pipeline tab had chosen fills the rows once;
     what is for one run only is taken back when the job is queued, and not remembered."""
     import h5py
-    from PySide6.QtCore import QSettings
     root, own = tab_root(tmp / "new slice")
     here, there = "TNG50-3-Dark", "TNG100-3-Dark"
     other = root / "TNG100" / there / "snapdir_099"
@@ -683,12 +597,7 @@ def t_new_slice(tmp):
     old = json.loads(json.dumps(base))                      # (as the version with a Pipeline tab saved them)
     old["spec"].update(start_over=True, plan_only=True, keep_tess=True)
     old["pipeline"].update(sims=[there], nu=2048, axis="x", center="5", planes=3, thickness=1.5, window="1 2 3 4", render=False, plan_only=True)
-    s = QSettings(str(ini), QSettings.IniFormat)
-    for k, d in old.items():
-        s.setValue(k, json.dumps(d))
-    s.setValue("tab_name", "pipeline")
-    s.setValue("presets", json.dumps({"mine": {"grid": 256, "slice_plane": "new"}}))
-    s.sync()
+    write_jobs(ini, {**old, "presets": {"mine": {"grid": 256, "slice_plane": "new"}}}, tab_name="pipeline")
     for _ in range(2):                                     # (the second start: from what this version saved)
         got, lines, knobs = ask(None, app_args=["--settings", str(ini)])
         now = got["jobs"]
@@ -719,7 +628,6 @@ def t_dry_run(tmp):
 def t_each_its_own(tmp):
     """More simulations: the ticked snapshots, those that a simulation does not have named in the checks; or what each one lacks, which
     needs no tick, and neither the list nor Make everything again; the choice is remembered."""
-    from PySide6.QtCore import QSettings
     root = tmp / "each its own"
     file = mini_root(root)
     for sim, n in (("MINI", 50), ("MINJ", 99), ("MINK", 50), ("MINK", 99)):
@@ -752,7 +660,7 @@ def t_each_its_own(tmp):
     got = ask({**jobs, "spec": {**spec, "snapshots": []}, "pipeline": {**jobs["pipeline"], "own_snapshots": True}},
               do=[{"tab": 1}, {"set": [{"which_snapshots": "own"}]}])
     assert got["tabs"][0]["panel"]["run"]["enabled"], got["tabs"][0]["panel"]["checks"]
-    assert json.loads(QSettings(str(ini), QSettings.IniFormat).value("pipeline"))["own_snapshots"] is True
+    assert json.loads(read_settings(ini)["pipeline"])["own_snapshots"] is True
     assert ask(None)["jobs"]["pipeline"]["own_snapshots"] is True
     # (one simulation again: the ticked ones)
     now = ask(None, do=[{"tab": 1}, {"set": [{"more_simulations": []}]}])["did"][1]["jobs"]["pipeline"]
@@ -908,13 +816,8 @@ def t_own_presets(tmp):
         ("exact", True, False), ("smooth", True, False), ("exact", True, False)], run(4)
     # one of an older version, and of the one before it (the largest slice)
     ini = tmp / "own presets.ini"
-    from PySide6.QtCore import QSettings
-    s = QSettings(str(ini), QSettings.IniFormat)
-    for k, d in base.items():
-        s.setValue(k, json.dumps(d))
-    s.setValue("presets", json.dumps({"old": {"grid": 256, "quality": "exact", "fields": ["density_a"], "caustics": False, "caustic_cusps": False,
-                                              "slice_plane": "", "slice_vel_grad": True, "estimator": "ps"}}))
-    s.sync()
+    write_jobs(ini, {**base, "presets": {"old": {"grid": 256, "quality": "exact", "fields": ["density_a"], "caustics": False, "caustic_cusps": False,
+                                                "slice_plane": "", "slice_vel_grad": True, "estimator": "ps"}}})
     did = app_tabs(None, [1], tmp, env=plain_env(TMP), app_args=["--settings", str(ini)], do=[{"tab": 1}, {"preset": ["choose", "grids", "old"]}])
     was, now = (d["jobs"]["spec"] for d in did["did"])
     assert {k for k in now if now[k] != was.get(k)} == {"grid", "quality", "fields", "caustics", "caustic_cusps", "advanced"}, (was, now)     # (Exact has no nsub)
@@ -975,7 +878,7 @@ def t_stop_check(tmp):
     """While Check memory runs its button is grey and keeps its name; Stop ends the check, and only that."""
     root = tmp / "stop check"
     file = mini_root(root)
-    jobs = {"custom": {**rs.CustomSpec().to_dict(), "input_file": str(file), "grid": 32, "output_dir": str(tmp / "stop check out")}}
+    jobs = {"custom": {**new_jobs()["custom"], "input_file": str(file), "grid": 32, "output_dir": str(tmp / "stop check out")}}
     did = app_tabs(jobs, [2], tmp, root=root, env=plain_env(TMP), do=[{"tab": 2}, {"check": True}, {"stop": True}, {"check": True}, {"wait": True}])["did"]
     before, during, after, _, done = did
     assert before["memory"]["enabled"] and not before["stop"]["enabled"], before["memory"]
@@ -1042,7 +945,6 @@ def t_own_page(tmp):
 def t_folders(tmp):
     """The folders of the Settings window: every job made has them, one in the queue keeps its own; those an older version
     saved with each job are taken over, once; what opens the window, and where."""
-    from PySide6.QtCore import QSettings
     root, own = tab_root(tmp)
     base = tab_cases(root, own)[1][1]
     base["spec"]["keep_tess"] = True
@@ -1072,16 +974,12 @@ def t_folders(tmp):
     ini = tmp / "older.ini"
     old = json.loads(json.dumps(base))
     old["spec"]["scratch_dir"], old["pipeline"]["tess_cache"], old["plots"]["figures_root"] = str(a), str(b), str(c)
-    s = QSettings(str(ini), QSettings.IniFormat)
-    for k, d in old.items():
-        s.setValue(k, json.dumps(d))
-    s.sync()
+    write_jobs(ini, old)
     got = made(None, ini, None, enqueue=[1])[0]
     want = {"scratch": str(a), "tessellation": str(b), "figures": str(c)}
     assert got["folders"] == want, got["folders"]
     got = made({"scratch": str(b)}, ini, None, enqueue=[1])[0]                    # chosen in the window: the others cleared
-    s = QSettings(str(ini), QSettings.IniFormat)
-    queued = [e["spec"]["scratch_dir"] for e in json.loads(s.value("queue"))]
+    queued = [e["spec"]["scratch_dir"] for e in json.loads(read_settings(ini)["queue"])]
     assert queued == [str(a), str(b)], queued
     assert made(None, ini, None)[0]["folders"] == {"scratch": str(b), "tessellation": "", "figures": ""}
 
@@ -1093,7 +991,6 @@ def t_folders(tmp):
 def t_first_start(tmp):
     """Without a simulation in the data folder the app opens on Data, each job tab says only what stands in the way and shows no
     size, time or count; the last tab otherwise. The three windows that make or fetch a simulation open from the Data tab."""
-    from PySide6.QtCore import QSettings
     root, _ = tab_root(tmp)
     none = tmp / "no simulation"
     none.mkdir(exist_ok=True)
@@ -1101,11 +998,7 @@ def t_first_start(tmp):
     def ask(folder, last="", **more):
         ini = tmp / "first start.ini"
         ini.unlink(missing_ok=True)
-        s = QSettings(str(ini), QSettings.IniFormat)
-        for k, v in (("data_root", str(folder)), ("tab_name", last)):
-            if v:
-                s.setValue(k, v)
-        s.sync()
+        write_settings(ini, {"data_root": str(folder), **({"tab_name": last} if last else {})})
         return app_tabs(None, [0, 1, 3], tmp, env=plain_env(TMP), app_args=["--settings", str(ini)], **more)
     for folder, last, want in ((none, "", 0), (none, "grids", 0), (none, "plots", 0), (none, "custom", 2), (none, "explore", 4),
                                (tmp / "gone", "pipeline", 0), (root, "pipeline", 1), (root, "", 1), (root, "plots", 3), (root, "data", 0)):
@@ -1124,28 +1017,34 @@ def t_first_start(tmp):
         assert got == [title], (button, got)
 
 
-def t_check(qa, A, tmp):
+def report_line(shown):
+    """The numbers of the AUTO-TUNE-REPORT line with which the program of these commands answers itself."""
+    argv = shlex.split(next(ln for ln in shown.splitlines() if "./DTFE " in ln).split(" 2>&1 ")[0])
+    argv = argv[argv.index("./DTFE"):]
+    pr = subprocess.run([*argv, "--auto-tune-report"], capture_output=True, text=True, timeout=300, cwd=REPO)
+    line = next((ln for ln in pr.stdout.splitlines() if ln.startswith("AUTO-TUNE-REPORT")), "")
+    return {k: float(v) for k, v in (x.split("=") for x in line.split()[1:])}
+
+
+def t_check(tmp):
     """Check memory of a file of one's own, on the Grids tab and with a new hi-res slice (the real programs' --auto-tune-report, at a fixed
     memory budget): the records kept, the Pipeline plan, the commands and whether the job may start after it."""
-    bad = []
     old = os.environ.get("LAMINA_MEM_BUDGET_GB")
     os.environ["LAMINA_FREE_GB"] = "1000"          # (what other programs hold now is no part of this check)
     try:
         for name, jobs, tab, budget in check_cases(tmp):
             os.environ["LAMINA_MEM_BUDGET_GB"] = budget
             jobs, folders = _job_reports.as_the_tabs(jobs)
-            want = python_tabs(qa, A, jobs, [tab], check=tab)
             mine, at = in_the_app(jobs, tab)
             got = app_tabs(mine, [at], tmp, check=at, folders=folders)
-            gc = {k: got["check"][k] for k in want["check"]}
-            gc["results"] = {_job_reports.memory_key(k): {json.dumps(json.loads(kk)): vv for kk, vv in v.items()} for k, v in
-                             gc["results"].items()}
-            for k in gc:
-                try:
-                    _job_reports.same(gc[k], want["check"][k], k)
-                except AssertionError as e:
-                    bad.append((name, *e.args[0]))
-            bad += differ(got, want, name, ("pipeline",) if tab == PIPELINE else ("spec", "plots", "data", "custom"))
+            kinds = ("spec", "pipeline") if tab == PIPELINE else ("spec", "plots", "data", "custom")
+            found = got["check"]["results"]
+            records = [rec for recs in found.values() for rec in recs.values()]
+            assert len(records) == ("standard DTFE" in name), found
+            if records:
+                assert records[0] == report_line(got["tabs"][0]["panel"]["commands"]), records
+            answers.hold(f"Check memory: {name}", {**held(got, kinds), "check": {**{k: got["check"][k] for k in ("plan", "plan_key", "running")},
+                                                                              "results": {k: sorted(v) for k, v in found.items()}}})
             # (the app also keeps the size that the plan was made for)
             assert got["jobs"]["pipeline"].get("plan_nu") == (8192 if tab == PIPELINE else None), name
     finally:
@@ -1154,7 +1053,6 @@ def t_check(qa, A, tmp):
             os.environ.pop("LAMINA_MEM_BUDGET_GB", None)
         else:
             os.environ["LAMINA_MEM_BUDGET_GB"] = old
-    assert not bad, f"{len(bad)} differences (C++, Python): " + "\n".join(repr(b)[:600] for b in bad[:24])
 
 
 def t_check_words(tmp):
@@ -1350,10 +1248,10 @@ def t_links(tmp):
     got, after = follow("Grids", {**jobs, "spec": {**jobs["spec"], "data_root": ""}}, 1, "choose one in Settings")
     assert got["settings_opened"] == [[0, "data_folder"]], got["settings_opened"]
     plots = {**jobs["plots"], "snapshots": [33, 99], "sets": ["fields"]}
-    got, after = follow("Plots", {**jobs, "plots": plots}, 4, "run it")
+    got, after = follow("Plots", {**jobs, "plots": plots}, 3, "run it")
     assert after["tab"] == 1 and got["jobs"]["spec"]["snapshots"] == [99] and got["jobs"]["spec"]["estimator"] == "ps", (after, got["jobs"]["spec"])
     def of_figures(name, link, sets, spec, **more):           # (grids of another kind chosen: the link's own are)
-        got, after = follow(name, {**jobs, "spec": {**jobs["spec"], **spec}, "plots": {**plots, "sets": sets, **more}}, 4, link)
+        got, after = follow(name, {**jobs, "spec": {**jobs["spec"], **spec}, "plots": {**plots, "sets": sets, **more}}, 3, link)
         now = got["jobs"]["spec"]
         assert after["tab"] == 1 and now["output"] == "grids", (after, now)
         return after, {k: now[k] for k in ("snapshots", "estimator", "output_prefix", "quality", "caustics")}
@@ -1367,7 +1265,7 @@ def t_links(tmp):
         after, now = of_figures(f"Plots, {name}", "hi-res", ["pointeval"], {**spec, "caustics": False})
         assert after["focus"] == "QComboBox" and now == {**there, "snapshots": [33]}, (after, now)
     several = {**jobs["pipeline"], "render": True}
-    got, after = follow("Several simulations", {**jobs, "pipeline": several, "plots": {**plots, "options": {"pointeval": {"fields": "none"}}}}, 3, "Plots tab")
+    got, after = follow("Several simulations", {**jobs, "pipeline": several, "plots": {**plots, "options": {"pointeval": {"fields": "none"}}}}, PIPELINE, "Plots tab")
     assert after["tab"] == 3, after
     mini = tmp / "links"
     with h5py.File(mini_root(mini), "r+") as f:
@@ -1559,9 +1457,9 @@ def t_stack_advanced(tmp):
 
 
 def memory_key(spec):
-    """The launcher's key of a memory check, with what the app alone keeps in it: a run that keeps its tessellation."""
-    key = json.loads(rs.RunSpec.from_dict(spec).memory_key())
-    return json.dumps({**key, "keep_tess": True} if spec.get("keep_tess") else key, sort_keys=True)
+    """The key of the memory checks of a Grids job."""
+    pr = subprocess.run([str(LAMINA), "job", "grids"], input=json.dumps([spec]), capture_output=True, text=True, timeout=300, check=True)
+    return json.loads(pr.stdout)[0]["memory_key"]
 
 
 def export_window(jobs, tmp, root, env):
@@ -1650,16 +1548,13 @@ def load_cases(tmp):
                              ("custom run, the tab's overrides", with_adv, custom), ("custom run, no sidecar", base, lone))]
 
 
-def t_load_settings(qa, A, tmp):
-    bad = []
+def t_load_settings(tmp):
     for name, jobs, lr in load_cases(tmp):
         jobs, folders = _job_reports.as_the_tabs(jobs)
-        want = python_tabs(qa, A, jobs, [1, 2], load_run=lr)
         got = app_tabs(jobs, [1, 2], tmp, load_run=lr, cpu_time=True, folders=folders)
-        if name == "Exact PS-DTFE run" and got["cpu_time"] != [4323.5, 1]:   # (Export's note: that run, whatever its machine use)
-            bad.append((f"{name}: the time of earlier CPU runs", got["cpu_time"], [4323.5, 1]))
-        bad += differ(got, want, name)
-    assert not bad, f"{len(bad)} differences (C++, Python): " + "\n".join(repr(b)[:600] for b in bad[:24])
+        if name == "Exact PS-DTFE run":                      # (Export's note: that run, whatever its machine use)
+            assert got["cpu_time"] == [4323.5, 1], got["cpu_time"]
+        answers.hold(f"Load settings: {name}", held(got))
 
 
 def t_load_words(tmp):
@@ -1761,7 +1656,7 @@ def t_load_own_runs(tmp):
             assert path in again["runs"][0] and again["runs"][1:] == [[], [theirs]], again["runs"]
             continue
         want = {**want, "run_mode": base["custom"]["run_mode"]}
-        wrong = {k: (now["custom"].get(k), v) for k, v in want.items() if now["custom"].get(k) != v and ("custom", k) not in _job_reports.MOVED}
+        wrong = {k: (now["custom"].get(k), v) for k, v in want.items() if now["custom"].get(k) != v and k != "favor"}      # (an older version's key)
         assert not wrong, (name, wrong, got["loaded"])
     # in a TNG simulation's own folder: the settings beside a log are the run's, or an earlier own-file run's under its name
     sim = root / "TNG100" / "TNG100 3-Dark"
@@ -1807,14 +1702,13 @@ def _tiny_png(n):
             + chunk(b"IDAT", zlib.compress(b"\0" + bytes(range(n)))) + chunk(b"IEND", b""))
 
 
-def t_figures(qa, A, tmp):
-    """The Figures tab after a run: what the run wrote since it started under the figures roots (newest first, paths
-    relative to their root), a filter, all figures, nothing yet (== the launcher's FigureBrowser)."""
-    import time
-    from app_widgets import FigureBrowser
-    figs = tmp / "figtest roots"
+def t_figures(tmp):
+    """The Figures tab after a run: what the run wrote since it started under the figures roots (newest first), a filter, all
+    figures, nothing yet: a picture of the last of them."""
+    # (of its own: the pictures other checks took of the window lie beside it; the app names real paths, macOS's temporary folder is a link)
+    root = Path(os.path.realpath(tmp)) / "figtest"
+    figs = root / "figtest roots"
     old, new = time.time() - 3600, time.time() - 10
-    made = []
     for k, (rel, mt) in enumerate((("a/snap099/density.png", new), ("a/snap099/notes.txt", new),
                                    ("b/voids_SIZE.PDF", new - 5), ("b/old.png", old), ("c d/x.svg", new - 2),
                                    ("c d/y.jpeg", new - 1))):
@@ -1822,35 +1716,29 @@ def t_figures(qa, A, tmp):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(_tiny_png(k + 1))
         os.utime(p, (mt, mt))
-        made.append(p)
-    other = tmp / "figtest other"
+    other = root / "figtest other"
     (other / "z").mkdir(parents=True, exist_ok=True)
     (other / "z" / "plot.jpg").write_bytes(b"jpg")
     os.utime(other / "z" / "plot.jpg", (new - 3, new - 3))
     since = time.time() - 60
     jobs = tab_cases(*tab_root(tmp))[0][1]
-    bad = []
-    for name, q in (("from the run", {"since": since, "roots": [str(figs), str(other)], "filter": "figtest"}),
-                    ("a filter", {"since": since, "roots": [str(figs), str(other)], "filter": "figtest snap099"}),
-                    ("all figures", {"since": since, "roots": [str(figs)], "filter": "figtest", "mode": 1}),
-                    ("nothing new", {"since": time.time() + 60, "roots": [str(figs)], "filter": "figtest"})):
-        fb = FigureBrowser()
-        count = fb.show_run(q["since"], q["roots"])
-        fb.filter.setText(q["filter"])
-        if "mode" in q:
-            fb.mode.setCurrentIndex(q["mode"])
-        want = {"items": [fb.list.item(i).data(0x0100) for i in range(fb.list.count())], "open": fb.open_btn.isEnabled()}
-        fb.deleteLater()
+    def paths(*names):
+        return [str((other if name.startswith("z/") else figs) / name) for name in names]
+    first, rest = "a/snap099/density.png", ("c d/y.jpeg", "c d/x.svg")
+    for name, q, count, items in (
+            ("from the run", {"since": since, "roots": [str(figs), str(other)], "filter": "figtest"}, 5, paths(first, *rest, "z/plot.jpg", "b/voids_SIZE.PDF")),
+            ("a filter", {"since": since, "roots": [str(figs), str(other)], "filter": "figtest snap099"}, 5, paths(first)),
+            ("all figures", {"since": since, "roots": [str(figs)], "filter": "figtest", "mode": 1}, 5,
+             paths(first, *rest, "z/plot.jpg", "b/voids_SIZE.PDF", "b/old.png")),        # (LAMINA_FIGURES_ROOT holds both)
+            ("nothing new", {"since": time.time() + 60, "roots": [str(figs)], "filter": "figtest"}, 0, [])):
         req = tmp / "figs.json"
         req.write_text(json.dumps({"jobs": jobs, "tabs": [], "figures": q}))
         pr = subprocess.run([str(APP), "--dump-tabs", str(req)], capture_output=True, text=True, timeout=300,
-                            env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen"})
+                            env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "LAMINA_FIGURES_ROOT": str(root)})
         assert pr.returncode == 0, pr.stderr[-500:]
         got = json.loads(pr.stdout)["figures"]
-        got["items"] = [path for _, path in got["items"]]
-        if got.pop("count") != count or bool(got.pop("preview")) != (not want["items"]) or got != want:
-            bad.append((name, got, want))
-    assert not bad, "figure lists differ (C++, Python): " + "\n".join(repr(b)[:800] for b in bad)
+        assert (got["count"], [path for _, path in got["items"]]) == (count, items), (name, got)
+        assert (got["open"], bool(got["preview"])) == (bool(items), not items), (name, got)
 
 
 def t_figures_shown(tmp):
@@ -1972,7 +1860,6 @@ class Asleep:
         """What the steps on the job tabs say. A list: such steps, among them the disk's "sleep" and "wake"; a number: so many
         milliseconds. Neither waits for what the disk is asked. A session in which an item of the menu was grey is held again: a
         busy computer has let more than the 200 ms go by that it stays on after a change."""
-        from PySide6.QtCore import QSettings
         words = {"sleep": self.disk.sleep(), "wake": self.disk.wake()}
         steps = [{"job_tabs": [words.get(x, x) if isinstance(x, str) else x for x in s], "no_wait": True, "dump": True} if isinstance(s, list)
                  else {"sleep": s, "no_wait": True} if isinstance(s, int) else s for s in steps]
@@ -1980,10 +1867,7 @@ class Asleep:
         for _ in range(5):
             self.disk.reset()
             self.ini.unlink(missing_ok=True)
-            kept = QSettings(str(self.ini), QSettings.IniFormat)
-            for k, v in self.jobs.items():
-                kept.setValue(k, v)
-            kept.sync()
+            write_settings(self.ini, self.jobs)
             pr = subprocess.run([str(APP), "--settings", str(self.ini), "--explore-steps", str(self.file)], capture_output=True, text=True, timeout=300,
                                 env=self.disk.env(env or plain_env(TMP)))
             assert pr.returncode == 0, pr.stderr[-800:]
@@ -1996,8 +1880,7 @@ class Asleep:
 
     def queued(self):
         """The settings of the jobs in the queue that the session left."""
-        from PySide6.QtCore import QSettings
-        return [j["spec"] for j in json.loads(QSettings(str(self.ini), QSettings.IniFormat).value("queue", "[]"))]
+        return [j["spec"] for j in json.loads(read_settings(self.ini).get("queue", "[]"))]
 
 
 def click_root(root):
@@ -2083,7 +1966,7 @@ def t_own_file_chosen(tmp):
         files.append(root / f"MINI/snapdir_{n:03d}/combined_{n:03d}.hdf5")
         files[-1].parent.mkdir(exist_ok=True)
         shutil.copy(first, files[-1])
-    custom = {**rs.CustomSpec().to_dict(), "input_file": str(files[0]), "output_dir": str(first.parent), "output_name": "mine", "grid": 16}
+    custom = {**new_jobs()["custom"], "input_file": str(files[0]), "output_dir": str(first.parent), "output_name": "mine", "grid": 16}
     app = Asleep(tmp / "own_chosen", root, {"custom": custom, "spec": {"data_root": str(root), "sim": "MINI"}})
     choose = lambda f: {"set": [{"own_file": str(f)}]}  # noqa: E731
     said = app.go({"tab": 2}, ["sleep", choose(files[1])], 1000, [choose(files[2])], 500, ["wake"], {"sleep": 100}, [{"tab": 2}])
@@ -2107,7 +1990,7 @@ def t_unread(tmp):
     chunk.parent.mkdir(exist_ok=True)
     with h5py.File(chunk, "w") as h:
         h.create_group("Header").attrs["NumFilesPerSnapshot"] = 1
-    custom = {**rs.CustomSpec().to_dict(), "input_file": "", "grid": 16}
+    custom = {**new_jobs()["custom"], "input_file": "", "grid": 16}
     env = plain_env(TMP, LAMINA_CACHE_DIR=tmp / "unread" / "cache")
 
     def session(*steps, fails=None, **more):
@@ -2150,15 +2033,11 @@ def app_part():
     if not APP.is_file():
         raise Skip("./lamina-app is not built (make lamina-app)")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication
-    qa = QApplication.instance() or QApplication([])
-    import app as A
-    _reference_patches.apply_app(A)
     tmp = TMP / "app"
     tmp.mkdir(exist_ok=True)
-    check("the job tabs (fresh, a data folder with a simulation, standard DTFE / Sampled / 2D / plan only, a slice stack, "
-          "Advanced overrides; the launcher's Pipeline tab as a new hi-res slice on Grids): the jobs read back from the widgets, the commands, whether the job may start "
-          "(the Qt app == the launcher)", lambda: t_tabs(qa, A, tmp), required=True)
+    answers.check("the job tabs (fresh, a data folder with a simulation, standard DTFE / Sampled / 2D / plan only, a slice stack, Advanced "
+                  "overrides; a new hi-res slice on Grids): the jobs read back from the widgets, the commands, whether the job may start",
+                  lambda: t_tabs(tmp), required=True, windows=COMMANDS)
     words.check("the job tabs, the panel over them and the run panel's checks, as the owner reads them", lambda: t_tabs_words(tmp),
                 required=True)
     check("the disk asked in threads: the pages, checks and buttons are those of a window that reads it at once", lambda: t_in_threads(tmp),
@@ -2195,9 +2074,9 @@ def app_part():
           lambda: t_folders(tmp), required=True)
     words.check("the first start: Data while there is no simulation, one check, no numbers about nothing; the windows opened from Data",
                 lambda: t_first_start(tmp), required=True)
-    check("Check memory of a file of one's own, on the Grids tab and with a new hi-res slice (the programs' own reports at a fixed budget: "
-          "fits, over budget, a failed pass, nothing to check): records, plan, whether the job may start after it "
-          "(the Qt app == the launcher)", lambda: t_check(qa, A, tmp), required=True)
+    answers.check("Check memory of a file of one's own, on the Grids tab and with a new hi-res slice (the programs' own reports at a fixed budget: "
+                  "fits, over budget, a failed pass, nothing to check): records, plan, whether the job may start after it",
+                  lambda: t_check(tmp), required=True, windows=COMMANDS)
     words.check("Check memory's status line, log and checks", lambda: t_check_words(tmp), required=True)
     check("Check memory of a new hi-res slice that is too large: the size that fits, or that it does not fit", lambda: t_check_sizes(tmp),
           required=True)
@@ -2215,16 +2094,15 @@ def app_part():
                 "export window's SLURM job", lambda: t_expected_time(tmp), required=True)
     check("the expected time of standard DTFE with an extra mean-field grid", lambda: t_expected_time_extra(tmp), required=True)
     words.check("a slice stack in one run: More's row Tessellations at once", lambda: t_stack_advanced(tmp), required=True)
-    check("the Runs tab's Load settings: TNG runs into the Grids tab, custom runs' sidecars into the Custom tab, the "
-          "Advanced settings and the refusals (the Qt app == the launcher)", lambda: t_load_settings(qa, A, tmp),
-          required=True)
+    answers.check("the Runs tab's Load settings: TNG runs into the Grids tab, custom runs' sidecars into the Custom tab, the "
+                  "Advanced settings and the refusals", lambda: t_load_settings(tmp), required=True, windows=COMMANDS)
     words.check("the Runs tab's Load settings: what the status line says", lambda: t_load_words(tmp), required=True)
     check("the Runs tab's Load settings and back: density-weighted grids, stream averages, double precision", lambda: t_load_extra_grids(tmp),
           required=True)
     words.check("the Runs tab's Load settings of a twin's and a zoom's run: all of it on the page for a file of one's own; another "
                 "data folder: its runs at once", lambda: t_load_own_runs(tmp), windows=None, required=True)
-    check("the Figures tab after a run: what it wrote under the figures roots, a filter, all figures, nothing new "
-          "(== the launcher's FigureBrowser)", lambda: t_figures(qa, A, tmp), required=True)
+    check("the Figures tab after a run: what it wrote under the figures roots, a filter, all figures, nothing new", lambda: t_figures(tmp),
+          required=True)
     check("the Figures tab of a person's window: the list, a filter, the pictures decoded in a thread, those beside them ahead",
           lambda: t_figures_shown(tmp), required=True)
     words.check("the Figures tab's export: one figure, several, all; PNG, PDF, both; a folder that holds some already",
@@ -2247,8 +2125,8 @@ def app_part():
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
-    check("300 presets applied to random Grids and Custom jobs: the settings changed, the largest image plane, the "
-          "captured settings, the names of one's own presets (== presets.py)", t_presets)
+    answers.check("300 presets applied to random Grids and Custom jobs: the settings changed, the largest image plane, the "
+                  "captured settings, the names of one's own presets", t_presets, windows=COMMANDS)
     try:
         app_part()
     except Skip as e:

@@ -40,16 +40,8 @@ class Data_structure
     protected:
         Real                       _weight; // particle weight
         Real                       _density;// filled later by DTFE interpolation at each vertex
-#ifdef VELOCITY
-    Pvector<Real,noVelComp>    _velocity; // particle velocity
-#else
-    static Pvector<Real,noVelComp> _velocity; // static: shared instance, no per-particle cost
-#endif
-#ifdef SCALAR
-    Pvector<Real,noScalarComp> _scalar; // extra particle data; size set by "noScalarComp"
-#else
-    static Pvector<Real,noScalarComp> _scalar; // static: shared instance, no per-particle cost
-#endif
+        Pvector<Real,noVelComp>    _velocity; // particle velocity
+        Pvector<Real,noScalarComp> _scalar; // extra particle data; size set by "noScalarComp"
     
     public:
     /* While one lives, a list made with resize() is left as its memory comes, for a reader that then writes every record,
@@ -64,24 +56,14 @@ class Data_structure
     };
 
     Data_structure()
-#ifdef VELOCITY
         : _velocity( typename Pvector<Real,noVelComp>::Unset() )
-#ifdef SCALAR
         , _scalar( typename Pvector<Real,noScalarComp>::Unset() )
-#endif
-#elif defined(SCALAR)
-        : _scalar( typename Pvector<Real,noScalarComp>::Unset() )
-#endif
     {
         if ( Unfilled::on ) return;
         _weight = Real(1.);
         _density = Real(0.);
-#ifdef VELOCITY
         _velocity = Pvector<Real,noVelComp>::zero();
-#endif
-#ifdef SCALAR
         _scalar = Pvector<Real,noScalarComp>::zero();
-#endif
     }
 
     inline Real& weight() { return _weight;}

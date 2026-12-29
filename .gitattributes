@@ -1,0 +1,2 @@
+# (git config diff.xz.textconv 'xz -dc': git diff then shows what is in them)
+*.xz diff=xz

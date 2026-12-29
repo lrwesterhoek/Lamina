@@ -2,9 +2,9 @@
    rss_gb, predicted_gb, peak_gb, updated}) rewritten at every phase change and partition so the launcher can follow a
    run. Memory is in GB (gb_units.h), -1 = unknown. */
 
-/* Written atomically ('.tmp.<pid>' then rename). Removed on success and by the atexit handler on an error (throwError
-   ends in exit(), which skips main()'s destructors); a leftover means a live or killed run, or phase 'rescued' (exit 3:
-   outputs not where the launcher looks). Off for '--serve', '--auto-tune-report' and LAMINA_PROGRESS=0. Header-only. */
+/* Written atomically ('.tmp.<pid>' then rename). Removed on success and when an error ends the run (MESSAGE::atErrorEnd);
+   a leftover means a live or killed run, or phase 'rescued' (exit 3: outputs not where the launcher looks). Off for
+   '--serve', '--auto-tune-report' and LAMINA_PROGRESS=0. Header-only. */
 #ifndef RUN_PROGRESS_H
 #define RUN_PROGRESS_H
 
@@ -172,34 +172,25 @@ inline void runProgressWriteLocked(RunProgress &p)
         std::remove( tmp.c_str() );
 }
 
-// exit() of a run still armed (an error: throwError): the sidecar goes, so the launcher reads the failure from the
-// run log. The lock is only tried: a worker's throwError may call exit() mid-write of another thread; a write in
-// flight can still put the file back in that window (accepted). No logging here: exit() may have cut a message.
-inline void runProgressAtExit()
+// the run has ended, its outputs in place or with an error: the sidecar goes
+inline void runProgressFinish()
 {
     RunProgress &p = runProgressState();
-    std::unique_lock<std::mutex> lock( p.m, std::try_to_lock );
-    if ( not p.on or p.path.empty() ) return;
-    std::remove( p.path.c_str() );
-    std::remove( ( p.path + ".tmp." + std::to_string( long( ::getpid() ) ) ).c_str() );
-    if ( lock.owns_lock() ) p.on = false;   // no later write by a running thread
+    std::lock_guard<std::mutex> lock( p.m );
+    if ( p.on ) lamina_remove( p.path.c_str() );   // (Windows: a reader may hold it a moment)
+    p.on = false;
 }
 
 // arms the sidecar for this run (main.cpp, right after the options are read)
 inline void runProgressInit(User_options const &u)
 {
-    RunProgress &p = runProgressState();   // constructed BEFORE the handler is registered, so destroyed after it runs
+    RunProgress &p = runProgressState();
     std::lock_guard<std::mutex> lock( p.m );
     p.on = not u.outputFilename.empty() and not u.psServe and not u.autoTuneReport
            and Env::flag( "LAMINA_PROGRESS", true );   // LAMINA_PROGRESS=0 writes none
     p.path = u.outputFilename + ".runlog.progress";
     p.start = std::chrono::steady_clock::now();
-    static bool registered = false;
-    if ( p.on and not registered )
-    {
-        registered = true;
-        std::atexit( runProgressAtExit );
-    }
+    MESSAGE::atErrorEnd = runProgressFinish;      // (so the launcher reads the failure from the run log)
     runProgressWriteLocked( p );
 }
 
@@ -214,23 +205,6 @@ inline void runProgressPhase(char const *phase, long done = 0, long total = 0, d
     p.total = total;
     p.eta = eta;
     runProgressWriteLocked( p );
-}
-
-// the run finished and its outputs are in place: the sidecar goes
-inline void runProgressFinish()
-{
-    RunProgress &p = runProgressState();
-    std::lock_guard<std::mutex> lock( p.m );
-    if ( p.on ) lamina_remove( p.path.c_str() );   // (Windows: a reader may hold it a moment)
-    p.on = false;
-}
-
-// the outputs are in the rescue folder or could not be put in place (exit 3): the 'rescued' sidecar stays and nothing writes over it
-inline void runProgressDisarm()
-{
-    RunProgress &p = runProgressState();
-    std::lock_guard<std::mutex> lock( p.m );
-    p.on = false;
 }
 
 #endif

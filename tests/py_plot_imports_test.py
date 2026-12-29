@@ -4,7 +4,7 @@
     names, pointeval, fieldmaps, drawn), anywhere in the file, and none of scipy, h5py or sklearn;
   * those modules import nothing else of dtfelib, so the scripts cannot reach the analysis code through them;
   * importing each script loads no other dtfelib module (dtfelib's own __init__ loads FieldSet and the rest lazily);
-  * dtfelib holds no module and no function that only the tests use: those are tests/oracle/dtfelib's.
+  * dtfelib holds no module and no function that only the tests use.
 Usage:  python3 tests/py_plot_imports_test.py      (exit 0 = pass)"""
 
 import ast
@@ -91,7 +91,6 @@ print(json.dumps(out))
 
 def t_scripts_loaded():
     env = dict(os.environ, LAMINA_SIM=os.environ.get("LAMINA_SIM") or "TNG50-4-Dark", MPLBACKEND="Agg")
-    env.pop("LAMINA_TEST_ORACLE", None)          # the scripts run without the tests' oracle (tests/oracle/dtfelib)
     bad = []
     for p in SCRIPTS:
         r = subprocess.run([sys.executable, "-c", PROBE, str(REPO), p.stem], capture_output=True, text=True,
@@ -114,8 +113,7 @@ ENTRIES = SCRIPTS + [REPO / "python" / "analyze.py", REPO / "python" / "selftest
 
 
 def t_no_test_only_module():
-    """Every module of python/dtfelib is reached from an entry point or the public front end: an analysis module only
-    the tests still import belongs in tests/oracle/dtfelib (the old Python analysis, the tests' reference)."""
+    """Every module of python/dtfelib is reached from an entry point or the public front end."""
     reach = set(PUBLIC)
     for p in ENTRIES:
         reach |= {m for _, m in dtfelib_imports(p)}
@@ -128,14 +126,12 @@ def t_no_test_only_module():
                 reach.add(x)
                 todo.append(x)
     have = {p.stem for p in DTFELIB.glob("*.py")}
-    assert not have - reach, f"python/dtfelib modules no entry point uses (move them to tests/oracle/dtfelib): " \
-                             f"{sorted(have - reach)}"
-    assert not (REPO / "python" / "tools").exists(), "python/tools is gone: its void_outlines.py is tests/oracle/tools'"
+    assert not have - reach, f"python/dtfelib modules no entry point uses: {sorted(have - reach)}"
 
 
-# functions nothing in python/ calls, kept for whoever imports dtfelib: a caustic mask's A4 bit, the slice stacks of a
-# folder; and what the setup window asks about a cache in iCloud Drive (its twin is jobs_setup.cc's)
-FOR_USERS = {"caustic_is_swallowtail", "find_stacks", "icloud_cache_offer"}
+# functions nothing in python/ calls, kept for whoever imports dtfelib: a caustic mask's A4 bit, the slice stacks of a folder, a
+# void catalogue's columns
+FOR_USERS = {"caustic_is_swallowtail", "find_stacks", "read_catalogue"}
 
 
 def t_no_test_only_function():
@@ -149,8 +145,7 @@ def t_no_test_only_function():
                 rest = "\n".join(lines[:f.lineno - 1] + lines[f.end_lineno:] + [t for q, t in text.items() if q != p])
                 if not re.search(rf"\b{f.name}\b", rest):
                     unused.add(f.name)
-    assert unused == FOR_USERS, f"only the tests use {sorted(unused - FOR_USERS)} (move them to tests/oracle/dtfelib); " \
-                                f"used after all: {sorted(FOR_USERS - unused)}"
+    assert unused == FOR_USERS, f"only the tests use {sorted(unused - FOR_USERS)}; used after all: {sorted(FOR_USERS - unused)}"
 
 
 def main():
@@ -158,7 +153,7 @@ def main():
     check("python/plot imports only dtfelib's drawing side, and no scipy / h5py", t_scripts_static)
     check("the drawing modules import no analysis module", t_drawing_modules_static)
     check("importing each figure script loads no analysis module", t_scripts_loaded)
-    check("python/dtfelib holds no module only the tests use (those are tests/oracle/dtfelib's)", t_no_test_only_module)
+    check("python/dtfelib holds no module only the tests use", t_no_test_only_module)
     check("python/dtfelib holds no function only the tests use", t_no_test_only_function)
     return summary()
 

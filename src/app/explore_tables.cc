@@ -11,7 +11,7 @@
 #include <filesystem>
 #include <utility>
 
-#include "../analysis/table_io.h"
+#include "../analysis/base/table_io.h"
 #include "explore_voids_ui.h"
 #include "off_window.h"
 #include "overlay_search.h"

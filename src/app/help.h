@@ -19,8 +19,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
-#include "../analysis/jobs.h"
-#include "../analysis/proc.h"
+#include "../analysis/jobs/jobs.h"
+#include "../analysis/base/proc.h"
 
 namespace lamina::app {
 

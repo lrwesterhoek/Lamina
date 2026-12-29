@@ -277,8 +277,7 @@ def export(snaps, out_dir=None, formats=("csv", "hdf5"), estimator="auto", prefi
             continue
         try:
             stem = f"voids_{config.SIMULATION}_{str(prefix).rstrip('.') if prefix else method}_{snap}_z{z:.2f}"
-            paths, n = lamina.export_of(lamina.output_of(config.SIMULATION, snap, method, prefix), out, formats, stem,
-                                        say=lambda s: print(f"  {s}"))
+            paths, n = lamina.export_of(config.SIMULATION, snap, method, prefix, out, formats, stem, say=lambda s: print(f"  {s}"))
         except Exception as e:              # lamina's refusal or failure (RuntimeError), no grid, memory
             print(f"  snapshot {snap}: FAILED: {e}")
             failed.append(snap)

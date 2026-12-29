@@ -1,6 +1,6 @@
 """Void, wall, filament or halo from how the matter has folded (ORIGAMI, Falck, Neyrinck & Szalay 2012): a slice of the classes,
 their shares of the mass and of the volume, and, with the void catalogue, what the voids are made of from their centres out.
-'lamina fold-class' measures everything (src/analysis/tool_foldclass.cc); this script draws its table, one thing per figure, each
+'lamina fold-class' measures everything (src/analysis/tools/tool_foldclass.cc); this script draws its table, one thing per figure, each
 as a PNG and a PDF, and keeps the table beside them.
 
   plot_fold_class.py --output grids/ps_output [--voids] [--out DIR]

@@ -19,12 +19,14 @@
 #include <cstring>
 #include <map>
 
+#include "app_style.h"
 #include "off_window.h"
 #include "quiet_work.h"
-#include "../analysis/explore_data.h"
-#include "../analysis/explore_slice.h"
-#include "../analysis/explore_view.h"
-#include "../analysis/json_get.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_slice.h"
+#include "../analysis/explore/explore_view.h"
+#include "../analysis/explore/grid_reads.h"
+#include "../analysis/base/json_get.h"
 #include "../gb_units.h"
 
 namespace lamina::app {
@@ -38,9 +40,9 @@ double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-constexpr int kDefaultCount = 32;          // lines a side, any whole number from kMinCount to kMaxCount (Luuk 17 Dec)
+constexpr int kDefaultCount = 32;          // lines a side, any whole number from kMinCount to kMaxCount
 constexpr int kMinCount = 1, kMaxCount = 128;
-constexpr int kMaxParticleCount = 256;  // particle paths: each line one particle's track (Luuk 17 Dec)
+constexpr int kMaxParticleCount = 256;  // particle paths: each line one particle's track
 constexpr int kColourBins = 32;            // a coloured line's pieces: this many colours over the key's range
 constexpr int64_t kPointsNow = 20000;      // kept lines of up to this many points are coloured at once (~ms), else by the worker
 constexpr int kSlicesAhead = 2;            // streamlines: of this many slices the way stepped; path lines and streaklines
@@ -142,7 +144,7 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner)
     spread_->setToolTip(kSpreadTip);
     spread_row_->addWidget(spread_);
     form->addRow("Flow spread", spread_row_);
-    reso_row_ = new QHBoxLayout;
+    reso_row_ = beside();
     reso_ = new QComboBox;
     reso_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     reso_row_->addWidget(reso_, 1);

@@ -82,7 +82,7 @@
   "Not started"
  ],
  "exact zoom beside a run: the question": [
-  "Exact cell averages: Memory: < 0.1 GB, 1.0 GB free",
+  "Exact cell averages: Memory: some GB, 1.0 GB free",
   "",
   "PS-DTFE is running and may be killed if memory runs out",
   "",
@@ -90,7 +90,7 @@
  ],
  "a long exact zoom: the question, refused": [
   "Exact cell averages: Time: about <time>",
-  "Memory: < 0.1 GB, 1,000 GB free",
+  "Memory: some GB, 1,000 GB free",
   "",
   "Start the zoom?",
   "Not started"

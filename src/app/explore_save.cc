@@ -12,7 +12,6 @@
 #include <QLocale>
 #include <QMetaObject>
 #include <QPointer>
-#include <QProcess>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSpinBox>
@@ -31,16 +30,18 @@
 
 #include "../posix_compat.h"
 
-#include "../analysis/ascii.h"
-#include "../analysis/explore_data.h"
-#include "../analysis/explore_voids.h"
-#include "../analysis/jobs.h"
-#include "../analysis/json_get.h"
-#include "../analysis/util.h"
+#include "../analysis/base/ascii.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_voids.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/base/util.h"
+#include "app_style.h"
 #include "figure_draw.h"
 #include "overlay_style.h"
 #include "text.h"
 #include "vector_arrows.h"
+#include "widgets.h"
+#include "wrap_row.h"
 
 namespace lamina::app::save {
 
@@ -302,7 +303,7 @@ std::string family_piece(const std::string& fam) {
 }
 std::string smooth_piece(double smooth_mpc, bool box, double cell, bool smooth3d) {
     if (!(smooth_mpc > 0)) return "smooth0";
-    const double s = box ? smooth_mpc : smooth_mpc / std::max(cell, 1e-300);     // in Mpc (choice 21), else cells
+    const double s = box ? smooth_mpc : smooth_mpc / std::max(cell, 1e-300);     // in Mpc, else cells
     return fmt("smooth%g", s) + (box ? "Mpc" : "") + (smooth3d ? "-3D" : "");
 }
 std::string join(const std::vector<std::string>& ps) {
@@ -352,7 +353,7 @@ std::string map_stem(const MapName& m) {
         if (m.thickness > 1) place.push_back("slab" + std::to_string(m.thickness));
     }
     std::string field = field_piece(o, m.field, m.component, m.gradient);
-    if (m.hires) {                                // explore_save.map_stem: the hi-res plane's place and points
+    if (m.hires) {                                // the hi-res plane's place and points
         const auto& h = *m.hires;
         place = {std::string(1, kAxes[h.rest[0]]) + kAxes[h.rest[1]] + "-plane",
                  std::string(1, kAxes[h.axis]) + num(h.center) + "Mpc", h.piece};
@@ -606,20 +607,6 @@ json::object flow_json(const FlowLayer& fl, const Frame& f) {
     return o;
 }
 
-json::object style_json() {
-    const auto pair = [](const look::Dash& d) { return json::array{d[0], d[1]}; };
-    const auto size = [](const look::Size& s) { return json::array{s.own, s.other}; };
-    json::array kinds;
-    for (const auto& k : look::kCritical) kinds.push_back(json::array{std::string(1, k.marker), json::array{k.rgb[0], k.rgb[1], k.rgb[2]}});
-    return {{"amber", json::array{look::kAmber[0], look::kAmber[1], look::kAmber[2]}},
-            {"dash", pair(look::kDash)},
-            {"dots", pair(look::kDots)},
-            {"critical", kinds},
-            {"critical_size", size(look::kCriticalPt)},
-            {"extremum_size", size(look::kExtremumPt)},
-            {"centre_size", look::kCentrePt}};
-}
-
 json::object marks_json(const MarkLayer& m, const Frame& f) {
     const double W = f.ext[1] - f.ext[0], H = f.ext[3] - f.ext[2];
     auto X = [&](double fx) { return f.ext[0] + fx * W; };
@@ -689,26 +676,26 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     : QDialog(parent), ctx_(ctx), opened_(save::options(opts)) {
     setLocale(QLocale::c());
     setWindowTitle("Save options");
-    auto* v = new QVBoxLayout(this);
+    auto* v = boxes(this);
     // the preset row
     auto* first = new QWidget;
-    auto* top = new QHBoxLayout(first);
+    auto* top = new FormLayout(first);
     top->setContentsMargins(0, 0, 0, 0);
-    top->addWidget(new QLabel("Preset:"));
     preset_ = new QComboBox;
     for (const auto& [key, text] : kPresetNames) preset_->addItem(qs(text), qs(key));
-    top->addWidget(preset_, 1);
+    top->addRow("Preset", preset_);
     v->addWidget(first);
-    auto* cols = new QHBoxLayout;
+    auto* cols = beside();
+    cols->setSpacing(sizes::kBetween);
     v->addLayout(cols);
-    auto* left = new QVBoxLayout;
-    auto* right = new QVBoxLayout;
+    auto* left = boxes();
+    auto* right = boxes();
     cols->addLayout(left, 1);
     cols->addLayout(right, 1);
 
     // Picture
-    auto* pic = new QGroupBox("Picture");
-    auto* pv = new QVBoxLayout(pic);
+    QGroupBox* pic = group("Picture");
+    QFormLayout* form = form_of(pic);
     kind_figure_ = new QRadioButton("Figure: with title, axes and colour bar");
     const std::string size = ctx_.pixels ? fmt(" (%lld × %lld px)", (long long)ctx_.pixels->first,
                                                 (long long)ctx_.pixels->second)
@@ -718,15 +705,13 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     auto* grp = new QButtonGroup(this);
     grp->addButton(kind_figure_);
     grp->addButton(kind_full_);
-    pv->addWidget(kind_figure_);
-    pv->addWidget(kind_full_);
-    auto* form = new QFormLayout;
-    pv->addLayout(form);
+    form->addRow(kind_figure_);
+    form->addRow(kind_full_);
     format_ = new QComboBox;
     for (const auto& [f, t] : kFormats) format_->addItem(qs(t), qs(f));
     format_->setToolTip("The file name's ending decides");
     form->addRow("Format", format_);
-    auto* drow = new QHBoxLayout;
+    auto* drow = beside();
     dpi_ = new QSpinBox;
     dpi_->setRange(kDpiMin, kDpiMax);
     dpi_->setSuffix(" dpi");
@@ -736,7 +721,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     drow->addWidget(match_);
     drow->addStretch(1);
     form->addRow("Resolution", drow);
-    auto* wrow = new QHBoxLayout;
+    auto* wrow = beside();
     width_ = new QDoubleSpinBox;
     width_->setRange(0.0, 100000.0);
     width_->setDecimals(2);
@@ -747,7 +732,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     width_unit_->addItem("pixels", "px");
     wrow->addWidget(width_unit_);
     form->addRow("Width", wrow);
-    auto* mrow = new QHBoxLayout;
+    auto* mrow = beside();
     margins_ = new QComboBox;
     for (const auto& [m, t] : kMargins) margins_->addItem(qs(t), qs(m));
     mrow->addWidget(margins_, 1);
@@ -763,47 +748,40 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     font_scale_->setSuffix(" %");
     form->addRow("Font size", font_scale_);
     serif_ = new QCheckBox("Serif text");
-    pv->addWidget(serif_);
+    form->addRow(serif_);
     transparent_ = new QCheckBox("Transparent background");
-    pv->addWidget(transparent_);
+    form->addRow(transparent_);
     left->addWidget(pic);
 
     // Colour bar and overlays
-    auto* ov = new QGroupBox("Colour bar and overlays");
-    auto* ol = new QVBoxLayout(ov);
+    QGroupBox* ov = group("Colour bar and overlays");
+    QFormLayout* ol = form_of(ov);
     colorbar_ = new QCheckBox("Colour bar");
     colorbar_label_ = new QCheckBox("label");
-    auto* crow = new QHBoxLayout;
+    auto* crow = beside();
     crow->addWidget(colorbar_);
     crow->addWidget(colorbar_label_);
     crow->addStretch(1);
-    ol->addLayout(crow);
+    ol->addRow(crow);
     arrows_ = new QCheckBox("Arrows and flow lines");
     voids_ = new QCheckBox("Void outlines");
     critical_ = new QCheckBox("Critical points");
-    ol->addWidget(arrows_);
-    auto* fw = new QWidget;
-    auto* fwrow = new QHBoxLayout(fw);
-    fwrow->setContentsMargins(0, 0, 0, 0);
-    fwrow->addSpacing(20);
-    fwrow->addWidget(new QLabel("Flow line width"));
+    ol->addRow(arrows_);
     flow_width_ = new QSpinBox;
     flow_width_->setRange(10, 200);
     flow_width_->setSingleStep(10);
     flow_width_->setSuffix(" %");
     flow_width_->setToolTip("Of the width on screen");
-    fwrow->addWidget(flow_width_);
-    fwrow->addStretch(1);
-    ol->addWidget(fw);
-    ol->addWidget(voids_);
-    ol->addWidget(critical_);
+    ol->addRow("Flow line width", flow_width_);
+    ol->addRow(voids_);
+    ol->addRow(critical_);
     left->addStretch(1);
 
     // Title
-    auto* tg = new QGroupBox("Title");
-    auto* tl = new QVBoxLayout(tg);
+    QGroupBox* tg = group("Title");
+    QFormLayout* tl = form_of(tg);
     title_ = new QCheckBox("Title");
-    tl->addWidget(title_);
+    tl->addRow(title_);
     title_edit_ = new QLineEdit;
     title_edit_->setPlaceholderText(ctx_.auto_title.empty() ? QString("the map's own title") : qs(ctx_.auto_title));
     title_edit_->setToolTip("For this picture only");
@@ -811,33 +789,31 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
         const std::string tt = jget::str(opened_, "title_text");
         if (!tt.empty() && jget::str(opened_, "title_for", ctx_.auto_title) == ctx_.auto_title) title_edit_->setText(qs(tt));
     }
-    tl->addWidget(title_edit_);
+    tl->addRow(title_edit_);
     title_overlays_ = new QCheckBox("Name the overlays");
-    tl->addWidget(title_overlays_);
+    tl->addRow(title_overlays_);
     panel_titles_ = new QCheckBox("Panel titles");
-    tl->addWidget(panel_titles_);
+    tl->addRow(panel_titles_);
     right->addWidget(tg);
 
     // Axes
-    auto* ag = new QGroupBox("Axes");
-    auto* al = new QVBoxLayout(ag);
-    auto* arow = new QHBoxLayout;
+    QGroupBox* ag = group("Axes");
+    QFormLayout* al = form_of(ag);
+    auto* arow = beside();
     frame_ = new QCheckBox("Frame");
     ticks_ = new QCheckBox("Ticks");
     tick_labels_ = new QCheckBox("Tick labels");
     for (QWidget* w : {static_cast<QWidget*>(frame_), static_cast<QWidget*>(ticks_), static_cast<QWidget*>(tick_labels_)})
         arow->addWidget(w);
     arow->addStretch(1);
-    al->addLayout(arow);
-    auto* nrow = new QHBoxLayout;
+    al->addRow(arow);
+    auto* nrow = beside();
     axis_names_ = new QCheckBox("Axis names");
     units_ = new QCheckBox("with the unit");
     nrow->addWidget(axis_names_);
     nrow->addWidget(units_);
     nrow->addStretch(1);
-    al->addLayout(nrow);
-    auto* urow = new QHBoxLayout;
-    urow->addWidget(new QLabel("Unit"));
+    al->addRow(nrow);
     unit_ = new QComboBox;
     for (const auto& [u, t] : kUnits) unit_->addItem(qs(t), qs(u));
     unit_->setItemData(unit_->findData("mpc"), "Comoving", Qt::ToolTipRole);
@@ -845,13 +821,13 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
                        Qt::ToolTipRole);
     if (!ctx_.hubble)
         if (auto* m = qobject_cast<QStandardItemModel*>(unit_->model())) m->item(unit_->findData("mpc_h"))->setEnabled(false);
-    urow->addWidget(unit_, 1);
-    al->addLayout(urow);
+    al->addRow("Unit", unit_);
     right->addWidget(ag);
     right->addWidget(ov);
     right->addStretch(1);
     if (ctx_.view3d) {                           // (a picture of the screen: what does not act on it is not there)
-        for (QWidget* w : std::initializer_list<QWidget*>{first, pic, ag, panel_titles_, arrows_, fw, voids_, critical_}) w->hide();
+        for (QWidget* w : std::initializer_list<QWidget*>{first, pic, ag, panel_titles_, arrows_, voids_, critical_}) w->hide();
+        ol->setRowVisible(flow_width_, false);
         ov->setTitle("Colour bar");
         cols->setStretch(0, 0);
     }
@@ -861,7 +837,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     note_->setStyleSheet("color: gray");
     v->addWidget(note_);
     // the buttons
-    auto* brow = new QHBoxLayout;
+    auto* brow = beside();
     brow->addStretch(1);
     auto* cancel = new QPushButton("Cancel");
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
@@ -1052,13 +1028,8 @@ QWidget* OptionsDialog::widget(const std::string& name) const {
 Drawer::Drawer(QObject* parent) : QObject(parent) {}
 
 Drawer::~Drawer() {
-    if (native_.joinable()) native_.join();         // (its answer, posted to this object, is dropped with it)
+    if (drawer_.joinable()) drawer_.join();         // (its answer, posted to this object, is dropped with it)
     if (writer_.joinable()) writer_.join();         // (the files being saved are finished)
-    if (proc_) {
-        proc_->disconnect();
-        proc_->kill();
-        proc_->waitForFinished(2000);
-    }
 }
 
 void Drawer::finish(bool ok, const std::string& text, const std::string& note) {
@@ -1096,107 +1067,35 @@ void Drawer::start(const std::string& out, std::function<void(bool, const std::s
     }
     const std::string folder = folder_ = bundle_folder();
     done_ = std::move(done);
-    const bool native = native_figures_on();
-    if (native) prepare_native_fonts();              // (Qt's font list is filled on the GUI thread)
-    native_busy_ = true;
+    prepare_native_fonts();                          // (Qt's font list is filled on the GUI thread)
+    drawing_ = true;
     QPointer<Drawer> self(this);
-    native_ = std::thread([self, before = std::move(native_), native, folder, out, bundle = std::move(bundle), this]() mutable {
+    drawer_ = std::thread([self, before = std::move(drawer_), folder, out, bundle = std::move(bundle), this]() mutable {
         if (before.joinable()) before.join();        // (the last drawing's: finished but for its end)
         NativeResult r;
-        r.status = NativeResult::Status::unsupported;
-        std::string no_data, unwritten;              // (why there is nothing to draw; ... nothing to hand to the script)
-        bool to_script = !native;
+        std::string no_data;                         // why there is nothing to draw
         try {
             const json::object figure = bundle(folder);
             bundle = nullptr;
-            if (native) {
-                r = draw_native(folder, out, &figure);
-                to_script = r.status == NativeResult::Status::unsupported || r.status == NativeResult::Status::failed;
-            }
-            if (to_script) {
-                std::ofstream o(folder + "/figure.json", std::ios::binary);
-                o << py_json_dumps(figure);
-                if (!o) unwritten = "cannot write " + folder + "/figure.json";
-            }
+            r = draw_native(folder, out, &figure);
         } catch (const std::exception& e) {
             no_data = *e.what() ? e.what() : "its data could not be written";
         }
         QMetaObject::invokeMethod(
             this,
-            [self, r = std::move(r), out, to_script, no_data, unwritten] {
+            [self, r = std::move(r), no_data] {
                 if (!self) return;
                 Drawer& d = *self;
-                d.native_busy_ = false;
-                if (!no_data.empty()) {
-                    d.finish(false, no_data, "no_data");
-                    return;
-                }
-                if (to_script && !unwritten.empty()) {
-                    d.finish(false, unwritten, "");
-                    return;
-                }
+                d.drawing_ = false;
+                if (!no_data.empty()) return d.finish(false, no_data, "no_data");
                 switch (r.status) {
-                    case NativeResult::Status::written: d.finish(true, r.text, r.note); break;
-                    case NativeResult::Status::too_large: d.finish(false, r.text, "too_large"); break;
-                    case NativeResult::Status::unsupported: d.start_python(out, ""); break;
-                    case NativeResult::Status::failed: d.start_python(out, r.text); break;
+                    case NativeResult::Status::written: return d.finish(true, r.text, r.note);
+                    case NativeResult::Status::too_large: return d.finish(false, r.text, "too_large");
+                    case NativeResult::Status::failed: return d.finish(false, r.text, "");
                 }
             },
             Qt::QueuedConnection);
     });
-}
-
-void Drawer::start_python(const std::string& out, const std::string& why_not_native) {
-    proc_ = new QProcess(this);
-    proc_->setProcessChannelMode(QProcess::SeparateChannels);
-    const std::string script = jobs::places().repo + "/python/plot/plot_explore_figure.py";
-    const std::string native_note = why_not_native.empty() ? "" : "drawn with matplotlib: " + why_not_native;
-    QObject::connect(proc_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-                     [this, native_note](int code, QProcess::ExitStatus st) {
-                         const std::string out = ss(QString::fromUtf8(proc_->readAllStandardOutput()));
-                         const std::string err = ss(QString::fromUtf8(proc_->readAllStandardError()));
-                         proc_->deleteLater();
-                         proc_ = nullptr;
-                         // the last line is the script's answer: {"written": [...], "note": ...} or {"error": ...}
-                         std::string line;
-                         for (size_t a = 0; a < out.size();) {
-                             size_t b = out.find('\n', a);
-                             if (b == std::string::npos) b = out.size();
-                             if (b > a) line = out.substr(a, b - a);
-                             a = b + 1;
-                         }
-                         boost::system::error_code ec;
-                         const json::value v = parse_json(line, ec);
-                         if (!ec && v.is_object()) {
-                             const auto& o = v.as_object();
-                             if (const json::value* e = o.if_contains("error"); e && e->is_string()) {
-                                 finish(false, std::string(e->as_string()), "too_large");
-                                 return;
-                             }
-                             std::string written, note;
-                             if (const json::value* w = o.if_contains("written"); w && w->is_array())
-                                 for (const auto& x : w->as_array())
-                                     if (x.is_string()) written += (written.empty() ? "" : ", ") + std::string(x.as_string());
-                             if (const json::value* n = o.if_contains("note"); n && n->is_string()) note = std::string(n->as_string());
-                             if (!native_note.empty()) note += (note.empty() ? "" : "; ") + native_note;
-                             if (code == 0 && st == QProcess::NormalExit && !written.empty()) {
-                                 finish(true, written, note);
-                                 return;
-                             }
-                         }
-                         std::string why = err;
-                         const auto k = why.find_last_not_of("\n ");
-                         why = k == std::string::npos ? "" : why.substr(0, k + 1);
-                         if (const auto nl = why.rfind('\n'); nl != std::string::npos) why = why.substr(nl + 1);
-                         finish(false, why.empty() ? "the figure could not be drawn" : why, "");
-                     });
-    QObject::connect(proc_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
-        if (e != QProcess::FailedToStart || !proc_) return;
-        proc_->deleteLater();
-        proc_ = nullptr;
-        finish(false, "Python not found (" + jobs::analysis_python() + "): open Settings", "");
-    });
-    proc_->start(qs(jobs::analysis_python()), {qs(script), qs(folder_), qs(out)});
 }
 
 std::string bundle_folder() {

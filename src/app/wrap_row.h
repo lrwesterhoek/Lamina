@@ -2,16 +2,19 @@
 // is its widest single control and not its longest row. Where there is room they look as a QHBoxLayout and a QCheckBox do.
 // The form they stand in: FormLayout.
 #pragma once
-#include <set>
+#include <map>
 #include <vector>
 
 #include <QCheckBox>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QLayout>
 #include <QRadioButton>
 #include <QStyleOptionButton>
 
 namespace lamina::app {
+
+void grey_with(QWidget* w, QWidget* control);        // 'w' (its label, its … button) is greyed whenever 'control' is
 
 // A row of controls (a QHBoxLayout's calls): as many on a line as fit at the size they ask for, the rest under them
 class WrapRow : public QLayout {
@@ -21,7 +24,7 @@ public:
     void addWidget(QWidget* w, int stretch = 0);     // stretch > 0: takes the room left on its line
     void addStretch(int = 0) {}                      // (a line starts at the left: the room left over is at its end)
     void addSpacing(int px) { spacing_next_ = px; }  // more room before the next control, where they share a line
-    void join();                                     // the control added last stays on a line with the next one (a label and its box)
+    void join();                                     // the control added last stays on a line with the next one (a label and its box: greyed with it)
 
     void addItem(QLayoutItem* item) override;
     int count() const override { return int(cells_.size()); }
@@ -33,6 +36,7 @@ public:
     QSize sizeHint() const override;
     QSize minimumSize() const override;
     void setGeometry(const QRect& r) override;
+    int first_height(int width) const;               // of its first line
 
 private:
     struct Cell {
@@ -40,34 +44,40 @@ private:
         int stretch = 0, before = 0;
         bool joined = false;                         // kept with the next cell
     };
-    int gap(const Cell& a, const Cell& b, Qt::Orientation o) const;
+    int gap(const Cell& next, Qt::Orientation o) const;     // before it
     int wanted(const Cell& c) const;                 // the width it asks for (a stretched one: its least)
-    int arrange(const QRect& r, bool place) const;   // the height the cells take in r's width
+    int arrange(const QRect& r, bool place, int* first = nullptr) const;     // the height the cells take in r's width
     std::vector<Cell> cells_;
     int spacing_next_ = 0;
 };
 
-// A form whose rows keep their height when others are hidden. Before Qt 6.8 (Ubuntu 24.04 has 6.4.2) a hidden row kept its
-// old place in a form that holds anything that wraps, and gave its height, none, to the row that stands there now: that row
-// was gone from the window. Qt also keeps the height for the width of the size hint apart from the one for any other width,
-// but the rows' heights only of the last: the hint's own width is never asked
+// The height of the first line of controls of a row (a label's: of its text)
+int first_line(QLayoutItem* row, int width);
+
+// The app's form. Its labels stand in one column (AppStyle::label_width), narrower inside a box than beside it, so the fields
+// of all boxes and pages start in one line; a longer label goes on on a next line. The middle of a label's first line is that of its
+// field's first line, whatever the two are. A field too wide to stand beside its label goes under it
 class FormLayout : public QFormLayout {
 public:
-    using QFormLayout::QFormLayout;
-    int heightForWidth(int width) const override { return renew(), QFormLayout::heightForWidth(other(width)); }
-    QSize sizeHint() const override { return renew(), QFormLayout::sizeHint(); }
-    QSize minimumSize() const override { return renew(), QFormLayout::minimumSize(); }
-    void setGeometry(const QRect& r) override {
-        renew();
-        QFormLayout::setGeometry(QRect(r.x(), r.y(), other(r.width()), r.height()));
-    }
+    explicit FormLayout(QWidget* parent = nullptr);
+    bool hasHeightForWidth() const override { return true; }
+    int heightForWidth(int width) const override;
+    QSize sizeHint() const override;
+    QSize minimumSize() const override;
+    void setGeometry(const QRect& r) override;
     void invalidate() override;
 
 private:
-    int other(int width) const { return width == QFormLayout::sizeHint().width() ? width + 1 : width; }
-    void renew() const;                              // the rows hidden since the last time: put in afresh, with no place
-    mutable bool changed_ = true;
-    mutable std::set<const QLayoutItem*> hidden_;    // what the hidden rows hold, put in afresh already
+    struct Row {
+        QLayoutItem *label = nullptr, *field = nullptr;          // (null: hidden or none)
+        bool whole = false;                                      // the field has no label's column beside it
+    };
+    std::vector<Row> rows() const;
+    int arrange(const QRect& r, bool place) const;               // the height the rows take in r's width
+    QFontMetrics letters() const;
+    int column() const;                                          // the labels' width
+    mutable QSize hint_, least_;                                 // (what was worked out since the last change)
+    mutable std::map<int, int> heights_;
 };
 
 // A tick or a radio button whose text wraps where its column is narrower than the text

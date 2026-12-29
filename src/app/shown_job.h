@@ -10,9 +10,9 @@
 #include <utility>
 #include <vector>
 
-#include "../analysis/jobqueue.h"
-#include "../analysis/jobs.h"
-#include "../analysis/runlog.h"
+#include "../analysis/jobs/jobqueue.h"
+#include "../analysis/jobs/jobs.h"
+#include "../analysis/runs/runlog.h"
 
 namespace lamina::app {
 

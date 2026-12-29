@@ -16,10 +16,6 @@ from dtfelib import figures as style
 
 # ---------------------------------------------------------------------------------------------------------- labels
 
-def _names(t, key):
-    return [x.decode() if isinstance(x, bytes) else str(x) for x in t[key]]
-
-
 def _frac(v):
     v = np.asarray(v, float)
     s = v.sum(axis=-1, keepdims=True)
@@ -30,9 +26,9 @@ def _frac(v):
 
 def _splits(t) -> list:
     """The two ways the table splits the box: (name, the parts' names, the x label, the key prefix)."""
-    out = [("streams", [n.replace(">=", "≥ ").replace("-", " – ") for n in _names(t, "stream_bin_names")], "number of streams", "bin")]
+    out = [("streams", [n.replace(">=", "≥ ").replace("-", " – ") for n in lamina.names(t, "stream_bin_names")], "number of streams", "bin")]
     if "class_cells" in t:
-        out.append(("class", _names(t, "class_names"), "axes collapsed", "class"))
+        out.append(("class", lamina.names(t, "class_names"), "axes collapsed", "class"))
     return out
 
 

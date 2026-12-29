@@ -8,7 +8,7 @@
 #include <QMetaObject>
 #include <QTimer>
 
-#include "../analysis/util.h"
+#include "../analysis/base/util.h"
 
 namespace lamina::app {
 

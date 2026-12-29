@@ -26,7 +26,6 @@
 
 
 #include <vector>
-#include <list>
 #include <string>
 #include <cmath>
 
@@ -67,7 +66,7 @@ void CIC_interpolation(vector<Particle_data> *particles,
 
 
 // CIC kernel policy for the shared engine: linear weights over a 3-cell stencil (one side
-// always zero); boundary particles use the stencil clipped to the grid (see the engine).
+// always zero).
 struct CIC_kernel
 {
     static int const STENCIL = 3;
@@ -89,13 +88,6 @@ struct CIC_kernel
             weight[1] = 1 - temp;
             weight[2] = temp;
         }
-    }
-
-    static void boundaryCells( int tempInt, Real temp, size_t nGridJ, int j,
-                               int cell[3], Real weight[3], int &cellCount )
-    {
-        if ( temp<-0.5 or temp>0.5 ) cout << temp << "\t" << j << "\t" << tempInt << "\n";
-        clipStencil<CIC_kernel>( tempInt, temp, nGridJ, cell, weight, cellCount );
     }
 };
 

@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <string>
 
-#include "../analysis/launcher_text.h"
+#include "../analysis/jobs/launcher_text.h"
 #include "../field_table.h"
 
 namespace lamina::app {

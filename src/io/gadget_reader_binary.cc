@@ -163,12 +163,9 @@ void initializeGadget(std::string filename,
     message << "weights... " << MESSAGE::Flush;
     if ( userOptions->readParticleData[1] )
         readData->weight( *noParticles );    // weights = particle masses
-#ifdef VELOCITY
     message << "velocity... " << MESSAGE::Flush;
     if ( userOptions->readParticleData[2] )
         readData->velocity( *noParticles );
-#endif
-#ifdef SCALAR
     message << "scalars... " << MESSAGE::Flush;
     int noScalars = 0;
     for (size_t i=3; i<userOptions->readParticleData.size(); ++i)
@@ -184,7 +181,6 @@ void initializeGadget(std::string filename,
         Real *scalar = readData->scalar( *noParticles );
         std::fill( scalar, scalar + *noParticles * NO_SCALARS, Real(0) );
     }
-#endif
 #ifdef PHASE_SPACE
     // the IDs: for the match to the initial positions ('--ps-lagrangian-input') or the lattice sites ('--ps-lattice-ids')
     readData->lagrangianPosition( *noParticles );
@@ -227,7 +223,6 @@ void readGadgetData(std::string fileName,
     else
         message << "\n\t (skipping positions)" << MESSAGE::Flush;
 
-#ifdef VELOCITY
     if ( userOptions.readParticleData[2] )
     {
         message << "\n\t reading velocities of the particles... " << MESSAGE::Flush;
@@ -250,7 +245,6 @@ void readGadgetData(std::string fileName,
         }
     }
     else
-#endif
         message << "\n\t (skipping velocities)" << MESSAGE::Flush;
 
 #ifdef PHASE_SPACE
@@ -281,7 +275,6 @@ void readGadgetData(std::string fileName,
     }
 
     // the internal energy (gas particles only), per unit mass in Gadget, so multiplied by the mass
-#ifdef SCALAR
     size_t const nGas = size_t(file.header().npart[0]);
     if ( userOptions.readParticleData[3] and species[0] and nGas>0 )
     {
@@ -303,7 +296,6 @@ void readGadgetData(std::string fileName,
         mean /= nGas;
         message << "\r\t reading internal energy of the particles (mean energy: " << mean << ")... Done.\n";
     }
-#endif
 
     message << "\n";
     for (int i=0; i<6; ++i)

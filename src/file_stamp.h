@@ -1,6 +1,6 @@
 /* What tells one state of an input file from another in the caches' keys: '<size>:<modification time>'. Of a snapshot in
    several files ('snap.%i.hdf5') all of them count: '<bytes together>:<latest time>:<files>'. Shared by the programs
-   (cache_key_lines.h, ps_globals_record.h) and lamina (analysis/util.cc), which compare each other's. */
+   (cache_key_lines.h, ps_globals_record.h) and lamina (analysis/base/util.cc), which compare each other's. */
 
 #ifndef DTFE_FILE_STAMP_HEADER
 #define DTFE_FILE_STAMP_HEADER

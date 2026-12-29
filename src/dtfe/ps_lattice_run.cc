@@ -843,7 +843,7 @@ struct Marking
     // the pairs that wait: a closer look at those whose cell has not got its bit since, then the clip
     void settle()
     {
-        Tet T;
+        Tet T{};
         Pt const *P[4];
         size_t last = size_t( -1 ), left = 0;
         for (Sink::Pair const &o : K.open)

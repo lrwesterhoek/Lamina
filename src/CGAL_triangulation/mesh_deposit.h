@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -92,16 +93,17 @@ Report run(Mesh const &mesh, Grid const &grid, Target const &target, int maxThre
    velocity, the area, the mass flux, the open faces' share); the words are the caller's, who reads and clears a plane once no block
    that reaches it is left. */
 
-// Halves, in place, the tetrahedra that reach over more than 'tall' planes along 'axis' or whose box is too large for a block: the
-// same linear field on both halves, half the mass each
-void halveTall(Mesh &mesh, int axis, long tall);
-
 struct SweepBlock
 {
     size_t at;                    // its tetrahedra: at .. at + n - 1
     uint32_t n;
     long first[3], cells[3];      // its box, in cells of the unwrapped grid
 };
+// Halves, in place, the tetrahedra that reach over more than 'tall' planes along 'axis' or whose box is too large for a block: the
+// same linear field on both halves, half the mass each. 'wanted': whether any of a box's cells are (those of a window). Of a
+// tetrahedron to be halved the parts without one are left out: in a deep zoom it spans thousands of cells a side, the window a few
+void halveTall(Mesh &mesh, int axis, long tall, std::function<bool(SweepBlock const &)> const &wanted = nullptr);
+
 // The mesh in blocks of at most 'tall' planes, its tetrahedra put in their order; 'faces': of the size that the sums over faces take
 void sweepBlocks(Mesh &mesh, Grid const &grid, int axis, long tall, std::vector<SweepBlock> &blocks, bool faces = false);
 

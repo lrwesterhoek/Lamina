@@ -1,9 +1,8 @@
-"""The Qt app's Save (Luuk's choice 29; src/app/explore_save.cc, python/plot/plot_explore_figure.py), driven offscreen
-on made-up runs: the Save options are figsave's (the same defaults, ranges and presets), the dialog's presets and
-what it enables, the file name offered, the values written as .npy and .csv as explore_save.save_values writes them,
-the figure's data (the plane, range and overlays on screen), the figures the script draws in every format and kind
-(full resolution = the screen's pixels), a PNG as on screen, a picture too large refused, the figure grid, and the
-voids' CSV beside a saved map.
+"""The Explore tab's Save (src/app/explore_save.cc, figure_draw.cc), driven offscreen on made-up runs: the Save options
+(their defaults, ranges and presets), the dialog's presets and what it enables, the file name offered, the values written
+as .npy and .csv (numpy's own), the figure's data (the plane, range and overlays on screen), the figures in every format
+and kind (full resolution = the screen's pixels; the rest held against small stored pictures), a PNG as on screen, a
+picture too large refused, the figure grid, and the voids' CSV beside a saved map.
 Usage:  python3 tests/py_lamina_explore_save_test.py      (exit 0 = pass; needs ./lamina and ./lamina-app)"""
 import csv
 import io
@@ -16,16 +15,18 @@ from pathlib import Path
 
 import numpy as np
 
-from _app_golden import AppGolden, plain_env
+from _answers import Answers
+from _app_golden import AppGolden, draw_figure, plain_env
 from _harness import REPO, Skip, check, setup, slow_reads, summary
 
-TMP = Path(setup("lamina_explore_save_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_save_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 N = 16
 BOX = 35.0
 words = AppGolden("py_lamina_explore_save_test", TMP, mask=[(r"(too large:) \d+ [x×] \d+ pixels", r"\1 <size>")])
+answers = Answers("py_lamina_explore_save_test", TMP)
 
 
 # the app with no Python at all; matplotlib's DejaVu fonts are the system's on Linux and the user site's on a Mac, and
@@ -38,11 +39,18 @@ if os.name == "nt":
 
 def native_svg():
     """Whether the app writes .svg itself: built with Qt SVG (the Makefile's LAMINA_HAVE_QTSVG; Homebrew's qt has it,
-    Debian/Ubuntu need qt6-svg-dev). Without it an .svg save goes to the Python drawer, so the tests that run with no
-    Python leave the SVG out."""
+    Debian/Ubuntu need qt6-svg-dev)."""
     return b"QSvgGenerator" in APP.read_bytes()
 
-import figsave as FS  # noqa: E402
+
+# the Save options as they are at first, and what the presets change of them
+STANDARD = {"kind": "figure", "format": "png", "dpi": 200, "match_data": False, "width": 0.0, "width_unit": "in", "margins": "tight",
+            "pad": 0.1, "font_scale": 1.0, "serif": False, "transparent": False, "title": True, "panel_titles": True, "frame": True,
+            "ticks": True, "tick_labels": True, "axis_names": True, "units": True, "unit": "mpc", "colorbar": True, "colorbar_label": True,
+            "arrows": True, "voids": True, "critical": True, "flow_width": 0.5, "title_overlays": False}
+OFF = ("title", "panel_titles", "frame", "ticks", "tick_labels", "axis_names", "colorbar", "colorbar_label", "arrows", "voids", "critical")
+PRESETS = {"standard": {}, "publication": {"format": "pdf", "dpi": 300, "serif": True},
+           "bare": {"kind": "full", "margins": "none", **dict.fromkeys(OFF, False)}, "slide": {"font_scale": 1.8}}
 
 
 def snapshot(path, z):
@@ -115,18 +123,6 @@ def steps(*st, dirs=(), env=None):
     return json.loads(p.stdout)
 
 
-def mine(o):
-    """figsave.options plus the app's own keys (critical points; the flow lines' width and the overlays named in the
-    title, python/plot/figsave.py's), as the app keeps them."""
-    out = FS.options(o)
-    out["critical"] = o["critical"] if isinstance(o.get("critical"), bool) else True
-    fw = o.get("flow_width")
-    ok = isinstance(fw, (int, float)) and not isinstance(fw, bool) and np.isfinite(fw)
-    out["flow_width"] = float(min(max(fw, 0.1), 2.0)) if ok else 0.5
-    out["title_overlays"] = o["title_overlays"] if isinstance(o.get("title_overlays"), bool) else False
-    return out
-
-
 def same(a, b):
     assert set(a) == set(b), (sorted(set(a) ^ set(b)))
     for k in a:
@@ -134,23 +130,22 @@ def same(a, b):
 
 
 def t_options():
-    cases = [{}, {"dpi": 5000, "width": -3, "pad": 9, "font_scale": 0.1}, {"dpi": 150.7, "format": "jpeg"},
-             {"kind": "full", "unit": "mpc_h", "voids": 1, "title": False, "nonsense": 3},
-             {"dpi": True, "width": 800, "width_unit": "px", "margins": "pad", "pad": 0.25, "critical": False},
-             {"title_text": "My map", "title_for": "x", "font_scale": 2},
-             {"flow_width": 7, "title_overlays": True}, {"flow_width": 0.25, "title_overlays": 1}]
-    st = [{"tab": 5}]
-    for c in cases:
-        st.append({"save_dialog": {"options": c, "accept": False}})
-    for name in ("standard", "publication", "bare", "slide"):       # (the app's Bare image leaves out critical points)
-        st += [{"save_dialog": {"options": {**FS.preset(name), "critical": name != "bare"}, "accept": False}},
-               {"save_info": True}]
+    """Unknown options are dropped, a wrong type gives the default and a number out of range the nearest one allowed."""
+    cases = [({}, {}), ({"dpi": 5000, "width": -3, "pad": 9, "font_scale": 0.1}, {"dpi": 1200, "pad": 2.0, "font_scale": 0.5}),
+             ({"dpi": 150.7, "format": "jpeg"}, {"dpi": 150}),
+             ({"kind": "full", "unit": "mpc_h", "voids": 1, "title": False, "nonsense": 3}, {"kind": "full", "unit": "mpc_h", "title": False}),
+             ({"dpi": True, "width": 800, "width_unit": "px", "margins": "pad", "pad": 0.25, "critical": False},
+              {"width": 800.0, "width_unit": "px", "margins": "pad", "pad": 0.25, "critical": False}),
+             ({"title_text": "My map", "title_for": "x", "font_scale": 2}, {"title_text": "My map", "title_for": "x", "font_scale": 2.0}),
+             ({"flow_width": 7, "title_overlays": True}, {"flow_width": 2.0, "title_overlays": True}),
+             ({"flow_width": 0.25, "title_overlays": 1}, {"flow_width": 0.25})]
+    st = [{"tab": 5}, *({"save_dialog": {"options": c, "accept": False}} for c, _ in cases)]
+    for changed in PRESETS.values():
+        st += [{"save_dialog": {"options": {**STANDARD, **changed}, "accept": False}}, {"save_info": True}]
     d = steps(*st)
-    for c, got in zip(cases, d[:len(cases)]):
-        want = mine(c)
-        same({k: v for k, v in got["save_options"].items()}, want)
-    for i, name in enumerate(("standard", "publication", "bare", "slide")):
-        dlg, info = d[len(cases) + 2 * i], d[len(cases) + 2 * i + 1]
+    for (_, want), got in zip(cases, d):
+        same(got["save_options"], {**STANDARD, **want})
+    for name, dlg, info in zip(PRESETS, d[len(cases)::2], d[len(cases) + 1::2]):
         assert dlg["dialog"]["preset"] == name, (name, dlg["dialog"]["preset"])
         words.say(f"Save options, the preset {name} in words", info["describe"])
     return f"{len(cases)} option sets, 4 presets"
@@ -169,9 +164,7 @@ def t_dialog():
               {"set": {"grid_toggle": True}}, {"save_dialog": {"options": {"margins": "none"}, "accept": False}},
               {"save_dialog": {"options": {"match_data": True, "width": 900, "width_unit": "px"}, "accept": False}})
     bare = d[0]
-    want = mine(FS.preset("bare"))
-    want["critical"] = False
-    same(bare["save_options"], want)
+    same(bare["save_options"], {**STANDARD, **PRESETS["bare"]})
     en = bare["dialog"]["enabled"]
     assert not en["dpi"] and not en["title"] and not en["unit"] and en["save"], en
     pub = d[1]
@@ -217,7 +210,7 @@ def t_stem_values():
     buf = io.StringIO()
     np.savetxt(buf, np.column_stack([X.ravel(), Y.ravel(), plane.T.ravel()]), delimiter=",",
                header="y_Mpc,z_Mpc,value", comments="", fmt="%.8g")
-    assert (out / "v.csv").read_text() == buf.getvalue(), "the CSV differs from explore_save.save_values'"
+    assert (out / "v.csv").read_text() == buf.getvalue(), "the CSV is not numpy's"
     return stem
 
 
@@ -243,7 +236,7 @@ def t_bundle():
     assert np.allclose(levels, m["contours"]["levels"]), (levels, m["contours"]["levels"])
     lines = sum(len(c["lines"]) for c in p["overlay"]["contours"])
     assert lines > 0 and len(p["overlay"]["labels"]) > 0, (lines, len(p["overlay"]["labels"]))
-    # a log map's labels in the bar's units, log10 (choice 30)
+    # a log map's labels in the bar's units, log10
     texts = {"%.3g" % v for v in levels}
     assert all(lb["text"] in texts for lb in p["overlay"]["labels"]), ([lb["text"] for lb in p["overlay"]["labels"]],
                                                                        texts)
@@ -308,47 +301,10 @@ def map_alone(path, rgb):
         assert np.abs(edge - cells).max() <= 3, "a margin around the map"
 
 
-def t_figures(env=None, sub="figs"):
-    out = TMP / sub
-    out.mkdir(exist_ok=True)
-    d = steps({"tab": 5},
-              {"save": {"path": str(out / "a.png")}},
-              {"save": {"path": str(out / "a.pdf")}},
-              {"save": {"path": str(out / "a.svg")}},
-              {"save": {"path": str(out / "a.tif")}},
-              {"save": {"path": str(out / "w.png"), "options": {"width": 900, "width_unit": "px"}}},
-              {"save": {"path": str(out / "full.png"), "options": {"kind": "full"}}},
-              {"save": {"path": str(out / "bare.png"), "options": {"margins": "none", "match_data": True}}},
-              {"save": {"path": str(out / "screen.png"), "how": "screen"}},
-              {"save": {"path": str(out / "big.png"), "options": {"width": 90000, "width_unit": "px"}}},
-              {"dump": True}, {"save": {"path": str(out / "alone.png"), "options": ALONE_AT}},
-              {"save": {"path": str(out / "small.png"), "options": ALONE_MATCHED}}, env=env)
-    from PIL import Image
-    for k in range(8):
-        assert d[k]["saved"], d[k]["message"]
-    words.say(f"saved figures ({sub})", [x["message"] for x in d[:9]])
-    assert (out / "a.pdf").read_bytes()[:4] == b"%PDF" and b"<svg" in (out / "a.svg").read_bytes()[:400]
-    assert Image.open(out / "a.tif").format == "TIFF"
-    assert Image.open(out / "w.png").size[0] == 900, Image.open(out / "w.png").size
-    rgb = np.asarray(d[9]["map"]["rgb"], np.uint8).reshape(N, N, 3)
-    for name in ("full.png", "bare.png"):
-        im = np.asarray(Image.open(out / name).convert("RGB"))
-        np.testing.assert_array_equal(im, rgb)
-    map_alone(out / "alone.png", rgb)
-    small = np.asarray(Image.open(out / "small.png").convert("RGB")).astype(int)
-    assert small.shape == rgb.shape and np.abs(small - rgb).max() <= 3, small.shape
-    assert Image.open(out / "screen.png").size[0] > 100
-    big = d[8]
-    assert not big["saved"], big["message"]
-    assert not (out / "big.png").exists(), "a picture too large was replaced by the screen's"
-    return Image.open(out / "a.png").size
-
-
 def full_vector(pdf, svg, w, h):
     """A full-resolution PDF and SVG drawn by the app: a page of the picture at 100 dpi (exactly its size, as
     matplotlib's page is, though Qt writes whole points), the picture in it, the PDF still readable (svg None: an
     app without Qt SVG, the PDF only)."""
-    import re
     b = pdf.read_bytes()
     assert b[:4] == b"%PDF" and b"/Image" in b, "no picture in the PDF"
     box = [float(v) for v in re.search(rb"/MediaBox\s*\[\s*([\d. ]+)\]", b).group(1).split()]
@@ -364,9 +320,8 @@ def full_vector(pdf, svg, w, h):
 
 
 def map_pixels(pdf):
-    """The widest picture in a PDF figure, in pixels (the map, resampled at the save's dpi as matplotlib does, not
-    at the PDF's own 72 dpi); a TrimBox, if any, is the page."""
-    import re
+    """The widest picture in a PDF figure, in pixels (the map, resampled at the save's dpi, not at the PDF's own 72 dpi); a
+    TrimBox, if any, is the page."""
     b = pdf.read_bytes()
     page = [float(v) for v in re.search(rb"/MediaBox\s*\[\s*([\d. ]+)\]", b).group(1).split()]
     trim = re.search(rb"/TrimBox\s*\[\s*([\d. ]+)\]", b)
@@ -377,61 +332,58 @@ def map_pixels(pdf):
     return max(widths)
 
 
-def t_native():
-    """The app's own drawer (src/app/figure_draw.cc, the default) with no Python at all: PNG and PDF, a
-    width in pixels, full resolution and no margins = the screen's pixels (and as a PDF and an SVG), a picture too large refused, the figure as
-    large as the script's; what it cannot draw goes to the script with the figure's data written for it."""
-    out = TMP / "native"
-    out.mkdir(exist_ok=True)
-    alone = {"LAMINA_NATIVE_FIGURES": "1", **ALONE}
+def t_figures():
+    """The figures drawn, with no Python: PNG, PDF, SVG, TIFF, a width in pixels, a title broken into lines, full resolution and
+    no margins = the screen's pixels (and as a PDF and an SVG), the PNG as on screen, a picture too large refused."""
+    from PIL import Image
+    out = TMP / "figures"
+    out.mkdir()
     svg = native_svg()
     d = steps({"tab": 5},
               {"save": {"path": str(out / "a.png")}},
               {"save": {"path": str(out / "a.pdf")}},
+              {"save": {"path": str(out / "a.svg")}},
+              {"save": {"path": str(out / "a.tif")}},
               {"save": {"path": str(out / "w.png"), "options": {"width": 900, "width_unit": "px"}}},
               {"save": {"path": str(out / "full.png"), "options": {"kind": "full"}}},
               {"save": {"path": str(out / "bare.png"), "options": {"margins": "none", "match_data": True}}},
+              {"save": {"path": str(out / "screen.png"), "how": "screen"}},
               {"save": {"path": str(out / "big.png"), "options": {"width": 90000, "width_unit": "px"}}},
               {"dump": True},
               {"save": {"path": str(out / "full.pdf"), "options": {"kind": "full"}}},
               {"save": {"path": str(out / "alone.png"), "options": ALONE_AT}},
               {"save": {"path": str(out / "small.png"), "options": ALONE_MATCHED}},
               {"save": {"path": str(out / "narrow.png"), "options": LONG_TITLE}},
-              *([{"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}] if svg else []), env=alone)
-    from PIL import Image
-    for k in list(range(5)) + [7, 8, 9, 10] + ([11] if svg else []):
-        assert d[k]["saved"], d[k]["message"]
-    words.say("saved figures, no Python here", [x["message"] for x in d[:6]])
-    full_vector(out / "full.pdf", out / "full.svg" if svg else None, N, N)
+              *([{"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}] if svg else []), env=ALONE)
+    big, shown = d.pop(8), d.pop(8)
+    said = [x["message"] for x in d]
+    # (without Qt SVG, or Qt's TIFF writer, the app says which to choose)
+    tiff = said[3] != "Not saved: this app cannot write TIFF: choose PNG or PDF"
+    assert svg or said[2] == "Not saved: this app cannot write SVG: choose PDF or PNG", said[2]
+    assert [x["saved"] for x in d] == [True, True, svg, tiff] + [True] * (len(d) - 4), said
+    assert (out / "a.svg").exists() == svg and (out / "a.tif").exists() == tiff, "a file of another kind"
+    words.say("saved figures", [*said[:2], *said[4:8], big["message"]])
+    assert not big["saved"] and not (out / "big.png").exists(), "a picture too large was replaced by the screen's"
     assert (out / "a.pdf").read_bytes()[:4] == b"%PDF"
-    assert Image.open(out / "w.png").size[0] == 900, Image.open(out / "w.png").size
-    rgb = np.asarray(d[6]["map"]["rgb"], np.uint8).reshape(N, N, 3)
+    if tiff:
+        a, b = (Image.open(out / f"a.{e}") for e in ("tif", "png"))
+        assert a.format == "TIFF", a.format
+        np.testing.assert_array_equal(np.asarray(a.convert("RGB")), np.asarray(b.convert("RGB")))
+    assert not svg or b"<svg" in (out / "a.svg").read_bytes()[:400]
+    full_vector(out / "full.pdf", out / "full.svg" if svg else None, N, N)
+    rgb = np.asarray(shown["map"]["rgb"], np.uint8).reshape(N, N, 3)
     for name in ("full.png", "bare.png"):
         np.testing.assert_array_equal(np.asarray(Image.open(out / name).convert("RGB")), rgb)
     map_alone(out / "alone.png", rgb)
     small = np.asarray(Image.open(out / "small.png").convert("RGB")).astype(int)
     assert small.shape == rgb.shape and np.abs(small - rgb).max() <= 3, small.shape
-    big = d[5]
-    assert not big["saved"], big["message"]
-    assert not (out / "big.png").exists()
-    # the script's figure of the same map: the same size within a few pixels (matplotlib 3.11's layout, its own
-    # fonts: no site matplotlibrc)
-    rc = TMP / "mplrc"
-    rc.mkdir(exist_ok=True)
-    (rc / "matplotlibrc").write_text("")
-    s = steps({"tab": 5}, {"save": {"path": str(out / "py.png")}}, {"save": {"path": str(out / "py.pdf")}},
-              {"save": {"path": str(out / "py_narrow.png"), "options": LONG_TITLE}},
-              env={"LAMINA_NATIVE_FIGURES": "1", "LAMINA_TEST_NATIVE_UNSUPPORTED": "1", "MATPLOTLIBRC": str(rc)})
-    assert s[0]["saved"] and s[1]["saved"], (s[0]["message"], s[1]["message"])
-    # the map in a PDF at the save's dpi, as the script's
-    mn, mp = map_pixels(out / "a.pdf"), map_pixels(out / "py.pdf")
-    assert abs(mn - mp) <= max(2, 0.1 * mp), (mn, mp)
-    # a title far wider than the width typed: broken into lines, the map as large as without it
-    (w1, h1), (w2, h2) = (Image.open(out / f).size for f in ("narrow.png", "py_narrow.png"))
-    assert w1 == w2 == 600 and abs(h1 - h2) <= 30, ((w1, h1), (w2, h2))
-    wn, hn = Image.open(out / "a.png").size
-    wp, hp = Image.open(out / "py.png").size
-    assert abs(wn - wp) <= 8 and abs(hn - hp) <= 8, ((wn, hn), (wp, hp))
+    assert Image.open(out / "screen.png").size[0] > 100
+    # a title far wider than the width typed is broken into lines
+    assert Image.open(out / "w.png").size[0] == 900 and Image.open(out / "narrow.png").size[0] == 600
+    for name in ("a.png", "w.png", "narrow.png"):
+        answers.picture(f"a map: {name}", out / name)
+    # matplotlib's layout of a 7 x 6 inch figure with a colour bar: a map 4.34 in wide, at the save's 200 dpi
+    assert abs(map_pixels(out / "a.pdf") - 868) <= 2, map_pixels(out / "a.pdf")
     # matplotlib's DejaVu fonts found in Python's user site (pip install --user, or a venv that sees it), the only copy
     # there is: the same figure (no system fonts on Linux through an empty fontconfig; a Mac has no DejaVu of its own)
     import matplotlib
@@ -443,107 +395,68 @@ def t_native():
             shutil.copy(Path(matplotlib.get_data_path()) / "fonts/ttf" / f, ttf / f)
     (TMP / "fonts.conf").write_text(f'<?xml version="1.0"?><fontconfig><cachedir>{TMP / "fc"}</cachedir></fontconfig>')
     # and in the analysis Python's own folder when python.exe is at its top (Windows, the installer's Python too)
+    size = Image.open(out / "a.png").size
     for name, env in (("u", {"HOME": str(home)}), ("winpy", {"HOME": str(TMP / "nobody"), "PYTHON": str(win / "python.exe")})):
         u = steps({"tab": 5}, {"save": {"path": str(out / f"{name}.png")}},
-                  env={"LAMINA_NATIVE_FIGURES": "1", "PYTHON": ALONE["PYTHON"], "FONTCONFIG_FILE": str(TMP / "fonts.conf"), **env})
+                  env={"PYTHON": ALONE["PYTHON"], "FONTCONFIG_FILE": str(TMP / "fonts.conf"), **env})
         assert u[0]["saved"], u[0]["message"]
-        assert Image.open(out / f"{name}.png").size == (wn, hn), (name, Image.open(out / f"{name}.png").size, (wn, hn))
-    return f"native {wn}x{hn}, script {wp}x{hp}"
+        assert Image.open(out / f"{name}.png").size == size, (name, Image.open(out / f"{name}.png").size, size)
+    return f"{size[0]}x{size[1]}" + ("" if tiff else "; without a TIFF writer")
 
 
-
-def t_native_grid():
-    """The figure grid drawn by the app with no Python: separate panels (tight layout), a width in pixels, PDF, full
-    resolution and no margins (the screen's pixels), merged panels and a nested zoom; as large as the script's."""
+def t_grid_figures():
+    """The figure grid drawn with no Python: separate panels (tight layout), a width in pixels, PDF, full resolution and no
+    margins (the screen's pixels), merged panels and a nested zoom with its squares and lines."""
+    from PIL import Image
     out = TMP / "native_grid"
-    out.mkdir(exist_ok=True)
-    alone = ALONE
+    out.mkdir()
     svg = native_svg()
-    rc = TMP / "mplrc"
-    rc.mkdir(exist_ok=True)
-    (rc / "matplotlibrc").write_text("")
-    script = {"LAMINA_NATIVE_FIGURES": "0", "MATPLOTLIBRC": str(rc)}
-    two = ({"tab": 5}, {"set": {"contours": True}}, {"press": "grid_fill_z"}, {"set": {"grid_toggle": True}})
-    saves = [{"save": {"path": str(out / "g.png")}},
-             {"save": {"path": str(out / "w.png"), "options": {"width": 800, "width_unit": "px"}}}]
-    d = steps(*two, *saves, {"save": {"path": str(out / "g.pdf")}},
+    d = steps({"tab": 5}, {"set": {"contours": True}}, {"press": "grid_fill_z"}, {"set": {"grid_toggle": True}},
+              {"save": {"path": str(out / "separate.png")}},
+              {"save": {"path": str(out / "wide.png"), "options": {"width": 800, "width_unit": "px"}}},
+              {"save": {"path": str(out / "g.pdf")}},
               {"save": {"path": str(out / "full.png"), "options": {"kind": "full"}}},
               {"save": {"path": str(out / "bare.png"), "options": {"margins": "none", "match_data": True}}},
               {"save": {"path": str(out / "full.pdf"), "options": {"kind": "full"}}},
-              *([{"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}] if svg else []),
-              env=alone)
-    from PIL import Image
+              *([{"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}] if svg else []), env=ALONE)
+    d += steps({"tab": 5}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_t"}, {"set": {"grid_merge": True}}, {"set": {"grid_toggle": True}},
+               {"save": {"path": str(out / "merged.png")}}, env=ALONE)
+    d += steps({"tab": 5}, {"set": {"nested_layout": "2x2"}}, {"set": {"view": "nested"}}, {"save": {"path": str(out / "nested.png")}}, env=ALONE)
     d = [x for x in d if "saved" in x]
-    assert len(d) == 6 + svg and all(x["saved"] for x in d), [x["message"] for x in d]
+    assert len(d) == 8 + svg and all(x["saved"] for x in d), [x["message"] for x in d]
     full_vector(out / "full.pdf", out / "full.svg" if svg else None, 2 * N + 6, N)
     assert (out / "g.pdf").read_bytes()[:4] == b"%PDF"
     assert Image.open(out / "full.png").size == (2 * N + 6, N) and Image.open(out / "bare.png").size == (2 * N, N)
-    assert Image.open(out / "w.png").size[0] == 800, Image.open(out / "w.png").size
-    py = out / "py"
-    py.mkdir(exist_ok=True)
-    s = steps(*two, *[{"save": {**x["save"], "path": str(py / Path(x["save"]["path"]).name)}} for x in saves],
-              {"save": {"path": str(py / "g.pdf")}}, env=script)
-    s = [x for x in s if "saved" in x]
-    assert len(s) == 3 and all(x["saved"] for x in s), [x["message"] for x in s]
-    # the panels' maps at the save's dpi (not the PDF's 72: a third as many pixels); within 10%, as matplotlib 3.10
-    # gives a small grid's panels more room than 3.11, whose layout the app follows (152 against 161 pixels here)
-    mn, mp = map_pixels(out / "g.pdf"), map_pixels(py / "g.pdf")
-    assert abs(mn - mp) <= max(2, 0.1 * mp), (mn, mp)
-    sizes = []
-    for name in ("g.png", "w.png"):
-        a, b = Image.open(out / name).size, Image.open(py / name).size
-        assert abs(a[0] - b[0]) <= 8 and abs(a[1] - b[1]) <= 8, (name, a, b)
-        sizes.append(f"{name} {a[0]}x{a[1]} (script {b[0]}x{b[1]})")
-    # merged panels and a nested zoom (the squares and the lines between the panels)
-    for kind, st in (("merged", ({"tab": 5}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_t"},
-                                 {"set": {"grid_merge": True}}, {"set": {"grid_toggle": True}})),
-                     ("nested", ({"tab": 5}, {"set": {"nested_layout": "2x2"}}, {"set": {"view": "nested"}}))):
-        n = [x for x in steps(*st, {"save": {"path": str(out / f"{kind}.png")}}, env=alone) if "saved" in x][0]
-        p = [x for x in steps(*st, {"save": {"path": str(py / f"{kind}.png")}}, env=script) if "saved" in x][0]
-        assert n["saved"] and p["saved"], (n["message"], p["message"])
-        a, b = Image.open(out / f"{kind}.png").size, Image.open(py / f"{kind}.png").size
-        assert abs(a[0] - b[0]) <= 8 and abs(a[1] - b[1]) <= 8, (kind, a, b)
-        sizes.append(f"{kind} {a[0]}x{a[1]} (script {b[0]}x{b[1]})")
-    return ", ".join(sizes)
+    assert Image.open(out / "wide.png").size[0] == 800, Image.open(out / "wide.png").size
+    for name in ("separate", "wide", "merged", "nested"):
+        answers.picture(f"a figure grid: {name}", out / f"{name}.png")
+    # the panels' maps at the save's dpi (not the PDF's 72: a third as many pixels)
+    answers.hold("a figure grid: a panel's pixels in the PDF", map_pixels(out / "g.pdf"), tol=0.02)
+    return ", ".join("{} {}x{}".format(k, *Image.open(out / f"{k}.png").size) for k in ("separate", "merged", "nested"))
+
 
 def t_vectors():
     """The velocity's arrows in a saved figure, one map, a figure grid's panels and a nested zoom, also without the option Arrows and
-    flow lines: the app's drawing and the script's are the same picture, on white; the figure's data."""
+    flow lines: on white, and the figure's data."""
     from PIL import Image
     out = TMP / "vectors"
     kinds = {"figure": {"arrows": False}, "full": {"kind": "full"}, "bare": {"margins": "none", "width": 480, "width_unit": "px"}}
     views = {"map": [], "grid": [{"press": "grid_fill_f"}, {"set": {"grid_layout": "1x2", "grid_0_3": "velocity", "grid_1_3": "density", "view": "grid"}}],
              "nested": [{"set": {"nested_layout": "1x2", "view": "nested"}}]}
-    seen, said = {}, []
-    rc = TMP / "mplrc"
-    rc.mkdir(exist_ok=True)
-    (rc / "matplotlibrc").write_text("")
-    for who, env in (("app", ALONE), ("script", {"LAMINA_NATIVE_FIGURES": "0", "MATPLOTLIBRC": str(rc)})):
-        st = [{"tab": 5}, {"set": {"field": "velocity", "axis": 2}}]
-        for v, on in views.items():
-            (out / who / v).mkdir(parents=True)
-            st += [*on, {"save_bundle": {"dir": str(out / who / v)}},
-                   *({"save": {"path": str(out / who / f"{v}-{k}.png"), "options": o}} for k, o in kinds.items())]
-        d = steps(*st, env=env)
-        assert all(x.get("saved", True) for x in d), [x["message"] for x in d if not x.get("saved", True)]
-        for f in (out / who).glob("*.png"):
-            seen[who, f.stem] = np.asarray(Image.open(f).convert("RGB")).astype(float)
-    for v in views:
-        for k in kinds:
-            a, b = seen["app", f"{v}-{k}"], seen["script", f"{v}-{k}"]
-            assert max(abs(p - q) for p, q in zip(a.shape, b.shape)) <= (0.01 * max(a.shape) if k == "figure" else 0), (v, k, a.shape, b.shape)
-            assert (a.min(-1) > 250).mean() > 0.1, (v, k)
-            if k != "figure":
-                h, w = (m // 8 * 8 for m in a.shape[:2])
-                a, b = (x[:h, :w].reshape(h // 8, 8, w // 8, 8, 3).mean((1, 3)) for x in (a, b))
-                said.append(float(np.abs(a - b).mean()))
-                assert said[-1] < 6, (v, k, said[-1])
-    p = json.loads((out / "app" / "map" / "figure.json").read_text())["panels"][0]
+    st = [{"tab": 5}, {"set": {"field": "velocity", "axis": 2}}]
+    for v, on in views.items():
+        (out / v).mkdir(parents=True)
+        st += [*on, {"save_bundle": {"dir": str(out / v)}}, *({"save": {"path": str(out / f"{v}-{k}.png"), "options": o}} for k, o in kinds.items())]
+    d = steps(*st, env=ALONE)
+    assert all(x.get("saved", True) for x in d), [x["message"] for x in d if not x.get("saved", True)]
+    for f in sorted(out.glob("*.png")):
+        answers.picture(f"the velocity's arrows: {f.stem}", f)
+        assert (np.asarray(Image.open(f).convert("RGB")).min(-1) > 250).mean() > 0.1, f.stem
+    p = json.loads((out / "map" / "figure.json").read_text())["panels"][0]
     layer, = p["overlay"]["vectors"]
     assert "arrows" not in p["overlay"] and len(layer["x"]) == N * N == len(layer["colours"]) and layer["shaft"] > 0, list(p["overlay"])
-    of = json.loads((out / "app" / "grid" / "figure.json").read_text())["panels"]
+    of = json.loads((out / "grid" / "figure.json").read_text())["panels"]
     assert [len(q["overlay"].get("vectors", [])) for q in of] == [1, 0], [list(q["overlay"]) for q in of]
-    return "mean differences " + ", ".join(f"{x:.1f}" for x in said)
 
 
 def t_vectors_shape():
@@ -573,9 +486,8 @@ def t_vectors_shape():
                {"set": {"field": "density", "smooth": 3.0, "smooth3d": True}, "dump": True}, {"set": {"view": "grid"}}, to("panel"),
                dirs=(flat, cube), env=ALONE)
     assert [e["map"]["smooth3d"] for e in r if "map" in e] == [True], "the map smoothed in 3D"
-    script = {"LAMINA_NATIVE_FIGURES": "0"}
-    r += steps(*start, *(save(f"{u}.png", unit=u, **bare) for u in ("mpc", "mpc_h", "cells")), dirs=(d,), env=script)
-    r += steps(*cubic, *grid, *(save(f"grid_{u}.png", unit=u, **bare) for u in ("mpc", "cells")), dirs=(cube,), env=script)
+    r += steps(*start, *(save(f"{u}.png", unit=u, **bare) for u in ("mpc", "mpc_h", "cells")), dirs=(d,), env=ALONE)
+    r += steps(*cubic, *grid, *(save(f"grid_{u}.png", unit=u, **bare) for u in ("mpc", "cells")), dirs=(cube,), env=ALONE)
     assert all(e.get("saved", True) for e in r), [e["message"] for e in r if not e.get("saved", True)]
     for f in ("whole", "part"):
         p, = json.loads((out / f / "figure.json").read_text())["panels"]
@@ -631,9 +543,9 @@ def t_grid():
     assert f["kind"] == "grid" and (f["rows"], f["cols"]) == (1, 2), f
     for p, snap in zip(f["panels"], (3, 4)):
         np.testing.assert_array_equal(np.load(out / p["values"]), G[(snap, "a_den")][N // 2].astype(np.float64).T)
-    assert f["panels"][0]["lo"] == f["panels"][1]["lo"], "one range for one field (choice 27)"
+    assert f["panels"][0]["lo"] == f["panels"][1]["lo"], "one range for one field"
     words.say("a saved figure grid, its title", f["title"])
-    for p in f["panels"]:                          # each panel's contour labels, in log10 (choice 30)
+    for p in f["panels"]:                          # each panel's contour labels, in log10
         ov = p["overlay"]
         texts = {"%.3g" % c["level"] for c in ov["contours"]}
         assert ov["labels"] and all(lb["text"] in texts for lb in ov["labels"]), (ov["labels"][:3], texts)
@@ -643,8 +555,8 @@ def t_grid():
 
 
 def t_fine_grid():
-    """A figure grid of maps with more cells than the figure has pixels, by the app and by the script: every bright line one
-    cell wide is there; a class map has the classes' own colours, and 'match the data' the cells'."""
+    """A figure grid of maps with more cells than the figure has pixels: every bright line one cell wide is there; a class map has
+    the classes' own colours, and 'match the data' the cells'."""
     from PIL import Image
     n, lines = 1024, np.arange(15, 1000, 30)
     d = TMP / "lines"
@@ -662,49 +574,39 @@ def t_fine_grid():
         on = np.concatenate([[False], row > row.min() + 0.25 * (row.max() - row.min())])
         return int((on[1:] & ~on[:-1]).sum())
     bare = {"margins": "none", "width": 900, "width_unit": "px"}
-    for name, env in (("app", ALONE), ("script", {"LAMINA_NATIVE_FIGURES": "0"})):
-        out = TMP / f"fine_{name}"
-        out.mkdir(exist_ok=True)
-        s = []
-        for field, saves in (("density", {"grid": bare, "match": {"margins": "none", "match_data": True}}),
-                             ("caustic_class", {"class": bare})):
-            done = steps({"tab": 5}, {"select": str(d / "p1")}, {"set": {"field": field, "grid_layout": "1x2"}},
-                         {"set": {"grid_toggle": True}},
-                         *({"save": {"path": str(out / f"{k}.png"), "options": o}} for k, o in saves.items()), dirs=(d,), env=env)
-            s += [x for x in done if "saved" in x]
-        assert len(s) == 3 and all(x["saved"] for x in s), [x["message"] for x in s]
-        pic = {k: np.asarray(Image.open(out / f"{k}.png").convert("RGB")) for k in ("grid", "match", "class")}
-        assert pic["grid"].shape[1] == 900 and pic["match"].shape == (n, 2 * n, 3), {k: v.shape for k, v in pic.items()}
-        got = [runs(pic["grid"][:, :450]), runs(pic["grid"][:, 450:]), runs(pic["match"][:, :n])]
-        assert got == [len(lines)] * 3, (name, got)
-        assert len(np.unique(pic["match"].reshape(-1, 3), axis=0)) == 2, "the cells were mixed"
-        colours = np.unique(pic["class"][225:].reshape(-1, 3), axis=0)     # (below the panels' names)
-        assert len(colours) == 2, (name, "colours that are no class's", colours[:5])
+    out = TMP / "fine"
+    out.mkdir()
+    s = []
+    for field, saves in (("density", {"grid": bare, "match": {"margins": "none", "match_data": True}}), ("caustic_class", {"class": bare})):
+        done = steps({"tab": 5}, {"select": str(d / "p1")}, {"set": {"field": field, "grid_layout": "1x2"}}, {"set": {"grid_toggle": True}},
+                     *({"save": {"path": str(out / f"{k}.png"), "options": o}} for k, o in saves.items()), dirs=(d,), env=ALONE)
+        s += [x for x in done if "saved" in x]
+    assert len(s) == 3 and all(x["saved"] for x in s), [x["message"] for x in s]
+    pic = {k: np.asarray(Image.open(out / f"{k}.png").convert("RGB")) for k in ("grid", "match", "class")}
+    assert pic["grid"].shape[1] == 900 and pic["match"].shape == (n, 2 * n, 3), {k: v.shape for k, v in pic.items()}
+    got = [runs(pic["grid"][:, :450]), runs(pic["grid"][:, 450:]), runs(pic["match"][:, :n])]
+    assert got == [len(lines)] * 3, got
+    assert len(np.unique(pic["match"].reshape(-1, 3), axis=0)) == 2, "the cells were mixed"
+    colours = np.unique(pic["class"][225:].reshape(-1, 3), axis=0)     # (below the panels' names)
+    assert len(colours) == 2, ("colours that are no class's", colours[:5])
 
 
 def t_ranges():
-    """The colour bars of a nested zoom's figure: one for its panels, which have one range; the script draws one for each
-    range a figure's data has."""
-    import sys
+    """The colour bars of a nested zoom's figure: one for its panels, which have one range, and one for each range that the
+    figure's data have."""
     out = TMP / "ranges"
-    out.mkdir(exist_ok=True)
+    out.mkdir()
     d = steps({"tab": 5}, {"set": {"range_mode": "slice", "nested_layout": "1x2", "grid_range_panel": True}},
               {"set": {"view": "nested"}, "dump": True}, {"save_bundle": {"dir": str(out), "options": {}}})
     f = json.loads((out / "figure.json").read_text())
     ranges = [(p["lo"], p["hi"]) for p in f["panels"]]
     grid = next(x["grid"] for x in d if "grid" in x)
     assert ranges[0] == ranges[1] == tuple(grid["bar"][:2]), (ranges, grid["bar"])
-    # (the script, saying each bar's range)
-    code = ("import sys, plot_explore_figure as P; from matplotlib.figure import Figure as F; bar = F.colorbar\n"
-            "F.colorbar = lambda self, im, **kw: (print(*map(float, im.get_clim()), file=sys.stderr), bar(self, im, **kw))[1]\n"
-            "raise SystemExit(P.main(sys.argv))")
-    for hi in (ranges[0][1], ranges[0][1] - 0.5):
-        f["panels"][1]["hi"] = hi
+    for bars in (1, 2):
+        f["panels"][1]["hi"] = ranges[0][1] - 0.5 * (bars - 1)
         (out / "figure.json").write_text(json.dumps(f))
-        p = subprocess.run([sys.executable, "-c", code, str(out), str(out / "f.png")], capture_output=True, text=True, cwd=REPO / "python" / "plot")
-        assert p.returncode == 0, p.stderr[-800:]
-        bars = [tuple(map(float, ln.split())) for ln in p.stderr.splitlines()]
-        assert bars == sorted({ranges[0], (ranges[1][0], hi)}, reverse=True), (bars, ranges, hi)
+        draw_figure(TMP, out, out / f"{bars}.png", **ALONE)
+        answers.picture(f"a nested zoom's colour bars: {bars}", out / f"{bars}.png")
 
 
 def t_voids_csv():
@@ -797,86 +699,87 @@ def t_meanwhile():
 
 
 def t_flow_scale():
-    """Flow lines take the same share of the map in a full-resolution file (4096 px) as in the figure with axes, at
-    each Flow line width (Luuk 17 Dec: hairlines in the full-screen file at 25% and 50%, the heads large)."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import importlib.util
-    import sys
+    """Flow lines take the same share of the map in a full-resolution file (4096 px) as in the figure with axes, at each Flow
+    line width."""
+    from PIL import Image
+    folder, n = TMP / "flow", 4096
+    folder.mkdir()
+    steps({"tab": 5}, {"save_bundle": {"dir": str(folder), "options": {"kind": "full"}}})
+    f = json.loads((folder / "figure.json").read_text())
+    x0, x1, y0, y1 = f["panels"][0]["ext"]
+    f["panels"][0]["overlay"] = {"flow": {"groups": [{"segs": [x0 + 0.1 * (x1 - x0), (y0 + y1) / 2, x1 - 0.1 * (x1 - x0), (y0 + y1) / 2],
+                                                      "alpha": 1.0, "colour": [1.0, 0.2, 0.2]}], "heads": [], "dots": [], "key": None}}
+    np.save(folder / f["panels"][0]["rgb"], np.zeros((n, n, 3), np.uint8))
+    np.save(folder / f["panels"][0]["values"], np.zeros((N, N)))
+    f["panels"][0].update(lo=0.0, hi=1.0, log=False, cmap="gray")
 
-    import matplotlib.pyplot as plt
-    plot = str(REPO / "python" / "plot")         # the app's figure script
-    sys.path.insert(0, plot)
-    try:
-        spec = importlib.util.spec_from_file_location("pef_flow", plot + "/plot_explore_figure.py")
-        PEF = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(PEF)
-    finally:
-        sys.path.remove(plot)
-    FSP = PEF.FS
-
-    class UM:
-        k = (1.0, 1.0)
-
-        def x(self, v):
-            return np.asarray(v)
-
-        def y(self, v):
-            return np.asarray(v)
-
-    flow = {"groups": [{"segs": [0.1, 0.5, 0.9, 0.5], "alpha": 1.0, "colour": [1.0, 0.2, 0.2]}]}
-
-    def thick(path):
-        a = (plt.imread(str(path))[..., :3] * 255).astype(int)
-        rows = np.where(((a[..., 0] - a[..., 1]) > 40).any(1))[0]
-        return rows.max() - rows.min() + 1
-
+    def across(kind, width):
+        """The line's thickness (what it covers of each row, added up) over its length."""
+        f["options"] = {"kind": kind, "flow_width": width, "dpi": 400}
+        (folder / "figure.json").write_text(json.dumps(f))
+        draw_figure(TMP, folder, folder / "f.png", **ALONE)
+        a = np.asarray(Image.open(folder / "f.png").convert("RGB")).astype(float)
+        red = (a[..., 0] - a[..., 1]) / 204
+        cols = np.flatnonzero(red.max(0) > 0.1)
+        return red[:, cols].mean(1).sum() / len(cols)
     out = []
     for w in (0.25, 1.0):
-        fig, ax = plt.subplots(figsize=(7, 6))
-        im = ax.imshow(np.zeros((8, 8)), extent=[0, 1, 0, 1], cmap="gray", vmin=0, vmax=1)
-        fig.colorbar(im, ax=ax)
-        ax.set_xlim(0, 1)
-        ax.set_ylim(0, 1)
-        PEF.draw_flow(ax, flow, UM(), 6.0, w)
-        fig.savefig(str(TMP / "flow_fig.png"), dpi=400)
-        fig.canvas.draw()
-        side = ax.get_window_extent().width * 400 / fig.dpi
-        plt.close(fig)
-        share_fig = thick(TMP / "flow_fig.png") / side
-
-        def ov(ax, w=w):
-            ax.set_xlim(0, 1)
-            ax.set_ylim(0, 1)
-            PEF.draw_flow(ax, flow, UM(), 6.0, w)
-        FSP.write_pixels(TMP / "flow_full.png", np.zeros((4096, 4096, 3), np.uint8), "png", ov)
-        share_full = thick(TMP / "flow_full.png") / 4096
-        assert 0.7 < share_full / share_fig < 1.4, (w, share_full, share_fig)
-        out.append(f"{w:g}: {share_full * 1000:.2f} vs {share_fig * 1000:.2f} per mille")
+        full, figure = across("full", w), across("figure", w)
+        assert 0.7 < full / figure < 1.4, (w, full, figure)
+        out.append(f"{w:g}: {full * 1000:.2f} against {figure * 1000:.2f} per mille")
     return "; ".join(out)
 
 
-words.check("the Save options: figsave's defaults, ranges and presets, the words describing them", t_options, windows=None)
+def t_odd_data():
+    """A map of one value; merged panels of different grids in cells, or of different h in Mpc/h: one axis cannot show both, so
+    the axes are in Mpc, which the note says."""
+    from PIL import Image
+    folder, grid = TMP / "one_value", TMP / "two_grids"
+    folder.mkdir()
+    grid.mkdir()
+    steps({"tab": 5}, {"save_bundle": {"dir": str(folder), "options": {}}}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_z"},
+          {"set": {"grid_merge": True}}, {"set": {"grid_toggle": True}}, {"save_bundle": {"dir": str(grid), "options": {}}})
+    f, g = (json.loads((q / "figure.json").read_text()) for q in (folder, grid))
+    p, (left, right) = f["panels"][0], g["panels"]
+    np.save(folder / p["values"], np.full((N, N), 2.5))
+    p.update(lo=2.5, hi=2.5, log=False, overlay={})
+    (folder / "figure.json").write_text(json.dumps(f))
+    draw_figure(TMP, folder, folder / "one.png", **ALONE)
+    answers.picture("a map of one value", folder / "one.png")
+    assert g["merged"] and left["ext"] == right["ext"] and left["n"] == right["n"] == N, (left, right)
+    np.save(grid / right["values"], np.load(grid / right["values"]).repeat(2, 0).repeat(2, 1))
+
+    def save(unit, **changed):
+        """The panels in this unit, something of the second one changed: the note and the pixels."""
+        g["options"]["unit"] = unit
+        g["panels"][1] = {**right, "n": 2 * N, **changed}
+        (grid / "figure.json").write_text(json.dumps(g))
+        note = draw_figure(TMP, grid, grid / "g.png", **ALONE)["note"]
+        return note, np.asarray(Image.open(grid / "g.png"))
+    same_h, mpc = save("mpc_h"), save("mpc")
+    assert same_h[0] == mpc[0] == "" and (same_h[1].shape != mpc[1].shape or (same_h[1] != mpc[1]).any()), "Mpc/h for panels of one h"
+    for what, got in (("grids", save("cells")), ("h", save("mpc_h", hubble=0.7))):
+        assert got[0] == f"panels of different {what} with merged axes: axes in Mpc", got[0]
+        np.testing.assert_array_equal(got[1], mpc[1])
+
+
+words.check("the Save options: their defaults, ranges and presets, the words describing them", t_options, windows=None)
 words.check("the Save options dialog: presets, what each kind enables, its note, a cancel keeps the options, a typed "
             "title", t_dialog, windows=None)
-check("the file name offered and the values as .npy and .csv (explore_save.save_values)", t_stem_values)
+check("the file name offered and the values as .npy and .csv ", t_stem_values)
 check("Save image…: the map, the figure grid, the 3D view as they are on screen; the folder its dialog opens on", t_save_image)
 words.check("the figure's data: the plane, range, contour lines and labels, arrows; the screen's pixels", t_bundle, windows=None)
-words.check("figures: PNG, PDF, SVG, TIFF, a width in pixels, full resolution = the screen's pixels, PNG as on screen, a "
-            "picture too large refused", t_figures, windows=None)
-words.check("the same figures by the Python script (LAMINA_NATIVE_FIGURES=0, and what the app cannot draw itself)",
-            lambda: t_figures({"LAMINA_NATIVE_FIGURES": "0"}, "figs_py"), windows=None)
-words.check("the app's own drawer: PNG, PDF, a width in pixels, full resolution (PNG, PDF, SVG), too large refused, no "
-            "Python needed; the script draws what it cannot", t_native, windows=None)
+words.check("figures: PNG, PDF, SVG, TIFF, a width in pixels, a long title, full resolution (PNG, PDF, SVG) = the screen's pixels, PNG as "
+            "on screen, a picture too large refused; no Python needed", t_figures, windows=None)
 words.check("the figure grid saved: figure, full resolution, no margins; its data", t_grid, windows=None)
-check("the figure grid drawn by the app itself: separate panels, a width, PDF, full resolution (PNG, PDF, SVG), no "
-      "margins, merged, a nested zoom; as large as the script's", t_native_grid)
-check("the velocity's arrows saved: a map, a figure grid, a nested zoom (the app and the script)", t_vectors)
+answers.check("the figure grid drawn: separate panels, a width, PDF, full resolution (PNG, PDF, SVG), no margins, merged, a nested zoom", t_grid_figures)
+answers.check("the velocity's arrows saved: a map, a figure grid, a nested zoom", t_vectors)
 check("the velocity's arrows saved of a box with unequal sides, of a part shown, in other units: their length and their size", t_vectors_shape)
-check("the figure grid of maps finer than the figure: thin lines, classes, the data matched (the app and the script)", t_fine_grid)
-check("the colour bars of a nested zoom's figure: one for each range", t_ranges)
+check("the figure grid of maps finer than the figure: thin lines, classes, the data matched", t_fine_grid)
+answers.check("the colour bars of a nested zoom's figure: one for each range", t_ranges)
 words.check("the voids' CSV beside a saved map and on its own", t_voids_csv, windows=None)
 check("a map saved while its range is read: the figure waits for it", t_colours_wait)
 check("files saved while the window goes on: what was on screen when they were saved; quitting finishes them", t_meanwhile)
 check("flow lines the same share of the map in a full-resolution file as in the figure", t_flow_scale)
+answers.check("a map of one value; merged panels of different grids or h: axes in Mpc, and the note says so", t_odd_data)
 raise SystemExit(summary())

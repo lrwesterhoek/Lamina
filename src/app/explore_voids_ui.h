@@ -1,7 +1,7 @@
-// The Explore tab's voids (tests/reference/gui/explore_voids.py, reviewed): the Overlays rows that find a 3D output's voids
+// The Explore tab's voids: the Overlays rows that find a 3D output's voids
 // (lamina voids --json in a helper process, one at a time, cached per output, density file stamp and smoothing),
-// choose which are drawn (ellipsoids, spheres of R_v or both, a size range and -- Luuk's choice 28
-// -- a depth: only voids with delta_min at or below it) and give the map its outlines, the centres' marks and the shown
+// choose which are drawn (ellipsoids, spheres of R_v or both, a size range and a
+// depth: only voids with delta_min at or below it) and give the map its outlines, the centres' marks and the shown
 // field's own extrema (the catalogue's), and the void under a click.
 #pragma once
 #include <QApplication>
@@ -15,8 +15,8 @@
 
 #include <boost/json.hpp>
 
-#include "../analysis/explore_voids.h"
-#include "explore_canvas.h"
+#include "../analysis/explore/explore_voids.h"
+#include "explore_layers.h"
 #include "overlay_search.h"
 
 class QCheckBox;
@@ -48,7 +48,7 @@ struct SliceGeom {
     std::optional<std::array<std::array<double, 2>, 2>> seen;      // the part on screen (Mpc, lowest and highest), where it is known
 };
 
-// explore.heavy_ok: a heavy action (a void or critical-point search) started beside a DTFE run can push the run into
+// a heavy action (a void or critical-point search) started beside a DTFE run can push the run into
 // swap or get it killed (its auto-tuner budgets only from the memory free at its own start). True when no run is
 // going, or need_gb fits the free memory with 4 GB to spare; else asks (confirm, default a dialog).
 bool heavy_ok(QWidget* owner, const std::string& title, std::optional<double> need_gb,
@@ -93,7 +93,7 @@ public:
     std::function<bool()> map_coming;                          // the output's map is drawn before its voids are searched for
     int64_t held() const { return int64_t(finds_.held()); }    // the bytes of the catalogues kept
     int64_t let_go() { return finds_.let_go(); }               // memory is short: those not shown go (bytes)
-    // a heavy job starts (explore_voids.stop_void_search: a catalogue search costs ~80 B per cell): the search stops and
+    // a heavy job starts (a catalogue search costs ~80 B per cell): the search stops and
     // the grid panels' queue is forgotten; the map's own search stopped is said under the rows (the next tick or output
     // change asks again)
     void stop_search();
@@ -108,7 +108,7 @@ public:
     std::function<bool(const std::string&)> confirm;           // a long search: ask (default a dialog)
     std::function<bool(const std::string&, const std::string&)> confirm_heavy;   // beside a DTFE run (title, text)
 
-    // the voids drawn on the map now as a CSV table (tools/void_outlines.write_csv + the drawn ellipsoid's columns);
+    // the voids drawn on the map now as a CSV table, the drawn ellipsoid's columns last;
     // the path written; throws when no outline is drawn or the file cannot be written
     std::string write_csv(const std::string& path) const;
     bool outlines_shown() const;                               // outlines or marks on the map now
@@ -136,7 +136,7 @@ public:
     void pick_row(int64_t row);                                // inspect this row (as a click on its outline)
     void unpick();
     std::string info(int64_t row, bool short_text) const;      // void_info of the shown catalogue's row
-    // a figure grid panel's voids (explore_voids._panel_voids): its own output's catalogue at the committed smoothing,
+    // a figure grid panel's voids: its own output's catalogue at the committed smoothing,
     // the rows in the Sizes range, the shape chosen; a catalogue not found yet is asked for (queued: one search at a
     // time, the map's own first; 'changed' follows its arrival). Null when off, not applicable or not found yet.
     std::shared_ptr<const explore::VoidSet> panel_set(std::shared_ptr<const explore::OutputSet> o);

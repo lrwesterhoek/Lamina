@@ -9,10 +9,11 @@ tetrahedra cut by their shared faces, the grids written plane by plane) against 
   W4  particles at one place: their masses together, none lost; the partitioned way too, however it inserts them
   W5  a box and a grid of three different sides
   W6  a scalar, the density alone, the velocity alone: the same bytes as in the run of all
-  W7  the bytes do not depend on the threads, nor on whether the grids are written as they are made
+  W7  the bytes do not depend on the threads, nor on the memory, nor on whether the grids are written as they are made
   W8  tasks of other sizes: to float rounding
   W9  a run killed half way leaves no output under its name; the next one takes the leftovers away
-  W10 what the sweep does not make goes the partitioned way
+  W10 what the sweep does not make goes the partitioned way, over the memory budget only what partitions make with less; the summary
+      says which way it went
   W11 tetrahedra that reach over the box's face past the planes that wait for them: a void there, an empty half of the box, a
       lattice off the face, a dense cube in a sparse box; against the old way or the same particles moved by whole cells
   W12 '--interlace' (two passes that need their grids), as the old way
@@ -20,6 +21,8 @@ tetrahedra cut by their shared faces, the grids written plane by plane) against 
   W14 very uneven particles: the memory stays near the plan
   W15 halos with cores far smaller than a cell: a coarse grid is the average of a fine one
   W16 less memory than the fastest way wants: fewer planes at once, the same grids
+  W17 most of the particles in one sphere and memory for no task of the usual size there: smaller tasks, the same grids to rounding
+  W18 half of two million particles spread evenly in one cell of a very coarse grid: that cell too has its density
 
 Usage: tests/dtfe_sweep_test.py [--no-build] [--edges]
 """
@@ -44,6 +47,7 @@ ALL = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vort
 SUFFIX = {"density_a": "a_den", "velocity_a": "a_vel", "gradient_a": "a_velGrad", "divergence_a": "a_velDiv",
           "shear_a": "a_velShear", "vorticity_a": "a_velVort", "scalar_a": "a_scalar"}
 SWEPT = "in one sweep along x"
+WAY = "partitions        : "
 failed = 0
 
 
@@ -88,7 +92,7 @@ def run(snap, out, grid, fields=ALL, sweep=True, more=(), env=None, padding=15):
     if r.returncode:
         print(r.stdout[-3000:], r.stderr[-3000:])
         sys.exit(f"FAIL: DTFE stopped with {r.returncode} ({out})")
-    return r.stdout + r.stderr
+    return re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + r.stderr)
 
 
 def grid_of(out, field):
@@ -193,7 +197,7 @@ def edges():
           and all(f.read_bytes() == (TMP / n).read_bytes() for n, f in found.items()), f"exit {p.returncode}, {sorted(found)}")
 
     def peak(log):
-        return float(re.search(r"peak memory \(RSS\) *: *([0-9.]+) GB", re.sub(r"\x1b\[[0-9;]*m", "", log))[1])
+        return float(re.search(r"peak memory \(RSS\) *: *([0-9.]+) GB", log)[1])
 
     lone = np.concatenate([rng.uniform(0, 1, (64000, 3)) * [48, side, side], [[75.0, 50.0, 50.0]]])
     write("lone.bin", lone, side)
@@ -326,6 +330,12 @@ def main():
     left = sorted(f.name for f in TMP.glob("killed.*") if ".unfinished." in f.name)
     check("W9 the next run of that name takes them away", not left and (TMP / "killed.a_den").exists(), " ".join(left))
 
+    # the memory changes how many threads run and how many planes are held, not the numbers
+    free = {"LAMINA_RAM_GB": "64", "LAMINA_FREE_GB": "64", "OMP_NUM_THREADS": "4"}
+    logs = [run(big, "v" + budget, 32, ["density_a", "velocity_a", "gradient_a"], env={**free, "LAMINA_MEM_BUDGET_GB": budget}) for budget in ("8", "0.6", "0.25")]
+    check("W7 the same bytes with 8, 0.6 and 0.25 GB of memory", all(SWEPT in log for log in logs) and all(same_bytes("v8", v, ["density_a", "velocity_a", "gradient_a"]) for v in ("v0.6", "v0.25")),
+          "threads: " + " ".join(re.search(r"on (\d+) thread", log).group(1) for log in logs))
+
     for label, more, env in (("--partition 2 2 2", ["--partition", "2", "2", "2"], {}), ("--sampled", ["--sampled"], {}),
                              ("a region", ["--region", "0", "0.5", "0", "0.5", "0", "0.5"], {}), ("LAMINA_STD_SWEEP=0", [], {"LAMINA_STD_SWEEP": "0"})):
         cmd = [c for c in command(poisson, "o", 24, ["density_a"], more) if not (label == "--sampled" and c == "--exact")]
@@ -333,16 +343,44 @@ def main():
         check(f"W10 {label}: not the sweep", r.returncode == 0 and SWEPT not in r.stdout + r.stderr, "" if r.returncode == 0 else (r.stdout + r.stderr)[-300:])
 
     small = {"LAMINA_MEM_BUDGET_GB": "0.05"}
-    check("W10 more memory than the budget: not the sweep", SWEPT not in run(poisson, "o", 40, ["density_a"], env=small))
-    check("W10 ... unless LAMINA_STD_SWEEP=1 asks for it", SWEPT in run(poisson, "o", 40, ["density_a"], env={**small, "LAMINA_STD_SWEEP": "1"}))
+    log = run(poisson, "o", 40, ["density_a"], env=small)
+    check("W10 more memory than the budget, and partitions need less: not the sweep", SWEPT not in log and WAY + "4 x 4 x 4, 1 at a time" in log)
+    log = run(poisson, "o", 40, ["density_a"], env={**small, "LAMINA_STD_SWEEP": "1"})
+    check("W10 ... unless LAMINA_STD_SWEEP=1 asks for it", SWEPT in log and WAY + "the whole box in one sweep\n" in log)
+    needs = []
+    for env in ({}, {"LAMINA_STD_SWEEP": "0"}):     # (the grids of six fields on 200^3 cells are larger than the sweep's planes)
+        r = subprocess.run(command(big, "o", 200, ALL, ["--auto-tune-report"]), cwd=TMP, env={**os.environ, "LAMINA_MEM_BUDGET_GB": "0.25", **env}, capture_output=True, text=True)
+        needs.append(re.search(r"AUTO-TUNE-REPORT partition=(\d+) .*predicted_gb=([0-9.]+) .*over_budget=(\d)", r.stdout + r.stderr).groups())
+    (one, sweep, over), (many, parts, _) = needs
+    check("W10 more memory than the budget, and partitions need still more: the sweep", one == "1" and int(many) > 1 and over == "1" and float(sweep) < float(parts),
+          f"{sweep} GB, in partitions {parts}, of 0.25")
 
     edges()
+
+    way = rng.normal(size=(180000, 3))
+    ball = [31, 47, 52] + 3 * rng.uniform(0, 1, (180000, 1)) ** (1 / 3) * way / np.linalg.norm(way, axis=1)[:, None]
+    write("ball.bin", np.concatenate([ball, rng.uniform(0, side, (120000, 3))]), side)
+    for budget, tasks in (("8", ""), ("0.13", ", in tasks of 25000 particles to stay within the memory")):
+        log = run("ball.bin", "b" + budget, 48, ["density_a", "velocity_a", "gradient_a"], env={**free, "LAMINA_MEM_BUDGET_GB": budget})
+        check(f"W17 six in ten particles in one sphere, {budget} GB of memory: one sweep{tasks}", WAY + "the whole box in one sweep" + tasks + "\n" in log)
+    close("W17 ... the same grids", "b8", "b0.13", 1e-5, ["density_a", "velocity_a", "gradient_a"], 1e-5)
+
+    # one cell of 4^3 holds thousands of bins that are all full: its sum has room for 35 times the mean density
+    crowd = rng.uniform(0, side, (2097152, 3))
+    half = len(crowd) * 27 // 50
+    crowd[:half] /= 4
+    write("crowd.bin", crowd, side)
+    logs = [run("crowd.bin", f"n{n}", n, ["density_a"], env=free) for n in (4, 32)]
+    coarse, fine = (grid_of(f"n{n}", "density_a").reshape(n, n, n) for n in (4, 32))
+    off = np.abs(fine.reshape(4, 8, 4, 8, 4, 8).mean((1, 3, 5)) / coarse - 1).max()
+    check("W18 half the particles in one cell of 4^3: each cell the average of a fine grid's", all(SWEPT in log for log in logs) and off < 1e-6,
+          f"density {coarse[0, 0, 0]:.2f} there, off by {off:.1e}, mean density 1 {coarse.mean() - 1:+.1e}")
 
     # (after W14: a program's peak counts from this one's own)
     # a long box of 1.1 million particles, of whose planes the budget holds 65 of the 95 that the fastest way wants
     points = rng.uniform(0, 1, (1080000, 3)) * [300, 60, 60]
     long = write("long.bin", points, (300, 60, 60))
-    free = {"LAMINA_RAM_GB": "64", "LAMINA_FREE_GB": "64", "OMP_NUM_THREADS": "4", "LAMINA_SWEEP_TASK": "12000"}
+    free["LAMINA_SWEEP_TASK"] = "12000"
     held = []
     for out, budget in (("s1", "8"), ("s2", "0.4377")):
         log = run(long, out, (300, 180, 180), env={**free, "LAMINA_MEM_BUDGET_GB": budget})

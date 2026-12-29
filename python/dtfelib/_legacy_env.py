@@ -1,8 +1,6 @@
 """The environment variables renamed from DTFE_* to LAMINA_* (16 Dec 2026), new name -> old name. sync() moves each
 old name that is set to its new name (unless the new one is set too) and drops the old one, so an old setup keeps
-working and a child never sees a stale old name after the new one is unset. dtfelib runs it on import; generated
-from the rename. old_names() gives the frozen reference launcher (tests/reference/gui), which reads the old names,
-its view."""
+working and a child never sees a stale old name after the new one is unset. dtfelib runs it on import."""
 import os
 
 RENAMED = {
@@ -88,15 +86,4 @@ def sync(env=None):
         if old in env:
             value = env.pop(old)
             env.setdefault(new, value)
-    return env
-
-
-def old_names(env=None):
-    """Copy each set new name to its old one (the frozen reference reads only those); returns the env."""
-    env = os.environ if env is None else env
-    for new, old in RENAMED.items():
-        if new in env:
-            env[old] = env[new]
-        else:
-            env.pop(old, None)
     return env

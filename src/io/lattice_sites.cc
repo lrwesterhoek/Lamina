@@ -81,7 +81,7 @@ bool readLatticeSites(User_options *userOptions)
 {
     User_options &u = *userOptions;
     if ( u.psElements == "delaunay" or not u.psLatticeIds or not u.periodic or u.inputFileType != 105 or u.regionOn
-         or u.poisson != 0 or u.randomSample >= Real(0.) or u.transformToRedshiftSpaceOn or u.interlace or u.redshiftConeOn
+         or u.poisson != 0 or u.randomSample >= Real(0.) or u.interlace or u.redshiftConeOn
          or not u.scalarDataset.empty() or Env::integer( "LAMINA_LATTICE_DIRECT", 1 ) == 0 )
         return false;
     if ( not u.readParticleData[0] or not u.readParticleData[2] ) return false;

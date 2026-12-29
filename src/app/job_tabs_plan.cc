@@ -13,12 +13,12 @@
 #include <QProcessEnvironment>
 #include <QTimer>
 
-#include "../analysis/fieldset.h"
-#include "../analysis/jobs_detail.h"
-#include "../analysis/json_get.h"
-#include "../analysis/preset_needs.h"
-#include "../analysis/run_plan.h"
-#include "../analysis/util.h"
+#include "../analysis/grids/fieldset.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/jobs/preset_needs.h"
+#include "../analysis/jobs/run_plan.h"
+#include "../analysis/base/util.h"
 #include "job_tabs.h"
 #include "run_panel.h"
 #include "widgets.h"

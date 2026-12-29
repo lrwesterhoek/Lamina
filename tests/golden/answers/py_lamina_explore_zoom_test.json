@@ -1,0 +1,39 @@
+{
+ "a square of 16 x 16 cells": [
+  "<REPO>/PS-DTFE",
+  "<TMP>/root/ZOOM-1-Dark/snapdir_099/combined_099.hdf5",
+  "WORK/zoom",
+  "--input-format",
+  "105",
+  "--grid",
+  "40",
+  "40",
+  "24",
+  "--periodic",
+  "--grid-window",
+  "8.5",
+  "23.5",
+  "8.5",
+  "23.5",
+  "20.41666667",
+  "21.25",
+  "--field",
+  "density_a",
+  "velocity_a",
+  "dispersion_a",
+  "gradient_a",
+  "--exact",
+  "--ps-caustics",
+  "--face-gradient",
+  "--run-mode",
+  "balanced",
+  "--tessellation-cache",
+  "<TMP>/cache",
+  "--verbose",
+  "2"
+ ],
+ "a figure grid of an evaluated zoom": {
+  "size": [1859, 501],
+  "parts": "////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////6Ojoy8vLxsbGz8/Px8fHxsbG09PTx8fHwsLC/////////////////////////////////////////////////////////////////////////////////////////////v7+////////////////////////////////////////////////5OTkycnJ4uLi////////////////////////////////////9fX1wsLCycnJ////////////////////////////////8PDw3t7e4eHh6urq7e3t////////////////////////////////1NTU5+fn7u7u5OTk////////////////////////////8vLy4uLi4+Pj7e3t8PDw////////////////////////////////3t7e4eHh7e3t6Ojo/////////v7++/v78/PzuXSY1HJvnkh+dDmBtFJ81oR5w1t3sFB9wGyM7uzl////////sJ60VyRjVyRjVyRjVyRjVyRjVyRjVyRjVyRjwLWq9PT0+Pj4vWWY7Gxkmi56Yhl9uzl38Ily0kRuujh4xliH2dLJ+fn5////sJm2RAFURAFURAFURAFURAFURAFURAFURAFUu7On////////vWWY7Gxkmi56Yhl9uzl38Ily0kRuujh4xliH8OTc9/f3////t6C9RAFURAFURAFURAFURAFURAFURAFURAFUr62n9fX1+fn5vWWY0XlziSd9105ow2N94GVx86OD6Fhj8YVz18bA6enp////sZq3RAFURAFURAFURAFURAFURAFURAFURAFUrK+v7+/v8/PzumGV0XlziSd9105ow2N94GVx86OD6Fhj8YVz79nY8/Pz////qJGuRAFURAFURAFURAFURAFURAFURAFURAFUp62z8vLy8PDwyGqT1Gpwpz955Gdp1Gx25mRr4IB/3E9o53h40rvA6urq8PDwt6C9RAFURAFURAFURAFURAFURAFURAFURAFUn6aw4eHh6Ojo4HOK20pp4nBv/Zlq9X5o8mReuzp2xT5z0l2C59Pc7+/v6+vrtZ26RAFURAFURAFURAFURAFURAFURAFURAFUo6i29fX14ODg3HCH20pp4nBv/Zlq9X5o8mReuzp2xT5z0l2C0sHN29vb7u7upo+sRAFURAFURAFURAFURAFURAFURAFURAFUo6S27+/v9fX15HiI0Epu4F9q7oBquUZ4v0F0yD5y2U9q6oV73tDd9vb29fX1t6C9RAFURAFURAFURAFURAFURAFURAFURAFUoZ+z4eHh////5nqHzEpw4Fho6HZqoTB/qzN9zUBw4VZm9JZ4yb7N4eHh////t6C9RAFURAFURAFURAFURAFURAFURAFURAFUpqC28vLy7u7u4XaEzktv3VZp6HVqpTJ9rzh8zUFw3lZn8ZJ51czc7+/v////o4ypRAFURAFURAFURAFURAFURAFURAFURAFUo5iy8PDw////zmqT6l1iqjR55GVj7Vxg+45nylF1p091sFCLwLzH6urq////t6C9RAFURAFURAFURAFURAFURAFURAFURAFUp5i0+Pj4////zmqT6l1iqjR55GVj7Vxg+45nylF1p091sFCLzMzR////////t6C9RAFURAFURAFURAFURAFURAFURAFURAFUqZWy////7u7uyZGo1oaJsm+W0oqJ14aI4qSOxH+TsH6UuYOky8vM7u7u////uKu7eFKBeFKBeFKBeFKBeFKBeFKBeFKBeFKBvrHB8PDw////9PT07+/v8/Pz8vLy8PDw8vLy8fHx8fHx8vLy////////////+vr69fX17+/v9PT07+/v8PDw7u7u8PDw7u7u////////////+vr69PT09/f39vb29/f39vb29vb29fX19/f3/////////////f39+Pj49fX19/f39fX19vb29PT09PT09PT0////////////////////////////ysrK+Pj4////////////////////////////////////////3d3d5eXl////////////////////////////////////////////////////////////////////////////////////////////////////////////////////"
+ }
+}

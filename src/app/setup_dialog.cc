@@ -23,14 +23,16 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
-#include "../analysis/jobs.h"
-#include "../analysis/proc.h"
-#include "../analysis/run_layout.h"
-#include "../analysis/util.h"
+#include "../analysis/jobs/jobs.h"
+#include "../analysis/base/proc.h"
+#include "../analysis/runs/run_layout.h"
+#include "../analysis/base/util.h"
 #include "../env_knobs.h"
+#include "app_style.h"
 #include "off_window.h"
 #include "run_panel.h"
 #include "widgets.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -38,7 +40,11 @@ namespace {
 
 constexpr const char* kTngRegister = "https://www.tng-project.org/users/register/";
 
-QLabel* title(const QString& text) { return new QLabel("<h3>" + text + "</h3>"); }
+QLabel* title(const QString& text) {
+    auto* l = new QLabel(text);
+    l->setFont(AppStyle::title_font());
+    return l;
+}
 
 QLabel* text_label(const QString& text) {
     auto* lab = new QLabel(text);
@@ -48,11 +54,6 @@ QLabel* text_label(const QString& text) {
 }
 
 std::string expanded(const std::string& p) { return runlog::expand_user(p); }
-
-bool is_dir(const std::string& p) {
-    std::error_code ec;
-    return !p.empty() && std::filesystem::is_directory(p, ec);
-}
 
 bool on_icloud(const std::string& p) { return canonical_path(p).find("Mobile Documents") != std::string::npos; }
 
@@ -73,12 +74,6 @@ QToolButton* browse_button(const std::function<void()>& pressed) {
     return b;
 }
 
-std::string joined(const std::vector<std::string>& cmd) {
-    std::string s;
-    for (const auto& w : cmd) s += (s.empty() ? "" : " ") + w;
-    return s;
-}
-
 QString strip_right(QString s) {
     while (!s.isEmpty() && s.back().isSpace()) s.chop(1);
     return s;
@@ -90,7 +85,7 @@ QStringList args_of(const std::vector<std::string>& cmd) {
     return a;
 }
 
-// what the programs page lists (setup_wizard._programs), read off the GUI thread
+// what the programs page lists, read off the GUI thread
 struct Programs {
     std::string text;
     bool built = false, doubles = false, two_d = false;
@@ -149,7 +144,7 @@ SetupDialog::SetupDialog(QWidget* parent, const std::string& data_root, bool fir
         notify_->setObjectName("notify");
         notify_->setChecked(now.notify);
         v->addWidget(notify_);
-        auto* nav = new QHBoxLayout;
+        auto* nav = beside();
         demo_btn_ = new QPushButton("Run the demo");
         demo_btn_->setObjectName("demo");
         demo_btn_->setAutoDefault(false);
@@ -184,7 +179,7 @@ SetupDialog::SetupDialog(QWidget* parent, const std::string& data_root, bool fir
     v->addWidget(step_);
     pages_ = new QStackedWidget;
     v->addWidget(pages_, 1);
-    auto* nav = new QHBoxLayout;
+    auto* nav = beside();
     skip_ = new QPushButton("Skip setup");
     skip_->setObjectName("skip");
     connect(skip_, &QPushButton::clicked, this, [this] { reject(); });
@@ -203,8 +198,10 @@ SetupDialog::SetupDialog(QWidget* parent, const std::string& data_root, bool fir
     nav->addWidget(next_);
     v->addLayout(nav);
 
-    for (QWidget* page : {build_root_page(data_root), build_programs_page(), build_key_page(), build_demo_page()})
+    for (QWidget* page : {build_root_page(data_root), build_programs_page(), build_key_page(), build_demo_page()}) {
+        page->layout()->setContentsMargins(0, sizes::kInside, 0, 0);      // (no frame around it: in line with the window's edges)
         pages_->addWidget(page);
+    }
     root_note();
     go(0);
 }
@@ -224,7 +221,7 @@ QWidget* SetupDialog::build_root_page(const std::string& data_root) {
     auto* pv = new QVBoxLayout(p);
     pv->addWidget(title("Data folder"));
     pv->addWidget(text_label("Every simulation and its grids go here"));
-    auto* row = new QHBoxLayout;
+    auto* row = beside();
     const bool there = is_dir(expanded(data_root));
     root_ = new QLineEdit(qs(proposed_root(data_root)));
     connect(root_, &QLineEdit::textChanged, this, [this] { root_note(); });
@@ -243,10 +240,10 @@ QWidget* SetupDialog::build_root_page(const std::string& data_root) {
     const auto offer = jobs::icloud_cache_offer();
     cache_box_ = new QWidget;
     auto* cv = new QVBoxLayout(cache_box_);
-    cv->setContentsMargins(0, kSectionGap, 0, 0);
+    cv->setContentsMargins(0, sizes::kBetween, 0, 0);
     cv->addWidget(text_label("The caches are on iCloud Drive and get uploaded. Move them to:"));
-    auto* crow = new QHBoxLayout;
-    cache_dir_ = new QLineEdit(qs(offer ? *offer : jobs::local_cache_dir()));
+    auto* crow = beside();
+    cache_dir_ = new QLineEdit(qs(offer ? *offer : local_cache_dir()));
     crow->addWidget(cache_dir_, 1);
     crow->addWidget(browse_button([this] {
         const QString d = QFileDialog::getExistingDirectory(this, "Cache folder", cache_dir_->text());
@@ -270,6 +267,8 @@ QWidget* SetupDialog::build_folders_page(const std::string& data_root) {
     auto* p = new QWidget;
     auto* pv = new QVBoxLayout(p);
     auto* grid = new QGridLayout;
+    grid->setHorizontalSpacing(sizes::kBeside);
+    grid->setColumnMinimumWidth(0, AppStyle::label_width(fontMetrics()));
     grid->setColumnStretch(1, 1);
     const auto row = [&](const QString& name, const char* id, const std::string& value) {
         auto* edit = new QLineEdit(qs(value));
@@ -316,11 +315,11 @@ QWidget* SetupDialog::build_programs_page() {
     auto* p = new QWidget;
     auto* pv = new QVBoxLayout(p);
     if (first_) pv->addWidget(title("Programs"));
-    prog_info_ = new QLabel("");
+    prog_info_ = new SignLabel;
     prog_info_->setWordWrap(true);
     prog_info_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     pv->addWidget(prog_info_);
-    auto* row = new QHBoxLayout;
+    auto* row = beside();
     build_btn_ = new QPushButton("Build the programs");
     build_btn_->setObjectName("build");
     connect(build_btn_, &QPushButton::clicked, this, [this] { start_build(); });
@@ -345,18 +344,16 @@ QWidget* SetupDialog::build_programs_page() {
         pv->addStretch(1);
     }
     if (!first_) {
-        auto* mrow = new QHBoxLayout;
         monofonic_ = new QLineEdit(qs(was_.monofonic));
         monofonic_->setObjectName("monofonic");
         monofonic_->setPlaceholderText("monofonIC");
         monofonic_->setToolTip("The program that makes the initial conditions of a new simulation");
-        mrow->addWidget(new QLabel("monofonIC"));
-        mrow->addWidget(monofonic_, 1);
-        mrow->addWidget(browse_button([this] {
+        auto* form = new FormLayout;
+        form->addRow("monofonIC", dir_row(monofonic_, [this] {
             const QString f = QFileDialog::getOpenFileName(this, "The monofonIC program", monofonic_->text());
             if (!f.isEmpty()) monofonic_->setText(f);
         }));
-        pv->addLayout(mrow);
+        pv->addLayout(form);
     }
     return p;
 }
@@ -372,7 +369,7 @@ QWidget* SetupDialog::build_key_page() {
     pv->addWidget(about);
     key_state_ = text_label("");
     pv->addWidget(key_state_);
-    auto* row = new QHBoxLayout;
+    auto* row = beside();
     key_ = new QLineEdit;
     key_->setEchoMode(QLineEdit::Password);
     key_->setPlaceholderText("Paste the API key");
@@ -573,7 +570,7 @@ std::vector<std::vector<std::string>> SetupDialog::build_commands() const {
 }
 
 void SetupDialog::show_programs(const std::string& text, bool built, bool doubles, bool two_d) {
-    prog_info_->setText(qs(text));
+    prog_info_->say(qs(text));
     if (!build_) build_btn_->setText(built ? "Rebuild the programs" : "Build the programs");
     if (doubles && !build_double_->isChecked()) build_double_->setChecked(true);   // a pair that exists is kept up to date
     if (two_d && !build_2d_->isChecked()) build_2d_->setChecked(true);
@@ -581,7 +578,7 @@ void SetupDialog::show_programs(const std::string& text, bool built, bool double
 
 void SetupDialog::programs() {
     const int gen = ++programs_gen_;
-    if (prog_info_->text().isEmpty()) prog_info_->setText("Checking the programs…");
+    if (prog_info_->said().isEmpty()) prog_info_->say("Checking the programs…");
     off_window(this, read_programs, [gen](SetupDialog& x, const Programs& p) {
         if (gen == x.programs_gen_) x.show_programs(p.text, p.built, p.doubles, p.two_d);
     });
@@ -620,7 +617,7 @@ void SetupDialog::run_next_build() {
     }
     const auto cmd = build_queue_.front();
     build_queue_.erase(build_queue_.begin());
-    build_log_->appendPlainText(qs("$ " + joined(cmd)));
+    build_log_->appendPlainText(qs("$ " + joined(cmd, " ")));
     if (build_) build_->deleteLater();
     build_ = new QProcess(this);
     QProcess* proc = build_;

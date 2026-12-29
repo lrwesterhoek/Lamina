@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina shapes (src/analysis/tool_shapes.cc, figstats.cc, theory.cc) against what plot_contour_filter,
-plot_shape_filter and plot_smoothing_comparison computed themselves before they only drew (numpy, scipy's
-gaussian_kde with Scott's bandwidth, dtfelib.theory, dtfelib.figures), on a synthetic snapshot folder:
+"""Tests for ./lamina shapes (src/analysis/tools/tool_shapes.cc, figstats.cc, theory.cc) against numpy, scipy's gaussian_kde with
+Scott's bandwidth and BBKS's formulas (_linear_theory.py), on a synthetic snapshot folder:
   * per void b/a, c/a, e, p, T and the valid masks, the counts, means, spreads and errors, the prolate and oblate
     fractions by p and by T, the central contrast's range;
   * the e and p histograms (numpy's bin rule);
   * the KDEs of (b/a, c/a) on the triangle, of (e, p) on BBKS's wedge, of b/a and c/a alone, their levels enclosing
-    95/68/50% of the voids (gridtools.sample_hdr_levels) and the mean points: to 1e-9;
-  * BBKS's joint (e, p) pdf of Gaussian-field minima and its levels (theory.minima_shape_joint_pdf,
-    gridtools.grid_hdr_levels): to 1e-9.
+    95/68/50% of the voids and the mean points: to 1e-9;
+  * a cigar and a pancake made by hand: p, T and the axis ratios of their curvatures;
+  * BBKS's joint (e, p) pdf of Gaussian-field minima and its levels: to 1e-9;
+  * what the shape figures draw is the tables.
 Usage:  python3 tests/py_lamina_shapes_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import os
@@ -18,6 +18,8 @@ from pathlib import Path
 import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
+from _linear_theory import shape_pdf
+from _synthetic import offsets, snapshot
 
 TMP = Path(setup("lamina_shapes_", paths=("python", "python/plot", "tests"), mpl_agg=True))
 os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "pycache")      # never the user's analysis cache
@@ -51,11 +53,11 @@ def make_snapshot():
 make_snapshot()
 
 
-def shapes(*args, smooth=2.5):                  # smooth: cells of this grid; None: the default catalogue, or args' own
+def shapes(*args, smooth=2.5, root=ROOT):                  # smooth: cells of this grid; None: the default catalogue, or args' own
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built (make lamina)")
     out = TMP / f"shapes{len(list(TMP.glob('shapes*.h5')))}.h5"
-    p = subprocess.run([str(LAMINA), "shapes", str(ROOT), *([] if smooth is None else ["--smooth-cells", repr(smooth)]),
+    p = subprocess.run([str(LAMINA), "shapes", str(root), *([] if smooth is None else ["--smooth-cells", repr(smooth)]),
                         "-o", str(out), *map(str, args)], capture_output=True, text=True, timeout=900)
     assert p.returncode == 0, f"lamina shapes failed ({p.returncode}): {p.stderr.strip()[-600:]}"
     from dtfelib import lamina
@@ -97,8 +99,13 @@ def valid_bbks(b):
     return b[ok]
 
 
+def triaxiality(ba, ca):
+    """(a^2 - b^2) / (a^2 - c^2): 1 for a cigar, 0 for a pancake, NaN for a sphere."""
+    with np.errstate(invalid="ignore"):
+        return np.where(ca < 1, (1 - ba ** 2) / np.where(ca < 1, 1 - ca ** 2, 1), np.nan)
+
+
 def t_columns_and_stats():
-    from dtfelib import theory
     t = table()
     cat = catalogue(t)
     ax, bb = np.asarray(cat["axis_ratios"]), np.asarray(cat["bbks_params"])
@@ -107,17 +114,17 @@ def t_columns_and_stats():
     close(t["ca"], ax[:, 1], 0, "c/a")
     close(t["e"], bb[:, 0], 0, "e")
     close(t["p"], bb[:, 1], 0, "p")
-    close(t["T"], theory.triaxiality(ax[:, 0], ax[:, 1]), 1e-15, "T")
+    close(t["T"], triaxiality(ax[:, 0], ax[:, 1]), 1e-15, "T")
     av, bv = valid_axes(ax), valid_bbks(bb)
     assert t["@n_voids"] == len(ax) and t["@n_axis"] == len(av) and t["@n_bbks"] == len(bv)
     for name, v in (("ba", av[:, 0]), ("ca", av[:, 1]), ("e", bv[:, 0]), ("p", bv[:, 1])):
         close(t[f"@mean_{name}"], np.mean(v), 1e-13, f"mean {name}")
         close(t[f"@std_{name}"], np.std(v), 1e-12, f"std {name}")
         close(t[f"@sem_{name}"], np.std(v) / np.sqrt(len(v)), 1e-12, f"sem {name}")
-    tt = theory.triaxiality(av[:, 0], av[:, 1])
+    tt = triaxiality(av[:, 0], av[:, 1])
     close(t["@mean_T"], np.nanmean(tt), 1e-13, "mean T")
-    pro, obl = theory.shape_fractions(bv[:, 1])
-    tpro, tobl = theory.triaxiality_fractions(av[:, 0], av[:, 1])
+    pro, obl = (100 * np.mean(x) for x in (bv[:, 1] < -0.05, bv[:, 1] > 0.05))
+    tpro, tobl = (100 * np.mean(x) for x in (tt[np.isfinite(tt)] > 2 / 3, tt[np.isfinite(tt)] < 1 / 3))
     close([t["@prolate_p"], t["@oblate_p"], t["@prolate_T"], t["@oblate_T"]], [pro, obl, tpro, tobl], 1e-13, "fractions")
     n = len(bv)
     close(t["@prolate_p_err"], 100 * np.sqrt(pro / 100 * (1 - pro / 100) / n), 1e-12, "prolate error")
@@ -138,7 +145,6 @@ def t_histograms():
 
 def t_kdes():
     from scipy.stats import gaussian_kde
-    from dtfelib import gridtools
     t = table()
     ok = t["axis_valid"].astype(bool)
     ba, ca = t["ba"][ok], t["ca"][ok]
@@ -149,7 +155,7 @@ def t_kdes():
     Z = np.full(X.shape, np.nan)
     Z[inside] = kde(np.vstack([X[inside], Y[inside]]))
     close(t["kde_axis"], Z, TOL, "KDE of b/a, c/a")
-    close(t["kde_axis_levels"], gridtools.sample_hdr_levels(kde(np.vstack([ba, ca])), (0.95, 0.68, 0.5)), TOL, "axis levels")
+    close(t["kde_axis_levels"], np.quantile(kde(np.vstack([ba, ca])), (0.05, 0.32, 0.5)), TOL, "axis levels")
     close(t["kde_axis_mean"], [np.mean(ba), np.mean(ca)], 1e-13, "axis mean")
     okb = t["bbks_valid"].astype(bool)
     e, p = t["e"][okb], t["p"][okb]
@@ -160,21 +166,45 @@ def t_kdes():
     Zb = np.full(E.shape, np.nan)
     Zb[wedge] = kb(np.vstack([E[wedge], P[wedge]]))
     close(t["kde_bbks"], Zb, TOL, "KDE of e, p")
-    close(t["kde_bbks_levels"], gridtools.sample_hdr_levels(kb(np.vstack([e, p])), (0.95, 0.68, 0.5)), TOL, "e, p levels")
+    close(t["kde_bbks_levels"], np.quantile(kb(np.vstack([e, p])), (0.05, 0.32, 0.5)), TOL, "e, p levels")
     x1 = np.linspace(0, 1, 400)
     close(t["kde1_ba"], gaussian_kde(ba, bw_method="scott")(x1), TOL, "KDE of b/a")
     close(t["kde1_ca"], gaussian_kde(ca, bw_method="scott")(x1), TOL, "KDE of c/a")
 
 
 def t_theory():
-    from dtfelib import theory
-    from dtfelib import gridtools
     t = table()
-    th = theory.minima_shape_joint_pdf()
-    close(t["theory_e"], th["e"], 0, "theory e")
-    close(t["theory_p"], th["p"], 0, "theory p")
-    close(t["theory_pdf"], th["pdf"], TOL, "theory pdf")
-    close(t["theory_levels"], gridtools.grid_hdr_levels(th["pdf"], (0.95, 0.68, 0.5)), TOL, "theory levels")
+    e, p, share = shape_pdf(n=121)
+    close(t["theory_e"], e, 1e-15, "theory e")
+    close(t["theory_p"], p, 1e-15, "theory p")
+    close(t["theory_pdf"], share / ((e[1] - e[0]) * (p[1] - p[0])), TOL, "theory pdf")
+    close(t["theory_pdf"].sum() * (e[1] - e[0]) * (p[1] - p[0]), 1, TOL, "its integral")
+    outside = (np.abs(p) > e[:, None] + 1e-9) | (p < 3 * e[:, None] - 1 - 1e-9)                       # (BBKS's domain)
+    assert not t["theory_pdf"][outside].any() and (t["theory_pdf"] >= 0).all()
+    # the density above which 95, 68 and 50 per cent of the minima lie
+    dense = np.sort(t["theory_pdf"], axis=None)[::-1]
+    held = np.cumsum(dense) / dense.sum()
+    close(t["theory_levels"], [dense[np.searchsorted(held, f)] for f in (0.95, 0.68, 0.5)], TOL, "theory levels")
+
+
+def t_known_shapes():
+    """A cigar, wide along one axis, and a pancake, wide along two, as Gaussian dips: with (width^2 + smoothing^2)^-1 as the
+    curvatures, BBKS's p = -e (prolate) for the one and p = +e (oblate) for the other; T = 1 and T = 0."""
+    n, smooth, dips = 64, 2.0, {(16, 16, 16): (8, 4, 4), (48, 48, 48): (4, 8, 8)}
+    rho = np.ones((n, n, n))
+    for at, widths in dips.items():
+        rho -= 0.7 * np.exp(-0.5 * sum((d / w) ** 2 for d, w in zip(offsets(n, at), widths)))
+    root = snapshot(TMP / "KNOWN" / "snapdir_099", 0.0, float(n), density=rho)
+    t = shapes("--gate", "ellipsoid", smooth=smooth, root=root)
+    cat = catalogue(t)
+    rows = [int(np.flatnonzero((cat["coords"] == at).all(axis=1))[0]) for at in dips]
+    for k, widths in zip(rows, dips.values()):
+        low, mid, high = sorted(1 / (np.square(widths) + smooth ** 2))
+        e, p = np.array([high - low, low - 2 * mid + high]) / (2 * (low + mid + high))
+        assert abs(abs(p) - e) < 1e-12 and np.allclose([t["e"][k], t["p"][k]], [e, p], atol=0.01), (widths, t["e"][k], t["p"][k], e, p)
+        assert np.allclose([t["ba"][k], t["ca"][k]], np.sqrt([low / mid, low / high]), atol=0.02), (widths, t["ba"][k], t["ca"][k])
+    assert t["T"][rows[0]] > 0.98 and t["T"][rows[1]] < 0.02, t["T"][rows]
+    assert len(t["e"]) == 2 and t["@prolate_p"] == t["@oblate_p"] == t["@prolate_T"] == t["@oblate_T"] == 50, (t["e"], t["@prolate_p"])
 
 
 def t_another_smoothing():
@@ -315,6 +345,7 @@ def t_smoothing_script():
 
 for name, fn in [("columns, counts, means, fractions", t_columns_and_stats), ("e and p histograms", t_histograms),
                  ("KDEs and their levels", t_kdes), ("BBKS's theory pdf and levels", t_theory),
+                 ("a cigar is prolate, a pancake oblate, by p and by T", t_known_shapes),
                  ("another smoothing", t_another_smoothing),
                  ("a light catalogue gives the same table", t_light_catalogue), ("plot_contour_filter draws the tables", t_scripts),
                  ("plot_shape_filter draws the table", t_shape_filter_script),

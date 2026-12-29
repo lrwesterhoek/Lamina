@@ -1,4 +1,4 @@
-"""Quijote boxes (lamina quijote, src/analysis/tool_quijote.cc, and the programs' readers) on small boxes in Quijote's own
+"""Quijote boxes (lamina quijote, src/analysis/tools/tool_quijote.cc, and the programs' readers) on small boxes in Quijote's own
 file format (tests/_quijote_sim.py; no download, no network).
   * formats: the same box as HDF5 compressed with Blosc, plain HDF5 and Gadget's binary formats 1 and 2 in either byte
     order: the converted files hold the same particles (positions over h, velocities and IDs as they were), with the

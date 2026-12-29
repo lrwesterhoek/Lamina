@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""Tests for the void-environment classification and the caustic skeleton.
-Usage:  python3 tests/py_environment_test.py            (exit 0 = pass)"""
+"""Tests for the void-in-cloud criteria (net infall between 2 and 3 R_v, the default; the smoothed Delta(<3 R_v); the raw
+Delta(<2 R_v)) on voids whose answer is known: ./lamina environment --centres, and plot_void_environment.py over lamina.
+The measures on a random field: tests/py_lamina_analysis_test.py.
+Usage:  python3 tests/py_environment_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import io as _io
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
-import types
 from contextlib import redirect_stdout
 from pathlib import Path
 
 import numpy as np
 
-from _harness import REPO, check as _check, data_root, setup, summary
+from _harness import REPO, Skip, check as _check, data_root, setup, summary
+from _plain_sums import background, enclosed
+from _synthetic import dips, flows, snapshot, tophats
 
-setup("env_figs_", mpl_agg=False)
+TMP = Path(setup("environment_"))
+os.environ.pop("LAMINA_VOID_GATE", None)
+LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 DATA_BACKED = False
+N, R = 64, 4.0
+# the volume-weighted mean of x over 2 <= x <= 3: int x^3 dx / int x^2 dx
+X_MEAN = 0.75 * (81 - 16) / (27 - 8)
 
 
 def check(name, fn):
@@ -25,300 +31,195 @@ def check(name, fn):
     _check(name, fn, missing=(FileNotFoundError,), data_backed=DATA_BACKED)
 
 
-# ---------------------------------------------------------------- synthetic: the classification
-def _tophat_grid(n=64, voids=()):
-    """rho/rho_bar = 1 with, per (centre cell, R cells, shell density or None), rho 0.2 inside R and the shell
-    density between R and 2R; distances from cell centres (sample_grid's convention: cell i at (i + 0.5) / n)."""
-    rho = np.ones((n, n, n))
-    idx = np.indices((n, n, n)).astype(float)
-    for c, r, shell in voids:
-        d = idx - np.asarray(c, float).reshape(3, 1, 1, 1)
-        d -= n * np.rint(d / n)
-        dist = np.sqrt((d * d).sum(axis=0))
-        if shell is not None:
-            rho[(dist >= r) & (dist < 2 * r)] = shell
-        rho[dist < r] = 0.2
-    return rho
+def measure(root, criterion, voids, *more):
+    """lamina environment around the centres of 'voids' (centre cell, R_v in Mpc): the table and what it printed."""
+    from dtfelib import lamina
+    if not LAMINA.is_file():
+        raise Skip(f"{LAMINA} is not built (make lamina)")
+    rows = TMP / "centres.txt"
+    rows.write_text("".join(" ".join(repr((x + 0.5) / N) for x in c) + f" {float(r)!r}\n" for c, r in voids))
+    p = subprocess.run([str(LAMINA), "environment", str(root), "--centres", str(rows), "-o", str(TMP / "out.h5"), "--criterion", criterion, *more],
+                       capture_output=True, text=True, timeout=300)
+    assert p.returncode == 0, p.stderr[-600:]
+    return lamina.read_table(TMP / "out.h5")
 
 
-def t_enclosed_contrast():
-    from dtfelib import classify
-    x = classify.shell_bins(2.0, 40)
-    assert x[-1] == 2.0 and len(x) == 40
-    flat = classify.enclosed_contrast(x, np.full(len(x), 0.2))
-    assert np.allclose(flat, -0.8, atol=1e-4), flat[:3]          # the fine-grid trapezoid read back by interpolation: ~2e-5
-    # a step at x = 1: 0.2 inside, 1.5 outside -> Delta(<2) = (0.2 + 1.5 * 7) / 8 - 1, within the linear-between-shells blur
-    step = np.where(x < 1.0, 0.2, 1.5)
-    want = (0.2 + 1.5 * 7) / 8 - 1
-    got = classify.enclosed_contrast(x, step)[-1]
-    assert abs(got - want) < 0.03, (got, want)
-    two = classify.enclosed_contrast(x, np.vstack([step, np.full(len(x), 0.2)]))
-    assert two.shape == (2, 40) and abs(two[0, -1] - got) < 1e-12 and abs(two[1, -1] + 0.8) < 1e-4
+def t_flow():
+    """A radial flow v = s r has v_r = s x R_v on every shell, so its mean between 2 and 3 R_v is s R_v (3/4)(3^4 - 2^4) / (3^3 - 2^3);
+    over H(z) a R_v it does not depend on the cells' size. Shells beyond half the box: untyped."""
+    z, cell = 1.0, 1.5
+    a, h, _ = background(z)
+    voids = [((16, 16, 16), 5 * cell), ((48, 48, 48), 5 * cell), ((16, 48, 16), 11 * cell)]
+    slopes = -0.3 * h * a * cell, 0.2 * h * a * cell
+    root = snapshot(TMP / "FLOW/snapdir_050", z, N * cell, density=np.ones((N, N, N)),
+                    velocity=flows(N, [(c, s, 17.5) for (c, _), s in zip(voids, slopes)]))
+    t = measure(root, "velocity", voids)
+    assert list(t["index"]) == [0, 1] and list(t["vic"]) == [1, 0] and list(t["shell"]) == [2, 3], (t["index"], t["vic"])
+    assert np.allclose(t["v_shell_norm"], [-0.3 * X_MEAN, 0.2 * X_MEAN], rtol=2e-3), t["v_shell_norm"]        # (11 shells: 2e-3)
+    assert np.allclose(t["v_shell_kms"], np.array(slopes) * 5 * X_MEAN, rtol=2e-3), t["v_shell_kms"]
 
 
-def t_classify_grid():
-    from dtfelib import classify
-    n, r = 64, 5
-    d_cloud = 0.4
-    shell = ((1 + d_cloud) * 8 - 0.2) / 7                      # Delta(<2R) = +0.4 exactly in the continuum
-    rho = _tophat_grid(n, [((16, 16, 16), r, shell), ((48, 48, 48), r, None)])
-    centers = (np.array([[16, 16, 16], [48, 48, 48], [16, 48, 16]]) + 0.5) / n
-    g = classify.classify_grid(rho, centers, [r, r, 20.0])        # the third: 2 x 20 > n / 2, dropped
-    assert list(g["kept"]) == [True, True, False] and g["dropped"] == 1, g["kept"]
-    assert abs(g["delta_enclosed"][0] - d_cloud) < 0.06, g["delta_enclosed"]
-    assert abs(g["delta_enclosed"][1] - ((0.2 + 7) / 8 - 1)) < 0.03, g["delta_enclosed"]
-    assert list(g["type"]) == ["S", "R", ""] and list(g["vic"]) == [True, False, False], g["type"]
-    assert np.isnan(g["delta_enclosed"][2]) and np.isnan(g["profile"][2]).all()
-    f, lo, hi = classify.vic_fraction(g["vic"][g["kept"]])
-    assert f == 0.5 and 0.0 <= lo <= f <= hi <= 1.0, (f, lo, hi)
-    assert all(np.isnan(classify.vic_fraction([])))
+def t_compensation():
+    """A void in a dense shell that makes Delta(<2 R_v) = 0.4 is in a cloud, a bare one is not; one whose sphere of 2 R_v is wider
+    than the box is not typed. The profile's shells are the ones built."""
+    r, ridge = 5, (1.4 * 8 - 0.2) / 7
+    rho = tophats(N, [((16, 16, 16), [(0, r, 0.2), (r, 2 * r, ridge)]), ((48, 48, 48), [(0, r, 0.2)])])
+    root = snapshot(TMP / "SHELL/snapdir_099", 0, N, density=rho / rho.mean())
+    t = measure(root, "density-raw", [((16, 16, 16), r), ((48, 48, 48), r), ((16, 48, 16), 20)])
+    assert list(t["index"]) == [0, 1] and list(t["vic"]) == [1, 0], (t["index"], t["vic"])
+    d = (1 + t["delta_enclosed"]) * rho.mean() - 1
+    assert abs(d[0] - 0.4) < 0.06 and abs(d[1] - ((0.2 + 7) / 8 - 1)) < 0.03, d
+    x = t["bins"]
+    assert x[-1] == 2 and np.allclose(t["profile"][:, x < 0.7] * rho.mean(), 0.2, rtol=1e-6), t["profile"][:, :4]
+    assert np.allclose(t["profile"][0][(x > 1.3) & (x < 1.7)] * rho.mean(), ridge, rtol=1e-6), t["profile"][0]
+    assert np.allclose(t["profile_enclosed"], enclosed(x, t["profile"]), atol=1e-4)
 
 
-def _synthetic_catalog(cell):
-    """Three well-resolved voids (two in the top-hat grid, one dropped by the wrap rule) and one unresolved."""
-    coords = np.array([[16, 16, 16], [48, 48, 48], [16, 48, 16], [40, 10, 40]])
-    return {"coords": coords, "well_resolved": np.array([True, True, True, False]),
-            "r_v_cells": np.array([5.0, 5.0, 20.0, 4.0]), "cell_mpc": np.float64(cell),
-            "delta_values": np.array([-0.8, -0.7, -0.6, -0.5]),
-            "bbks_params": np.array([[0.2, 0.05], [0.3, -0.1], [0.1, 0.0], [0.2, 0.0]]),
-            "axis_ratios": np.array([[0.8, 0.6], [0.7, 0.5], [0.9, 0.8], [0.8, 0.7]]),
-            "semi_axes": np.full((4, 3), 9.0 * cell, np.float32)}
+def three_voids():
+    """Three voids of R_v = 4 cells on which the criteria disagree. A: a dense ridge 4-8, then an underdense shell 8-12, outflow: raw in
+    a cloud, smoothed and velocity not. B: bare, infall: the velocity alone. C: dense to 12, infall: all. D, off them, is wide."""
+    rho = tophats(N, [((16, 16, 16), [(0, 4, 0.2), (4, 8, 1.6), (8, 12, 0.5)]), ((48, 48, 48), [(0, 4, 0.2)]), ((16, 48, 48), [(0, 4, 0.2), (4, 12, 1.6)])])
+    slopes = {(16, 16, 16): 1.0, (48, 48, 48): -1.0, (16, 48, 48): -1.0}
+    return rho, flows(N, [(c, s, 14) for c, s in slopes.items()]), [*((c, R) for c in slopes), ((40, 10, 40), 12.0)]
 
 
-def t_classify_catalog():
-    from dtfelib import classify
-    n, cell = 64, 1.5
-    rho = _tophat_grid(n, [((16, 16, 16), 5, ((1.4) * 8 - 0.2) / 7), ((48, 48, 48), 5, None)])
-    cat = _synthetic_catalog(cell)
-    out = classify.classify_catalog(cat, rho, cell)
-    assert out["n_sample"] == 3 and out["dropped"] == 1 and list(out["index"]) == [0, 1], out["index"]
-    assert list(out["type"]) == ["S", "R"] and np.allclose(out["r_v_mpc"], 7.5), out["r_v_mpc"]
-    assert np.allclose(out["e"], [0.2, 0.3]) and np.allclose(out["c_over_a"], [0.6, 0.5]) and np.allclose(out["delta_c"], [-0.8, -0.7])
-    assert out["definition"] == "crossing" and out["factor"] == 2.0
-    none = classify.classify_catalog(cat, rho, cell, definition="ridge")     # no r_v_ridge_cells key: no void, no crash
-    assert none["n_sample"] == 0 and len(none["index"]) == 0
+def t_criteria():
+    rho, vel, voids = three_voids()
+    root = snapshot(TMP / "THREE/snapdir_099", 0, N, density=rho, velocity=vel)
+    got = {c: measure(root, c, voids, "--smooth-cells", "0.5") for c in ("velocity", "density-smoothed", "density-raw")}
+    v, s, r = got.values()
+    assert list(v["index"]) == list(s["index"]) == [0, 1, 2] and list(r["index"]) == [0, 1, 2, 3], "only 2 R_v of D fits in half the box"
+    assert [list(t["vic"][:3]) for t in (v, s, r)] == [[0, 1, 1], [0, 0, 1], [1, 0, 1]], [t["vic"] for t in (v, s, r)]
+    assert list(s["shell"]) == [0, 3] and list(r["shell"]) == [0, 2]
+    assert np.allclose(v["v_shell_kms"], np.array([1, -1, -1]) * R * X_MEAN, rtol=2e-3), v["v_shell_kms"]
+    # a cell without a value on B's shells: B is left out, not taken for a void in a void
+    vel[58, 48, 48] = np.nan
+    snapshot(TMP / "THREE/snapdir_099", 0, N, density=rho, velocity=vel)
+    assert list(measure(root, "velocity", voids)["index"]) == [0, 2]
 
 
-# ---------------------------------------------------------------- synthetic: the figure script
-def t_environment_script():
-    """The script's bookkeeping, names and text on a hand-made catalogue: 'lamina environment' (snapshots and
-    --centres) stood in for by dtfelib.classify, the Python it matches (tests/py_lamina_analysis_test.py)."""
-    from dtfelib import config
+def t_refusals():
+    """A criterion without its grid, and one that does not exist."""
+    root = snapshot(TMP / "BARE/snapdir_099", 0, N, density=1 + 0.1 * np.random.default_rng(1).random((N, N, N)))
+    for criterion, code, word in (("velocity", 1, "velocity grid"), ("density", 2, "criterion")):
+        p = subprocess.run([str(LAMINA), "environment", str(root), "-o", str(TMP / "x.h5"), "--criterion", criterion], capture_output=True, text=True)
+        assert p.returncode == code and word in p.stderr, (criterion, p.returncode, p.stderr[-300:])
+
+
+DIPS = (((8, 36, 54), 2.2, 0.85), ((16, 16, 16), 2.0, 0.85), ((20, 48, 30), 1.6, 0.9), ((36, 6, 26), 1.8, 0.8), ((44, 20, 40), 2.5, 0.8))
+FLOW = {99: (-1, 1, -1, 1, -1), 50: (-1, 1, 1, 1, -1)}          # into three of the five voids at z = 0, two at z = 1
+
+
+def figure_files(tag, tracked=True, without=()):
+    """The files of plot_void_environment's figures of a set, each a PNG and a PDF; 'without': the ones a
+    set has no numbers for."""
+    quantities = ("r_v_mpc", "delta_c", "e", "p", "c_over_a", "delta_enclosed", "delta_smoothed_enclosed", "v_shell_norm")
+    stems = [f"environment_evolution{tag}_{k}" for k in ("fraction", "radius", "depth", "ellipticity", "prolateness", "outflow")]
+    stems += [f"environment_z{z}{tag}_{k}" for z in ("0.00", "1.00") for k in quantities + ("profile", "size", "two_criteria")
+              if k not in without]
+    stems += [f"environment_tracking{tag}_{k}" for k in ("radius", "depth", "ellipticity", "prolateness") if tracked]
+    return [f"{s}.{e}" for s in stems for e in ("pdf", "png")]
+
+
+def t_script():
+    """plot_void_environment.py on two snapshots of five voids: the fractions built in, the types of tracked voids, the files' names
+    for each criterion, --factor, --keep-overlaps and grids without velocities."""
+    from dtfelib import cli, config, lamina
     import plot_void_environment as pev
-    from dtfelib import classify
-    import _env_tables as ET
-    n, cell = 64, 1.5
-    root = Path(tempfile.mkdtemp(prefix="env_run_"))
-    from dtfelib import cli
-    saved = (pev.environment_table, pev.centres_table, pev.lamina, cli._data_root_override)
+    data, tracks = TMP / "data", TMP / "tracks"
+    out = Path(config.figures_path("void_environment")) / "SYN" / "s1.5Mpc_f13"
+    tracks.mkdir()
+    for snap, z in ((50, 1.0), (99, 0.0)):
+        snapshot(data / f"SYN/snapdir_{snap:03d}", z, N, density=dips(N, (((50, 50, 10), 3.0, 0.75), *DIPS)), velocity=flows(N, [(c, s, 13) for (c, _, _), s in zip(DIPS, FLOW[snap])]))
+    # tracked: a void in a cloud, one that is not, one with neither an R_v of its own nor a void near it
+    for k, (c, r_v) in enumerate((((8, 36, 54), 6.0), ((16, 16, 16), 6.0), ((30, 30, 60), np.nan))):
+        np.savez(tracks / f"void{k}_track.npz", snap=np.array([99, 50]), redshift=np.array([0.0, 1.0]), r_v=np.array([r_v, 6.0]),
+                 r_eff=np.array([np.nan, np.nan]), e=np.array([0.2, 0.1]), p=np.array([0.0, 0.05]), delta_min=np.array([-0.8, -0.5]),
+                 center0_frac=(np.asarray(c) + 0.5) / N, catalog_index0=np.int64(k))
+    np.savez(tracks / "void0_track_dtfe.npz", snap=np.array([99]))          # another set: not read
+
+    def run(*args, tracked=tracks):
+        """(what it printed, the files it added, its numbers)"""
+        before = {q: q.stat().st_mtime_ns for q in out.glob("*")}
+        text = _io.StringIO()
+        with redirect_stdout(text):
+            pev.main(["--sim", "SYN", "--data-root", str(data), "--tracking-dir", str(tracked), "--smooth-mpc", "1.5", *args])
+        new = sorted(q.name for q in out.iterdir() if before.get(q) != q.stat().st_mtime_ns)
+        with np.load(out / next(n for n in new if n.endswith(".npz"))) as z:
+            return text.getvalue(), new, {k: z[k] for k in z.files}
     try:
-        data = root / "data" / "SYN"
-        for s in (50, 99):
-            (data / f"snapdir_{s:03d}").mkdir(parents=True)
-        rho = _tophat_grid(n, [((16, 16, 16), 5, ((1.4) * 8 - 0.2) / 7), ((48, 48, 48), 5, None)])
-        cat = _synthetic_catalog(cell)
-
-        def environment_table(sim, snap, args, work):
-            e = classify.classify_catalog(cat, rho, cell, factor=args.factor, distinct=not args.keep_overlaps,
-                                          definition=args.r_v_definition)
-            return ET.env_table(e, redshift=0.0 if int(snap) == 99 else 1.0)
-
-        def centres_table(sim, snap, method, prefix, rows, args, work):
-            return ET.centres_table(rows, rho, cell, n, args.criterion, args.factor, cat=cat)
-        pev.environment_table, pev.centres_table = environment_table, centres_table
-        pev.lamina = types.SimpleNamespace(has_grids=lambda *a, **kw: True,
-                                           redshift_table=lambda *a, **kw: {})   # no headers: the tables' own z
-        # a tracking set: void 0 at the void-in-cloud, void 1 at the void-in-void, void 2 without R_v anywhere
-        tdir = root / "tracking"
-        tdir.mkdir()
-        for k, (c, r_v) in enumerate((((16, 16, 16), 7.5), ((48, 48, 48), 7.5), ((30, 30, 30), np.nan))):
-            np.savez(tdir / f"void{k}_track.npz", snap=np.array([99, 50]), redshift=np.array([0.0, 1.0]),
-                     r_v=np.array([r_v, 6.0]), r_eff=np.array([np.nan, np.nan]), e=np.array([0.2, 0.1]),
-                     p=np.array([0.0, 0.05]), delta_min=np.array([-0.8, -0.5]),
-                     center0_frac=(np.asarray(c) + 0.5) / n, catalog_index0=np.int64(k))
-        np.savez(tdir / "void0_track_dtfe.npz", snap=np.array([99]))          # another set: not read
-        buf = _io.StringIO()
-        with redirect_stdout(buf):
-            pev.main(["--sim", "SYN", "--data-root", str(root / "data"), "--tracking-dir", str(tdir),
-                      "--criterion", "density-raw"])
-        text = buf.getvalue()
-        out = Path(config.figures_path("void_environment")) / "SYN"
-        names = sorted(q.name for q in out.iterdir())
-        # density_raw: the untagged names (existing density_raw files keep their names)
-        raw_only = ("delta_smoothed_enclosed", "v_shell_norm", "two_criteria")        # no velocity here, nor a second criterion
-        want = ET.figure_files("", without=raw_only)
-        assert names == sorted(want + ["environment_stats.npz"]), (sorted(set(names) ^ set(want)), text[-500:])
-        assert "f_vic = 0.500" in text and "tracked void 2: no R_v" in text and "0: S" in text and "1: R" in text, text[-800:]
-        with np.load(out / "environment_stats.npz") as z:
-            assert list(z["snaps"]) == [50, 99] and list(z["f_vic"]) == [0.5, 0.5] and list(z["n"]) == [2, 2]
-            assert list(z["snap099_vic"]) == [True, False] and list(z["snap099_index"]) == [0, 1]
-            assert list(z["tracked_voids"]) == [0, 1] and list(z["tracked_type"]) == ["S", "R"]
-            assert z["r_v_mpc_S_pct"].shape == (2, 3)
-        # a non-default factor tags the set, no tracking: an earlier tracking figure of that tag is not left behind
-        for f in ("environment_tracking_x1.5_radius.png", "environment_tracking_x1.5_radius.pdf"):
-            (out / f).write_bytes(b"old")
-        with redirect_stdout(_io.StringIO()):
-            pev.main(["--sim", "SYN", "--data-root", str(root / "data"), "--tracking-dir", str(root / "none"),
-                      "--factor", "1.5", "--criterion", "density-raw"])
-        names = sorted(q.name for q in out.iterdir() if "_x1.5" in q.name)
-        assert names == sorted(ET.figure_files("_x1.5", tracked=False, without=raw_only) + ["environment_stats_x1.5.npz"]), names
-        # and an untagged run without tracking leaves the tagged set's figures alone
-        (out / "environment_tracking_x1.5_radius.png").write_bytes(b"theirs")
-        with redirect_stdout(_io.StringIO()):
-            pev.main(["--sim", "SYN", "--data-root", str(root / "data"), "--tracking-dir", str(root / "none"), "--criterion", "density-raw"])
-        assert (out / "environment_tracking_x1.5_radius.png").is_file() and not (out / "environment_tracking_radius.png").exists()
-        assert pev.name_tag({99: "dtfe"}, {99: "output."}, True, 2.0, "delta08") == "_dtfe_overlaps_rvdelta08_velocity"
-        assert pev.name_tag({99: "dtfe"}, {99: "output."}, True, 2.0, "delta08", "density_raw") == "_dtfe_overlaps_rvdelta08"
-        assert pev.name_tag({99: "ps"}, {99: "ps_caustic."}, False, 2.0, criterion="density_raw") == "_ps_caustic"
-        assert pev.name_tag({99: "ps"}, {99: "ps_caustic."}, False, 2.0) == "_ps_caustic_velocity"
+        text, files, z = run()
+        assert files == sorted(figure_files("_velocity") + ["environment_stats_velocity.npz"]), files
+        assert "by mean v_r(2-3 R_v) < 0" in text and "f_vic = 0.600" in text and "f_vic = 0.400" in text, text[-900:]
+        assert "0: S" in text and "1: R" in text and "tracked void 2: no R_v" in text, text[-900:]
+        assert "agree velocity/density_smoothed 0.600" in text, text[-900:]
+        assert str(z["criterion"]) == "velocity" and list(z["criterion_shell"]) == [2, 3] and list(z["snaps"]) == [50, 99]
+        assert np.allclose(z["f_vic"], [0.4, 0.6]) and list(z["n"]) == [5, 5] and list(z["agree_velocity__density_raw_n"]) == [5, 5], z["f_vic"]
+        for snap, flow in FLOW.items():
+            want = [s < 0 for s in flow]
+            assert list(z[f"snap{snap:03d}_index"]) == [0, 1, 2, 3, 4] and list(z[f"snap{snap:03d}_vic"]) == want == list(z[f"snap{snap:03d}_vic_velocity"])
+        assert np.allclose(z["f_vic_density_raw"], 1) and np.allclose(z["agree_velocity__density_raw"], [0.4, 0.6]), "the wave makes every surrounding dense"
+        assert list(z["tracked_voids"]) == [0, 1] and list(z["tracked_type"]) == ["S", "R"] and z["tracked_measure"][0] < 0 < z["tracked_measure"][1]
+        lamina.run("environment", data / "SYN/snapdir_099", "-o", TMP / "own.h5", "--smooth-mpc", "1.5", "--footprint", "13", say=None)
+        t = lamina.read_table(TMP / "own.h5")
+        for k in ("index", "vic", "delta_enclosed", "delta_smoothed_enclosed", "v_shell_kms", "v_shell_norm", "r_v_mpc", "r_eff_mpc", "delta_c", "e", "p", "c_over_a"):
+            assert np.array_equal(z[f"snap099_{k}"], t[k].astype(z[f"snap099_{k}"].dtype)), k
+        assert z["r_v_mpc_S_pct"].shape == (2, 3) and np.array_equal(z["r_v_mpc_S_pct"][1], t["r_v_mpc_S_pct"])
+        assert float(z["sigma_mpc"]) == 1.5 and list(z["redshift"]) == [1, 0]
+        # the raw criterion's files carry no tag; other options do
+        text, files, z = run("--criterion", "density-raw", "--keep-overlaps")
+        assert files == sorted(figure_files("_overlaps") + ["environment_stats_overlaps.npz"]) and "by raw Delta(<2 R_v) > 0" in text, files
+        assert str(z["criterion"]) == "density_raw" and list(z["f_vic"]) == [1, 1]
+        for name in ("environment_tracking_x1.5_radius.png", "environment_tracking_x1.5_radius.pdf", "environment_tracking_radius.png"):
+            (out / name).write_bytes(b"old")
+        for q in data.glob("SYN/*/*.a_vel"):                  # without velocities: no figure of them, nor of a second criterion
+            q.unlink()
+        alone = ("v_shell_norm", "two_criteria")
+        text, files, _ = run("--criterion", "density-raw", "--factor", "1.5", tracked=TMP / "none")
+        assert files == sorted(figure_files("_x1.5", tracked=False, without=alone) + ["environment_stats_x1.5.npz"]), files
+        left = sorted(q.name for q in out.glob("environment_tracking*") if q.read_bytes() == b"old")
+        assert left == ["environment_tracking_radius.png"], f"an earlier figure of this set is left, or another's gone: {left}"
+        tag = pev.name_tag
+        assert tag({99: "dtfe"}, {99: "output."}, True, 2.0, "delta08") == "_dtfe_overlaps_rvdelta08_velocity"
+        assert tag({99: "dtfe"}, {99: "output."}, True, 2.0, "delta08", "density_raw") == "_dtfe_overlaps_rvdelta08"
+        assert tag({99: "ps"}, {99: "ps_caustic."}, False, 2.0) == "_ps_caustic_velocity"
+        assert tag({99: "ps"}, {99: "ps_output."}, False, 2.0, "crossing", "density_smoothed") == "_density_smoothed"
+        assert tag({99: "ps"}, {99: "ps_output."}, False, 2.0, "crossing", "density_raw") == ""
     finally:
-        pev.environment_table, pev.centres_table, pev.lamina, _root = saved
-        cli.use_data_root(_root)                    # main()'s --data-root is process-wide
-        shutil.rmtree(root, ignore_errors=True)
-
-
-# ---------------------------------------------------------------- synthetic: the caustic skeleton's control
-def t_filter_components():
-    from dtfelib import skeleton as sk
-    n = 16
-    m = np.zeros((n, n, n), bool)
-    m[4] = True                                     # a slab: one periodic component of 256 cells
-    m[12, 3, 3:6] = True                            # a 3-cell flake
-    out, info = sk.filter_components(m, min_cells=10)
-    assert out[4].all() and not out[12].any() and info == {"n": 2, "kept": 1, "cells_removed": 3, "min_cells": 10,
-                                                            "min_mass_fraction": 0.0}, info
-    same, info0 = sk.filter_components(m)                        # no threshold: untouched, not labelled
-    assert same is m or np.array_equal(same, m)
-    assert info0["n"] is None
-    den = np.ones((n, n, n))
-    den[12, 3, 3:6] = 1000.0                                     # the flake heavy: the mass rule keeps it, drops the slab
-    out, info = sk.filter_components(m, density=den, min_mass_fraction=0.3)
-    assert out[12, 3, 3:6].all() and not out[4].any() and info["kept"] == 1, info
-    try:
-        sk.filter_components(m, min_mass_fraction=0.1)
-        raise AssertionError("a mass threshold without a density grid was accepted")
-    except ValueError:
-        pass
-
-
-def t_random_sphere_null():
-    from dtfelib import skeleton as sk
-    n = 32
-    sheet = np.zeros((n, n, n), bool)
-    sheet[0] = sheet[16] = True                     # walls at x = 0 and 16: the farthest cells sit at x = 8 and 24
-    masks = {"fold": sheet.copy(), "sheet": sheet}
-    r = np.full(6, 3.0)
-    centres = np.array([[8, 5, 5], [24, 9, 20], [8, 20, 11], [24, 2, 30], [8, 13, 27], [24, 25, 3]])
-    v = sk.sphere_metrics(masks, centres, r, n, (0.8, 1.0, 1.2), cutout_cells=12)
-    assert np.allclose(v["dist_r"], 8.0 / 3.0) and not v["bounded"].any(), v["dist_r"]
-    assert np.allclose(v["fold"], 0.0), v["fold"]                # shells of 2.4-3.6 cells never reach a wall 8 away
-    nul = sk.random_sphere_null(masks, r, n, (0.8, 1.0, 1.2), 12, n_draws=20, seed=3)
-    again = sk.random_sphere_null(masks, r, n, (0.8, 1.0, 1.2), 12, n_draws=20, seed=3)
-    assert all(np.array_equal(nul[k], again[k], equal_nan=True) for k in sk.NULL_METRICS), "the null is not seeded"
-    assert nul["dist_r"].shape == (20,) and np.nanmax(nul["dist_r"]) < 8.0 / 3.0 + 1e-9
-    z = sk.null_zscores(v, nul)
-    assert z["dist_r"]["z"] > 3 and z["fold"]["z"] < 0 and z["dist_r"]["draws"] == 20, z
-    assert abs(z["dist_r"]["void"] - 8.0 / 3.0) < 1e-12
-    flat = sk.null_zscores({"fold": [np.nan], "sheet": [], "dist_r": [1.0]},
-                           {"fold": np.full(3, np.nan), "sheet": np.ones(3), "dist_r": np.ones(3)})
-    assert np.isnan(flat["fold"]["z"]) and np.isnan(flat["sheet"]["z"]) and np.isnan(flat["dist_r"]["z"]), flat  # no spread: NaN
-    empty = sk.random_sphere_null(masks, [], n, (1.0,), 4, n_draws=2)
-    assert np.isnan(empty["fold"]).all()
-
-
-def t_caustic_script_null_text():
-    import plot_caustic_skeleton as pcs
-    from dtfelib import skeleton as sk
-    from dtfelib.io import CAUSTIC_COLLAPSE, CAUSTIC_PARITY_POS, CAUSTIC_PARITY_NEG
-    n = 8
-    cc = np.full((n, n, n), CAUSTIC_COLLAPSE[0] | CAUSTIC_PARITY_POS, np.int32)
-    cc[2] |= CAUSTIC_COLLAPSE[1] | CAUSTIC_PARITY_POS | CAUSTIC_PARITY_NEG
-    summ = sk.skeleton_summary(cc, cell_mpc=1.0)
-    summ["null"] = {"draws": 50, "seed": 0, "box_fold_volume": 0.125, "box_sheet_volume": 0.125, "bounded_fraction_mean": 0.0,
-                    "metrics": {"fold": {"void": 0.3, "null_mean": 0.2, "null_std": 0.01, "z": 10.0, "draws": 50},
-                                "sheet": {"void": 0.3, "null_mean": 0.2, "null_std": float("nan"), "z": float("nan"), "draws": 50},
-                                "dist_r": {"void": None, "null_mean": None, "null_std": None, "z": None, "draws": 0}}}
-    summ["sheet_min_density"] = 1.0
-    summ["sheet_filter"] = {"n": 3, "kept": 1, "cells_removed": 7, "min_cells": 100, "min_mass_fraction": 0.0}
-    txt = pcs.summary_text(sk.json_safe(summ), "t")
-    rows = {ln.split()[0] + " " + ln.split()[1]: ln.split()[2:] for ln in txt.splitlines() if len(ln.split()) > 2}
-    assert "random-sphere null: 50 draws" in txt and rows["fold shell"] == ["0.3000", "0.2000", "0.0100", "+10.00"], txt
-    assert rows["sheet shell"] == ["0.3000", "0.2000", "--", "--"] and rows["wall dist/R"] == ["--", "--", "--", "--"], txt
-    assert "1 of 3 kept, 7 cells removed" in txt and "denser than 1 x the mean" in txt, txt
-    a = types.SimpleNamespace(connectivity=26, voids=True, shells="0.8,0.9,1.0,1.1,1.2", radius="r_v", keep_overlaps=False,
-                              cutout=None, null_draws=pcs.NULL_DRAWS, null_seed=0, min_component=0, min_component_mass=0.0,
-                              sheet_min_density=0.0)
-    assert pcs.skeleton_tag(a, "ps_caustic.", "0.8,0.9,1.0,1.1,1.2") == "_ps_caustic"
-    b = types.SimpleNamespace(**dict(vars(a), null_draws=10, null_seed=2, min_component=500, min_component_mass=1e-4,
-                                   sheet_min_density=1.0))
-    assert pcs.skeleton_tag(b, "ps_output.", "0.8,0.9,1.0,1.1,1.2") == "_null10_seed2_min500_minm0.0001_dens1"
-    c = types.SimpleNamespace(**dict(vars(b), voids=False))                  # the void options count only with --per-void
-    assert pcs.skeleton_tag(c, "ps_output.", "0.8,0.9,1.0,1.1,1.2") == ""
-
-
-def t_caustic_snapshots():
-    """--all-caustic: the snapdirs with a caustic_class grid under the prefix, in order; one without it, or without a
-    header (FieldSet refuses it), is not listed."""
-    import plot_caustic_skeleton as pcs
-    try:
-        import h5py
-    except ImportError:
-        print("    (h5py is not installed: no snapshot header can be written, check skipped)")
-        return
-    root = Path(tempfile.mkdtemp(prefix="env_cs_"))
-    try:
-        n = 8
-        for snap, grids in ((33, ("a_den", "causticClass")), (50, ("a_den",)), (99, ("a_den", "causticClass"))):
-            d = root / "SYN" / f"snapdir_{snap:03d}"
-            d.mkdir(parents=True)
-            with h5py.File(d / f"combined_{snap:03d}.hdf5", "w") as f:
-                h = f.create_group("Header").attrs
-                h["BoxSize"], h["Redshift"], h["HubbleParam"], h["HFreeUnits"] = 100000.0, 0.0, 0.6774, 1
-                h["NumPart_ThisFile"], h["MassTable"] = np.array([0, n ** 3, 0, 0, 0, 0]), np.array([0, 1.0, 0, 0, 0, 0])
-            for g in grids:
-                np.ones(n ** 3, np.float32).tofile(str(d / f"ps_output.{g}"))
-        (root / "SYN" / "snapdir_067").mkdir()                        # no header: not listed, no crash
-        np.ones(n ** 3, np.float32).tofile(str(root / "SYN" / "snapdir_067" / "ps_output.causticClass"))
-        got = pcs.caustic_snapshots("SYN", root, "ps", None)
-        assert got == [33, 99], got
-        assert pcs.caustic_snapshots("SYN", root, "ps", "ps_caustic") == []
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+        cli.use_data_root(None)
 
 
 # ---------------------------------------------------------------- data-backed: TNG100-3-Dark
-def t_tng100_vic():
-    from dtfelib import cli
+def t_tng100():
+    """The three fractions, and the voids' infall against random centres of their sizes (mean flux ~0)."""
+    from dtfelib import cli, lamina
     sd = cli.sim_dir("TNG100-3-Dark", data_root()) / "snapdir_099"
-    if not any(sd.glob("ps_output.*den*")):
-        raise FileNotFoundError(f"no PS-DTFE density in {sd}")
-    code = ("import sys; sys.path.insert(0, 'python'); from dtfelib import pipeline, classify; "
-            "e = classify.classify_voids(pipeline.products(99, sim='TNG100-3-Dark', method='ps')); "
-            "print(len(e['vic']), float(e['vic'].mean()))")
-    env = dict(os.environ, LAMINA_SIM="TNG100-3-Dark")
-    r = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), env=env, capture_output=True, text=True, timeout=900)
-    assert r.returncode == 0, r.stderr[-800:]
-    n, f = r.stdout.split()[-2:]
-    print(f"    TNG100-3-Dark z = 0: {n} distinct resolved voids, void-in-cloud fraction {float(f):.3f}")
-    assert int(n) > 20 and 0.0 < float(f) < 1.0, r.stdout
+    if not any(sd.glob("ps_output.*vel*")):
+        raise FileNotFoundError(f"no PS-DTFE velocity in {sd}")
+    lamina.run("environment", sd, "--estimator", "ps", "-o", TMP / "tng.h5", say=None)
+    e = lamina.read_table(TMP / "tng.h5")
+    n, share = e["@n"], [e[f"@f_vic_{c}"] for c in ("velocity", "density_smoothed", "density_raw")]
+    r = np.repeat(e["r_v_mpc"], 5)
+    (TMP / "random.txt").write_text("".join(f"{x!r} {y!r} {z!r} {v!r}\n" for (x, y, z), v in zip(np.random.default_rng(1).random((r.size, 3)).tolist(), r.tolist())))
+    lamina.run("environment", sd, "--estimator", "ps", "--centres", TMP / "random.txt", "-o", TMP / "random.h5", say=None)
+    g = lamina.read_table(TMP / "random.h5")
+    infall, mean = g["vic"].mean(), np.nanmean(g["v_shell_norm"])
+    print(f"    TNG100-3-Dark z = 0: {n} voids, void-in-cloud velocity {share[0]:.3f}, smoothed {share[1]:.3f}, raw {share[2]:.3f}; "
+          f"random centres: infall {infall:.3f}, mean v_r/(H a R_v) {mean:+.4f}")
+    assert n > 20 and all(0 < f < 1 for f in share) and share[0] > infall + 0.15 and abs(mean) < 0.03, (n, share, infall, mean)
 
 
 def main():
     global DATA_BACKED
-    import matplotlib
-    matplotlib.use("Agg")
     print("synthetic")
-    check("enclosed contrast: flat -0.8, a step's analytic Delta(<2), many profiles at once", t_enclosed_contrast)
-    check("classify_grid: compensated top-hat S (Delta +0.4), bare top-hat R (-0.1), the wrap rule drops 2 R_v > L/2", t_classify_grid)
-    check("classify_catalog: the resolved R_v sample, rows, shapes and depths carried, a missing definition -> no void", t_classify_catalog)
-    check("plot_void_environment.py end to end (stubbed pipeline): files, f_vic, per-void npz, tracking by type, tags", t_environment_script)
-    check("skeleton.filter_components: size threshold, mass threshold, none, no density refused", t_filter_components)
-    check("skeleton random-sphere null: seeded, the same metrics, z-scores with sign, NaN without spread", t_random_sphere_null)
-    check("plot_caustic_skeleton: the null table and filter line in the text, the option tags", t_caustic_script_null_text)
-    check("plot_caustic_skeleton --all-caustic: the snapshots with a caustic_class grid under the prefix", t_caustic_snapshots)
+    check("a radial flow's mean velocity between 2 and 3 R_v, in units of H(z) a R_v too; shells wider than the box", t_flow)
+    check("a compensated void has Delta(<2 R_v) = 0.4 and sits in a cloud, a bare one not; its profile", t_compensation)
+    check("the three criteria on three built voids that they type differently; a missing cell", t_criteria)
+    check("refusals: the velocity criterion without velocities, an unknown criterion", t_refusals)
+    check("plot_void_environment.py over lamina: built fractions, tracked types, npz keys, names by option", t_script)
     DATA_BACKED = True
     print("data-backed")
-    check("TNG100-3-Dark z = 0: void-in-cloud fraction of the distinct resolved voids", t_tng100_vic)
+    check("TNG100-3-Dark z = 0: the three fractions, the voids' infall against random centres", t_tng100)
     return summary(blank_line=True, show_zero_skips=False)
 
 

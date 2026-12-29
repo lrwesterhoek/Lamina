@@ -5,12 +5,13 @@
 
 #include <QDir>
 
-#include "../analysis/ascii.h"
-#include "../analysis/explore_data.h"
-#include "../analysis/jobs_detail.h"
-#include "../analysis/json_get.h"
-#include "../analysis/run_layout.h"
-#include "../analysis/util.h"
+#include "../analysis/base/ascii.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/runs/run_layout.h"
+#include "../analysis/base/h5util.h"
+#include "../analysis/base/util.h"
 #include "widgets.h"
 
 namespace lamina::app::lists {
@@ -60,7 +61,7 @@ Data data(const std::string& sim, const std::string& root) {
         Data::Row r{n, jobs::snapshot_state(out.path, n), tng && jobs::all_tng_fields_there(out.path, sim, n), std::nullopt};
         const auto& ladder = jobs::snapshot_ladder();
         const bool known = tng && std::any_of(ladder.begin(), ladder.end(), [n](const auto& at) { return at.first == n; });
-        if (r.state.merged && !known) r.z = jobs::hdf5_redshift(join(join(out.path, "snapdir_" + n3(n)), "combined_" + n3(n) + ".hdf5"));
+        if (r.state.merged && !known) r.z = h5::file_header_value(join(join(out.path, "snapdir_" + n3(n)), "combined_" + n3(n) + ".hdf5"), "Redshift");
         out.rows.push_back(std::move(r));
     }
     out.whole = jobs::sim_state(out.path);
@@ -113,7 +114,7 @@ Cells cells(const jobs::PlotSpec& plots) {
     for (const auto& s : jobs::snapshots(sp)) dirs.push_back(join(sp, "snapdir_" + n3(s.n)));
     for (const auto& d : dirs) {
         if (box <= 0)
-            if (const auto b = explore::header_value(join(d, "combined_" + d.substr(d.size() - 3) + ".hdf5"), "BoxSize")) box = *b / 1000;
+            if (const auto b = h5::file_value(join(d, "combined_" + d.substr(d.size() - 3) + ".hdf5"), "BoxSize")) box = *b / 1000;
         for (const std::string& pre : {plots.prefix.empty() ? std::string("ps_output") : plots.prefix, std::string("output")}) {
             if ((pre == "output" && (plots.method == "ps" || !plots.prefix.empty())) || (pre == "ps_output" && plots.method == "dtfe")) continue;
             for (const char* ext : {".a_den", ".den"})

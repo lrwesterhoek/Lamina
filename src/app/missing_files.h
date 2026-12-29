@@ -16,14 +16,16 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 
-#include "../analysis/explore_zoom.h"
-#include "../analysis/jobqueue.h"
-#include "../analysis/preset_needs.h"
-#include "../analysis/run_plan.h"
-#include "../analysis/runlog.h"
-#include "../analysis/tng_columns.h"
+#include "../analysis/explore/explore_zoom.h"
+#include "../analysis/jobs/jobqueue.h"
+#include "../analysis/jobs/preset_needs.h"
+#include "../analysis/jobs/run_plan.h"
+#include "../analysis/runs/runlog.h"
+#include "../analysis/grids/tng_columns.h"
 #include "../gb_units.h"
+#include "app_style.h"
 #include "mean_field_extras.h"
+#include "widgets.h"
 
 namespace lamina::app {
 
@@ -107,9 +109,9 @@ public:
     MissingFilesDialog(const std::string& run, const std::vector<MissingFile>& missing, double free, QWidget* parent)
         : QDialog(parent), missing_(missing) {
         setWindowTitle("Make missing files");
-        auto* col = new QVBoxLayout(this);
+        auto* col = boxes(this);
         auto* name = new QLabel(QString::fromStdString(run));
-        name->setStyleSheet("font-weight: bold");
+        name->setFont(AppStyle::title_font());
         col->addWidget(name);
         auto part = [&](const char* title, const std::function<bool(MissingFile::What)>& in) {
             QGridLayout* grid = nullptr;
@@ -133,7 +135,7 @@ public:
                 grid->addWidget(tick, row, 0);
                 auto* size = new QLabel(m.files.bytes > 0 ? QString::fromStdString(gb::disk(m.files.bytes)) : QString());
                 size->setStyleSheet("color: gray");
-                grid->addWidget(size, row, 1, Qt::AlignRight);
+                grid->addWidget(size, row, 1, Qt::AlignRight | Qt::AlignVCenter);
                 ticks_.push_back(tick);
             }
         };

@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""The Explore tab's tessellation server in C++ ('lamina explore server', src/analysis/explore_server.* and
-query_client.*) against tests/reference/gui/explore_server.py, dtfelib.Estimator and explore_zoom.py's point zoom, with the
-REAL ./PS-DTFE and ./DTFE on a tiny multi-stream snapshot (tests/generate_ps_test_data.py --crossed-waves, 24^3
-particles, a 40 Mpc box):
-  * the server's command for a phase-space and a standard output (ServerMixin.server_kwargs through the Estimator);
+"""The Explore tab's tessellation server ('lamina explore server', src/analysis/explore/explore_server.* and grids/query_client.*) against
+dtfelib.Estimator, Python's client of the same program, with the REAL ./PS-DTFE and ./DTFE on a tiny multi-stream snapshot
+(tests/generate_ps_test_data.py --crossed-waves, 24^3 particles, a 40 Mpc box):
+  * the server's command for a phase-space and a standard output: as stored;
   * the fields at points: every array the Estimator returns, bit for bit, velocities scaled by the snapshot's a; the
-    click readout (ServerMixin._answered: the title and the streams table);
-  * the tessellation's line (tessellation_text) and the build's progress line (_poll_build); why a load failed
-    (failure_reason) for an '~~~ ERROR ~~~' text, a kill, a log's last line;
+    click readout's numbers (the title and the streams table);
+  * the tessellation's line and the build's progress line; why a load failed for an '~~~ ERROR ~~~' text, a kill, a log's
+    last line;
   * the Qt tab (lamina-app --explore-steps): Point values on a drag load the small snapshot's tessellation by
     themselves and show the same plane as 'lamina explore server'; a click lists the streams at the point; Unload;
-  * the point zoom: one point per pixel = Python's plane of points (Estimator.grid, _zoom_plane); Luuk's choice 34,
-    2 x 2 points per pixel = the mean of a twice-as-fine evaluation (the fold flag: any of the four); a slab of 3
-    cells = the three one-cell zooms averaged (choice 33).
+  * the point zoom: one point per pixel = the Estimator's plane of points (Estimator.grid); 2 x 2 points per pixel = the
+    mean of a twice-as-fine evaluation (the fold flag: any of the four); a slab of 3 cells = the three one-cell zooms averaged.
 Usage:  python3 tests/py_lamina_explore_server_test.py   (needs make DTFE PS-DTFE lamina; exit 0 = pass)"""
 
 import json
@@ -25,10 +23,11 @@ from pathlib import Path
 
 import numpy as np
 
+from _answers import COMMANDS, Answers
 from _app_golden import AppGolden, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_server_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_server_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 SIM, SNAP, N = "SERVE-1-Dark", "099", 24
@@ -37,6 +36,7 @@ CACHE = TMP / "cache"
 os.environ["LAMINA_BIN_DIR"] = str(REPO)          # the Estimator's binaries: this tree's
 NUMBER = r"[-−]?\d+(?:,\d{3})*(?:\.\d+)?(?:e[-+]?\d+)?"
 words = AppGolden("py_lamina_explore_server_test", TMP, mask=[(r"\b[\d.]+ s\b", "<time>")])
+answers = Answers("py_lamina_explore_server_test", TMP)
 
 
 def need():
@@ -70,118 +70,43 @@ def server(*reqs):
     return json.loads(p.stdout)
 
 
-def outputs():
-    import grids as G
-    return {o.prefix: o for _t, o in G.find_outputs(ROOT)}
-
-
 def req(prefix, op, **kw):
     r = {"op": op, "output": str(build() / prefix), "repo": str(REPO), "cache_dir": str(CACHE)}
     r.update(kw)
     return r
 
 
-class Fake:
-    """Just enough of the Explore pane for ServerMixin's and ZoomMixin's methods."""
-    class Text:
-        def __init__(self):
-            self.t = ""
-
-        def setText(self, t):
-            self.t = t
-
-        def text(self):
-            return self.t
-
-    class Table:
-        def __init__(self):
-            self.rows = {}
-
-        def setRowCount(self, n):
-            self.rows = {} if n == 0 else self.rows
-
-        def insertRow(self, k):
-            self.rows[k] = [""] * 6
-
-        def setItem(self, k, c, item):
-            self.rows[k][c] = item.text()
+def estimator(ps):
+    """dtfelib's own client of the server the app starts for the phase-space or the standard output"""
+    from dtfelib import Estimator
+    return Estimator(**settings(ps))
 
 
-def mixin():
-    import explore  # noqa: F401
-    import explore_server as XS
-
-    class F(XS.ServerMixin):
-        pass
-    f = F()
-    f.view = type("V", (), {})()
-    f.view.answer_title, f.view.streams = Fake.Text(), Fake.Table()
-    f.server_state = Fake.Text()
-    f._tess_memo = {}
-    return f
-
-
-def py_kwargs(o, ps):
-    """ServerMixin.server_kwargs for output 'o' (the pane's choices: none by hand, the cache folder given)."""
-    import grids as G
-    kw = G.server_settings(o)
-    kw.update(per_stream=ps, lagrangian_positions=ps, caustics=ps, velocity_gradient=True,
-              tessellation_cache=str(CACHE), verbose=1, progress=True, run_mode="balanced", flat_mesh=ps)
-    return kw
-
-
-def py_command(kw):
-    """The command the Estimator would start (Popen stopped before it runs)."""
-    import dtfelib.estimator as E
-
-    class Got(Exception):
-        pass
-    seen = {}
-
-    def popen(cmd, **_k):
-        seen["cmd"] = cmd
-        raise Got()
-    old, E.subprocess.Popen = E.subprocess.Popen, popen
-    try:
-        E.Estimator(**kw)
-    except Got:
-        pass
-    finally:
-        E.subprocess.Popen = old
-    return seen["cmd"]
-
-
-def work_free(cmd):
-    return [("WORK/serve" if v.endswith("/serve") and "lamina-serve-" in v or v == "WORK/serve" else v) for v in cmd]
+def settings(ps):
+    return dict(snapshot=str(build() / f"combined_{SNAP}.hdf5"), phase_space=ps, periodic=True, per_stream=ps, lagrangian_positions=ps, caustics=ps,
+                velocity_gradient=True, tessellation_cache=str(CACHE), verbose=1, progress=True, run_mode="balanced", flat_mesh=ps)
 
 
 def t_command():
-    """The server's command for a phase-space and a standard output: the Python Estimator's."""
+    """The server's command for a phase-space and a standard output."""
     build()
-    outs = outputs()
     me = server(req("ps_output", "plan"), req("output", "plan"))
     for (prefix, ps), m in zip((("ps_output", True), ("output", False)), me):
         assert m["ok"], m
-        py = py_command(py_kwargs(outs[prefix], ps))
-        assert work_free(py) == work_free(m["cmd"]), (py, m["cmd"])
+        cmd = ["WORK/serve" if v.endswith("/serve") else v for v in m["cmd"]]
+        answers.hold(prefix, cmd)
     return f"{len(me[0]['cmd'])} + {len(me[1]['cmd'])} arguments"
 
 
 def t_points():
     """Every field at points, bit for bit, and the click readout."""
     build()
-    from dtfelib import Estimator
-    outs = outputs()
-    rng = np.random.default_rng(11)
-    o = outs["ps_output"]
-    lo = np.asarray(o.lo, float)
-    pts = lo + rng.uniform(0, 40.0, size=(40, 3))
+    pts = np.random.default_rng(11).uniform(0, 40.0, size=(40, 3))
     me = server(req("ps_output", "points", points=pts.tolist()), req("output", "points", points=pts[:6].tolist()))
     said = []
     for (prefix, ps, p), m in zip((("ps_output", True, pts), ("output", False, pts[:6])), me):
         assert "error" not in m, m.get("error")
-        kw = py_kwargs(outs[prefix], ps)
-        est = Estimator(**kw)
+        est = estimator(ps)
         try:
             f = est(p)
             assert m["scale_factor"] == est.scale_factor, (m["scale_factor"], est.scale_factor)
@@ -203,32 +128,22 @@ def t_points():
             assert multi > 0, "no multi-stream point: the test snapshot changed"
         else:
             assert "caustic" not in m and "offsets" not in m
-        # the click readout of the first points
-        mx = mixin()
+        # the click readout of the first points: the place, the streams, the density, |v| and sigma; a row for each stream
+        vec = lambda a, digits: "(" + ", ".join(f"{float(c):.{digits}f}" for c in a) + ")"                       # noqa: E731
         massed = 0
         for c in m["clicks"]:
             i = int(c["index"])
-            import dtfelib.estimator as E
-            one = E.PointFields(f.density[i:i + 1], f.velocity[i:i + 1], f.dispersion[i:i + 1], f.streams[i:i + 1],
-                                shape=(1,))
-            if f.caustic is not None:
-                one.caustic = f.caustic[i:i + 1]
-            if f.offsets is not None:
+            v, rows = f.velocity[i], []
+            if ps:
                 a, b = int(f.offsets[i]), int(f.offsets[i + 1])
-                one.offsets = np.array([0, b - a], np.uint64)
-                one.stream_density = f.stream_density[a:b]
-                one.stream_velocity = f.stream_velocity[a:b]
-                one.stream_lagrangian = f.stream_lagrangian[a:b]
-            mass = f.offsets is not None and int(f.streams[i]) > 1
-            if mass:      # choice 45: the click's |v̄| is the streams' mass-weighted mean
-                one.velocity = mass_mean(f.stream_density[a:b], f.stream_velocity[a:b])[None, :]
-            mx.view.streams = Fake.Table()
-            mx._answered(p[i:i + 1], one)
-            massed += mass
-            want = mx.view.answer_title.text()                    # (its numbers: the words are the app's own)
+                if f.streams[i] > 1:      # the click's |v| is the streams' mass-weighted mean
+                    v = mass_mean(f.stream_density[a:b], f.stream_velocity[a:b])
+                    massed += 1
+                rows = [[str(k + 1), f"{f.stream_density[s]:.4g}", vec(f.stream_velocity[s], 0), f"{np.linalg.norm(f.stream_velocity[s]):.0f}",
+                         vec(f.stream_lagrangian[s], 2)] for k, s in enumerate(range(a, b))]
+            sigma = np.sqrt(max(f.dispersion[i][[0, 3, 5]].sum(), 0.0))
+            want = f"{vec(p[i], 2)} {int(f.streams[i])} {f.density[i]:.4g} {np.linalg.norm(v):.1f} {sigma:.1f}"
             assert re.findall(NUMBER, c["title"]) == re.findall(NUMBER, want), (c["title"], want)
-            # (no 'value' column, the launcher's sixth, which held a dash on every row)
-            rows = [mx.view.streams.rows[k][:5] for k in sorted(mx.view.streams.rows)]
             assert c["rows"] == rows, (c["rows"], rows)
         if ps:
             assert massed > 0, "no multi-stream click: the test snapshot changed"
@@ -247,7 +162,7 @@ def mass_mean(rho, v):
 
 
 def mass_velocity(f):
-    """every point's mass-weighted velocity (choice 45) from the per-stream rows"""
+    """every point's mass-weighted velocity from the per-stream rows"""
     v = np.array(f.velocity, float).reshape(-1, 3).copy()
     for i in range(v.shape[0]):
         a, b = int(f.offsets[i]), int(f.offsets[i + 1])
@@ -278,8 +193,7 @@ def t_texts():
              "DTFE server closed its output unexpectedly (exit code 2).\n  command: x",
              "~~~ ERROR ~~~ " + "word " * 120]
     words.say("why a load failed", [m["reason"] or "(no reason)" for m in server(*[{"op": "failure", "text": t} for t in texts])])
-    lo = np.asarray(outputs()["ps_output"].lo, float)
-    pts = (lo + np.random.default_rng(11).uniform(0, 40.0, size=(40, 3))).tolist()
+    pts = np.random.default_rng(11).uniform(0, 40.0, size=(40, 3)).tolist()
     clicks = [c["title"] for m in server(req("ps_output", "points", points=pts), req("output", "points", points=pts[:3])) for c in m["clicks"]]
     words.say("a click", list(dict.fromkeys(re.sub(NUMBER, "#", c) for c in clicks)))
 
@@ -298,62 +212,47 @@ def plane(m, k):
 
 
 def t_point_zoom():
-    """One point per pixel = Python's point zoom; 2 x 2 per pixel = the mean of a twice-as-fine one; a slab of 3."""
+    """One point per pixel = the Estimator's plane; 2 x 2 per pixel = the mean of a twice-as-fine one; a slab of 3."""
     build()
-    from dtfelib import Estimator
-    import explore  # noqa: F401
-    import explore_zoom as XZ
-    o = outputs()["ps_output"]
-    lo = [float(v) for v in o.lo]
-    a = [lo[0] + 8.0, lo[0] + 24.0]
-    b = [lo[1] + 8.0, lo[1] + 24.0]
+    a = b = [8.0, 24.0]
     extra = dict(fields=[["density", ""], ["velocity", "x"], ["divergence", ""], ["caustic", ""], ["dispersion", ""],
                          ["streams", ""], ["velocity", "x"], ["velocity", "y"], ["velocity", "z"]])
     me = server(zoom_req("ps_output", a0=a, a1=b), zoom_req("ps_output", a0=a, a1=b, res=32, **extra),
                 zoom_req("ps_output", a0=a, a1=b, sub=2, **extra), zoom_req("ps_output", a0=a, a1=b, thickness=3),
                 *[zoom_req("ps_output", a0=a, a1=b, index=i) for i in (11, 13)],
-                zoom_req("ps_output", a0=a, a1=[lo[1] + 8.0, lo[1] + 16.0], res=16, sub=2))
+                zoom_req("ps_output", a0=a, a1=[8.0, 16.0], res=16, sub=2))
     for m in me:
         assert "error" not in m, m.get("error")
     one, fine, sub2, slab, s11, s13, rect = me
-    # Python: _point_zoom's coordinates, Estimator.grid, _zoom_plane
-    res, index = 16, 12
-    coords = [None, None, None]
-    coords[2] = np.array([o.lo[2] + (index + 0.5) * o.length[2] / o.n])
-    coords[0] = a[0] + (np.arange(res) + 0.5) / res * (a[1] - a[0])
-    coords[1] = b[0] + (np.arange(res) + 0.5) / res * (b[1] - b[0])
-    kw = py_kwargs(o, True)
-    est = Estimator(**kw)
+    along = 8.0 + (np.arange(16) + 0.5)                 # the pixels' centres, in the middle of the 13th cell
+    est = estimator(True)
     try:
-        f = est.grid(*coords)
+        f = est.grid(along, along, np.array([12.5 * 40.0 / N]))
     finally:
         est.close()
     plain = np.array(f.velocity, float)
-    f.velocity = mass_velocity(f)       # choice 45
-    moved = int((np.abs(f.velocity - plain) > 1e-9 * np.abs(plain).max()).any(axis=-1).sum())
+    velocity = mass_velocity(f)
+    moved = int((np.abs(velocity - plain) > 1e-9 * np.abs(plain).max()).any(axis=-1).sum())
     assert moved > 0, "no pixel's mass-weighted velocity differs: the test snapshot changed"
-    zm = type("Z", (XZ.ZoomMixin,), {})()
-    z = {"axis": 2, "output": o}
-    names = [("density", ""), ("velocity", "x"), ("divergence", ""), ("caustic", ""), ("dispersion", ""),
-             ("streams", "")]
-    for k, (nm, comp) in enumerate(names):
-        py = zm._zoom_plane(nm, comp, f=f, z=z)
-        mine = plane(one, k)
-        if nm in ("divergence", "velocity"):
-            assert np.allclose(mine, py, rtol=1e-12, atol=1e-12 * np.abs(py).max()), nm
+    names = [("density", f.density), ("velocity", velocity[..., 0]), ("divergence", np.trace(f.velocity_gradient, axis1=-2, axis2=-1)),
+             ("caustic", (f.caustic & 3) == 3), ("dispersion", np.maximum(f.dispersion[..., [0, 3, 5]].sum(axis=-1), 0)), ("streams", f.streams)]
+    for k, (nm, want) in enumerate(names):
+        mine, want = plane(one, k), want[:, :, 0].astype(float)
+        if nm in ("divergence", "velocity", "dispersion"):
+            assert np.allclose(mine, want, rtol=1e-12, atol=1e-12 * np.abs(want).max()), nm
         else:
-            np.testing.assert_array_equal(mine, py, err_msg=nm)
+            np.testing.assert_array_equal(mine, want, err_msg=nm)
     folds = int(plane(one, 3).sum())
     # 2 x 2 per pixel: the block mean of the 32 x 32 evaluation (points coincide)
     assert sub2["sub"] == 2 and sub2["n0"] == 16, sub2
     block = lambda x: x.reshape(16, 2, 16, 2).mean(axis=(1, 3))
-    for k, (nm, comp) in enumerate(names):
+    for k, (nm, _) in enumerate(names):
         mine, ref = plane(sub2, k), plane(fine, k)
         if nm == "caustic":
             np.testing.assert_array_equal(mine, ref.reshape(16, 2, 16, 2).max(axis=(1, 3)), err_msg=nm)
         elif nm in ("density", "streams", "divergence"):
             assert np.allclose(mine, block(ref), rtol=1e-12, atol=1e-12 * np.abs(ref).max()), nm
-    # choice 45: a pixel's velocity = sum rho V / sum rho of its points, its sigma^2 = sum rho (sigma_i^2 + |V_i - V|^2) / sum rho
+    # a pixel's velocity = sum rho V / sum rho of its points, its sigma^2 = sum rho (sigma_i^2 + |V_i - V|^2) / sum rho
     rho = plane(fine, 0)
     W = block(rho) * 4
     vs = [plane(m, 6 + c) for m in (fine,) for c in range(3)]
@@ -373,7 +272,7 @@ def t_point_zoom():
     # a 2:1 region: square pixels (31), 16 x 8
     assert (rect["n0"], rect["n1"]) == (16, 8), (rect["n0"], rect["n1"])
     assert sum(p[0] for p in one["progress"][-1:]) == 256, one["progress"]
-    return (f"16² plane = Python's ({folds} fold pixels, {moved} with a mass-weighted velocity), 2×2 = 32² block "
+    return (f"16² plane = the Estimator's ({folds} fold pixels, {moved} with a mass-weighted velocity), 2×2 = 32² block "
             f"(mass mean, dispersion +{spread:.1f} km/s at most), slab 3, 16×8 rectangle")
 
 
@@ -455,9 +354,8 @@ def t_qt():
     mine = np.array([np.nan if v is None else v for v in m["plane"]], float).reshape(m["w"], m["h"])
     np.testing.assert_array_equal(mine, plane(me, 0))
     # the click: image pixel (10, 9) of the 64^2 zoom = plane row 10, column 63 - 9
-    o = outputs()["ps_output"]
     cell = (s["a0"][1] - s["a0"][0]) / 64
-    pt = [s["a0"][0] + 10.5 * cell, s["a1"][0] + 54.5 * cell, float(o.lo[2]) + 12.5 * float(o.length[2]) / o.n]
+    pt = [s["a0"][0] + 10.5 * cell, s["a1"][0] + 54.5 * cell, 12.5 * 40.0 / N]
     ref = server(req("ps_output", "points", points=[pt]))[0]["clicks"][0]
     assert c["server"]["answer"] == ref["title"], (c["server"]["answer"], ref["title"])
     assert c["server"]["streams"] == ref["rows"] and c["server"]["streams_visible"], c["server"]["streams"]
@@ -965,11 +863,8 @@ def t_qt_grid_point():
     assert p1["zoom_shown"] == "point" and (p1["n0"], p1["n1"]) == (64, 64), (p1, g["zoom_text"])
     assert d[-1]["server"]["phase"] == "running", g["zoom_text"]
     words.say("the nested zoom by point values", [g["zoom_text"], d[-1]["zoom"]["evaluate"]])
-    o = outputs()["ps_output"]
-    lo, ln = [float(v) for v in o.lo], [float(v) for v in o.length]
-    u0, u1, v0, v1 = p1["region"]
-    me = server(zoom_req("ps_output", a0=[lo[0] + u0 * ln[0], lo[0] + u1 * ln[0]],
-                         a1=[lo[1] + v0 * ln[1], lo[1] + v1 * ln[1]], res=64, sub=1, fields=[["density", ""]]))[0]
+    u0, u1, v0, v1 = (40.0 * x for x in p1["region"])
+    me = server(zoom_req("ps_output", a0=[u0, u1], a1=[v0, v1], res=64, sub=1, fields=[["density", ""]]))[0]
     fig = json.loads((bundle / "figure.json").read_text())
     saved = np.load(bundle / fig["panels"][1]["values"])
     np.testing.assert_array_equal(saved.T, plane(me, 0))
@@ -1016,7 +911,7 @@ def t_qt_smoothed_density():
 
 
 def t_keep_tessellation():
-    """lamina run's KEEP_TESSELLATION step ('lamina explore keep-tessellation', Luuk's choice 16 Dec): the run's
+    """lamina run's KEEP_TESSELLATION step ('lamina explore keep-tessellation'): the run's
     tessellation built where the app's server looks for it (the default cache folder, beside the snapshot), so its
     line there then reads 'Ready'; a second call keeps it; the disk guard refuses when too little would stay free."""
     need()
@@ -1154,11 +1049,11 @@ def t_run_keeps_it():
     return f"{sum(1 for _ in flats)} meshes from the run"
 
 
-check("the server's command is the Python Estimator's", t_command)
-check("the fields at points bit for bit, the click readout's numbers as ServerMixin._answered", t_points)
+answers.check("the server's command", t_command, windows=COMMANDS)
+check("the fields at points bit for bit, the click readout's numbers", t_points)
 words.check("the tessellation's line, a build's progress, why a load failed, a click", t_texts)
 words.check("the Qt tab: one window before a tessellation is built", t_qt_window)
-check("point zoom: Python's plane, 2×2 per pixel (34), slab (33), square pixels (31)", t_point_zoom)
+check("point zoom: the Estimator's plane, 2×2 per pixel (34), slab (33), square pixels (31)", t_point_zoom)
 check("point zoom: a coarse picture first, of the same pixels", t_point_coarse)
 check("point zoom: a slab across the face of a periodic box", t_point_slab_face)
 words.check("the Qt tab: Point values load the tessellation, the same plane, a click's streams, Unload", t_qt, windows=None)

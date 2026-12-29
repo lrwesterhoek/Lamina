@@ -12,7 +12,7 @@
 #include <memory>
 #include <omp.h>
 
-#include "analysis/batch_fft.cc"      // (this unit's own copy: the programs do not link lamina's objects)
+#include "analysis/base/batch_fft.cc"      // (this unit's own copy: the programs do not link lamina's objects)
 #include "env_knobs.h"
 
 namespace smoothSheet {

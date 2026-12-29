@@ -1,5 +1,5 @@
-"""lamina runs (src/analysis/runlog.cc) against the launcher's Python reader (tests/reference/gui/results.py), which the Qt app
-replaces: the same run records from the same run logs, field by field, and the same way out of a failure.
+"""lamina runs (src/analysis/runs/runlog.cc) against stored answers (tests/golden/answers/py_lamina_runs_test.json, _answers.py): the
+records of the runs that some run logs tell of, field by field, and the way out of a failure.
   * scan: a data root with TNG-style and flat simulation folders, and a custom-output folder: logs of record, failed,
     killed, running and resumable attempts after them (a live 'PS-DTFE' process and its progress sidecar), an older
     version's log, '\\r' line ends and bytes that are not UTF-8, the header lines, GPU retry tallies, wall time, peak
@@ -11,24 +11,23 @@ replaces: the same run records from the same run logs, field by field, and the s
     tests/golden/app/py_lamina_runs_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_runs_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
-import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
+from _answers import Answers
 from _app_golden import AppGolden, outline, plain_env
 from _harness import REPO, Skip, check, setup, summary
 from _slow_disk import SlowDisk
 
-TMP = Path(setup("lamina_runs_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_runs_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
-
-import results as R  # noqa: E402
 
 
 def need_lamina():
@@ -42,56 +41,10 @@ def lamina_json(*args, stdin=None, env=None):
     return json.loads(pr.stdout.decode())
 
 
-def py_record(r):
-    """A results.RunRecord as lamina runs writes one."""
-    def ts(d):
-        return None if d is None else d.timestamp()
-    return {
-        "path": str(r.path), "sim": r.sim, "snap": r.snap, "prefix": r.prefix, "binary": r.binary,
-        "command": r.command, "header_average": r.header_average, "header_gradient": r.header_gradient,
-        "header_nsub": r.header_nsub, "header_moments": r.header_moments, "header_device": r.header_device,
-        "header_run_mode": r.header_run_mode, "build_rev": r.build_rev,
-        "build_time": None if r.build_time is None else r.build_time.isoformat(),
-        "finished": ts(r.finished), "gpu_retries": r.gpu_retries, "gpu_retries_by_cause": dict(r.gpu_retries_by_cause),
-        "wall_seconds": r.wall_seconds, "peak_rss_gb": r.peak_rss_gb, "footprint_gb": r.footprint_gb, "ok": r.ok,
-        "outputs": [str(p) for p in r.outputs], "attempt": r.attempt,
-        "attempt_log": None if r.attempt_log is None else str(r.attempt_log), "attempt_time": ts(r.attempt_time),
-        "attempt_resume_refused": r.attempt_resume_refused,
-        "attempt_rewrote": r.attempt_rewrote, "progress": r.progress,
-        "older": r.older, "exact": r.exact, "face_gradient": r.face_gradient, "volume_weighted": r.volume_weighted,
-        "estimator": r.estimator, "precision": r.precision, "dim": r.dim, "grid": r.grid, "partitions": r.partitions,
-        "partition": r.partition, "max_concurrent": r.max_concurrent, "nsub": r.nsub, "gpu": r.gpu,
-        "sliced": r.sliced, "fields": r.fields, "merge": r.merge, "run_mode": r.run_mode,
-        "settings": r.settings(), "size_bytes": r.size_bytes,
-        "log_files": [str(p) for p in r.log_files()], "checkpoint_dir": str(r.checkpoint_dir()),
-        "void_candidate": R.void_candidate(r), "stale_reasons": [level for level, _ in R.stale_reasons(r)],
-        "custom_settings": R.custom_settings(r),
-    }
-
-
 def cc_record(r):
     """A record of lamina runs without what is only said (the levels of its notes stay)."""
     r = {k: v for k, v in r.items() if k not in ("finished_text", "attempt_cause", "progress_text", "options_text")}
     return {**r, "stale_reasons": [level for level, _ in r["stale_reasons"]]}
-
-
-def same(a, b, path="record"):
-    """Equal, floats to 1e-6 relative (a time to the microsecond)."""
-    if isinstance(a, float) or isinstance(b, float):
-        assert a is not None and b is not None, (path, a, b)
-        if math.isnan(a) and math.isnan(b):
-            return
-        assert math.isclose(a, b, rel_tol=1e-9, abs_tol=2e-6), (path, a, b)
-    elif isinstance(a, dict) and isinstance(b, dict):
-        assert sorted(a) == sorted(b), (path, sorted(set(a) ^ set(b)))
-        for k in a:
-            same(a[k], b[k], f"{path}.{k}")
-    elif isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        assert len(a) == len(b), (path, a, b)
-        for k, (x, y) in enumerate(zip(a, b)):
-            same(x, y, f"{path}[{k}]")
-    else:
-        assert a == b, (path, a, b)
 
 
 # ------------------------------------------------------------------------------------------------ a data root
@@ -205,14 +158,18 @@ def build_root():
 ROOT, CUSTOM, LIVE = None, None, None
 
 
+def dated(r):
+    """A record whose times are seconds from when the runs were made up (build_root's 'now'), without process ids."""
+    now = (ROOT / "TNG" / "TNG100-3-Dark" / "snapdir_099" / "ps_output.runlog").stat().st_mtime
+    r = {k: round(v - now, 3) if k in ("finished", "attempt_time") and v else v for k, v in r.items()}
+    return {**r, "progress": r["progress"] and {k: v for k, v in r["progress"].items() if k != "pid"}}
+
+
 def t_scan():
     need_lamina()
-    py = [py_record(r) for r in R.scan_runs(ROOT, [CUSTOM])]
     cc = [cc_record(r) for r in lamina_json("scan", "--root", str(ROOT), "--dir", str(CUSTOM))]
-    assert [r["path"] for r in py] == [r["path"] for r in cc], ([r["path"] for r in py], [r["path"] for r in cc])
-    for a, b in zip(py, cc):
-        same(a, b, a["path"])
-    states = sorted(r["attempt"] for r in py)
+    answers.hold("runs", {r["path"]: dated(r) for r in cc})
+    states = sorted(r["attempt"] for r in cc)
     assert states == sorted(["", "", "", "killed", "killed", "resumable", "running", "failed", "failed"]), states
     by = {(r["sim"], r["prefix"], r["snap"]): r for r in cc}
     old = by[("TNG50-3-Dark", "dtfe_output", 50)]
@@ -228,8 +185,7 @@ def t_scan():
 
 
 def t_longer_prefixes():
-    """The files of 'ps_output' beside other sets whose prefixes start with its name and a dot: each run lists its own. (The
-    Python reader takes every '<prefix>.*'.)"""
+    """The files of 'ps_output' beside other sets whose prefixes start with its name and a dot: each run lists its own."""
     need_lamina()
     d = TMP / "prefixes" / "TNG50" / "TNG50-3-Dark" / "snapdir_099"
     own = {"ps_output": ["a_den", "causticClass", "a_phi", "voids_gatenone.csv", "v5"], "ps_output.v2": ["a_den", "a_vel"],
@@ -272,11 +228,14 @@ def t_kinds():
 def t_log():
     need_lamina()
     log = ROOT / "TNG" / "TNG100-3-Dark" / "snapdir_099" / "ps_output.runlog"
-    a = py_record(R.parse_runlog(log, "TNG100-3-Dark", 99))
     b = cc_record(lamina_json("log", str(log), "--sim", "TNG100-3-Dark", "--snap", "99"))
-    same(a, b)
+    answers.hold("one log", dated(b))
     assert b["exact"] and b["gpu"] and b["partitions"] == 8 and b["merge"] == "completion-order", b
     assert b["fields"] == ["density", "velocity", "divergence"] and b["settings"]["alpha_shape"] == 1.5, b
+    # the log's UTC time in the local time of one who reads it: an hour on in a zone an hour ahead
+    there = lamina_json("log", str(log), "--sim", "TNG100-3-Dark", env={**os.environ, "TZ": "CET-1"})
+    hour = [datetime.fromisoformat(x["build_time"]) for x in (there, b)]
+    assert hour[0] - hour[1] == timedelta(hours=1), hour
     # '--gpu' in the log of a version without the GPU deposit: a run of the CPU
     now = TMP / "without" / "ps_output.runlog"
     said = "the GPU deposit was removed: this runs on the CPU"
@@ -320,10 +279,8 @@ def t_diagnose_words():
 
 def t_diagnose():
     need_lamina()
-    for text, codes in DIAG:
-        want = [d.action for d in R.diagnose(text, codes)]
-        got = [d["action"] for d in diagnosed(text, codes)]
-        assert got == want, (text[:60], codes, got, want)
+    got = [[d["action"] for d in diagnosed(text, codes)] for text, codes in DIAG]
+    answers.hold("a way out", [[text[-60:], codes, actions] for (text, codes), actions in zip(DIAG, got)])
 
 
 def t_table():
@@ -585,13 +542,13 @@ def t_app_asleep():
 
 try:
     ROOT, CUSTOM, LIVE = build_root()
+    answers = Answers("py_lamina_runs_test", TMP)
     words = AppGolden("py_lamina_runs_test", TMP, mask=[(r"(?<!built )\d{4}-\d\d-\d\d \d\d:\d\d", "<time>")])
-    check("lamina runs scan == results.scan_runs, every field of every record", t_scan,
-          windows="the made-up runs carry POSIX process ids, which the launcher's Python reference and lamina read differently there (a live check of a pid that never ran)")
-    check("lamina runs log == results.parse_runlog", t_log)
+    answers.check("lamina runs scan: every field of every record", t_scan, windows="the made-up runs carry POSIX process ids")
+    answers.check("lamina runs log: one log read alone", t_log)
     check("lamina runs: a run's files without those of a longer prefix ('ps_output' beside 'ps_output.v2')", t_longer_prefixes)
     words.check("lamina runs: the note on tetrahedron masses for TNG's boxes, not for a twin's run", t_kinds, windows=None)
-    check("lamina runs diagnose: the action of results.diagnose (log tails, exit codes)", t_diagnose)
+    answers.check("lamina runs diagnose: what to do (log tails, exit codes)", t_diagnose)
     words.check("what lamina runs diagnose says of them", t_diagnose_words)
     check("lamina runs: the table", t_table)
     words.check("lamina-app's Runs tab: the runs of lamina runs scan, and what the tab and the table say of them", t_app_runs_tab)

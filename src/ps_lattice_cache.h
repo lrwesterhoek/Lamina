@@ -79,7 +79,7 @@ inline bool eligible(User_options const &u)
 {
 #if defined(PHASE_SPACE) && NO_DIM==3
     return u.psElements != "delaunay" and not u.tessellationCacheDir.empty() and u.periodic and not u.regionOn
-        and u.poisson == 0 and u.randomSample < Real(0.) and not u.transformToRedshiftSpaceOn and not u.interlace
+        and u.poisson == 0 and u.randomSample < Real(0.) and not u.interlace
         and not u.redshiftConeOn and ( u.inputFileType == 101 or u.inputFileType == 105 )
         and Env::integer( "LAMINA_LATTICE_CACHE", 1 ) != 0;
 #else

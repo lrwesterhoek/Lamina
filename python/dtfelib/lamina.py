@@ -76,6 +76,11 @@ def read_table(path) -> dict:
         return read(f)
 
 
+def names(t, key) -> list:
+    """A table's dataset of names, as str."""
+    return [x.decode() if isinstance(x, bytes) else str(x) for x in t[key]]
+
+
 def grid_root(path) -> Path:
     """What names one set of grids: a snapshot folder's PS-DTFE set when it has one, else its DTFE set ('<folder>/ps_output'
     or '<folder>/output'); any other path as it is (a set's own '<folder>/<prefix>')."""
@@ -175,7 +180,7 @@ def catalogue_path(stderr: str):
 
 
 def read_catalogue(path) -> dict:
-    """A catalogue lamina wrote, as the Python pipeline's catalogue dict: its 'voids' columns by name (the yes/no
+    """A catalogue lamina wrote, as a dict: its 'voids' columns by name (the yes/no
     columns as booleans), the frame ('cell_mpc', 'n_grid', 'box_mpc') and the settings it was built with as '@name'."""
     import h5py
     import numpy as np
@@ -193,59 +198,24 @@ def read_catalogue(path) -> dict:
     return cat
 
 
-def voids_of(products, sigma_cells: float | None = None, say=print) -> dict:
-    """The void catalogue of a pipeline.SnapshotProducts from lamina ('lamina voids' on its grids with this process's
-    smoothing and gate, catalogue_args; reused while grid and settings match), in the Python catalogue's form
-    (read_catalogue). The figure scripts take their voids from here instead of products.voids(). 'sigma_cells': another
-    smoothing in cells, with this process's footprint (as pipeline.build_void_catalog at that smoothing)."""
-    from . import config
-    p = products
-    method = getattr(p.fs, "method", None) or p.method
-    cat_args = catalogue_args()
-    if sigma_cells is not None:
-        gate = cat_args[cat_args.index("--gate"):] if "--gate" in cat_args else []
-        cat_args = ["--smooth-cells", repr(float(sigma_cells)), "--footprint", str(int(config.FOOTPRINT_SIZE))] + gate
-    if not has_grids(p.sim, p.snapshot, method, p.prefix, p.data_root):
-        raise FileNotFoundError(f"no {method} density grid in snapshot {p.snapshot} of {p.sim}")
-    args = output_args(p.sim, p.snapshot, method, p.prefix, p.data_root) + cat_args
-    if int(getattr(p, "coarsen", 1)) > 1:
-        args += ["--coarsen", str(int(p.coarsen))]
-    err = run("voids", *args, say=say)
-    path = catalogue_path(err)
-    if path is None:
-        raise RuntimeError("lamina voids named no catalogue file")
-    return read_catalogue(path)
-
-
-def output_of(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None, coarsen: int = 1):
-    """An output as voids_of / export_of take it, named the way the figure scripts name one (no grids read)."""
-    from types import SimpleNamespace
-    return SimpleNamespace(sim=sim, snapshot=f"{int(snap):03d}", method=method, prefix=prefix, data_root=root,
-                           coarsen=int(coarsen), fs=SimpleNamespace(method=method))
-
-
-def export_of(products, out_dir, formats=("csv", "hdf5"), stem: str | None = None, say=print) -> tuple[list, int]:
-    """The void catalogue of an output (output_of, or anything with its attributes) written for other programs
-    ('lamina export' on its grids with this process's smoothing and gate, catalogue_args): <stem>.csv and/or <stem>.h5
-    under out_dir, one row per void with the units of its columns and the settings the catalogue was built with.
-    Returns (paths, number of voids); no formats writes nothing and runs nothing ([], 0)."""
+def export_of(sim: str, snap, method: str, prefix, out_dir, formats=("csv", "hdf5"), stem: str | None = None,
+              say=print) -> tuple[list, int]:
+    """The void catalogue of an output written for other programs ('lamina export' on its grids with this process's
+    smoothing and gate, catalogue_args): <stem>.csv and/or <stem>.h5 under out_dir, one row per void with the units of
+    its columns and the settings the catalogue was built with. Returns (paths, number of voids); no formats writes
+    nothing and runs nothing ([], 0)."""
     import h5py
-    p = products
     formats = tuple(formats)
     bad = [f for f in formats if f not in ("csv", "hdf5", "h5")]
     if bad:
         raise ValueError(f"unknown export format {bad[0]!r} (csv, hdf5)")
     if not formats:
         return [], 0
-    method = getattr(p.fs, "method", None) or p.method
-    if not has_grids(p.sim, p.snapshot, method, p.prefix, p.data_root):
-        raise FileNotFoundError(f"no {method} density grid in snapshot {p.snapshot} of {p.sim}")
+    if not has_grids(sim, snap, method, prefix):
+        raise FileNotFoundError(f"no {method} density grid in snapshot {snap} of {sim}")
     csv, h5 = "csv" in formats, bool({"hdf5", "h5"} & set(formats))
-    args = output_args(p.sim, p.snapshot, method, p.prefix, p.data_root) + catalogue_args()
-    if int(getattr(p, "coarsen", 1)) > 1:
-        args += ["--coarsen", str(int(p.coarsen))]
-    args += ["-o", str(out_dir), "--format", "both" if csv and h5 else "csv" if csv else "hdf5"]
-    err = run("export", *args, *(["--stem", stem] if stem else []), say=say)
+    err = run("export", *output_args(sim, snap, method, prefix), *catalogue_args(), "-o", str(out_dir), "--format",
+              "both" if csv and h5 else "csv" if csv else "hdf5", *(["--stem", stem] if stem else []), say=say)
     last = [ln for ln in err.splitlines() if ln.startswith("lamina export: ") and " voids -> " in ln]
     if not last:
         raise RuntimeError("lamina export named no file")

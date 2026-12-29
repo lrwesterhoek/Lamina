@@ -159,10 +159,8 @@ static inline void psNormalizeMoments(PSPassCtx const &passCtx, PSGridsCtx const
                     if (haveVel)                 quantities->velocity[i]          *= inv;   // <v>
                     if (field.velocity_gradient) quantities->velocity_gradient[i] *= inv;
                     if (face)                    quantities->psFaceGradientCell( i );
-#ifdef SCALAR
                     if (field.scalar)            quantities->scalar[i]            *= inv;
                     if (field.scalar_gradient)   quantities->scalar_gradient[i]   *= inv;
-#endif
                     // (the dispersion is closed out in its own pass below: it is mass-weighted, against its own
                     //  mean and normalizer, while 'velocity' here is the volume-weighted mean)
                 }
@@ -310,7 +308,7 @@ static inline void psExportStreams(PSPassCtx const &passCtx, PSGridsCtx const &g
     // clears it where '.streams' already reads multi-stream), bit 2 = the mass flag (a never-sampled tet deposited here).
     // The degree-1 argument behind bit 1 needs the periodic box's complete sheet; a non-periodic sheet has an edge whose image
     // can overlap without folding, so there bit 1 keeps the conservative mass flag as well.
-    // ('--ps-no-diagnostics': not written; the tet-touch count below: User_options::psTetTouchOut)
+    // ('--ps-no-diagnostics': not written)
     bool const diagnostics = not userOptions.psNoDiagnostics;
     if ( diagnostics )
     {
@@ -325,8 +323,7 @@ static inline void psExportStreams(PSPassCtx const &passCtx, PSGridsCtx const &g
     }
 
     // --exact: also export the raw integer tet-touch count ('.tetTouch'): tetrahedra with a nonzero intersection with the cell.
-    // A geometric diagnostic, NOT a stream count and not comparable to the sampled deposit's '.streams'. A --grid-window run's,
-    // or a whole-box run's with --ps-tet-touch (User_options::psTetTouchOut).
+    // A geometric diagnostic, NOT a stream count and not comparable to the sampled deposit's '.streams': '--ps-diagnostics' alone.
     if ( psExact and userOptions.psTetTouchOut() )
     {
         quantities->tet_touch.resize(totalGrid);

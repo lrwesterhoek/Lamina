@@ -22,10 +22,10 @@
 #include "../memory_budget.h"
 #include "../posix_compat.h"
 
-#include "../analysis/explore_data.h"
-#include "../analysis/explore_server.h"
-#include "../analysis/machine.h"
-#include "../analysis/util.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_server.h"
+#include "../analysis/runs/machine.h"
+#include "../analysis/base/util.h"
 #include "explore_rows.h"
 #include "explore_server_ui.h"
 #include "explore_voids_ui.h"
@@ -227,7 +227,7 @@ std::optional<ex::Plane> zoom_field_plane(const ZoomShot& s, const std::string& 
 }
 
 // ------------------------------------------------------------------------------------------------ ZoomPanel
-ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner) : QObject(owner), owner_(owner) {
+ZoomPanel::ZoomPanel(QFormLayout* form, QWidget* owner) : QObject(owner), owner_(owner), form_(form) {
     kinds_ = new QButtonGroup(this);
     view_ = new QRadioButton(kZoomViewText);
     point_ = new QRadioButton(kZoomPointText);
@@ -240,7 +240,7 @@ ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner) : QObject(owner), owner_(ow
         kinds_->addButton(b);
         krow->addWidget(b);
     }
-    v->addLayout(krow);
+    form->addRow(krow);
     auto* zrow = new WrapRow;
     res_ = new SideBox;
     res_->setRange(64, 4096);
@@ -251,15 +251,12 @@ ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner) : QObject(owner), owner_(ow
     zrow->addWidget(res_);
     evaluate_ = new QPushButton("Evaluate");
     zrow->addWidget(evaluate_);
-    v->addLayout(zrow);
-    nested_rows_ = new QWidget;
-    nested_rows_->hide();
-    v->addWidget(nested_rows_);
+    form->addRow(zrow);
     state_ = new QLabel;
     state_->setWordWrap(true);
     state_->setStyleSheet("color: gray");
     state_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    v->addWidget(state_);
+    form->addRow(state_);
     state_->hide();
     tick_ = new QTimer(this);
     tick_->setInterval(200);
@@ -286,18 +283,16 @@ void ZoomPanel::chosen() {
     if (on_choice) on_choice();
 }
 
-void ZoomPanel::add_nested(QLayout* rows, QLabel* line) {
-    rows->setContentsMargins(0, 0, 0, 0);
-    nested_rows_->setLayout(rows);
-    nested_line_ = line;
+void ZoomPanel::add_nested(const QString& label, QLayout* row, QLabel* line) {
+    form_->addRow(label, nested_row_ = row);
+    form_->setRowVisible(row, false);
+    form_->addRow(nested_line_ = line);
     line->hide();
-    auto* v = qobject_cast<QVBoxLayout*>(nested_rows_->parentWidget()->layout());
-    v->insertWidget(v->indexOf(state_) + 1, line);
 }
 
 void ZoomPanel::set_nested(bool on) {
     nested_ = on;
-    nested_rows_->setVisible(on);
+    if (nested_row_) form_->setRowVisible(nested_row_, on);
     state_->setVisible(!on && !state_->text().isEmpty());
     if (nested_line_) nested_line_->setVisible(on && !nested_line_->text().isEmpty());
 }
@@ -604,7 +599,7 @@ void ZoomPanel::drop_point_memo() {
         it = it->second->exact ? std::next(it) : memo_.erase(it);
 }
 
-// explore_zoom._dragged's point branch and _point_zoom: the region from the loaded tessellation (loaded first when it
+// the region from the loaded tessellation (loaded first when it
 // can be without asking), from memory when it was evaluated a moment ago
 void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegion& z, int step,
                       std::optional<ZoomColours> colours) {

@@ -1,11 +1,6 @@
 // Explore's presets for the zooms (explore_presets_ui.h): the walls between voids one after another on the map, the lowest
 // first, and the nested zoom from the whole slice down to the fold at the edge of a wall inside a void. Where they look:
-// analysis/void_targets.h.
-#include <QComboBox>
-#include <QLabel>
-#include <QPushButton>
-#include <QSpinBox>
-
+// analysis/explore/void_targets.h.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -15,16 +10,20 @@
 #include <set>
 #include <thread>
 
-#include "../analysis/explore_data.h"
-#include "../analysis/explore_slice.h"
-#include "../analysis/explore_voids.h"
-#include "../analysis/presets3d.h"
-#include "../analysis/run_layout.h"
-#include "../analysis/void_tables.h"
-#include "../analysis/void_targets.h"
-#include "explore_answer_ui.h"
-#include "explore_canvas.h"
+#include <QComboBox>
+#include <QLabel>
+#include <QPushButton>
+#include <QSpinBox>
+
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_voids.h"
+#include "../analysis/runs/run_layout.h"
+#include "../analysis/voids/void_tables.h"
+#include "../analysis/explore/void_targets.h"
+#include "explore_layers.h"
 #include "explore_grid_ui.h"
+#include "explore_map.h"
+#include "explore_map_titles.h"
 #include "explore_presets_ui.h"
 #include "explore_rows.h"
 #include "explore_server_ui.h"
@@ -32,7 +31,7 @@
 #include "explore_tables.h"
 #include "explore_voids_ui.h"
 #include "explore_zoom_ui.h"
-#include "widgets.h"
+#include "text.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
@@ -60,7 +59,7 @@ std::string box_why(const ex::OutputSet& o) {
 }
 }  // namespace
 
-struct ExploreControls::ZoomPresets {
+struct MapPresets::ZoomPresets {
     explicit ZoomPresets(ExploreControls& c) : x(c) {}
     ~ZoomPresets() {
         stop = true;
@@ -80,7 +79,7 @@ struct ExploreControls::ZoomPresets {
     int64_t n = 1;
     std::set<int> known;                         // the map's zoom steps (their ids) that were there before it, or are its own
     void take_before(bool for_nested) {
-        before = Before{x.current_, x.slice_kept(), for_nested ? std::optional(opening) : std::nullopt};
+        before = Before{x.current_, x.steps_->slice_kept(), for_nested ? std::optional(opening) : std::nullopt};
         axis = index = -1;
         known.clear();
         for (const ZoomStep& s : x.zoom_->steps()) known.insert(s.id);
@@ -108,7 +107,7 @@ struct ExploreControls::ZoomPresets {
     QPushButton *previous = nullptr, *next = nullptr;
     void forget_walls() { read = {}, table.clear(), of.reset(), walls.clear(), at = 0, picked.reset(); }
     const tg::Wall* wall() const {
-        const bool on = x.preset_on_ && x.preset_on_->id == kWalls;
+        const bool on = x.presets_->preset_on_ && x.presets_->preset_on_->id == kWalls;
         return on && of && of == x.current_ && at < walls.size() ? &walls[at] : nullptr;
     }
     // ... where the slice shows it: across its axis, between the two centres
@@ -158,26 +157,26 @@ struct ExploreControls::ZoomPresets {
 };
 
 // ---- both
-void ExploreControls::ZoomPresets::put_back() {
+void MapPresets::ZoomPresets::put_back() {
     const auto b = std::exchange(before, std::nullopt);
-    if (!b || !x.preset_back_ || !x.current_) return;
+    if (!b || !x.presets_->preset_back_ || !x.current_) return;
     const auto& steps = x.zoom_->steps();
     const bool zoomed_since = std::any_of(steps.begin(), steps.end(), [this](const ZoomStep& s) { return !known.count(s.id); });
-    if (axis >= 0 && !zoomed_since) b->slice(x.preset_slice_);
-    x.preset_zoomed_ = axis >= 0 && zoomed_since;
+    if (axis >= 0 && !zoomed_since) b->slice(x.presets_->preset_slice_);
+    x.presets_->preset_zoomed_ = axis >= 0 && zoomed_since;
     if (!b->nested) return;
     GridPanel::NestedLook look = *b->nested;
     const bool flat = x.current_->dim != 3;      // (none there: kept for the next output with slices)
     // (squares of another slice axis would start over in the panels: those are left first, as they were not open before)
-    if (x.picture() == Picture::nested && (flat || (!look.squares.empty() && look.axis != x.axis_->currentIndex()))) x.show_picture(Picture::map);
+    if (x.steps_->picture() == Picture::nested && (flat || (!look.squares.empty() && look.axis != x.axis_->currentIndex()))) x.steps_->show_picture(Picture::map);
     x.grid_->set_nested(look);
 }
 
 // ---- the walls between voids
-void ExploreControls::ZoomPresets::read_table(const std::string& file) {
+void MapPresets::ZoomPresets::read_table(const std::string& file) {
     read = {file, "", nullptr};
     const auto got = std::make_shared<Read>(read);
-    x.preset_read([got] {
+    x.presets_->preset_read([got] {
         try {
             got->tree = ex::tables::read_tree(got->file);
         } catch (const std::exception& e) {
@@ -186,12 +185,12 @@ void ExploreControls::ZoomPresets::read_table(const std::string& file) {
     }, [this, got] {
         if (read.file != got->file) return;
         read = *got;
-        if (x.preset_on_ && x.preset_on_->id == kWalls && x.preset_on_->waiting) x.preset_place();
+        if (x.presets_->preset_on_ && x.presets_->preset_on_->id == kWalls && x.presets_->preset_on_->waiting) x.presets_->preset_place();
     });
 }
 
-ViewPreset::Placed ExploreControls::ZoomPresets::place_wall() {
-    if (x.picture() != Picture::map) return {"", true};              // (when the map is back)
+ViewPreset::Placed MapPresets::ZoomPresets::place_wall() {
+    if (x.steps_->picture() != Picture::map) return {"", true};              // (when the map is back)
     const auto asked = x.tables_->tree(x.current_, sigma());
     if (!table.empty() && (asked.file != table || of != x.current_)) {
         forget_walls();
@@ -237,40 +236,40 @@ ViewPreset::Placed ExploreControls::ZoomPresets::place_wall() {
     return "void " + std::to_string(*pick) + " has no such wall";
 }
 
-void ExploreControls::ZoomPresets::go(size_t k) {
-    const auto its = x.by_preset();
+void MapPresets::ZoomPresets::go(size_t k) {
+    const auto its = x.presets_->by_preset();
     at = k;
     const tg::Wall& w = walls[k];
     const double box = x.current_->length()[0];
     if (x.zoom_->running() && !x.zoom_->carrying()) x.zoom_->cancel();
     slice(w.axis, std::clamp<int64_t>(int64_t(std::floor(w.at[size_t(w.axis)] / box * double(x.current_->n))), 0, x.current_->n - 1));
-    x.drop_kept_zoom();
+    x.steps_->drop_kept_zoom();
     const ex::Square q = tg::window(w, box);
     x.zoom_->set_at(0);
     x.zoom_->add_step({q[0], 1 - q[3], q[1], 1 - q[2]}, nullptr);
     known.insert(x.zoom_->step()->id);
-    x.show_step();
+    x.steps_->show_step();
     say();
     x.voids_redraw();
     if (x.shown_ && !x.zoom_->shown()) x.say_title(*x.shown_);       // (the slice may be the one shown)
 }
 
 // the files of the output shown were read again: with the same grids and voids what is shown stays
-void ExploreControls::ZoomPresets::again() {
+void MapPresets::ZoomPresets::again() {
     const auto same = [&](const std::shared_ptr<const ex::OutputSet>& o) { return o && o->root == x.current_->root; };
-    if (x.preset_on_->id == kWalls && same(of) && x.tables_->tree(x.current_, sigma()).file == table) {
+    if (x.presets_->preset_on_->id == kWalls && same(of) && x.tables_->tree(x.current_, sigma()).file == table) {
         of = x.current_;
         x.voids_redraw();
         if (x.shown_) x.say_title(*x.shown_);
-    } else if (x.preset_on_->id == kFold && same(circle_of) && x.voids_->shown_key() == circle_key) {
+    } else if (x.presets_->preset_on_->id == kFold && same(circle_of) && x.voids_->shown_key() == circle_key) {
         circle_of = x.current_;
         x.grid_->refresh();
     } else {
-        x.preset_place();
+        x.presets_->preset_place();
     }
 }
 
-std::optional<MarkLayer> ExploreControls::ZoomPresets::marks(const SliceGeom& g) const {
+std::optional<MarkLayer> MapPresets::ZoomPresets::marks(const SliceGeom& g) const {
     const tg::Wall* w = wall_on(g.axis, g.position, g.half);
     if (!w || g.compared) return std::nullopt;
     const auto lo = of->lo();
@@ -287,7 +286,7 @@ std::optional<MarkLayer> ExploreControls::ZoomPresets::marks(const SliceGeom& g)
     return m;
 }
 
-QWidget* ExploreControls::wall_row() {
+QWidget* MapPresets::wall_row() {
     auto& z = *zoom_presets_;
     z.row = new QWidget;
     auto* h = new WrapRow;
@@ -298,23 +297,27 @@ QWidget* ExploreControls::wall_row() {
     h->addWidget(z.previous);
     h->addWidget(z.next);
     h->addWidget(z.count);
-    connect(z.previous, &QPushButton::clicked, this, [&z] { if (z.wall() && z.at > 0) z.go(z.at - 1); });
-    connect(z.next, &QPushButton::clicked, this, [&z] { if (z.wall() && z.at + 1 < z.walls.size()) z.go(z.at + 1); });
+    QObject::connect(z.previous, &QPushButton::clicked, &c_, [&z] { if (z.wall() && z.at > 0) z.go(z.at - 1); });
+    QObject::connect(z.next, &QPushButton::clicked, &c_, [&z] { if (z.wall() && z.at + 1 < z.walls.size()) z.go(z.at + 1); });
     z.row->setVisible(false);
     return z.row;
 }
 
-QWidget* ExploreControls::wall_widget(const std::string& name) const {
+QWidget* MapPresets::wall_widget(const std::string& name) const {
     const auto& z = *zoom_presets_;
     return name == "wall_previous" ? z.previous : name == "wall_next" ? z.next : name == "wall_count" ? static_cast<QWidget*>(z.count) : nullptr;
 }
 
-std::string ExploreControls::wall_title(int axis, double position, double half) const {
+std::string MapPresets::wall_title(int axis, double position, double half) const {
     const tg::Wall* w = zoom_presets_->wall_on(axis, position, half);
     return w ? " · wall: " + number("%.3g", w->ratio) + " × centre, smoothed " + number("%.2g", zoom_presets_->sigma()) + " Mpc" : "";
 }
 
-std::string ExploreControls::wall_line() const {
+std::string MapPresets::wall_title(const MapResult& r) const {
+    return wall_title(r.req.axis, slice_centre(r), 0.5 * double(slab_cells(r)) * r.req.out->cell(r.req.axis, slab_grid(r)));
+}
+
+std::string MapPresets::wall_line() const {
     const tg::Wall* w = zoom_presets_->wall();
     return w && w->angle > kOutOfSlice ? "line of centres " + number("%.0f", w->angle) + "° out of the slice" : "";
 }
@@ -322,7 +325,7 @@ std::string ExploreControls::wall_line() const {
 // ---- the fold in a void
 // the void chosen, else the largest ones that leave some of the box around them and do not lie across its edge: the first
 // with a folded wall inside is shown
-std::vector<int64_t> ExploreControls::ZoomPresets::voids_of(const ex::VoidCatalogue& c) const {
+std::vector<int64_t> MapPresets::ZoomPresets::voids_of(const ex::VoidCatalogue& c) const {
     if (const auto row = x.voids_->picked_row()) return {*row};
     std::vector<int64_t> good;
     for (size_t k = 0; k < c.size(); k++) {
@@ -337,12 +340,12 @@ std::vector<int64_t> ExploreControls::ZoomPresets::voids_of(const ex::VoidCatalo
     }
     std::stable_sort(good.begin(), good.end(), [&](int64_t a, int64_t b) { return c.r_v[size_t(a)] > c.r_v[size_t(b)]; });
     if (good.size() > 12) good.resize(12);
-    if (const auto row = good.empty() ? x.preset_void() : std::nullopt) good.push_back(*row);
+    if (const auto row = good.empty() ? x.presets_->preset_void() : std::nullopt) good.push_back(*row);
     return good;
 }
 
-ViewPreset::Placed ExploreControls::ZoomPresets::place_fold() {
-    if (x.picture() != Picture::nested) return {"", true};           // (when the nested zoom is back)
+ViewPreset::Placed MapPresets::ZoomPresets::place_fold() {
+    if (x.steps_->picture() != Picture::nested) return {"", true};           // (when the nested zoom is back)
     const auto cat = x.voids_->shown_catalogue();
     const auto rows = cat ? voids_of(*cat) : std::vector<int64_t>();
     if (rows.empty()) return "no voids here";
@@ -366,7 +369,7 @@ ViewPreset::Placed ExploreControls::ZoomPresets::place_fold() {
     return "no folded wall inside void " + std::to_string(rows[0]);
 }
 
-void ExploreControls::ZoomPresets::find(const std::string& key, const std::array<double, 3>& centre, double radius) {
+void MapPresets::ZoomPresets::find(const std::string& key, const std::array<double, 3>& centre, double radius) {
     if (!finding.empty()) {                      // (one at a time: the one going ends early, and this one is asked for again)
         if (finding != key) stop = true;
         return;
@@ -390,13 +393,13 @@ void ExploreControls::ZoomPresets::find(const std::string& key, const std::array
             finding.clear();
             if (!stop) found.push_front(f);
             if (found.size() > 64) found.pop_back();
-            if (x.preset_on_ && x.preset_on_->id == kFold && x.preset_on_->waiting) x.preset_place();
+            if (x.presets_->preset_on_ && x.presets_->preset_on_->id == kFold && x.presets_->preset_on_->waiting) x.presets_->preset_place();
         }, Qt::QueuedConnection);
     });
 }
 
 // the four panels: the whole slice, the void, the wall inside it, the fold at its edge ('fold' null: the void alone)
-void ExploreControls::ZoomPresets::show_fold(const tg::Fold* fold, const ex::VoidCatalogue& c, int64_t row) {
+void MapPresets::ZoomPresets::show_fold(const tg::Fold* fold, const ex::VoidCatalogue& c, int64_t row) {
     void_shown = row;
     circle = std::make_shared<const ex::VoidSet>(ex::void_set(c, {row}, "sphere", false));
     circle_of = x.current_, circle_key = x.voids_->shown_key();
@@ -433,7 +436,7 @@ void ExploreControls::ZoomPresets::show_fold(const tg::Fold* fold, const ex::Voi
 }
 
 // the streams in their own colours, and the circle of the void on the panel that shows it
-void ExploreControls::ZoomPresets::dress(GridRequest& q) const {
+void MapPresets::ZoomPresets::dress(GridRequest& q) const {
     if (!q.zoom) return;                         // (the figure grid)
     for (size_t k = 0; k < q.panels.size(); k++) {
         auto& p = q.panels[k];
@@ -451,14 +454,14 @@ void ExploreControls::ZoomPresets::dress(GridRequest& q) const {
 }
 
 // a click on the box or the void of the nested zoom: the void there, the smallest whose circle holds the place
-bool ExploreControls::fold_click(double x, double y) {
-    const auto cat = voids_->shown_catalogue();
-    const auto place = grid_->zoom_on() ? grid_->place_at(x, y) : std::nullopt;
-    if (!preset_on_ || preset_on_->id != kFold || !cat || !place || place->first > 1 || !current_) return false;
-    const int axis = panels_axis();
+bool MapPresets::fold_click(double x, double y) {
+    const auto cat = c_.voids_->shown_catalogue();
+    const auto place = c_.grid_->zoom_on() ? c_.grid_->place_at(x, y) : std::nullopt;
+    if (!preset_on_ || preset_on_->id != kFold || !cat || !place || place->first > 1 || !c_.current_) return false;
+    const int axis = c_.panels_axis();
     const auto rest = ex::rest_axes(axis);
     std::array<double, 3> at{};
-    at[size_t(axis)] = current_->lo()[size_t(axis)] + (index_->value() + 0.5) * current_->cell(axis);
+    at[size_t(axis)] = c_.current_->lo()[size_t(axis)] + (c_.index_->value() + 0.5) * c_.current_->cell(axis);
     at[size_t(rest[0])] = place->second[0], at[size_t(rest[1])] = place->second[1];
     std::optional<int64_t> best;
     for (size_t k = 0; k < cat->size(); k++) {
@@ -467,28 +470,28 @@ bool ExploreControls::fold_click(double x, double y) {
         for (size_t a = 0; a < 3; a++) d2 += std::pow(std::remainder(at[a] - cat->centres[k][a], cat->box), 2);
         if (d2 < cat->r_v[k] * cat->r_v[k] && (!best || cat->r_v[k] < cat->r_v[size_t(*best)])) best = int64_t(k);
     }
-    if (best) voids_->pick_row(*best);
+    if (best) c_.voids_->pick_row(*best);
     return best.has_value();
 }
 
-void ExploreControls::zooms_again() { zoom_presets_->again(); }
+void MapPresets::zooms_again() { zoom_presets_->again(); }
 
 // the nested zoom before the preset that has it now
-void ExploreControls::zooms_along(const std::shared_ptr<const ex::OutputSet>& from, const std::array<std::string, 2>& was) {
-    if (auto& b = zoom_presets_->before; b && b->nested) grid_->go_along(*b->nested, {from, current_, was, preset_on_->shown}, preset_on_->led);
+void MapPresets::zooms_along(const std::shared_ptr<const ex::OutputSet>& from, const std::array<std::string, 2>& was) {
+    if (auto& b = zoom_presets_->before; b && b->nested) c_.grid_->go_along(*b->nested, {from, c_.current_, was, preset_on_->shown}, preset_on_->led);
 }
 
-void ExploreControls::zooms_turned() {
+void MapPresets::zooms_turned() {
     if (auto& b = zoom_presets_->before; b && b->nested) b->nested->squares.clear();
 }
 
-void ExploreControls::zooms_before() { zoom_presets_->opening = grid_->nested_look(); }
+void MapPresets::zooms_before() { zoom_presets_->opening = c_.grid_->nested_look(); }
 
-void ExploreControls::zooms_wait(bool searching) { zoom_presets_->say(searching ? "Finding the voids…" : ""); }
+void MapPresets::zooms_wait(bool searching) { zoom_presets_->say(searching ? "Finding the voids…" : ""); }
 
-bool ExploreControls::folds_busy() const { return !zoom_presets_->finding.empty(); }
+bool MapPresets::folds_busy() const { return !zoom_presets_->finding.empty(); }
 
-json::value ExploreControls::zoom_presets_dump() const {
+json::value MapPresets::zoom_presets_dump() const {
     const auto& z = *zoom_presets_;
     json::object d{{"line", z.row->isHidden() ? "" : ss(z.count->text())}};
     const auto vec = [](const auto& v) {
@@ -503,7 +506,7 @@ json::value ExploreControls::zoom_presets_dump() const {
     if (preset_on_ && preset_on_->id == kFold && z.void_shown) {
         json::object f{{"void", *z.void_shown}};
         for (const auto& e : z.found)
-            if (e.fold && e.key == voids_->shown_key() + "|" + std::to_string(*z.void_shown)) {
+            if (e.fold && e.key == c_.voids_->shown_key() + "|" + std::to_string(*z.void_shown)) {
                 f["axis"] = e.fold->axis, f["index"] = e.fold->index, f["cells"] = e.fold->cells;
                 f["wall"] = vec(e.fold->wall), f["edge"] = vec(e.fold->edge);
                 f["squares"] = json::array{vec(e.fold->squares[0]), vec(e.fold->squares[1]), vec(e.fold->squares[2])};
@@ -513,19 +516,19 @@ json::value ExploreControls::zoom_presets_dump() const {
     return d;
 }
 
-void ExploreControls::add_zoom_presets(std::vector<ViewPreset>& to) {
-    zoom_presets_ = std::make_shared<ZoomPresets>(*this);
+void MapPresets::add_zoom_presets(std::vector<ViewPreset>& to) {
+    zoom_presets_ = std::make_shared<ZoomPresets>(c_);
     ZoomPresets* z = zoom_presets_.get();
-    mark_sources_["wall between voids"] = [z](const SliceGeom& g) { return z->marks(g); };
+    c_.mark_sources_["wall between voids"] = [z](const SliceGeom& g) { return z->marks(g); };
 
     ViewPreset p;
     p.id = kWalls, p.name = "Lowest wall between voids", p.menu = "zoom", p.follows = true;
     p.needs = {"density"};
-    p.why = [this] { return box_why(*current_); };
+    p.why = [this] { return box_why(*c_.current_); };
     p.settings = [this, z] {
         z->take_before(false);
         z->forget_walls();
-        tables_->again();
+        c_.tables_->again();
         return json::object{{"hires", 0}, {"compare", 0}, {"field", "density"}, {"~cmap", "magma"},
                             {"~log", true}, {"~range_mode", "zoom"}, {"~thickness", 1}, {"~smooth", 0.0}};
     };
@@ -534,7 +537,7 @@ void ExploreControls::add_zoom_presets(std::vector<ViewPreset>& to) {
         z->forget_walls();
         z->say();
         z->put_back();
-        if (shown_ && picture() == Picture::map) say_title(*shown_);
+        if (c_.shown_ && c_.steps_->picture() == Picture::map) c_.say_title(*c_.shown_);
     };
     to.push_back(p);
 
@@ -542,26 +545,26 @@ void ExploreControls::add_zoom_presets(std::vector<ViewPreset>& to) {
     p.id = kFold, p.name = "Box, void, wall, fold", p.menu = "zoom", p.view = Picture::nested, p.voids = p.follows = true;
     p.needs = {"density", "streams"};
     p.why = [this] {
-        const std::string why = box_why(*current_);
-        return !why.empty() ? why : current_->has("streams") ? "" : "needs PS-DTFE's streams";
+        const std::string why = box_why(*c_.current_);
+        return !why.empty() ? why : c_.current_->has("streams") ? "" : "needs PS-DTFE's streams";
     };
     p.settings = [this, z] {
         z->take_before(true);
         z->circle.reset(), z->circle_of.reset(), z->void_shown.reset();
-        grid_->dress = [z](GridRequest& q) { z->dress(q); };
+        c_.grid_->dress = [z](GridRequest& q) { z->dress(q); };
         json::object s{{"hires", 0}, {"compare", 0}, {"field", "density"}, {"~cmap", "magma"},
                        {"~log", true}, {"~range_mode", "slice"}, {"~clip", 0.2}, {"voids", true}, {"~thickness", 1}, {"~smooth", 0.0}};
-        if (server_->why_not(*current_).empty()) s["~zoom_kind_point"] = true;
-        if (zoom_->res() > kPanelSide) s["~zoom_res"] = kPanelSide;
+        if (c_.server_->why_not(*c_.current_).empty()) s["~zoom_kind_point"] = true;
+        if (c_.zoom_->res() > kPanelSide) s["~zoom_res"] = kPanelSide;
         return s;
     };
     p.place = [z] { return z->place_fold(); };
     p.leave = [this, z] {
         z->stop = true;                          // (a search going ends by itself)
-        grid_->dress = nullptr;
+        c_.grid_->dress = nullptr;
         z->say();
         z->put_back();
-        grid_->refresh();
+        c_.grid_->refresh();
     };
     to.push_back(p);
 }

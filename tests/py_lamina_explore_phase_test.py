@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explore's preset "Wall in phase space" (src/app/explore_preset_phase.cc, phase_chart.cc, src/analysis/phase_line.cc) with
+"""Explore's preset "Wall in phase space" (src/app/explore_preset_phase.cc, phase_chart.cc, src/analysis/explore/phase_line.cc) with
 the real ./PS-DTFE on a wave along x that has folded and two across it that have not, whose streams are known (32^3 particles, a
 40 Mpc box, two wavelengths): eight voids, and two flat walls across x:
   * the wall found: its place, its thickness, square to the line; the slice and the part of it shown;
@@ -7,8 +7,8 @@ the real ./PS-DTFE on a wave along x that has folded and two across it that have
     positions gives them, to rounding; the void's own motion; the stretches of three streams where the wave folds;
   * the chart under the map, as wide as it; the line dragged; the slice moved; a part of the picture magnified; the
     tessellation gone meanwhile;
-  * a saved figure: the numbers in it, the map and the chart in line and alike in the app's drawer and plot_explore_figure.py,
-    as PNG, PDF and SVG, in Mpc/h, without margins; the picture as on screen;
+  * a saved figure: the numbers in it, the map and the chart in line, the picture against a stored one, as PNG, PDF and SVG,
+    in Mpc/h, without margins; the picture as on screen;
   * none puts back the slice, the zoom and the controls; colours changed by hand end it, and the chart goes;
   * why an output cannot have it, and a void without a wall.
 Usage:  python3 tests/py_lamina_explore_phase_test.py   (needs make PS-DTFE lamina lamina-app; exit 0 = pass)"""
@@ -21,13 +21,15 @@ from pathlib import Path
 
 import numpy as np
 
-from _app_golden import plain_env
-from _harness import REPO, Skip, app_layout, check, setup, summary
+from _answers import Answers
+from _app_golden import draw_figure, plain_env
+from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_phase_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 ROOT = TMP / "root"
+answers = Answers("py_lamina_explore_phase_test", TMP)
 RUN = ROOT / "WALL-1-Dark" / "snapdir_099" / "ps_output"
 BARE = ROOT / "BARE-1-Dark" / "snapdir_099"
 CALM = ROOT / "CALM-1-Dark" / "snapdir_099" / "ps_output"          # the same voids, nothing folded yet
@@ -72,18 +74,26 @@ def build():
     q = np.mod(q + rng.uniform(-0.05, 0.05, q.shape) * BOX / N, BOX)
     c = (np.arange(CELLS) + 0.5) * BOX / CELLS
     (nx, dx), (ny, dy), (nz, dz) = (grid_along(a, c) for a in range(3))
+    # one void a little deeper than its seven copies, and of the lines through its flat walls the one through its middle the best (three
+    # streams all along, five in the wall's middle on the others): else the machine's last digits and the order of a sort choose
+    deeper = np.ones((CELLS, CELLS, CELLS), np.float32)
+    deeper[tuple(slice(0, int((x + WAVES / 2) * CELLS / BOX)) for x in CENTRE)] = 0.98
+    middle = np.abs((c - CENTRE[0]) % WAVES - WAVES / 2) < 0.5 * BOX / CELLS
+    assert middle.sum() == 2 and (nx[middle] == 3).all(), nx
+    streams = np.einsum("i,j,k->ijk", nx + 2 * middle, ny, nz).astype(np.float32)
+    streams[tuple(int(x % BOX * CELLS / BOX) for x in CENTRE - (WAVES / 2, 0, 0))] = 3
     for d in (RUN.parent, BARE, CALM.parent):
         d.mkdir(parents=True)
     for name in ("ps_output", "output"):
         (BARE / f"{name}.gui.json").write_text(json.dumps({"box_mpc": [0, BOX, 0, BOX, 0, BOX], "grid": CELLS}))
     write_snapshot(RUN.parent / "combined_099.hdf5", 1000 * q, 1000 * np.mod(moved(q), BOX), speeds(q), 1000 * BOX, 1.0)
     for root in (RUN, BARE / "ps_output", BARE / "output"):
-        np.einsum("i,j,k->ijk", dx, dy, dz).astype(np.float32).tofile(f"{root}.a_den")
+        (deeper * np.einsum("i,j,k->ijk", dx, dy, dz)).astype(np.float32).tofile(f"{root}.a_den")
         np.zeros((CELLS, CELLS, CELLS, 3), np.float32).tofile(f"{root}.a_vel")
         if root.name == "ps_output":
-            np.einsum("i,j,k->ijk", nx, ny, nz).astype(np.float32).tofile(f"{root}.a_streams")
+            streams.tofile(f"{root}.a_streams")
     write_snapshot(CALM.parent / "combined_099.hdf5", 1000 * q, 1000 * q, speeds(q), 1000 * BOX, 1.0)
-    (np.einsum("i,j,k->ijk", dx, dy, dz) ** 0.4).astype(np.float32).tofile(f"{CALM}.a_den")
+    (deeper * np.einsum("i,j,k->ijk", dx, dy, dz) ** 0.4).astype(np.float32).tofile(f"{CALM}.a_den")
     np.zeros((CELLS, CELLS, CELLS, 3), np.float32).tofile(f"{CALM}.a_vel")
     np.ones((CELLS, CELLS, CELLS), np.float32).tofile(f"{CALM}.a_streams")
     return RUN
@@ -240,8 +250,8 @@ check("every stream on the line: number, velocity and density as scipy's tessell
 
 def in_line(im, map_row, chart_row):
     """The columns of a picture (rows as shares of its height): the wall in the map stands over the grey in the chart."""
-    row = im[int(im.shape[0] * chart_row)]
-    grey = np.flatnonzero(np.abs(row - [228, 228, 231]).max(1) < 3)
+    at = int(im.shape[0] * chart_row)
+    grey = np.flatnonzero(np.abs(im[at - 2:at + 3] - [228, 228, 231]).max((0, 2)) < 3)   # (in five rows: the curve's smoothed rim has this grey in one)
     grey = grey[grey > 0.2 * im.shape[1]]            # (right of the numbers' own greys)
     row = im[int(im.shape[0] * map_row)]
     blue = np.flatnonzero(np.abs(row - [43, 76, 140]).max(1) < 12)
@@ -266,15 +276,6 @@ def t_chart():
 check("the chart: as wide as the map, zero and every stream in it, grey where the map shows the wall", t_chart)
 
 
-def draw(folder, out, *, native):
-    if native:
-        p = subprocess.run([str(APP), "--draw-figure", str(folder), str(out)], capture_output=True, text=True, timeout=300, env=plain_env(TMP, HOME=TMP / "home"))
-    else:
-        p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_explore_figure.py"), str(folder), str(out)], capture_output=True, text=True, timeout=300)
-    assert p.returncode == 0, p.stderr[-2000:]
-    return json.loads(p.stdout.strip().splitlines()[-1])
-
-
 def t_figure():
     from PIL import Image
     k = first()
@@ -284,32 +285,22 @@ def t_figure():
         assert np.array_equal(np.load(folder / f"{name}.npy").ravel(), np.array(ph[key])), name
     assert b["title"].startswith("Wall in phase space · ") and "\n" not in b["title"], b["title"]
     assert b["phase"]["speeds"] == ph["speeds"] and b["phase"]["folded"] == ph["folded"] and b["phase"]["spacing"] == ph["spacing"]
-    pictures = {}
-    for name, opts in (("plain", {}), ("little h", {"unit": "mpc_h", "font_scale": 1.3, "width": 4.0}), ("no bars", {"colorbar": False, "title": False})):
+    def draw(name, **opts):
         (folder / "figure.json").write_text(json.dumps({**b, "options": {**b["options"], **opts}}))
-        two = []
-        for native in (True, False):
-            out = TMP / f"drawn_{name.replace(' ', '_')}_{native}.png"
-            assert not draw(folder, out, native=native)["note"], name             # (Mpc/h: the box has its h)
-            two.append(Image.open(out).convert("RGB"))
-        w, h = two[0].size
-        assert abs(two[1].size[0] / w - 1) < 0.04 and abs(two[1].size[1] / h - 1) < 0.04, (name, two[0].size, two[1].size)
-        small = [np.asarray(t.resize((w // 8, h // 8), Image.BOX)).astype(float) for t in two]
-        assert np.mean(np.abs(small[0] - small[1])) < (12 if app_layout() else 24), (name, np.mean(np.abs(small[0] - small[1])))
-        pictures[name] = [np.asarray(t).astype(int) for t in two]
-    # in each drawer's picture the grey stands right under the wall
-    for name in pictures:
-        for im in pictures[name]:
-            in_line(im, 0.2, 0.72)
+        return draw_figure(TMP, folder, TMP / f"{name}.png", HOME=TMP / "home")["note"]
+    for name, opts in (("plain", {}), ("little h", {"unit": "mpc_h", "font_scale": 1.3, "width": 4.0}), ("no bars", {"colorbar": False, "title": False})):
+        assert not draw(name, **opts), name                      # (Mpc/h: the box has its h)
+        answers.picture(name, TMP / f"{name}.png")
+        # the grey stands right under the wall
+        in_line(np.asarray(Image.open(TMP / f"{name}.png").convert("RGB")).astype(int), 0.2, 0.72)
     # without margins: the map alone, and it says so
-    (folder / "figure.json").write_text(json.dumps({**b, "options": {**b["options"], "margins": "none"}}))
-    assert [draw(folder, TMP / "bare.png", native=n)["note"] for n in (True, False)] == ["the map alone"] * 2
+    assert draw("bare", margins="none") == "the map alone"
     (folder / "figure.json").write_text(json.dumps(b))
     assert all((TMP / f"figure.{e}").stat().st_size > 5000 for e in ("png", "pdf", "svg"))
     assert (TMP / "figure.pdf").read_bytes()[:4] == b"%PDF" and "<svg" in (TMP / "figure.svg").read_text()[:2000]
 
 
-check("a saved figure: the chart's numbers, the map and the chart in line, alike in both drawers; PNG, PDF, SVG", t_figure)
+answers.check("a saved figure: the chart's numbers, the map and the chart in line; PNG, PDF, SVG", t_figure)
 
 
 def drag(by, start=0.0):

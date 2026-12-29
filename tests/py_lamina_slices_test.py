@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """'lamina slices' (the three middle slices of the density, velocity, divergence and shear magnitude plot_DTFE draws)
-against plot_DTFE's own numbers before it (tests/_dtfe_maps_ref.py: the whole cubes loaded and derived through
-dtfelib's FieldSet), on synthetic snapshot folders:
+against numpy and scipy on the whole cubes that dtfelib's FieldSet reads, on synthetic snapshot folders:
   * standard DTFE, float32 at z = 0.5 (the u-units factor), the density smoothed (the slabs round the slices give
     what the whole-cube gaussian_filter gives there): every plane equal to the last bit;
   * float64 grids with a density in physical units (divided by rho_bar), no smoothing;
   * PS-DTFE: the mean flow's divergence and shear derived from the velocity grid (to the transforms' rounding), the
     grids 'lamina meanfield' wrote and '--ps-gradient stored' (to the last bit), a mass-weighted run's arrow
     weights, a face-gradient run's own grids;
-  * --fields, a missing grid, errors; plot_DTFE.py draws the table, its arrows (--quiver-step) those of the old maps;
+  * --fields, a missing grid, errors; plot_DTFE.py draws the table, its arrows (--quiver-step) the block means of the plane;
   * the raw fields without smoothing, read once: every value as numpy's float32 or float64 of the whole cubes, with NaN
     velocities, a density in physical units, the density's slices and statistics from one read, at 1 and 3 threads;
-  * plot_PS_DTFE's raw fields (streams, dispersion, the tensor's magnitude, |v|, the cube statistics) as its old whole-cube numpy / scipy code; plot_PS_DTFE.py draws the table.
+  * plot_PS_DTFE's raw fields (streams, dispersion, the tensor's magnitude, |v|, the cube statistics) as numpy and scipy have
+    them of the whole cubes; plot_PS_DTFE.py draws the table.
 Usage:  python3 tests/py_lamina_slices_test.py      (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import io
@@ -71,27 +71,36 @@ def table(snapdir, *extra, name="t.h5"):
     return lamina.read_table(out)
 
 
-def compare(t, ref, label, approx=(), rtol=0.0):
-    """Every reference plane against the table's: equal, or within rtol for the names in 'approx'."""
-    names = {"density": "density", "velocity": "velocity", "velocity_weight": "weight", "divergence": "divergence",
-             "shear": "shear"}
-    got = sorted(k for k in t if not k.startswith("@"))
-    want = sorted(f"{names[k]}_{d}" for k in ref for d in (0, 1, 2))
+def compare(t, planes, label, approx=(), rtol=0.0):
+    """Every plane of the cubes against the table's: equal, or within rtol for the names in 'approx'."""
+    got, want = (sorted(k for k in x if not k.startswith("@")) for x in (t, planes))
     assert got == want, (label, got, want)
-    for k, planes in ref.items():
-        for d in (0, 1, 2):
-            a, b = t[f"{names[k]}_{d}"], planes[d]
-            assert a.dtype == b.dtype and a.shape == b.shape, (label, k, d, a.dtype, b.dtype, a.shape, b.shape)
-            if k in approx:
-                assert np.allclose(a, b, rtol=rtol, atol=rtol * float(np.abs(b).max())), \
-                    (label, k, d, float(np.max(np.abs(a - b)) / float(np.abs(b).max())))
-            else:
-                assert np.array_equal(a, b), (label, k, d, float(np.max(np.abs(a.astype(float) - b))))
+    for k, b in planes.items():
+        a = t[k]
+        assert a.dtype == b.dtype and a.shape == b.shape, (label, k, a.dtype, b.dtype, a.shape, b.shape)
+        off, most = np.abs(a.astype(float) - b).max(), np.abs(b).max()
+        assert np.array_equal(a, b) or k[:-2] in approx and off <= rtol * most, f"{label}: {k} off by {off / most:.1e}"
 
 
-def ref(snapdir, **kw):
-    import _dtfe_maps_ref as R
-    return R.maps(snapdir, **kw)[0]
+def middle(cube, axis):
+    return cube.take(len(cube) // 2, axis=axis)
+
+
+def cubes_of(snapdir, method, smooth=0.0, mean_field=True):
+    """The middle planes, by the table's names, of the cubes that the maps are of."""
+    from scipy.ndimage import gaussian_filter
+    from dtfelib import FieldSet
+    fs = FieldSet(snapdir, method=method)
+    density = fs.density(units="mean")
+    cubes = {"density": gaussian_filter(density, smooth, mode="wrap") if smooth else density, "velocity": fs.load("velocity")}
+    if fs.velocity_weighting[0] == "mass":
+        cubes["weight"] = density
+    if fs.has("divergence", mean_field=mean_field):
+        cubes["divergence"] = fs.load("divergence", mean_field=mean_field)
+    if fs.has("shear", mean_field=mean_field):
+        xx, xy, xz, yy, yz = np.moveaxis(fs.load("shear", mean_field=mean_field), -1, 0)
+        cubes["shear"] = np.sqrt(xx ** 2 + yy ** 2 + (-(xx + yy)) ** 2 + 2 * (xy ** 2 + xz ** 2 + yz ** 2))
+    return {f"{k}_{axis}": middle(c, axis) for k, c in cubes.items() for axis in (0, 1, 2)}
 
 
 def t_dtfe_float32():
@@ -105,7 +114,7 @@ def t_dtfe_float32():
                      "a_velShear": smooth_random(rng, n, 5, 40.0, np.float32)}, "output")
     for smooth in (2.0, 0.0, 9.0):                     # 9: the kernel wider than the box (the wrap repeats)
         t = table(d, "--estimator", "dtfe", "--smooth", repr(smooth), name=f"d{smooth}.h5")
-        compare(t, ref(d, method="dtfe", smooth=smooth), f"standard DTFE, smooth {smooth}")
+        compare(t, cubes_of(d, method="dtfe", smooth=smooth), f"standard DTFE, smooth {smooth}")
     assert t["@velocity_weighting"] == "volume" and t["@density_units"] == "mean" and t["@slice_index"] == n // 2
     assert t["@divergence_source"] == "the stored grid", t["@divergence_source"]
 
@@ -121,9 +130,9 @@ def t_float64_physical():
                      "a_velShear": smooth_random(rng, n, 5, 30.0, np.float64)}, "output")
     t = table(d, "--estimator", "dtfe", name="p64.h5")
     assert t["@density_units"] == "physical", t["@density_units"]
-    compare(t, ref(d, method="dtfe"), "float64, physical density")
+    compare(t, cubes_of(d, method="dtfe"), "float64, physical density")
     t = table(d, "--estimator", "dtfe", "--smooth", "1.5", name="p64s.h5")
-    compare(t, ref(d, method="dtfe", smooth=1.5), "float64, physical density, smoothed")
+    compare(t, cubes_of(d, method="dtfe", smooth=1.5), "float64, physical density, smoothed")
 
 
 def t_ps():
@@ -138,15 +147,15 @@ def t_ps():
          runlog="PS-DTFE run\n  grid : 32\n")            # no volume-weighting line: an older, mass-weighted run
     t = table(d, "--estimator", "ps", "--smooth", "1.0", name="mf.h5")
     assert t["@velocity_weighting"] == "mass", t["@velocity_weighting"]
-    compare(t, ref(d, method="ps", smooth=1.0), "the mean flow's derivatives", approx=("divergence", "shear"),
+    compare(t, cubes_of(d, method="ps", smooth=1.0), "the mean flow's derivatives", approx=("divergence", "shear"),
             rtol=2e-5)
     assert "FFT" in t["@divergence_source"], t["@divergence_source"]
     t = table(d, "--estimator", "ps", "--ps-gradient", "stored", name="st.h5")
-    compare(t, ref(d, method="ps", mean_field=False), "--ps-gradient stored")
+    compare(t, cubes_of(d, method="ps", mean_field=False), "--ps-gradient stored")
     p = subprocess.run([str(LAMINA), "meanfield", str(d / "ps_output")], capture_output=True, text=True)
     assert p.returncode == 0 and (d / "ps_output.a_velShearMean").is_file(), p.stderr
     t = table(d, "--estimator", "ps", name="written.h5")
-    compare(t, ref(d, method="ps"), "the written mean-field grids")
+    compare(t, cubes_of(d, method="ps"), "the written mean-field grids")
     # a face-gradient run: its own grids are the mean flow's
     f = TMP / "face" / "snapdir_050"
     make(f, n, 0.5, {"a_den": np.ones((n, n, n), np.float32), "a_vel": smooth_random(rng, n, 3, 200.0, np.float32),
@@ -156,7 +165,7 @@ def t_ps():
          runlog="  velocity moments : volume-weighted\n")
     t = table(f, "--estimator", "ps", name="face.h5")
     assert t["@velocity_weighting"] == "volume" and "face" in t["@divergence_source"], dict(t)
-    compare(t, ref(f, method="ps"), "a face-gradient run")
+    compare(t, cubes_of(f, method="ps"), "a face-gradient run")
 
 
 def t_subsets_and_errors():
@@ -277,16 +286,17 @@ def t_up_to_date():
 
 def t_arrows():
     """--quiver-step: the maps' arrows (block means of the slice's in-plane velocity, a mass-weighted run's density
-    weights, the blocks' centres, half the 95th percentile of the lengths as the scale) == the old whole-cube arrows
-    (extract_velocity_slice, block_mean_slice); plot_velocity draws them, the fastest last, none longer than ARROW_LENGTH
-    blocks, about 64 a side."""
+    weights, the blocks' centres, half the 95th percentile of the lengths as the scale); plot_velocity draws them, the fastest
+    last, none longer than ARROW_LENGTH blocks, about 64 a side."""
     need_lamina()
     from dtfelib import fieldmaps as P
     from dtfelib import FieldSet
     from dtfelib import figures as style
-    from dtfelib.gridtools import extract_2d_slice, extract_velocity_slice, block_mean_slice
     n, step = 20, 8                                             # 20 = 2 x 8 + 4: remainder blocks at the edge
     assert [P.arrow_step(m) for m in (16, 64, 256, 512, 2048)] == [1, 1, 4, 8, 32]
+    starts = np.arange(0, n, step)
+    blocks = lambda plane: np.add.reduceat(np.add.reduceat(plane, starts, axis=0), starts, axis=1)      # noqa: E731
+    centres = (starts + np.minimum(starts + step, n)) / 2 * BOX / n
     rng = np.random.default_rng(6)
     for weighted, log in ((True, "PS-DTFE run\n  grid : 20\n"), (False, "  velocity moments : volume-weighted\n")):
         d = TMP / f"arrows{int(weighted)}" / "snapdir_033"
@@ -300,13 +310,11 @@ def t_arrows():
         style.save_figure = lambda fig, path, **kw: seen.append(fig.axes[0].collections[0])
         try:
             for k in (0, 1, 2):
-                _, _, U, V = extract_velocity_slice(vel, k)              # the old plot_velocity's arrows
-                W = extract_2d_slice(den, k).T if weighted else None
-                Uq, yc, xc = block_mean_slice(U.T, step, W)
-                Vq, _, _ = block_mean_slice(V.T, step, W)
+                w = middle(den if weighted else np.ones_like(den), k).astype(float)
+                Uq, Vq = ((blocks(w * middle(vel[..., c], k)) / blocks(w)).T for c in range(3) if c != k)
                 mag = np.sqrt(Uq ** 2 + Vq ** 2)
                 for got, want, what in ((t[f"quiver_u_{k}"], Uq, "U"), (t[f"quiver_v_{k}"], Vq, "V"),
-                                        (t[f"quiver_x_{k}"], xc * BOX / n, "x"), (t[f"quiver_y_{k}"], yc * BOX / n, "y"),
+                                        (t[f"quiver_x_{k}"], centres, "x"), (t[f"quiver_y_{k}"], centres, "y"),
                                         (t[f"quiver_mag_{k}"], mag, "mag")):
                     assert np.allclose(got, want, rtol=1e-12, atol=1e-12 * np.abs(want).max()), (k, weighted, what)
                 assert abs(t[f"@quiver_scale_{k}"] - np.percentile(mag, 95) * 0.5) <= 1e-12 * np.abs(mag).max(), k
@@ -322,13 +330,11 @@ def t_arrows():
 
 
 def t_ps_raw_fields():
-    """plot_PS_DTFE's raw fields (whole cubes smoothed component by component before a magnitude, as the old script
-    did with scipy's gaussian_filter): the middle slices of streams, dispersion, the dispersion tensor's magnitude,
+    """plot_PS_DTFE's raw fields (whole cubes smoothed component by component before a magnitude): the middle slices of streams, dispersion, the dispersion tensor's magnitude,
     |v|, the cube statistics (density, streams, |v|); the script draws the table."""
     need_lamina()
     from scipy.ndimage import gaussian_filter
     from dtfelib import FieldSet
-    from dtfelib.gridtools import extract_2d_slice
     n, sm = 24, 1.5
     rng = np.random.default_rng(8)
     data = TMP / "psraw"
@@ -363,14 +369,14 @@ def t_ps_raw_fields():
     tol = 2e-6
     for stem, cube in (("streams", streams), ("velDisp", disp), ("velDispMag", dmag), ("velMag", vmag)):
         for k in (0, 1, 2):
-            a, b = t[f"{stem}_{k}"], extract_2d_slice(cube, k)
+            a, b = t[f"{stem}_{k}"], middle(cube, k)
             assert a.shape == b.shape, (stem, k, a.shape, b.shape)
             assert np.allclose(a, b, rtol=tol, atol=tol * np.abs(b).max()), (stem, k, float(np.abs(a - b).max()))
     for attr, want in (("density_min", dens.min()), ("density_max", dens.max()), ("density_mean", dens.mean()),
                        ("streams_max", streams.max()), ("streams_mean", streams.mean()), ("velMag_mean", vmag.mean())):
         assert abs(t["@" + attr] - float(want)) <= tol * abs(float(want)), (attr, t["@" + attr], float(want))
     # the shares of the volume and of each slice: 2 streams or more, and touched by a fold at all (lamina convergence's two)
-    for end, of in (("", streams), *((f"_{k}", extract_2d_slice(streams, k)) for k in (0, 1, 2))):
+    for end, of in (("", streams), *((f"_{k}", middle(streams, k)) for k in (0, 1, 2))):
         pre = "streams_slice" if end else "streams"
         multi, touched = np.mean(of >= 2), np.mean(of > 1 + 1e-3)
         assert 0 < multi < touched, (multi, touched)
@@ -401,7 +407,6 @@ def t_raw_fields_unsmoothed():
     need_lamina()
     from scipy.ndimage import gaussian_filter
     from dtfelib import FieldSet
-    from dtfelib.gridtools import extract_2d_slice
     n = 22
     rng = np.random.default_rng(12)
     for dtype, snap in ((np.float32, 68), (np.float64, 69)):
@@ -426,10 +431,10 @@ def t_raw_fields_unsmoothed():
                           "velocity", *(() if sm else ("dispersion_tensor", "velmag")), name="raw1.h5")
                 for k in (0, 1, 2):
                     if not sm:
-                        assert np.array_equal(t[f"velMag_{k}"], extract_2d_slice(speed, k), equal_nan=True), ("velMag", k)
-                        assert np.array_equal(t[f"velDispMag_{k}"], extract_2d_slice(mag, k)), ("velDispMag", k)
-                    assert np.array_equal(t[f"density_{k}"], extract_2d_slice(smoothed, k)), ("density", sm, k)
-                    assert np.array_equal(t[f"weight_{k}"], extract_2d_slice(dens, k)), ("weight", sm, k)
+                        assert np.array_equal(t[f"velMag_{k}"], middle(speed, k), equal_nan=True), ("velMag", k)
+                        assert np.array_equal(t[f"velDispMag_{k}"], middle(mag, k)), ("velDispMag", k)
+                    assert np.array_equal(t[f"density_{k}"], middle(smoothed, k)), ("density", sm, k)
+                    assert np.array_equal(t[f"weight_{k}"], middle(dens, k)), ("weight", sm, k)
                 assert t["density_0"].dtype == dtype
                 assert sm or np.isnan(t["velMag_0"]).sum() == 1 and np.isnan(t["@velMag_mean"]), t["@velMag_mean"]
                 assert (t["@density_min"], t["@density_max"]) == (float(smoothed.min()), float(smoothed.max())), sm
@@ -443,7 +448,7 @@ for name, fn in (("standard DTFE, float32: density (smoothed or not), velocity, 
                  ("--fields, missing grids, errors", t_subsets_and_errors),
                  ("plot_DTFE.py draws the table", t_script),
                  ("a map is drawn again only when its grid, its smoothing or its code changed, or on --force", t_up_to_date),
-                 ("the maps' arrows from the table == the old whole-cube arrows (plane components, weights)", t_arrows),
+                 ("the maps' arrows from the table: block means of the plane's velocity, weighted", t_arrows),
                  ("plot_PS_DTFE's raw fields: whole-cube smoothing, magnitudes, statistics; the script",
                   t_ps_raw_fields),
                  ("the raw fields unsmoothed, read once: numpy's own values, NaN velocities, 1 and 3 threads",

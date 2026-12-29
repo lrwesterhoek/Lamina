@@ -103,6 +103,8 @@ echo ">> a redshift cone off the diagonal (origin x != y), and snapshots of the 
 GEN --out "$TMP/cone.hdf5" --n 64 --box 100 --amplitude-factor 0.5 --crossed-waves --jitter-frac 0.02 --seed 4
 RUN "$TMP/cone" ./DTFE-2d "$TMP/cone.hdf5" "$TMP/cone" --grid 16 64 --periodic --mpc-unit 1 --verbose 2 \
     --field density density_a --redshift-cone 2 25 0 359 --cone-origin 30 60
+RUN "$TMP/conet" ./DTFE-2d "$TMP/cone.hdf5" "$TMP/conet" --grid 16 64 --periodic --mpc-unit 1 --verbose 2 --output-format 114 \
+    --field density velocity --redshift-cone 2 25 0 359 --cone-origin 30 60
 # a 3-column (3D) snapshot through the 2D binaries, a 2-column one through the 3D binaries (when built).
 "$PY" tests/generate_ps_test_data.py --dim 3 --out "$TMP/dim3.hdf5" --n 8 --box 100 >/dev/null || { echo "FAIL data gen 3D"; exit 1; }
 : > "$TMP/dimcheck.txt"
@@ -382,6 +384,12 @@ ca = np.fromfile(tmp / "cone.a_den", np.float32).astype(np.float64)
 l1 = float(np.abs(ca - cu).mean() / cu.mean())
 check("CO 2D cone average at its cells", ca.size == 16*64 and l1 < 0.15,
       f"relative L1 |cell average - centre value| {l1:.3f} (field contrast {cu.std() / cu.mean():.2f}; 0.49 when displaced)")
+# ... its text output: x and y of the cell before every value, a scalar's as a vector's
+td, tv = np.loadtxt(tmp / "conet.den"), np.loadtxt(tmp / "conet.vel")
+r, t = np.meshgrid(2 + (np.arange(16) + 0.5) * 23 / 16, np.radians((np.arange(64) + 0.5) * 359 / 64), indexing="ij")
+at = np.stack([30 + r * np.cos(t), 60 + r * np.sin(t)], -1).reshape(-1, 2)
+check("CT 2D cone as text", td.shape == (16*64, 3) and tv.shape == (16*64, 4) and max(np.abs(a[:, :2] - at).max() for a in (td, tv)) < 1e-4
+      and bool((td[:, 2].astype(np.float32) == cu).all()), "(x, y) before the density and the velocity, the density read back exactly")
 
 # DM: a snapshot of the other dimension is refused by name (not a segfault, not a garbage grid at exit 0)
 for line in (tmp / "dimcheck.txt").read_text().split("\n"):

@@ -24,16 +24,7 @@ inline std::string cacheBuildLines()
 #else
       << "std"
 #endif
-#ifdef VELOCITY
-      << "+vel"
-#endif
-#ifdef SCALAR
-      << "+scalar"
-#endif
-#ifdef TEST_PADDING
-      << "+testpad"
-#endif
-      << '\n';
+      << "+vel+scalar+testpad\n";
     return d.str();
 }
 
@@ -59,7 +50,7 @@ inline std::string cacheBlocksLine(Options const &u)
 template <class Options>
 inline std::string cachePaddingTestLine(Options const &u)
 {
-#if defined(TEST_PADDING) && !defined(PHASE_SPACE)
+#ifndef PHASE_SPACE
     if ( not u.testPaddedBoundaries and not ( u.periodicInput and ( u.psServe or not u.psSamplePointsFile.empty() ) ) ) return "paddingTest=0\n";
 #endif
     (void)u;

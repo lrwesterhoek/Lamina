@@ -1,6 +1,6 @@
 """How much of the volume holds three streams of dark matter or more, counted at points: a slice of the streams, the share in and
 around the voids, and for several boxes the share against the spacing of the particles used and against the redshift.
-'lamina multistream' measures everything (src/analysis/tool_multistream.cc); this script draws its tables, one thing per figure,
+'lamina multistream' measures everything (src/analysis/tools/tool_multistream.cc); this script draws its tables, one thing per figure,
 each as a PNG and a PDF.
 
   plot_multistream.py --output grids/ps_output [--spacing MPC] [--voids] [--out DIR]

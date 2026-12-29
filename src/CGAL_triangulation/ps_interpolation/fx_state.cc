@@ -48,10 +48,8 @@ struct PSFxState
         case PS_FX_SV:   if ( exactMult.empty() ) exactMult.assign(totalGrid, Real(0.)); break;
         case PS_FX_DV:   if ( dispVel.empty() ) dispVel.assign(totalGrid, Pvector<Real,noVelComp>::zero()); break;
         case PS_FX_DW:   if ( dispWeight.empty() ) dispWeight.assign(totalGrid, Real(0.)); break;
-#ifdef SCALAR
         case PS_FX_SCAL: if ( quantities->scalar.empty() ) quantities->scalar.assign(totalGrid, Pvector<Real,noScalarComp>::zero()); break;
         case PS_FX_SG:   if ( quantities->scalar_gradient.empty() ) quantities->scalar_gradient.assign(totalGrid, Pvector<Real,noScalarGradComp>::zero()); break;
-#endif
         case PS_FX_RM:   if ( releasedMult.empty() ) releasedMult.assign(totalGrid, Real(0.)); break;
         default: break;
         }
@@ -64,10 +62,8 @@ struct PSFxState
         case PS_FX_MOM: case PS_FX_DV: return noVelComp;
         case PS_FX_M2:   return noDispComp;
         case PS_FX_GRAD: return noGradComp;
-#ifdef SCALAR
         case PS_FX_SCAL: return noScalarComp;
         case PS_FX_SG:   return noScalarGradComp;
-#endif
         default: return 1;
         }
     }
@@ -85,10 +81,8 @@ struct PSFxState
         case PS_FX_SV:   std::vector<Real>().swap( exactMult ); break;
         case PS_FX_DV:   std::vector< Pvector<Real,noVelComp> >().swap( dispVel ); break;
         case PS_FX_DW:   std::vector<Real>().swap( dispWeight ); break;
-#ifdef SCALAR
         case PS_FX_SCAL: std::vector< Pvector<Real,noScalarComp> >().swap( quantities->scalar ); break;
         case PS_FX_SG:   std::vector< Pvector<Real,noScalarGradComp> >().swap( quantities->scalar_gradient ); break;
-#endif
         case PS_FX_RM:   std::vector<Real>().swap( releasedMult ); break;
         default: break;
         }
@@ -107,10 +101,8 @@ struct PSFxState
         case PS_FX_SV:   psFxToReal( F, exactMult, totalGrid ); break;
         case PS_FX_DV:   psFxToReal( F, dispVel, totalGrid ); break;
         case PS_FX_DW:   psFxToReal( F, dispWeight, totalGrid ); break;
-#ifdef SCALAR
         case PS_FX_SCAL: psFxToReal( F, quantities->scalar, totalGrid ); break;
         case PS_FX_SG:   psFxToReal( F, quantities->scalar_gradient, totalGrid ); break;
-#endif
         case PS_FX_RM:   psFxToReal( F, releasedMult, totalGrid ); break;
         default: break;
         }
@@ -138,7 +130,6 @@ struct PSFxState
                     for (size_t j = 0; j < noVelComp; ++j) gMax = std::max( gMax, std::fabs( double(vg[i][j]) ) );
             }
         }
-#ifdef SCALAR
         if ( fxScalSel || fxSGradSel )
         {
             for (int v = 0; v <= NO_DIM; ++v)
@@ -155,7 +146,6 @@ struct PSFxState
                     for (size_t j = 0; j < noScalarComp; ++j) sgMax = std::max( sgMax, std::fabs( double(sg[i][j]) ) );
             }
         }
-#endif
         fb.addTet( tetMass, V, wm, vMax, gMax, sMax, sgMax, double(cellVolume) );
 #if NO_DIM==3
         // the face sums: the tet's sections, summed over the planes it crosses, cover at most (planes) x (its bounding

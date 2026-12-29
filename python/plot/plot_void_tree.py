@@ -1,6 +1,6 @@
 """Which void lies inside which: a slab of the box with the voids outlined, the walls of one large void and those inside it
 as a tree, how many voids stay when those with low walls are left out, how the voids join into one network, and how they
-stand out from the particles' noise. 'lamina void-tree' does the work (src/analysis/tool_voidtree.cc); this script draws its
+stand out from the particles' noise. 'lamina void-tree' does the work (src/analysis/tools/tool_voidtree.cc); this script draws its
 table, one thing per figure, each as a PNG and a PDF, and keeps the table beside them.
 
   plot_void_tree.py --sim TNG300-3-Dark --snap 99 [--smooth-mpc 5.9]

@@ -1,4 +1,4 @@
-"""The Plots tab as the owner uses it (src/app/plots_tab.cc, src/analysis/jobs_plot.cc): rows set by hand, saved settings and
+"""The Plots tab as the owner uses it (src/app/plots_tab.cc, src/analysis/jobs/jobs_plot.cc): rows set by hand, saved settings and
 jobs of older versions loaded, on a data folder with grids, catalogues, runs and box sets as empty or tiny files. What each
 script call is, against the reference: py_lamina_plot_job_test.py; the texts: py_lamina_tabs_test.py.
 Usage:  python3 tests/py_lamina_plots_tab_test.py      (exit 0 = pass; needs ./lamina and ./lamina-app)"""
@@ -12,7 +12,7 @@ from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_plots_tab_", paths=("tests",)))
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
-TABLE = {s["key"]: s for s in json.loads((REPO / "src/analysis/figure_sets.json").read_text("utf-8"))["sets"]}
+TABLE = {s["key"]: s for s in json.loads((REPO / "src/analysis/jobs/figure_sets.json").read_text("utf-8"))["sets"]}
 SIM = "TNG50-3-Dark"
 BOX = 35 / 0.6774                      # Mpc
 LADDER = {4: 10.0, 17: 5.0, 33: 2.0, 50: 1.0, 67: 0.5, 99: 0.0}

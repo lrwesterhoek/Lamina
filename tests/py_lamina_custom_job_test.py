@@ -1,9 +1,9 @@
-"""lamina job custom (src/analysis/jobs_custom.cc) against the launcher's Python (tests/reference/gui/runspec_custom.py), which
-the Qt app replaces: the same Custom job (the program on one snapshot file) worked out from the same saved settings.
+"""lamina job custom (src/analysis/jobs/jobs_custom.cc): what a job on one snapshot file runs, worked out from its saved settings,
+against stored answers (tests/golden/answers/py_lamina_custom_job_test.json.xz, _answers.py).
   * probes: the snapshot-file probes on HDF5 snapshots of every shape (3D, 2D, without initial positions, a header
     whose BoxSize is not one number, a PartType that is a dataset, not HDF5 at all) and text snapshots (4 and 6
     columns, '\\r\\n' lines): the dimension, BoxSize, Redshift, which datasets the particle groups hold;
-  * random: a few hundred random Custom jobs over those files (units, box, window, Lagrangian file, scalar dataset,
+  * random: a few hundred Custom jobs drawn at random over those files (units, box, window, Lagrangian file, scalar dataset,
     estimator, dimension, precision, quality, sample points, per-stream outputs, extra options that repeat the tab's,
     name the device, the route or the merge, or do not parse, the demo snapshot, Advanced overrides): the settings as
     kept, the memory key, whether it may start, the program call and its environment, the steps, the exported script,
@@ -12,29 +12,22 @@ the Qt app replaces: the same Custom job (the program on one snapshot file) work
 Usage:  python3 tests/py_lamina_custom_job_test.py      (exit 0 = pass; needs ./lamina and h5py)"""
 import json
 import os
-import random
-import re
 import subprocess
 import sys
 from pathlib import Path
 
-from _app_golden import AppGolden, plain_env
+import _job_reports
+from _answers import COMMANDS, Answers
+from _app_golden import AppGolden, plain_env, plain_repo
 from _harness import REPO, Skip, check, hide_dtfe_runs, plain_machine_env, setup, summary
 
-TMP = Path(setup("lamina_cjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_cjob_", paths=("python", "tests"), mpl_agg=True))
 hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 NOW = "2026-01-02 03:04"
 
-import _job_reports  # noqa: E402
-import _reference_patches  # noqa: E402
-import runspec as rs  # noqa: E402
-import runspec_custom as rc  # noqa: E402
-
-_reference_patches.apply_binary_ps()   # (PS-DTFE on a binary snapshot)
-_reference_patches.apply_quality()
-_reference_patches.apply_names()
-_reference_patches.apply_own_file()
+ENV = plain_env(TMP, LAMINA_REPO=plain_repo(TMP, tbb=True))
+answers = Answers("py_lamina_custom_job_test", TMP, packed=True)
 
 D = TMP / "snaps"
 OUT = TMP / "out dir"
@@ -83,151 +76,54 @@ FILES = ["snap3d.hdf5", "snap_noic.hdf5", "snap2d.hdf5", "snap_noheader.hdf5", "
          "garbage.hdf5", "text6.txt", "text4.txt", "text5.txt", "missing.hdf5"]
 
 
-def lamina_job(specs, env=None):
+def lamina_job(specs, env=ENV):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
-    pr = subprocess.run([str(LAMINA), "job", "custom", "--python", rs.PYTHON, "--now", NOW],
-                        input=json.dumps(specs), capture_output=True, text=True, timeout=180,
-                        env=env or {**plain_machine_env(), "LAMINA_REPO": str(REPO)})
+    pr = subprocess.run([str(LAMINA), "job", "custom", "--python", "/opt/python/bin/python3", "--now", NOW],
+                        input=json.dumps(specs), capture_output=True, text=True, timeout=180, env=env)
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
 
 
-def py_report(d):
-    s = rc.CustomSpec.from_dict(dict(d))
-    steps = s.steps()
-    summ = rs.job_summary("custom", s)
-    script = re.sub(r"(# exported by Lamina on )\d{4}-\d\d-\d\d \d\d:\d\d", r"\g<1>" + NOW,
-                    rs.export_script(steps, summ))
-    return {"dict": s.to_dict(), "memory_key": s.memory_key(), "problems": [list(p) for p in s.problems()],
-            "command": s.command(), "run_env": s.run_env(), "check_step": _job_reports.step_json(s.check_step()),
-            "steps": [_job_reports.step_json(st) for st in steps], "script": script, "summary": summ,
-            "output_root": str(s.output_root()), "demo_pending": s.demo_pending(), "sidecar": s.settings_sidecar(),
-            "advanced_rows": list(rs.advanced_rows(s)), "advanced_text": rs.advanced_text(s)}
-
-
-def compare(specs):
-    _job_reports.compare("custom", specs, lamina_job(specs), py_report)
-
-
-ADV_VALUES = {"gpu": [True, False, "mixed"], "nsub": [1, 3, 7], "face_gradient": [True, False],
-              "partition": [1, 2, 9], "max_concurrent": [2, 20], "mem_budget_gb": [24, 5000],
-              "parallel_triangulation": [True], "ordered_merge": [False], "precision": ["double"]}
-EXTRA = ["", "", "--gpu", "--gpu-share 0.5", "--gpu-share=1", "--ps-merge completion-order", "--face-gradient",
-         "--per-tet-gradient", "--grid 64", "--exact", "--sampled", "--run-mode=gentle", "--padding=40 --periodic",
-         "'unclosed", '"also unclosed', "trailing\\", '"esc\\', "--foo 'a b' bar", "positional --threads 4"]
-
-
-def random_spec(rng):
-    pick = lambda xs: xs[rng.randrange(len(xs))]      # noqa: E731
-    d = {}
-    if rng.random() < 0.95:
-        f = pick(FILES + [""])
-        d["input_file"] = str(D / f) if f else ""
-        if f and rng.random() < 0.1:
-            d["input_file"] = "~/" + f
-    if rng.random() < 0.6:
-        d["input_type"] = pick([105, 105, 101, 111, 112, 7])
-    if rng.random() < 0.4:
-        d["dim"] = pick([3, 3, 2, 4])
-    dim = d.get("dim", 3)
-    if rng.random() < 0.4:
-        d["mpc_unit"] = pick([1.0, 1000.0, 0.0, -1.0, 0.5])
-    if rng.random() < 0.4:
-        d["periodic"] = rng.random() < 0.5
-    if rng.random() < 0.3:
-        d["box"] = pick([[], [0.0, 100.0] * dim, [0.0, 100.0, 0.0, 50.0], [-1.0, 5.0] * dim, [5.0, 1.0] * dim,
-                         [0.0, 10.0, 0.0, 10.0, 0.0, 10.0]])
-    if rng.random() < 0.6:
-        d["estimator"] = pick(["ps", "ps", "dtfe"])
-    if rng.random() < 0.3:
-        d["lagrangian"] = pick(["file", "separate"])
-        d["lagrangian_file"] = pick(["", str(D / "ics.hdf5"), str(D / "no ics.hdf5"), "~/ics.hdf5"])
-    if rng.random() < 0.5:
-        d["grid"] = pick([128, 7, 8, 4096, 5000, 65536, 70000])
-    if rng.random() < 0.5:
-        d["quality"] = pick(["exact", "fast", ""])
-    if rng.random() < 0.4:
-        d["favor"] = pick(["speed", "accuracy"])
-    if rng.random() < 0.5:
-        d["fields"] = rng.sample([n for n, _ in rs.PS_FIELDS], rng.randrange(0, 6))
-    if rng.random() < 0.4:
-        d["run_mode"] = pick(["gentle", "balanced", "performance"])
-    for k in ("vertex_mass", "caustics", "caustic_cusps", "pts_vel_grad", "per_stream", "per_stream_ids"):
-        if rng.random() < 0.3:
-            d[k] = rng.random() < 0.5
-    if rng.random() < 0.3:
-        d["precision"] = pick(["single", "double", "quad"])
-    if rng.random() < 0.3:
-        d["alpha_shape"] = pick([3.0, 0.0, 2.5, -1.0])
-    if rng.random() < 0.3:
-        d["scalar_dataset"] = pick(["", "Masses", "Potential", "a/b"])
-    if rng.random() < 0.6:
-        d["output_dir"] = pick([str(OUT), str(OUT), str(TMP / "new out"), "", " ", "~/Mobile Documents/x",
-                                str(D)])
-    if rng.random() < 0.5:
-        d["output_name"] = pick(["", "run1", "taken", " spaced name ", "a/b", "snap3d"])
-    if rng.random() < 0.2:
-        d["scratch_dir"] = pick(["", str(TMP), str(TMP / "nope")])
-    if rng.random() < 0.2:
-        d["tess_cache"] = pick(["", str(TMP / "tess"), "~/tess"])
-    if rng.random() < 0.3:
-        d["sample_points"] = pick(["", str(D / "plane.f64"), str(D / "missing.f64")])
-    if rng.random() < 0.3:
-        d["window"] = pick([[], [0.0, 10.0] * dim, [0.0, 10.0, 0.0], [5.0, 1.0] * dim, [0.0, 1.5] * dim])
-    if rng.random() < 0.3:
-        d["halo_release"] = pick([0.0, 200.0, 1.5])
-    if rng.random() < 0.5:
-        d["extra_args"] = pick(EXTRA)
-    if rng.random() < 0.15:
-        demo = TMP / "demo" / "crossed_waves_32.hdf5"
-        d["input_file"] = str(demo)
-        d["demo_n"] = pick([32, 0])
-        d["demo_file"] = pick([str(demo), "", str(D / "snap3d.hdf5")])
-    if rng.random() < 0.4:
-        keys = rng.sample(list(ADV_VALUES), rng.randrange(1, 4))
-        d["advanced"] = {k: pick(ADV_VALUES[k]) for k in keys}
-    return d
+def compare(key, specs):
+    got = lamina_job(specs)
+    _job_reports.hold(answers, key, specs, got)
+    return got
 
 
 def t_probes():
-    want = {}
-    for f in FILES:
-        p = str(D / f)
-        want[f] = [rc.snapshot_dim(p, 105), rc.snapshot_dim(p, 111), rc.hdf5_boxsize(p), rc.hdf5_redshift(p),
-                   rc.hdf5_has(p, "InitialCoordinates"), rc.hdf5_has(p, "Masses")]
-    specs = [{"input_file": str(D / f), "input_type": t, "dim": dim, "box": [], "estimator": "ps",
-              "scalar_dataset": sd, "output_dir": str(OUT)}
-             for f in FILES for t in (105, 111) for dim in (2, 3) for sd in ("", "Masses")]
-    compare(specs)
-    assert want["snap3d.hdf5"] == [3, None, 100.0, 0.5, True, True], want["snap3d.hdf5"]
-    assert want["snap_noic.hdf5"][2] is None and want["snap_noic.hdf5"][4] is False, want["snap_noic.hdf5"]
-    assert want["snap2d.hdf5"][0] == 2 and want["text6.txt"][1] == 3 and want["text4.txt"][1] == 2, want
-    assert want["weird.hdf5"][0] is None and want["weird.hdf5"][4] is True, want["weird.hdf5"]
+    cases = [(f, t, dim, sd) for f in FILES for t in (105, 111) for dim in (2, 3) for sd in ("", "Masses")]
+    got = compare("probes", [{"input_file": str(D / f), "input_type": t, "dim": dim, "box": [], "estimator": "ps", "scalar_dataset": sd,
+                              "output_dir": str(OUT)} for f, t, dim, sd in cases])
+    said = {c: (" ".join(w for _, w in r["problems"]), r["sidecar"]) for c, r in zip(cases, got)}
 
+    def probed(f, t=105):
+        """[dimension, BoxSize, Redshift, whether it has initial positions, masses] as the reports show them."""
+        two, three = (said[f, t, dim, ""] for dim in (2, 3))
+        dims = [dim for dim, (w, _) in ((3, two), (2, three)) if f"This snapshot is {dim}D" in w]
+        box = three[1]["box_mpc"]
+        return [dims[0] if dims else None, box[1] if box else None, three[1]["redshift"], "no initial positions" not in three[0],
+                "has no 'Masses'" not in said[f, t, 3, "Masses"][0]]
 
-def random_jobs():
-    rng = random.Random(1027)
-    return [random_spec(rng) for _ in range(400)]
+    assert probed("snap3d.hdf5") == [3, 100, 0.5, True, True], probed("snap3d.hdf5")
+    assert probed("snap3d.hdf5", 111)[0] is None, probed("snap3d.hdf5", 111)
+    assert probed("snap_noic.hdf5") == [3, None, 0.5, False, False], probed("snap_noic.hdf5")
+    assert probed("snap2d.hdf5") == [2, 100, None, True, False], probed("snap2d.hdf5")
+    assert probed("weird.hdf5") == [None, 100, 0.5, True, False], probed("weird.hdf5")
+    assert [probed(f, 111)[0] for f in ("text6.txt", "text4.txt", "text5.txt")] == [3, 2, None], said
 
 
 def t_random():
-    compare(random_jobs())
+    compare("random", _job_reports.stored_jobs(answers, "random"))
 
 
 def t_words():
-    _job_reports.say_jobs(words, "a file of your own", lamina_job(random_jobs() + demo_jobs(), plain_env(TMP)))
-
-
-def demo_jobs():
-    specs = [{"input_file": str(TMP / "demo" / "w.hdf5"), "demo_n": 32, "demo_file": str(TMP / "demo" / "w.hdf5"),
-              "output_dir": str(TMP / "demo"), "output_name": "demo", "dim": dim} for dim in (2, 3)]
-    specs.append(rc.demo_spec(TMP / "demo2").to_dict())
-    return specs
+    jobs = [j for key in ("random", "demo") for j in _job_reports.stored_jobs(answers, key)]
+    _job_reports.say_jobs(words, "a file of your own", lamina_job(jobs, plain_env(TMP)))
 
 
 def t_demo():
-    compare(demo_jobs())
+    compare("demo", _job_reports.stored_jobs(answers, "demo"))
 
 
 def t_demo_snapshot():
@@ -347,13 +243,13 @@ if __name__ == "__main__":
     except ImportError as e:
         print(f"  SKIP  no h5py: {e}")
     words = AppGolden("py_lamina_custom_job_test", TMP)
-    check("snapshot probes (dimension, BoxSize, Redshift, datasets) through the jobs that use them", t_probes)
-    check("the demo snapshot's steps (2D and 3D, the first-run demo)", t_demo)
+    answers.check("snapshot probes (dimension, BoxSize, Redshift, datasets) through the jobs that use them", t_probes, windows=COMMANDS)
+    answers.check("the demo snapshot's steps (2D and 3D, the first-run demo)", t_demo, windows=COMMANDS)
     check("lamina demo-snapshot writes the test script's particles bit for bit (2D, 3D, seeds, amplitudes)",
           t_demo_snapshot)
     if sys.platform.startswith("linux"):
         check("a script exported from the AppImage names no folder of the image", t_image_script)
     check("the steps after a run (lamina run after), from its log alone; a stopped run", t_after)
-    check("400 random Custom jobs: settings, whether it may start, program call, env, steps, script, sidecar", t_random)
+    answers.check("400 random Custom jobs: settings, whether it may start, program call, env, steps, script, sidecar", t_random, windows=COMMANDS)
     words.check("what the app says of the random jobs and the demo's", t_words)
     raise SystemExit(summary())

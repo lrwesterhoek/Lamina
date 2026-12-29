@@ -27,7 +27,7 @@ SNAP="$TMP/waves.hdf5"
 G=64
 # volume only: density, the multiplicity and counts, the caustics, the per-tetrahedron gradient
 BASE=(--grid $G --periodic --mpc-unit 1 --field density gradient --ps-caustics --per-tet-gradient --exact --max-concurrent 1
-      --ps-tet-touch)   # (a whole-box run's '.tetTouch' is opt-in; J2 compares it)
+      --ps-diagnostics)   # (J2 compares '.tetTouch')
 WA=(--grid-window 12.5 37.5 62.5 81.25 46.875 48.4375)
 WB=(--grid-window 87.5 112.5 62.5 81.25 46.875 48.4375)
 WZ=(--grid-window 12.5 37.5 62.5 81.25 96.875 103.125)   # across the z seam: z cells 62, 63, 0, 1
@@ -49,8 +49,8 @@ for w in win seam zseam; do
     run "$TMP/p128_${w}_nofoot" env LAMINA_TEST_EXACT_NO_FOOTPRINT=1 "$PS_BIN" "$SNAP" "$TMP/p128_${w}_nofoot" "${BASE128[@]}" "${W[@]}"
 done
 echo ">> with velocity (order-1 moments) and the dispersion (order 2): projection and r3d"
-V1=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact --max-concurrent 1 --ps-tet-touch)
-V2=(--grid $G --periodic --mpc-unit 1 --field density velocity dispersion gradient --ps-caustics --per-tet-gradient --exact --max-concurrent 1 --ps-tet-touch)
+V1=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact --max-concurrent 1 --ps-diagnostics)
+V2=(--grid $G --periodic --mpc-unit 1 --field density velocity dispersion gradient --ps-caustics --per-tet-gradient --exact --max-concurrent 1 --ps-diagnostics)
 run "$TMP/vel1"     "$PS_BIN" "$SNAP" "$TMP/vel1" "${V1[@]}"
 run "$TMP/vel0"     env LAMINA_TEST_EXACT_R3D=1 "$PS_BIN" "$SNAP" "$TMP/vel0" "${V1[@]}"
 run "$TMP/disp1"    "$PS_BIN" "$SNAP" "$TMP/disp1" "${V2[@]}"

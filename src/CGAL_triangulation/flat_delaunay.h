@@ -102,6 +102,7 @@ private:
     std::vector<float> side;               // ... less the new point, and their distances: 4 each
     std::vector<int32_t> slotOf;           // vertex -> its number on the boundary (-1: it is not on it)
     std::vector<int32_t> table;            // edge (from, to) -> the new cell's face on it
+    std::vector<uint64_t> hashed;          // ... of a boundary with very many vertices: the edges by their hash
     uint32_t stamp = 0;
     int32_t hint = 0;
     bool adding = false;

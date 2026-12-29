@@ -6,7 +6,7 @@ list of them in memory: the grids are the same bytes.
   D2  a snapshot of two files with two species of different mass; one mass for all; the density alone (no velocities on disk)
   D3  a long box of which only a part is in memory at a time, periodic along x
   D4  'auto': the disk only where the list passes the memory budget, or leaves it so little that fewer threads could work; the plan of
-      '--auto-tune-report' and '--auto-tune-plan', and the memory that the run took
+      '--auto-tune-report' and '--auto-tune-plan', and the memory that the run took; what needs least where nothing keeps to the budget
   D5  no room on the disk, or a full one: 'auto' says so and reads the particles into memory, a named folder ends the run
   D6  particles that are none for a sweep: as from memory
   D7  a sweep that gives up half way: the partitions, from the particles read into memory
@@ -167,7 +167,7 @@ def main():
             chosen.append(budget)
         budget -= 0.01
     least = {"LAMINA_MEM_BUDGET_GB": f"{chosen[-1]:.3f}" if chosen else "0"}
-    check("D4 'auto' with less: from the disk down to a budget that the list alone would pass", len(chosen) > 1 and "planes_gb" not in planned("off", chosen[-1]),
+    check("D4 'auto' with less: from the disk down to a budget that the list alone would pass", len(chosen) > 1 and planned("off", chosen[-1])["over_budget"] == 1,
           f"{chosen[0]:.2f} to {chosen[-1]:.2f} GB" if chosen else "never")
     said = run(long, "d", wide, two_fields, store="auto", more=box, env={"LAMINA_MEM_BUDGET_GB": f"{chosen[0]:.3f}"})
     check("D4 ... also where the list would only leave less room", STORED in said and "would hold fewer threads or planes" in said)
@@ -175,11 +175,14 @@ def main():
     check("D4 ... in the scratch folder, and the run says so", STORED in said and f"stays on disk, in '{STORE}'" in said and "above the budget of" in said)
     model = re.search(r"([0-9.]+) GB predicted \(auto-tune\) vs ([0-9.]+) GB measured", said)
     check("D4 ... the memory stays near the plan", bool(model) and float(model[2]) < float(model[1]) + 0.1, model[0] if model else "")
-    close("D4 ... the same grids to rounding (tasks of another size)", "m", "d")
+    check("D4 ... the same bytes", same("m", "d"))
+    needs = {k: planned(k, chosen[-1] - 0.04) for k in ("auto", "off", STORE)}
+    check("D4 a budget that no way keeps to: the way that needs least", stored(needs["auto"]) and needs["auto"]["predicted_gb"] == needs[STORE]["predicted_gb"] < needs["off"]["predicted_gb"],
+          f"{needs['auto']['predicted_gb']} GB, with the list {needs['off']['predicted_gb']}")
 
     for label, env in (("no room on the disk", {"LAMINA_PARTICLE_STORE_KEEP_GB": "1000000"}), ("a cap that is too small", {"LAMINA_PARTICLE_STORE_GB": "0.001"})):
-        said = run(long, "e", wide, two_fields, store="auto", more=[*box, "--auto-tune-report"], env={**least, **env})     # (the run itself would be long: in partitions)
-        check(f"D5 {label}: read into memory after all, with a warning", plan(said) and "planes_gb" not in plan(said) and "read into memory after all: expect swapping" in said)
+        said = run(long, "e", wide, two_fields, store="auto", more=[*box, "--auto-tune-report"], env={**least, **env})
+        check(f"D5 {label}: read into memory after all, with a warning", plan(said)["pts_gb"] == reports["off", "--auto-tune-plan"]["pts_gb"] and "read into memory after all: expect swapping" in said)
         said = run(snap, "e", 20, store=STORE, env=env, fails=True)
         check("D5 ... a named folder ends the run", "'--particle-store': " in said and not grids("e"))
 
@@ -240,14 +243,6 @@ def main():
         check("D9 ... and leaves no half files", not list(TMP.glob("r.*unfinished*")) and not list(TMP.glob("r.a_*")), ", ".join(f.name for f in TMP.glob("r.*")))
     print(f"RESULT: {'FAIL' if failed else 'OK'}")
     return 1 if failed else 0
-
-
-def close(label, a, b):
-    worst = {}
-    for f in TMP.glob(a + ".a_*"):
-        u, v = (np.fromfile(TMP / (o + f.suffix), "<f4").astype(float) for o in (a, b))
-        worst[f.suffix[3:]] = np.abs(u - v).max() / np.sqrt(np.mean(u * u))
-    check(label, bool(worst) and max(worst.values()) < 1e-5, ", ".join(f"{k} {w:.1e}" for k, w in worst.items()))
 
 
 if __name__ == "__main__":

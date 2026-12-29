@@ -1,5 +1,5 @@
 // The Figures tab: the figures under the figures root that the last run wrote, or all of them, with a preview, and their
-// export to another folder, one or all of them. Grown from tests/reference/gui/app_widgets.py's FigureBrowser. A figure
+// export to another folder, one or all of them. A figure
 // saved as a PNG and a PDF is one line in the list.
 #pragma once
 #include <functional>

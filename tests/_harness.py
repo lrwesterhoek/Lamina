@@ -1,5 +1,9 @@
 """The shared harness of the Python suites (tests/py_*_test.py): PASS / FAIL / SKIP lists, check(), check_ok() and the
-RESULT line. Import it before any python/ module and call setup() first (the figure root must point at a temp folder
+RESULT line.
+
+    python3 tests/<suite>.py t_open "colour ranges"     runs these checks alone: a function's name, or words of a check's name
+
+Import it before any python/ module and call setup() first (the figure root must point at a temp folder
 before config is imported). Standard library only."""
 
 import atexit
@@ -8,18 +12,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PASS, FAIL, SKIP = [], [], []
 WRITE = "--write" in sys.argv[1:]        # the suite's golden files are written again: only their checks run (_app_golden.py)
+ONLY = {a: False for a in sys.argv[1:] if not a.startswith("-")}      # the checks named on the command line: whether one was found
 AT_END = []                              # what is left to do before the RESULT line
 
 
 def _windows_sysconf(name):
-    """os.sysconf for the Python references on Windows, whose Python has none (they read the machine's RAM and cores
-    through it): the page size, the physical pages as GlobalMemoryStatusEx gives them (what lamina reads), the cores."""
+    """os.sysconf for the tests on Windows, whose Python has none (they read the machine's RAM and cores through it): the
+    page size, the physical pages as GlobalMemoryStatusEx gives them (what lamina reads), the cores."""
     import ctypes
     import mmap
 
@@ -43,9 +49,16 @@ def _windows_sysconf(name):
 if sys.platform == "win32" and not hasattr(os, "sysconf"):
     os.sysconf = _windows_sysconf
 # Windows: lamina takes HOME as the home folder when it is set (MSYS2's bash sets it), USERPROFILE otherwise; Python's
-# Path.home() reads USERPROFILE only. The references then name the same home as lamina.
+# Path.home() reads USERPROFILE only. The tests then name the same home as lamina.
 if sys.platform == "win32" and os.environ.get("HOME"):
     os.environ["USERPROFILE"] = os.environ["HOME"]
+
+# lamina and the app give a log's UTC time in local time: the suites and what they start are in UTC on every machine
+os.environ["TZ"] = "UTC"
+if hasattr(time, "tzset"):
+    time.tzset()
+# macOS's temp folder is behind a link (/var -> /private/var), and lamina and the app name real paths: its real name for all
+os.environ["TMPDIR"] = tempfile.tempdir = os.path.realpath(tempfile.gettempdir())
 
 
 class Skip(Exception):
@@ -58,9 +71,6 @@ def setup(prefix, paths=("python", "python/plot"), mpl_agg=True, figures_sub=Non
     exit. Returns the temp folder."""
     for p in paths:
         sys.path.insert(0, str(REPO / p))
-    _oracle()
-    if "tests/reference/gui" in paths:
-        _renamed_reference()
     tmp = tempfile.mkdtemp(prefix=prefix)
     os.environ["LAMINA_FIGURES_ROOT"] = str(Path(tmp) / figures_sub) if figures_sub else tmp
     # lamina's own cache (catalogues of read-only folders, the fate links) in the temp folder: a suite never writes
@@ -71,72 +81,6 @@ def setup(prefix, paths=("python", "python/plot"), mpl_agg=True, figures_sub=Non
         os.environ.setdefault("MPLBACKEND", "Agg")
     atexit.register(shutil.rmtree, tmp, True)
     return tmp
-
-
-def app_layout():
-    """Whether this matplotlib places text as the app does: as 3.11. Before it, titles, names and lines of text lie some pixels off."""
-    from importlib.metadata import version
-    return tuple(int(v) for v in version("matplotlib").split(".")[:2]) >= (3, 11)
-
-
-ORACLE = REPO / "tests" / "oracle"
-
-
-def _oracle():
-    """The old Python analysis, the tests' reference: tests/oracle/dtfelib joins the dtfelib package (its __init__
-    reads LAMINA_TEST_ORACLE, also in every process a test starts) and tests/oracle/tools (void_outlines, the frozen
-    launcher's helper) is importable, here and through PYTHONPATH in child processes."""
-    os.environ["LAMINA_TEST_ORACLE"] = str(ORACLE / "dtfelib")
-    tools = str(ORACLE / "tools")
-    if tools not in sys.path:
-        sys.path.insert(0, tools)
-    pp = os.environ.get("PYTHONPATH", "")
-    if tools not in pp.split(os.pathsep):
-        os.environ["PYTHONPATH"] = tools + (os.pathsep + pp if pp else "")
-    pkg = sys.modules.get("dtfelib")
-    if pkg is not None and str(ORACLE / "dtfelib") not in list(pkg.__path__):
-        pkg.__path__.append(str(ORACLE / "dtfelib"))
-
-
-def _renamed_reference():
-    """The frozen reference (tests/reference/gui) predates the DTFE_* -> LAMINA_* rename (python/dtfelib/_legacy_env.py):
-    its modules are imported with each renamed variable's old name replaced by the new one, so it reads and writes the
-    variables the app does (and finds what only it uses in tests/oracle). The files on disk stay as they were."""
-    import importlib.machinery
-    import importlib.util
-    import re
-    if any(getattr(f, "_lamina_renamed", False) for f in sys.meta_path):
-        return
-    spec = importlib.util.spec_from_file_location("_lamina_legacy_env", REPO / "python" / "dtfelib" / "_legacy_env.py")
-    table = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(table)
-    new_of = {old: new for new, old in table.RENAMED.items()}
-    ref = str(REPO / "tests" / "reference" / "gui") + os.sep
-
-    def renamed(src):
-        # and python/tools/void_outlines.py, which lives on as the oracle's (tests/oracle/tools)
-        src = src.replace('"python" / "tools"', '"tests" / "oracle" / "tools"')
-        # and the names of dtfelib that live on as the oracle's (tests/oracle/dtfelib)
-        for old, new in (("from dtfelib.io import", "from dtfelib.records import"), ("dtfelib import fields", "dtfelib import gridtools"),
-                         ("from dtfelib import config\n        c = config.", "from dtfelib import spectra\n        c = spectra.")):
-            src = src.replace(old, new)
-        return re.sub(r"\bDTFE_[A-Z0-9_]*[A-Z0-9]\b", lambda m: new_of.get(m.group(0), m.group(0)), src)
-
-    class Loader(importlib.machinery.SourceFileLoader):
-        def get_code(self, fullname):
-            return compile(renamed(Path(self.path).read_text()), self.path, "exec", dont_inherit=True)
-
-    class Finder:
-        _lamina_renamed = True
-
-        @staticmethod
-        def find_spec(name, path=None, target=None):
-            found = importlib.machinery.PathFinder.find_spec(name, path)
-            if found is not None and (found.origin or "").startswith(ref) and found.origin.endswith(".py"):
-                found.loader = Loader(found.name, found.origin)
-            return found
-
-    sys.meta_path.insert(0, Finder)
 
 
 def hide_dtfe_runs(tmp) -> None:
@@ -233,13 +177,20 @@ def same_floats(a, b):
     return bool(np.all((a[m] == b[m]) | (gap <= LIBM_ULP * np.spacing(np.maximum(np.abs(a[m]), np.abs(b[m]))))))
 
 
+def _wanted(name, fn=None):
+    """Whether this check runs: every one, or those that the command line names."""
+    said = [a for a in ONLY if a in (name, getattr(fn, "__name__", "")) or (" " in name and a.lower() in name.lower())]
+    ONLY.update(dict.fromkeys(said, True))
+    return bool(said) or not ONLY
+
+
 def check(name, fn, missing=(), data_backed=False, required=False, crash_traceback=True, windows=None, words=False):
     """Run fn() and print one PASS / SKIP / FAIL line: SKIP on Skip (a FAIL when 'required' and LAMINA_TEST_REQUIRED=1),
     FAIL on an AssertionError. A 'missing'-type exception or NoDataRoot is a SKIP when data_backed, else a FAIL.
     Any other exception is this check's FAIL, with the traceback's last six lines unless crash_traceback is False.
     windows: why the check cannot hold on Windows (a POSIX-only setting it builds, or a reference that only runs
     elsewhere); there it is a SKIP saying so, never run. words: a check of the app's texts (_app_golden.py)."""
-    if WRITE and not words:
+    if (WRITE and not words) or not _wanted(name, fn):
         return
     if windows and sys.platform == "win32":
         SKIP.append(name)
@@ -314,8 +265,7 @@ SLOW(pread64, off64_t)
 
 def plain_machine_env(env=None):
     """os.environ (or env) as on a machine outside any batch job or container limit: no SLURM_* variables, and lamina's
-    cgroup reader pointed at nothing. For tests that compare lamina's memory and CPU numbers with a Python reference
-    that reads the physical RAM (tests/reference/gui/runspec.py knows no job or cgroup limit; src/machine_limits.h)."""
+    cgroup reader pointed at nothing (src/machine_limits.h), for tests whose memory and CPU numbers are the machine's."""
     out = {k: v for k, v in (os.environ if env is None else env).items() if not k.startswith("SLURM_")}
     out.update({"LAMINA_CGROUP_ROOT": "/nonexistent-lamina-cgroups", "LAMINA_PROC_SELF_CGROUP": os.devnull})
     return out
@@ -324,7 +274,7 @@ def plain_machine_env(env=None):
 def check_ok(name, ok, detail="", windows=None):
     """The launcher suites' check of a value: PASS / FAIL by 'ok', the detail shown on a failure only; windows: as
     check's (a SKIP there, saying why)."""
-    if WRITE:
+    if WRITE or not _wanted(name):
         return
     if windows and sys.platform == "win32":
         SKIP.append(name)
@@ -339,6 +289,9 @@ def summary(blank_line=False, show_zero_skips=True):
     skipped' when show_zero_skips is False) and return the exit code: 1 when a check failed."""
     for last in AT_END:
         last()
+    for name in (a for a, found in ONLY.items() if not found):
+        FAIL.append(name)
+        print(f"  FAIL  no check here is named {name!r}")
     line = f"RESULT: {len(PASS)} passed, {len(FAIL)} failed"
     if show_zero_skips or SKIP:
         line += f", {len(SKIP)} skipped"

@@ -1,0 +1,1373 @@
+{
+ "fields": [
+  {"name": "density", "suffix": "den", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": true},
+  {"name": "streams", "suffix": "streams", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": false},
+  {
+   "name": "hidden_streams",
+   "suffix": "hidden_streams",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": false
+  },
+  {
+   "name": "cell_streams",
+   "suffix": "cellStreams",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": false
+  },
+  {
+   "name": "cell_streams_major",
+   "suffix": "cellStreamsMajor",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": false
+  },
+  {
+   "name": "stream1_density",
+   "suffix": "stream1Den",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": true
+  },
+  {
+   "name": "stream2_density",
+   "suffix": "stream2Den",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": true
+  },
+  {
+   "name": "stream1_share",
+   "suffix": "stream1Share",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": false
+  },
+  {
+   "name": "annihilation",
+   "suffix": "annihilation",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": true
+  },
+  {
+   "name": "annihilation_same",
+   "suffix": "annihilationSame",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": true
+  },
+  {
+   "name": "velocity",
+   "suffix": "vel",
+   "ncomp3": 3,
+   "ncomp2": 2,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["norm", "x", "y"],
+   "diverging": false,
+   "log": false
+  },
+  {"name": "divergence", "suffix": "velDiv", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": true, "log": false},
+  {
+   "name": "vorticity",
+   "suffix": "velVort",
+   "ncomp3": 3,
+   "ncomp2": 1,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["value"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "shear",
+   "suffix": "velShear",
+   "ncomp3": 5,
+   "ncomp2": 2,
+   "components3": ["magnitude", "xx", "xy", "xz", "yy", "yz"],
+   "components2": ["magnitude", "xx", "xy"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "gradient",
+   "suffix": "velGrad",
+   "ncomp3": 9,
+   "ncomp2": 4,
+   "components3": ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"],
+   "components2": ["trace (divergence)", "xx", "xy", "yx", "yy"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "divergence_streams",
+   "suffix": "velDivStreams",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "vorticity_streams",
+   "suffix": "velVortStreams",
+   "ncomp3": 3,
+   "ncomp2": 1,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["value"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "shear_streams",
+   "suffix": "velShearStreams",
+   "ncomp3": 5,
+   "ncomp2": 2,
+   "components3": ["magnitude", "xx", "xy", "xz", "yy", "yz"],
+   "components2": ["magnitude", "xx", "xy"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "gradient_streams",
+   "suffix": "velGradStreams",
+   "ncomp3": 9,
+   "ncomp2": 4,
+   "components3": ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"],
+   "components2": ["trace (divergence)", "xx", "xy", "yx", "yy"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "mass_flux_divergence",
+   "suffix": "massFluxDiv",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "velocity_rho",
+   "suffix": "velRho",
+   "ncomp3": 3,
+   "ncomp2": 2,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["norm", "x", "y"],
+   "diverging": false,
+   "log": false
+  },
+  {
+   "name": "divergence_rho",
+   "suffix": "velDivRho",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "vorticity_rho",
+   "suffix": "velVortRho",
+   "ncomp3": 3,
+   "ncomp2": 1,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["value"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "shear_rho",
+   "suffix": "velShearRho",
+   "ncomp3": 5,
+   "ncomp2": 2,
+   "components3": ["magnitude", "xx", "xy", "xz", "yy", "yz"],
+   "components2": ["magnitude", "xx", "xy"],
+   "diverging": true,
+   "log": false
+  },
+  {"name": "dispersion", "suffix": "velDisp", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": true},
+  {
+   "name": "dispersion_tensor",
+   "suffix": "velDispTensor",
+   "ncomp3": 6,
+   "ncomp2": 3,
+   "components3": ["xx", "xy", "xz", "yy", "yz", "zz"],
+   "components2": ["xx", "xy", "yy"],
+   "diverging": false,
+   "log": false
+  },
+  {"name": "caustic", "suffix": "caustic", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": false},
+  {
+   "name": "caustic_class",
+   "suffix": "causticClass",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": false
+  },
+  {"name": "fold_class", "suffix": "foldClass", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": false},
+  {
+   "name": "nexus_class",
+   "suffix": "nexusClass",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": false
+  },
+  {"name": "tng_potential", "suffix": "tngPhi", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": true, "log": false},
+  {
+   "name": "tng_dispersion",
+   "suffix": "tngVelDisp",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": true
+  },
+  {"name": "gas_density", "suffix": "gasDen", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": true},
+  {
+   "name": "gas_temperature",
+   "suffix": "gasTemp",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": true
+  },
+  {
+   "name": "gas_metallicity",
+   "suffix": "gasMetal",
+   "ncomp3": 1,
+   "ncomp2": 1,
+   "components3": ["value"],
+   "components2": ["value"],
+   "diverging": false,
+   "log": true
+  },
+  {"name": "gas_magnetic", "suffix": "gasB", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": true},
+  {"name": "tet_touch", "suffix": "tetTouch", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": true},
+  {"name": "scalar", "suffix": "scalar", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": false},
+  {
+   "name": "scalar_gradient",
+   "suffix": "scalarGrad",
+   "ncomp3": 3,
+   "ncomp2": 2,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["norm", "x", "y"],
+   "diverging": false,
+   "log": false
+  },
+  {"name": "velocity_std", "suffix": "velStd", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": false, "log": false},
+  {"name": "qcriterion", "suffix": "velQ", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": true, "log": false},
+  {"name": "helicity", "suffix": "velHelicity", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": true, "log": false},
+  {
+   "name": "velocity_curl_free",
+   "suffix": "velCurlFree",
+   "ncomp3": 3,
+   "ncomp2": 2,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["1", "2"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "velocity_rotational",
+   "suffix": "velRot",
+   "ncomp3": 3,
+   "ncomp2": 2,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["1", "2"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "velocity_linear",
+   "suffix": "velLin",
+   "ncomp3": 3,
+   "ncomp2": 2,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["1", "2"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "momentum",
+   "suffix": "momentum",
+   "ncomp3": 3,
+   "ncomp2": 2,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["1", "2"],
+   "diverging": true,
+   "log": false
+  },
+  {"name": "potential", "suffix": "phi", "ncomp3": 1, "ncomp2": 1, "components3": ["value"], "components2": ["value"], "diverging": true, "log": false},
+  {
+   "name": "acceleration",
+   "suffix": "accel",
+   "ncomp3": 3,
+   "ncomp2": 2,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["1", "2"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "tidal",
+   "suffix": "tidal",
+   "ncomp3": 6,
+   "ncomp2": 3,
+   "components3": ["xx", "xy", "xz", "yy", "yz", "zz"],
+   "components2": ["1", "2", "3"],
+   "diverging": true,
+   "log": false
+  },
+  {
+   "name": "density_gradient",
+   "suffix": "denGrad",
+   "ncomp3": 3,
+   "ncomp2": 2,
+   "components3": ["norm", "x", "y", "z"],
+   "components2": ["1", "2"],
+   "diverging": true,
+   "log": false
+  }
+ ],
+ "outputs": [
+  {
+   "root": "<TMP>/data/TNG100-3/snapdir_099/ps_output",
+   "sim": "TNG100-3",
+   "snap": 99,
+   "dim": 3,
+   "n": 8,
+   "dtype": "float64",
+   "files": {"density": ["<TMP>/data/TNG100-3/snapdir_099/ps_output.a_den", 1, true], "velocity": ["<TMP>/data/TNG100-3/snapdir_099/ps_output.a_vel", 3, true]},
+   "box": null,
+   "redshift": null,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [8.0, 8.0, 8.0],
+   "fields": ["density", "velocity"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": null,
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_flux",
+   "sim": "TNG50-3-Dark",
+   "snap": 4,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {
+    "density": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_flux.a_den", 1, true],
+    "velocity": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_flux.a_vel", 3, true],
+    "streams": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_flux.a_streams", 1, true],
+    "divergence": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_flux.a_velDiv", 1, true],
+    "shear": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_flux.a_velShear", 5, true],
+    "mass_flux_divergence": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_flux.a_massFluxDiv", 1, true]
+   },
+   "box": [[0.0, 0.0, 0.0], [35.0, 35.0, 35.0]],
+   "redshift": 1.5,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [35.0, 35.0, 35.0],
+   "fields": ["density", "streams", "velocity", "divergence", "vorticity", "shear", "gradient", "mass_flux_divergence"],
+   "derived": {"vorticity": 3, "gradient": 9},
+   "mean_field_reason": false,
+   "face_gradient": true,
+   "scalar_dataset": "",
+   "snapshot_file": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/combined_004.hdf5",
+   "hubble": 0.6774,
+   "header_hubble": 0.6774,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "streams": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": false,
+     "key": "streams",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 0.632455532034
+    },
+    "divergence": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": true},
+     "log": false,
+     "key": "divergence",
+     "factor": 0.632455532034
+    },
+    "vorticity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"norm": false, "x": true, "y": true, "z": true},
+     "log": false,
+     "key": "vorticity",
+     "factor": 0.632455532034
+    },
+    "shear": {
+     "ncomp": 5,
+     "components": ["magnitude", "xx", "xy", "xz", "yy", "yz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"magnitude": false, "xx": true, "xy": true, "xz": true, "yy": true, "yz": true},
+     "log": false,
+     "key": "shear",
+     "factor": 0.632455532034
+    },
+    "gradient": {
+     "ncomp": 9,
+     "components": ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"trace (divergence)": true, "xx": true, "xy": true, "xz": true, "yx": true, "yy": true, "yz": true, "zx": true, "zy": true, "zz": true},
+     "log": false,
+     "key": "gradient",
+     "factor": 0.632455532034
+    },
+    "mass_flux_divergence": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": true},
+     "log": false,
+     "key": "mass_flux_divergence",
+     "factor": 0.632455532034
+    }
+   }
+  },
+  {
+   "root": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_log",
+   "sim": "TNG50-3-Dark",
+   "snap": 4,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {
+    "density": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_log.a_den", 1, true],
+    "velocity": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_log.a_vel", 3, true],
+    "streams": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_log.a_streams", 1, true],
+    "divergence": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_log.a_velDiv", 1, true]
+   },
+   "box": [[0.0, 0.0, 0.0], [35.0, 35.0, 35.0]],
+   "redshift": 1.5,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [35.0, 35.0, 35.0],
+   "fields": ["density", "streams", "velocity", "divergence", "vorticity", "shear", "gradient"],
+   "derived": {"shear": 5, "vorticity": 3, "gradient": 9},
+   "mean_field_reason": false,
+   "face_gradient": true,
+   "scalar_dataset": "",
+   "snapshot_file": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/combined_004.hdf5",
+   "hubble": 0.6774,
+   "header_hubble": 0.6774,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "streams": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": false,
+     "key": "streams",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 0.632455532034
+    },
+    "divergence": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": true},
+     "log": false,
+     "key": "divergence",
+     "factor": 0.632455532034
+    },
+    "vorticity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"norm": false, "x": true, "y": true, "z": true},
+     "log": false,
+     "key": "vorticity",
+     "factor": 0.632455532034
+    },
+    "shear": {
+     "ncomp": 5,
+     "components": ["magnitude", "xx", "xy", "xz", "yy", "yz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"magnitude": false, "xx": true, "xy": true, "xz": true, "yy": true, "yz": true},
+     "log": false,
+     "key": "shear",
+     "factor": 0.632455532034
+    },
+    "gradient": {
+     "ncomp": 9,
+     "components": ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"trace (divergence)": true, "xx": true, "xy": true, "xz": true, "yx": true, "yy": true, "yz": true, "zx": true, "zy": true, "zz": true},
+     "log": false,
+     "key": "gradient",
+     "factor": 0.632455532034
+    }
+   }
+  },
+  {
+   "root": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_mw",
+   "sim": "TNG50-3-Dark",
+   "snap": 4,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {
+    "density": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_mw.a_den", 1, true],
+    "velocity": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_mw.a_vel", 3, true],
+    "streams": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_mw.a_streams", 1, true],
+    "scalar": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_mw.a_scalar", 1, true]
+   },
+   "box": [[0.0, 0.0, 0.0], [35.0, 35.0, 35.0]],
+   "redshift": 1.5,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [35.0, 35.0, 35.0],
+   "fields": ["density", "streams", "velocity", "divergence", "vorticity", "shear", "gradient", "scalar"],
+   "derived": {"divergence": 1, "shear": 5, "vorticity": 3, "gradient": 9},
+   "mean_field_reason": false,
+   "face_gradient": false,
+   "scalar_dataset": "Potential",
+   "snapshot_file": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/combined_004.hdf5",
+   "hubble": 0.6774,
+   "header_hubble": 0.6774,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "streams": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": false,
+     "key": "streams",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 0.632455532034
+    },
+    "divergence": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"value": true},
+     "log": false,
+     "key": "divergence",
+     "factor": 0.632455532034
+    },
+    "vorticity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"norm": false, "x": true, "y": true, "z": true},
+     "log": false,
+     "key": "vorticity",
+     "factor": 0.632455532034
+    },
+    "shear": {
+     "ncomp": 5,
+     "components": ["magnitude", "xx", "xy", "xz", "yy", "yz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"magnitude": false, "xx": true, "xy": true, "xz": true, "yy": true, "yz": true},
+     "log": false,
+     "key": "shear",
+     "factor": 0.632455532034
+    },
+    "gradient": {
+     "ncomp": 9,
+     "components": ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"trace (divergence)": true, "xx": true, "xy": true, "xz": true, "yx": true, "yy": true, "yz": true, "zx": true, "zy": true, "zz": true},
+     "log": false,
+     "key": "gradient",
+     "factor": 0.632455532034
+    },
+    "scalar": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": true},
+     "log": false,
+     "key": "scalar:Potential",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_output",
+   "sim": "TNG50-3-Dark",
+   "snap": 4,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {
+    "density": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_output.a_den", 1, true],
+    "velocity": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_output.a_vel", 3, true],
+    "streams": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_output.a_streams", 1, true],
+    "caustic_class": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_output.a_causticClass", 1, true],
+    "divergence": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_output.a_velDiv", 1, true],
+    "shear": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_output.a_velShear", 5, true],
+    "divergence_streams": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/ps_output.a_velDivStreams", 1, true]
+   },
+   "box": [[0.0, 0.0, 0.0], [35.0, 35.0, 35.0]],
+   "redshift": 1.5,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [35.0, 35.0, 35.0],
+   "fields": ["density", "streams", "velocity", "divergence", "vorticity", "shear", "gradient", "divergence_streams", "caustic_class"],
+   "derived": {"vorticity": 3, "gradient": 9},
+   "mean_field_reason": false,
+   "face_gradient": true,
+   "scalar_dataset": "",
+   "snapshot_file": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/combined_004.hdf5",
+   "hubble": 0.6774,
+   "header_hubble": 0.6774,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "streams": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": false,
+     "key": "streams",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 0.632455532034
+    },
+    "divergence": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": true},
+     "log": false,
+     "key": "divergence",
+     "factor": 0.632455532034
+    },
+    "vorticity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"norm": false, "x": true, "y": true, "z": true},
+     "log": false,
+     "key": "vorticity",
+     "factor": 0.632455532034
+    },
+    "shear": {
+     "ncomp": 5,
+     "components": ["magnitude", "xx", "xy", "xz", "yy", "yz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"magnitude": false, "xx": true, "xy": true, "xz": true, "yy": true, "yz": true},
+     "log": false,
+     "key": "shear",
+     "factor": 0.632455532034
+    },
+    "gradient": {
+     "ncomp": 9,
+     "components": ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"trace (divergence)": true, "xx": true, "xy": true, "xz": true, "yx": true, "yy": true, "yz": true, "zx": true, "zy": true, "zz": true},
+     "log": false,
+     "key": "gradient",
+     "factor": 0.632455532034
+    },
+    "divergence_streams": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": true},
+     "log": false,
+     "key": "divergence_streams",
+     "factor": 0.632455532034
+    },
+    "caustic_class": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": false,
+     "key": "caustic_class",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/data/Other/snapdir_final/run",
+   "sim": "Other",
+   "snap": null,
+   "dim": 3,
+   "n": 8,
+   "dtype": "float32",
+   "files": {"density": ["<TMP>/data/Other/snapdir_final/run.den", 1, false]},
+   "box": [[0.0, 0.0, 0.0], [100.0, 100.0, 100.0]],
+   "redshift": 0.0,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [100.0, 100.0, 100.0],
+   "fields": ["density"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": "<TMP>/data/Other/snapdir_final/combined_007.hdf5",
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/output",
+   "sim": "TNG50-3-Dark",
+   "snap": 4,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {
+    "density": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/output.den", 1, false],
+    "velocity": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/output.vel", 3, false],
+    "vorticity": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/output.velVort", 3, false],
+    "gradient": ["<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/output.velGrad", 9, false]
+   },
+   "box": [[0.0, 0.0, 0.0], [35.0, 35.0, 35.0]],
+   "redshift": 1.5,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [35.0, 35.0, 35.0],
+   "fields": ["density", "velocity", "vorticity", "gradient"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": "<TMP>/data/TNG50/TNG50-3-Dark/snapdir_004/combined_004.hdf5",
+   "hubble": 0.6774,
+   "header_hubble": 0.6774,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 0.632455532034
+    },
+    "vorticity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": true, "y": true, "z": true},
+     "log": false,
+     "key": "vorticity",
+     "factor": 0.632455532034
+    },
+    "gradient": {
+     "ncomp": 9,
+     "components": ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"trace (divergence)": true, "xx": true, "xy": true, "xz": true, "yx": true, "yy": true, "yz": true, "zx": true, "zy": true, "zz": true},
+     "log": false,
+     "key": "gradient",
+     "factor": 0.632455532034
+    }
+   }
+  },
+  {
+   "root": "<TMP>/custom one/amb",
+   "sim": "",
+   "snap": null,
+   "dim": 2,
+   "n": 64,
+   "dtype": "float32",
+   "files": {"density": ["<TMP>/custom one/amb.a_den", 1, true]},
+   "box": null,
+   "redshift": null,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [64.0, 64.0, 0.0],
+   "fields": ["density"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": null,
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/custom one/cubeamb",
+   "sim": "",
+   "snap": null,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {"density": ["<TMP>/custom one/cubeamb.a_den", 1, true]},
+   "box": null,
+   "redshift": null,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [16.0, 16.0, 16.0],
+   "fields": ["density"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": null,
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/custom one/demo",
+   "sim": "",
+   "snap": null,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {
+    "density": ["<TMP>/custom one/demo.a_den", 1, true],
+    "velocity": ["<TMP>/custom one/demo.a_vel", 3, true],
+    "scalar": ["<TMP>/custom one/demo.a_scalar", 1, true]
+   },
+   "box": [[0.0, 0.0, 0.0], [50.0, 50.0, 50.0]],
+   "redshift": 2.0,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [50.0, 50.0, 50.0],
+   "fields": ["density", "velocity", "divergence", "vorticity", "shear", "gradient", "scalar"],
+   "derived": {"divergence": 1, "shear": 5, "vorticity": 3, "gradient": 9},
+   "mean_field_reason": false,
+   "face_gradient": false,
+   "scalar_dataset": "Potential",
+   "snapshot_file": "<TMP>/custom one/input.hdf5",
+   "hubble": 0.7,
+   "header_hubble": 0.7,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 0.57735026919
+    },
+    "divergence": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"value": true},
+     "log": false,
+     "key": "divergence",
+     "factor": 0.57735026919
+    },
+    "vorticity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"norm": false, "x": true, "y": true, "z": true},
+     "log": false,
+     "key": "vorticity",
+     "factor": 0.57735026919
+    },
+    "shear": {
+     "ncomp": 5,
+     "components": ["magnitude", "xx", "xy", "xz", "yy", "yz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"magnitude": false, "xx": true, "xy": true, "xz": true, "yy": true, "yz": true},
+     "log": false,
+     "key": "shear",
+     "factor": 0.57735026919
+    },
+    "gradient": {
+     "ncomp": 9,
+     "components": ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"],
+     "family": {"stored": "mean", "mean-field": "mean"},
+     "from_velocity": {"stored": true, "mean-field": true},
+     "diverging": {"trace (divergence)": true, "xx": true, "xy": true, "xz": true, "yx": true, "yy": true, "yz": true, "zx": true, "zy": true, "zz": true},
+     "log": false,
+     "key": "gradient",
+     "factor": 0.57735026919
+    },
+    "scalar": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": true},
+     "log": false,
+     "key": "scalar:Potential",
+     "factor": 3.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/custom one/open",
+   "sim": "",
+   "snap": null,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {"density": ["<TMP>/custom one/open.a_den", 1, true], "velocity": ["<TMP>/custom one/open.a_vel", 3, true]},
+   "box": [[0.0, 0.0, 0.0], [5.0, 5.0, 6.0]],
+   "redshift": null,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [5.0, 5.0, 6.0],
+   "fields": ["density", "velocity"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": null,
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/custom one/plane",
+   "sim": "",
+   "snap": null,
+   "dim": 2,
+   "n": 32,
+   "dtype": "float32",
+   "files": {"density": ["<TMP>/custom one/plane.a_den", 1, true], "velocity": ["<TMP>/custom one/plane.a_vel", 2, true]},
+   "box": [[0.0, 0.0], [10.0, 10.0]],
+   "redshift": 0.5,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [10.0, 10.0, 0.0],
+   "fields": ["density", "velocity"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": null,
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 2,
+     "components": ["norm", "x", "y"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 0.816496580928
+    }
+   }
+  },
+  {
+   "root": "<TMP>/custom one/ps_rect",
+   "sim": "",
+   "snap": null,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {"density": ["<TMP>/custom one/ps_rect.a_den", 1, true], "velocity": ["<TMP>/custom one/ps_rect.a_vel", 3, true]},
+   "box": [[0.0, 0.0, 0.0], [5.0, 5.0, 6.0]],
+   "redshift": null,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [5.0, 5.0, 6.0],
+   "fields": ["density", "velocity"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": null,
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/custom one/streamamb",
+   "sim": "",
+   "snap": null,
+   "dim": 2,
+   "n": 64,
+   "dtype": "float32",
+   "files": {"density": ["<TMP>/custom one/streamamb.a_den", 1, true], "streams": ["<TMP>/custom one/streamamb.a_streams", 1, true]},
+   "box": null,
+   "redshift": null,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [64.0, 64.0, 0.0],
+   "fields": ["density", "streams"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": null,
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "streams": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": false,
+     "key": "streams",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/custom one/win",
+   "sim": "",
+   "snap": null,
+   "dim": 3,
+   "n": 16,
+   "dtype": "float32",
+   "files": {"density": ["<TMP>/custom one/win.a_den", 1, true], "velocity": ["<TMP>/custom one/win.a_vel", 3, true]},
+   "box": [[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]],
+   "redshift": null,
+   "lo": [1.0, 1.0, 1.0],
+   "length": [1.0, 1.0, 1.0],
+   "fields": ["density", "velocity"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": null,
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 1.0
+    }
+   }
+  },
+  {
+   "root": "<TMP>/custom two/d",
+   "sim": "",
+   "snap": null,
+   "dim": 3,
+   "n": 12,
+   "dtype": "float32",
+   "files": {"density": ["<TMP>/custom two/d.den", 1, false], "velocity": ["<TMP>/custom two/d.vel", 3, false]},
+   "box": null,
+   "redshift": null,
+   "lo": [0.0, 0.0, 0.0],
+   "length": [12.0, 12.0, 12.0],
+   "fields": ["density", "velocity"],
+   "derived": {},
+   "mean_field_reason": true,
+   "face_gradient": false,
+   "scalar_dataset": "",
+   "snapshot_file": null,
+   "hubble": null,
+   "header_hubble": null,
+   "per_field": {
+    "density": {
+     "ncomp": 1,
+     "components": ["value"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"value": false},
+     "log": true,
+     "key": "density",
+     "factor": 1.0
+    },
+    "velocity": {
+     "ncomp": 3,
+     "components": ["norm", "x", "y", "z"],
+     "family": {"stored": "", "mean-field": ""},
+     "from_velocity": {"stored": false, "mean-field": false},
+     "diverging": {"norm": false, "x": false, "y": false, "z": false},
+     "log": false,
+     "key": "velocity",
+     "factor": 1.0
+    }
+   }
+  }
+ ]
+}

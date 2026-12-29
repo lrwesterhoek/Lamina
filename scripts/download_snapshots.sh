@@ -168,7 +168,7 @@ fetched_none() {            # <dir> <glob>
 }
 
 # TNG's full snapshots: the mini ones between them lack the potential, the dispersion and the magnetic field
-# (src/analysis/tng_columns.cc tng_full_snapshot has the same list)
+# (src/analysis/grids/tng_columns.cc tng_full_snapshot has the same list)
 FULL_SNAPSHOTS="2 3 4 6 8 11 13 17 21 25 33 40 50 59 67 72 78 84 91 99"
 
 # The columns 'lamina tng-fields' reads that this snapshot has, as the server's cutout query. Always the same for one kind
@@ -291,7 +291,7 @@ fi
 
 # SubLink merger trees are whole-simulation files (tree_extended.X.hdf5), not per-snapshot.
 if [ "${MODE}" = "tree" ]; then
-    dest_dir="${DATA_DIR}/Merger Trees"       # where dtfelib.trees.TreeSet looks
+    dest_dir="${DATA_DIR}/Merger Trees"       # where lamina looks
     # already merged? 'lamina merge --trees' replaces the chunks
     if [ -f "${dest_dir}/combined_tree_extended.hdf5" ]; then
         echo "Skipping trees: ${dest_dir}/combined_tree_extended.hdf5 already exists (delete it to re-download)."

@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "../analysis/explore_data.h"
+#include "../analysis/explore/explore_data.h"
 
 class QComboBox;
 

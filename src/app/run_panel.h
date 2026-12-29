@@ -1,7 +1,7 @@
 // The run panel beside the job tabs: Checks, Run / Add to queue / Check memory / Stop with the run's state, the
 // progress row (snapshot count, bar, ETA, clock), the failure banner and the result tabs (Log, then the others the
 // window adds: Runs, Running now). It runs a job's steps one after the other as QProcesses; what their output means
-// (lamina::jobrun::Run) is shared with 'lamina job progress'. The Qt port of tests/reference/gui/app_run.py's RunMixin.
+// (lamina::jobrun::Run) is shared with 'lamina job progress'.
 #pragma once
 #include <functional>
 #include <memory>
@@ -13,8 +13,8 @@
 #include <QTextCursor>
 #include <QWidget>
 
-#include "../analysis/jobqueue.h"
-#include "../analysis/jobrun.h"
+#include "../analysis/jobs/jobqueue.h"
+#include "../analysis/jobs/jobrun.h"
 #include "check_list.h"
 #include "looks.h"
 
@@ -142,6 +142,7 @@ private:
     void start_step(int i);
     void finish_job();
     void apply();
+    void show_words();
     void show_banner(const std::vector<runlog::Diagnosis>& ds);
     struct Banner {
         QFrame* frame;
@@ -184,7 +185,7 @@ private:
     QPlainTextEdit* cmd_view_;
     QPushButton *copy_btn_, *export_btn_;
     QToolButton* open_log_;
-    QLabel *estimate_, *status_, *snap_label_, *clock_, *find_count_;
+    QLabel *estimate_, *status_, *snap_label_, *count_, *clock_, *find_count_;
     QPushButton *run_btn_, *queue_btn_, *mem_btn_, *stop_btn_;
     QProgressBar* bar_;
     Banner failure_, next_;

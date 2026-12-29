@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Tests for the resolution and estimator convergence of the void statistics: dtfelib.convergence (the frame context,
-block averages, catalogues of any grid, void-by-void matching) and plot_void_convergence.py.
-Usage:  python3 tests/py_convergence_test.py            (exit 0 = pass)"""
+"""Tests for plot_void_convergence.py on the tables of 'lamina convergence' (whose numbers py_lamina_convergence_test.py checks) of
+five voids made by hand: each question's figures, what is said when its data are missing, the table of the matched voids, another
+grid set by --prefix.
+Usage:  python3 tests/py_convergence_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import io
 import os
@@ -11,253 +12,77 @@ import sys
 import tempfile
 from argparse import Namespace
 from contextlib import redirect_stdout
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
 from _harness import REPO, Skip, check, data_root, setup, summary
+from _synthetic import offsets, snapshot
 
-_FIGS_TMP = setup("convergence_figs_")
+TMP = Path(setup("convergence_figs_"))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
+N, SIGMA = 96, 2.0                                     # cells of 1 Mpc; the smoothing length in Mpc
+VOIDS = [(4, (24, 24, 25)), (4.5, (72, 24, 12)), (5, (72, 24, 60)), (6, (24, 72, 72)), (7, (71, 71, 23))]          # width, centre in cells
 
 
-N, BOX, SIGMA = 64, 64.0, 2.0
-CENTRES = [(16.3, 16.1, 16.7), (48.2, 16.5, 40.1), (16.6, 48.4, 47.9), (47.5, 47.3, 15.2)]
+def voids(seed):
+    """rho / rho_bar with 2 per cent of noise and the voids: a dip of 0.8, a ridge at 2.5 times its width s."""
+    rho = 1 + 0.02 * np.random.default_rng(seed).standard_normal((N, N, N))
+    for s, c in VOIDS:
+        r = np.sqrt((offsets(N, c) ** 2).sum(axis=0))
+        rho += 0.4 * np.exp(-(r - 2.5 * s) ** 2 / (2 * 1.5 ** 2)) - 0.8 * np.exp(-r ** 2 / (2 * s * s))
+    return np.maximum(rho, 0.01)
 
 
-def _field(seed=1):
-    """rho / rho_bar on a 64^3 grid of a 64 Mpc box: four compensated voids (a Gaussian dip of depth -0.8 with a
-    ridge at 2.5 s, s = 4-7 cells) on a 2% noise floor."""
-    x = np.arange(N) + 0.5
-    X, Y, Z = np.meshgrid(x, x, x, indexing="ij")
-    rho = np.ones((N, N, N)) + 0.02 * np.random.default_rng(seed).standard_normal((N, N, N))
-    for i, c in enumerate(CENTRES):
-        d = [np.minimum(abs(G - cc), N - abs(G - cc)) for G, cc in zip((X, Y, Z), c)]
-        r = np.sqrt(d[0] ** 2 + d[1] ** 2 + d[2] ** 2)
-        s = 4.0 + i
-        rho += -0.8 * np.exp(-r ** 2 / (2 * s * s)) + 0.4 * np.exp(-(r - 2.5 * s) ** 2 / (2 * 1.5 ** 2))
-    return np.clip(rho, 0.01, None).astype(np.float32)
-
-
-_CACHE = {}
-
-
-def _cats():
-    if not _CACHE:
-        from dtfelib import config
-        from dtfelib import convergence as cv
-        rho = _field()
-        gate, config.VOID_GATE = config.VOID_GATE, "ellipsoid"      # (the four voids lie in a flat field, whose rounding
-        try:                                                        # has minima of any width)
-            _CACHE.update(rho=rho, native=cv.build_catalog(rho, BOX, SIGMA),
-                          coarse=cv.build_catalog(cv.block_average(rho, 2), BOX, SIGMA))
-        finally:
-            config.VOID_GATE = gate
-    return _CACHE
-
-
-# ---------------------------------------------------------------- dtfelib.convergence
-def t_frame_and_blocks():
-    """frame() sets the coarse grid's cell, sigma in its cells and the footprint, and restores config on an
-    exception; block_average keeps the mean and is the exact block mean; the velocity mean is mass-weighted."""
+@lru_cache(maxsize=None)
+def lamina_rows(prefix=None):
+    """The script's rows (a), the grid and its 2^3 block average, and (c), PS-DTFE against DTFE, for the voids at snapshot 99."""
+    import plot_void_convergence as pc
     from dtfelib import config
-    from dtfelib import convergence as cv, pipeline
-    before = {k: getattr(config, k) for k in cv.FRAME_KEYS}
+    if not Path(os.environ.get("LAMINA_BIN") or REPO / "lamina").is_file():
+        raise Skip("lamina is not built (make lamina)")
+    folder = TMP / "data" / "SYN" / "snapdir_099"
+    if not folder.is_dir():
+        for name, seed in (("ps_output", 1), ("output", 2), ("ps_mw", 3)):
+            snapshot(folder, 0.0, float(N), name, density=voids(seed), velocity=np.zeros((N, N, N, 3)))
+    frame = {"BOX_SIZE": float(N), "FIELD_RESOLUTION": N, "CELL_SIZE": 1.0, "SMOOTHING_SIGMA_CELLS": SIGMA, "SMOOTHING_SIGMA_MPC": SIGMA,
+             "FOOTPRINT_SIZE": config.footprint_for(SIGMA), "VOID_GATE": "ellipsoid"}        # (the noise's minima are wide)
+    saved = {k: getattr(config, k) for k in frame}
+    args = Namespace(sim="SYN", method="ps", prefix=prefix, data_root=TMP / "data", match_sigma=1.0, rv_range=[0.5, 50.0], points=60, n_boot=10,
+                     velocity=True)
     try:
-        with cv.frame(256, 110.7, 2.16245):
-            assert config.FIELD_RESOLUTION == 256 and abs(config.CELL_SIZE - 110.7 / 256) < 1e-12
-            assert abs(config.SMOOTHING_SIGMA_CELLS - 2.16245 / (110.7 / 256)) < 1e-6
-            assert config.FOOTPRINT_SIZE == config.footprint_for(config.SMOOTHING_SIGMA_CELLS)
-            assert pipeline._param_hash().startswith("r256_"), pipeline._param_hash()
-            raise RuntimeError("inside")
-    except RuntimeError:
-        pass
-    assert {k: getattr(config, k) for k in cv.FRAME_KEYS} == before
-    g = np.random.default_rng(0).random((8, 8, 8)).astype(np.float32)
-    b = cv.block_average(g, 2)
-    assert b.shape == (4, 4, 4) and abs(float(b.mean()) - float(g.mean())) < 1e-6
-    assert abs(float(b[1, 2, 3]) - float(g[2:4, 4:6, 6:8].mean())) < 1e-6
-    rho = np.ones((4, 4, 4), np.float32)
-    rho[0, 0, 0] = 3.0                                        # one heavy cell in the first block
-    vel = np.zeros((4, 4, 4, 3), np.float32)
-    vel[0, 0, 0, 0] = 100.0
-    v = cv.block_average_velocity(vel, rho, 2, "mass")
-    assert abs(float(v[0, 0, 0, 0]) - 300.0 / 10.0) < 1e-4, v[0, 0, 0, 0]    # sum rho v / sum rho = 300 / (3 + 7)
-    try:
-        cv.block_average(np.zeros((6, 6, 6)), 4)
-        raise AssertionError("a grid not divisible by the factor was accepted")
-    except ValueError:
-        pass
+        for k, v in frame.items():
+            setattr(config, k, v)
+        with tempfile.TemporaryDirectory(dir=TMP) as work:
+            return pc.grid_rows(99, args, [2], work, log=lambda s: None), pc.estimator_rows(99, args, work, log=lambda s: None)
+    finally:
+        for k, v in saved.items():
+            setattr(config, k, v)
 
 
-def t_velocity_weighting():
-    """The coarse velocity follows the run's deposit."""
-    from types import SimpleNamespace
-    from dtfelib import convergence as cv
-    rng = np.random.default_rng(3)
-    rho = (0.1 + rng.random((8, 8, 8)) ** 4 * 20).astype(np.float32)          # far from uniform: the two differ
-    vel = rng.normal(0.0, 100.0, (8, 8, 8, 3)).astype(np.float32)
-    vol, mass = cv.block_average_velocity(vel, rho, 2), cv.block_average_velocity(vel, rho, 2, "mass")
-    assert np.allclose(vol, cv.block_average(vel, 2), atol=1e-4), "the default is not the plain (volume) block mean"
-    assert float(np.abs(vol - mass).max()) > 1.0, "the mass-weighted mean equals the volume one on a lumpy rho"
-    try:
-        cv.block_average_velocity(vel, rho, 2, "momentum")
-        raise AssertionError("an unknown weighting was accepted")
-    except ValueError:
-        pass
-    d = Path(tempfile.mkdtemp(prefix="vw_", dir=_FIGS_TMP))
-    prod = SimpleNamespace(fs=SimpleNamespace(method="ps", snapdir=d, prefix="ps_mw."))
-    w, why = cv.velocity_weighting(prod)
-    assert w == "volume" and "assumed" in why, (w, why)
-    # the header line every PS-DTFE run prints (src/user_options.cc), here without the flag on the command line
-    header = "\t velocity moments       : volume-weighted (the dispersion mass-weighted)\n"
-    (d / "ps_mw.runlog").write_text("RUNNING: ./PS-DTFE in out --grid 64 --ps-vertex-mass --periodic\n\n" + header)
-    w, why = cv.velocity_weighting(prod)
-    assert w == "volume" and "velocity moments" in why, (w, why)
-    (d / "ps_mw.runlog").write_text("RUNNING: ./PS-DTFE in out --grid 64 --ps-vertex-mass --ps-volume-weighted "
-                                    "--periodic\n\n" + header)
-    assert cv.velocity_weighting(prod)[0] == "volume"
-    # an older binary's log (no header line): the flag decides
-    (d / "ps_mw.runlog").write_text("RUNNING ./PS-DTFE in out --grid 64 --ps-vertex-mass --ps-volume-weighted "
-                                    "--periodic\n")
-    w, why = cv.velocity_weighting(prod)
-    assert w == "volume" and "--ps-volume-weighted" in why, (w, why)
-    (d / "ps_mw.runlog").write_text("RUNNING ./PS-DTFE in out --grid 64 --ps-vertex-mass --periodic\n"
-                                    "--ps-volume-weightedness is not the flag\n")
-    w, why = cv.velocity_weighting(prod)
-    assert w == "mass" and "older" in why and "default" not in why, (w, why)
-    assert cv.velocity_weighting(SimpleNamespace(fs=SimpleNamespace(method="dtfe", snapdir=d, prefix="output.")))[0] \
-        == "volume"
-
-
-def t_quiver_block_mean():
-    """plot_DTFE's arrows (fields.block_mean_slice): every cell of a step x step block counts, the edge blocks hold
-    the remainder at their own centres, a weight gives sum w a / sum w (the plain mean where the weights sum to 0),
-    and on a 3D grid the slice's volume-weighted block mean is convergence.block_average's in that plane."""
-    from dtfelib.gridtools import block_mean_slice
-    from dtfelib import convergence as cv
-    a = np.arange(20 * 18, dtype=np.float64).reshape(20, 18)
-    m, c0, c1 = block_mean_slice(a, 8)
-    assert m.shape == (3, 3) and np.allclose(c0, [4, 12, 18]) and np.allclose(c1, [4, 12, 17]), (c0, c1)
-    assert np.isclose(m[0, 0], a[:8, :8].mean()) and np.isclose(m[2, 2], a[16:, 16:].mean())
-    w = np.ones_like(a); w[:4] = 0
-    assert np.isclose(block_mean_slice(a, 8, w)[0][0, 0], a[4:8, :8].mean())
-    assert np.allclose(block_mean_slice(a, 8, np.zeros_like(a))[0], m)
-    rng = np.random.default_rng(5)
-    rho = (0.1 + rng.random((8, 8, 8)) ** 4 * 20).astype(np.float32)
-    vel = rng.normal(0.0, 100.0, (8, 8, 8, 3)).astype(np.float32)
-    sl = vel[:, :, 4:6].reshape(8, 8, 2, 3)                    # a 2-cell slab: block_mean_slice per z plane, averaged
-    vol = cv.block_average(vel, 2)[:, :, 2, 0]
-    ours = 0.5 * (block_mean_slice(sl[:, :, 0, 0], 2)[0] + block_mean_slice(sl[:, :, 1, 0], 2)[0])
-    assert np.allclose(ours, vol, atol=1e-4), float(np.abs(ours - vol).max())
-    rs = rho[:, :, 4:6]
-    num = sum(block_mean_slice(sl[:, :, k, 0] * rs[:, :, k], 2)[0] for k in range(2))
-    den = sum(block_mean_slice(rs[:, :, k], 2)[0] for k in range(2))
-    mass = cv.block_average_velocity(vel, rho, 2, "mass")[:, :, 2, 0]
-    assert np.allclose(num / den, mass, rtol=1e-4, atol=1e-3), float(np.abs(num / den - mass).max())
-
-
-def t_coarse_catalog_matches():
-    """The four analytic voids are found on the 64^3 grid and on its 2x block mean at the same sigma in Mpc, with
-    the coarse grid's frame recorded; matched one to one (mutual), R_v within 2%, centres within one coarse cell;
-    config untouched afterwards."""
-    from dtfelib import config
-    from dtfelib import convergence as cv, catalog
-    before = {k: getattr(config, k) for k in cv.FRAME_KEYS}
-    c = _cats()
-    assert {k: getattr(config, k) for k in cv.FRAME_KEYS} == before
-    a, b = c["native"], c["coarse"]
-    assert int(a["n_grid"]) == 64 and int(b["n_grid"]) == 32 and abs(float(b["cell_mpc"]) - 2.0) < 1e-12
-    ra, rb = cv.distinct_rows(a, 64), cv.distinct_rows(b, 32)
-    assert ra.size == 4 and rb.size == 4, (ra.size, rb.size)
-    m = cv.match(a, ra, 64, b, rb, 32, BOX, SIGMA)
-    s = cv.match_summary(m, SIGMA)
-    assert s["n_matched"] == 4 and s["n_mutual"] == 4 and s["frac_ref_unmatched"] == 0 and s["frac_test_unmatched"] == 0
-    assert abs(s["ratio_pct"][1] - 1.0) < 0.02, s["ratio_pct"]
-    assert np.all(m["dist_mpc"] <= np.sqrt(3) * 1.0 + 1e-9), m["dist_mpc"]            # half a coarse cell per axis
-    want = np.sort(catalog.r_v_mpc(a)[ra])
-    assert np.all(np.diff(want) > 0) and want[0] > 5.0, want                            # four voids, growing with s
-
-
-def t_match_counts():
-    """match on hand-made catalogues: a periodic neighbour across the box face is matched, a void beyond the radius
-    is not, a test void nobody claims counts as unmatched; the two R_v and deltas carried; mutual flags."""
-    from dtfelib import convergence as cv
-    ref = {"coords": np.array([[0, 0, 0], [10, 10, 10], [30, 5, 5]]), "r_v_cells": np.array([2.0, 3.0, 4.0]),
-           "cell_mpc": np.float64(1.0), "delta_values": np.array([-0.9, -0.8, -0.7])}
-    test = {"coords": np.array([[31, 31, 0], [5, 5, 5], [20, 20, 20]]), "r_v_cells": np.array([1.0, 1.5, 9.0]),
-            "cell_mpc": np.float64(2.0), "delta_values": np.array([-0.85, -0.75, -0.5])}
-    # test on a 32 grid of the same 64 Mpc box: [31, 31, 0] is (63, 63, 1) Mpc, 2.18 Mpc from ref 0's (0.5, 0.5, 0.5)
-    # across the corner; [5, 5, 5] is 0.87 Mpc from ref 1; nothing near ref 2, and test 2 is near no reference void
-    m = cv.match(ref, np.arange(3), 64, test, np.arange(3), 32, 64.0, 4.0)
-    assert list(m["test"]) == [0, 1, -1], (m["test"], m["dist_mpc"])
-    assert abs(m["dist_mpc"][0] - np.sqrt(1.5 ** 2 * 2 + 0.5 ** 2)) < 1e-9 and abs(m["dist_mpc"][1] - np.sqrt(0.75)) < 1e-9
-    assert list(m["test_matched"]) == [True, True, False] and m["mutual"][:2].all()
-    assert abs(m["r_v_test"][1] / m["r_v_ref"][1] - 1.0) < 1e-12               # 1.5 cells x 2 Mpc = 3 cells x 1 Mpc
-    assert abs(m["delta_test"][0] + 0.85) < 1e-12 and np.isnan(m["r_v_test"][2])
-    s = cv.match_summary(m, 1.0)
-    assert s["n_matched"] == 2 and abs(s["frac_ref_unmatched"] - 1 / 3) < 1e-12 and abs(s["frac_test_unmatched"] - 1 / 3) < 1e-12
-    m1 = cv.match(ref, np.arange(3), 64, test, np.arange(3), 32, 64.0, 1.0)     # a smaller radius drops the corner pair
-    assert list(m1["test"]) == [-1, 1, -1], m1["test"]
-
-
-def t_stacked_profile():
-    """stacked_profile on the analytic field: the stack of the four voids is underdense at the centre and ends near
-    the mean, at both resolutions; the coarse centre within 0.1 of the native."""
-    from dtfelib import convergence as cv
-    c = _cats()
-    a, b = c["native"], c["coarse"]
-    ra, rb = cv.distinct_rows(a, 64), cv.distinct_rows(b, 32)
-    sa = cv.stacked_profile(c["rho"], a, ra, 64, BOX, [0.0, 100.0], m=100, n_boot=20)
-    sb = cv.stacked_profile(cv.block_average(c["rho"], 2), b, rb, 32, BOX, [0.0, 100.0], m=100, n_boot=20)
-    # min_count 5 > 4 voids: profiles.stack leaves the bin empty; the count still says 4 (or fewer by the wrap rule)
-    assert int(sa["count"][0]) == sa["profiled"] and sa["profiled"] >= 2, (sa["count"], sa["profiled"])
-    from dtfelib import profiles, catalog
-    prof = profiles.profile_grids({"density": c["rho"], "velocity": None, "single": None},
-                                  cv.centres_frac(a, ra, 64), catalog.r_v_mpc(a)[ra], m=100)
-    assert np.all(prof["density"][:, 0] < 0.5), prof["density"][:, 0]
-    assert sb["profiled"] == sa["profiled"], (sa["profiled"], sb["profiled"])
-
-
-# ---------------------------------------------------------------- plot_void_convergence.py
-def _grid_result():
-    from dtfelib import convergence as cv, catalog
-    c = _cats()
-    a, b = c["native"], c["coarse"]
-    ra, rb = cv.distinct_rows(a, 64), cv.distinct_rows(b, 32)
-    m = cv.match(a, ra, 64, b, rb, 32, BOX, SIGMA)
-    st = cv.stacked_profile(c["rho"], a, ra, 64, BOX, [0.0, 100.0], m=60, n_boot=10)
-    stb = cv.stacked_profile(cv.block_average(c["rho"], 2), b, rb, 32, BOX, [0.0, 100.0], m=60, n_boot=10)
-    lev0 = {"n_grid": 64, "factor": 1, "r_v": catalog.r_v_mpc(a)[ra], "stack": st, "n_minima": len(a["coords"]),
-            "n_resolved": int(a["well_resolved"].sum()), "summary": None, "match": None}
-    lev1 = {"n_grid": 32, "factor": 2, "r_v": catalog.r_v_mpc(b)[rb], "stack": stb, "n_minima": len(b["coords"]),
-            "n_resolved": int(b["well_resolved"].sum()), "summary": cv.match_summary(m, SIGMA), "match": m}
-    est = {"box": BOX, "n": 64, "match": m, "summary": cv.match_summary(m, SIGMA), "r_v_ps": lev0["r_v"],
-           "r_v_dtfe": lev1["r_v"], "pos_ps": np.asarray(a["coords"], float)[ra], "snap": 99}
-    # what lamina convergence's table adds (the figure and the summary draw these, the script computes nothing)
-    for lev in (lev0, lev1):
-        lev["dn"], lev["r_v_median"] = _dn(lev["r_v"]), float(np.median(lev["r_v"])) if lev["r_v"].size else np.nan
-        mean = lev["stack"]["density"]["mean"][0]
-        lev["stack"]["density_max"] = ((float(np.nanmax(mean)), float(lev["stack"]["bins"][int(np.nanargmax(mean))]))
-                                       if np.isfinite(mean).any() else (np.nan, np.nan))
-    m["ratio"] = np.where(m["test"] >= 0, m["r_v_test"] / np.where(m["r_v_ref"] != 0, m["r_v_ref"], np.nan), np.nan)
-    est.update(dn_ps=_dn(est["r_v_ps"]), dn_dtfe=_dn(est["r_v_dtfe"]))
-    return {"box": BOX, "n": 64, "sigma": SIGMA, "levels": [lev0, lev1]}, est
-
-
-def _dn(r):
-    from dtfelib import catalog
-    edges = np.geomspace(0.3 * SIGMA, 30.0 * SIGMA, 16)
-    dn, err, cnt = catalog.void_dn_dlnr(r, BOX, edges)
-    return {"edges": edges, "dn": dn, "err": err, "count": cnt}
+def t_known_voids():
+    """The five voids at both resolutions and by both estimators, matched one to one: the centres within half a coarse cell a side,
+    the radii within 2 per cent; the stack is empty at the centre and full at the wall."""
+    grid, est = lamina_rows()
+    fine, coarse = grid["levels"]
+    assert (fine["n_grid"], coarse["n_grid"]) == (N, N // 2) and fine["r_v"].size == coarse["r_v"].size == est["r_v_dtfe"].size == 5, (fine["r_v"], coarse["r_v"])
+    at = est["pos_ps"][np.argsort(est["r_v_ps"])] - 0.5                      # (the wider the void, the larger its radius)
+    assert np.abs(at - [c for _, c in VOIDS]).max() <= 1, at
+    for m, s, far in ((coarse["match"], coarse["summary"], np.sqrt(3)), (est["match"], est["summary"], np.sqrt(3))):
+        assert s["n_matched"] == s["n_mutual"] == 5 and s["frac_ref_unmatched"] == s["frac_test_unmatched"] == 0, s
+        assert np.abs(m["ratio"] - 1).max() < 0.02 and m["dist_mpc"].max() <= far, (m["ratio"], m["dist_mpc"])
+    for level in (fine, coarse):
+        mean = level["stack"]["density"]["mean"].ravel()
+        assert level["stack"]["profiled"] == 5 and mean[0] < 0.5 < 1 < level["stack"]["density_max"][0], mean
 
 
 def t_figure_and_table():
     """draw() with all three rows (the estimator row from a synthetic 'DTFE' match), and with (b) and (c) missing:
     the figures, the not-drawn notes in the summary; the estimator table has one line per reference void."""
     import plot_void_convergence as pc
-    grid, est = _grid_result()
-    out = Path(_FIGS_TMP) / "conv"
+    grid, est = lamina_rows()
+    out = TMP / "conv"
     out.mkdir(parents=True, exist_ok=True)
     args = Namespace(sim="SYN", match_sigma=1.0, rv_range=[2.5, 5.0], crossbox_smooth_mpc=2.1625)
     pc.draw(0.0, grid, est, [], args, SIGMA, out / "full.png")
@@ -268,18 +93,18 @@ def t_figure_and_table():
     assert drawn == {f.stem for f in out.glob("*.pdf")}
     lines = pc.summary_lines(0.0, 99, grid, est, [], SIGMA)
     text = "\n".join(lines)
-    assert "(b) no other simulations" in text and "(c) PS-DTFE 4 vs DTFE 4 distinct: matched 4" in text, text
+    assert "(b) no other simulations" in text and "(c) PS-DTFE 5 vs DTFE 5 distinct: matched 5" in text, text
     assert "(c) no snapshot with" in "\n".join(pc.summary_lines(1.0, None, None, None, [], SIGMA))
     pc.estimator_table(est, out / "estimator_voids_099.txt")
     rows = [ln for ln in (out / "estimator_voids_099.txt").read_text().splitlines() if not ln.startswith("#")]
-    assert len(rows) == 4 and all(len(r.split()) == 12 for r in rows), rows[:2]
+    assert len(rows) == 5 and all(len(r.split()) == 12 for r in rows), rows[:2]
 
 
 def t_crossbox_and_missing():
     """(b) reads plot_void_crossbox's per-box .npz (a hand-written one) and says when there is none; (c) returns None,
     said, for a snapshot without both estimators' grids (an empty data root)."""
     import plot_void_convergence as pc
-    d = Path(_FIGS_TMP) / "xb"
+    d = TMP / "xb"
     d.mkdir(parents=True, exist_ok=True)
     args = Namespace(crossbox_dir=d, method="ps", crossbox_smooth_mpc=2.1625)
     buf = io.StringIO()
@@ -327,13 +152,13 @@ def t_crossbox_and_missing():
         (d / "crossbox_SYN-2_ps_s2.1625Mpc.npz").unlink(missing_ok=True)
     rows = pc.mass_summary(cross, 0.0)
     assert len(rows) == 1 and rows[0][1] == 99 and np.allclose(rows[0][2], rv)
-    grid, est = _grid_result()
+    grid, est = lamina_rows()
     pc.draw(0.0, grid, None, cross, Namespace(sim="SYN", match_sigma=1.0, rv_range=[2.5, 5.0],
                                                crossbox_smooth_mpc=2.1625), SIGMA, d / "b.png")
     drawn = {f.stem for f in d.glob("b_*.png")}
     assert drawn == {f"b_{k}" for k in ("grid_radius", "grid_offset", "grid_sizes", "grid_profile", "mass_sizes", "mass_radius",
                                         "mass_evolution", "mass_profile")}, drawn
-    root = Path(_FIGS_TMP) / "emptyroot"
+    root = TMP / "emptyroot"
     (root / "SYN").mkdir(parents=True, exist_ok=True)
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -347,20 +172,18 @@ def t_prefix_set():
     import plot_void_convergence as pc
     assert pc.set_name("ps", None) == "ps" and pc.set_name("ps", "ps_output") == "ps"
     assert pc.set_name("dtfe", "output.") == "dtfe" and pc.set_name("ps", "ps_mw.") == "ps_mw"
-    root = Path(_FIGS_TMP) / "emptyroot_prefix"
+    root = TMP / "emptyroot_prefix"
     (root / "SYN").mkdir(parents=True, exist_ok=True)
     buf = io.StringIO()
     with redirect_stdout(buf):
         r = pc.estimator_rows(99, Namespace(sim="SYN", data_root=root, match_sigma=1.0, method="ps", prefix="ps_mw."))
     assert r is None and "(ps_mw and dtfe)" in buf.getvalue(), buf.getvalue()
-    grid, est = _grid_result()
-    est = dict(est, sets={"ps": "ps_mw", "dtfe": "dtfe"})
-    out = Path(_FIGS_TMP) / "conv_prefix"
+    grid, est = lamina_rows("ps_mw.")
+    out = TMP / "conv_prefix"
     out.mkdir(parents=True, exist_ok=True)
     pc.estimator_table(est, out / "estimator_voids_099_ps_mw.txt")
     assert "grid set ps_mw" in (out / "estimator_voids_099_ps_mw.txt").read_text().splitlines()[0]
-    text = "\n".join(pc.summary_lines(0.0, 99, dict(grid, velocity_weighting="volume", velocity_weighting_why="x"),
-                                      est, [], SIGMA))
+    text = "\n".join(pc.summary_lines(0.0, 99, grid, est, [], SIGMA))
     assert "(c) grid sets: PS-DTFE ps_mw, DTFE dtfe" in text and "volume-weighted block means" in text, text
 
 
@@ -395,32 +218,11 @@ def t_tng100_grid():
     print(f"        TNG100 z=0: {s['n_matched']}/{s['n_ref']} matched, R_v ratio {s['ratio_pct'][1]:.3f}")
 
 
-def main():
-    print("=" * 60)
-    print(" void convergence: grid, particle mass, estimator")
-    print("=" * 60)
-    print("synthetic:")
-    check("convergence: frame() sets and restores config; block means (scalar, mass-weighted velocity)",
-          t_frame_and_blocks)
-    check("convergence: the coarse velocity follows the run's weighting (volume = plain block mean; from the run log: "
-          "its header line, else the flag, else an older run's mass weighting)",
-          t_velocity_weighting)
-    check("plot_DTFE: quiver arrows are block means (every cell; remainder blocks; mass-weighted on request)",
-          t_quiver_block_mean)
-    check("convergence: analytic voids on 64^3 and its 32^3 block mean matched one to one, R_v within 2%",
-          t_coarse_catalog_matches)
-    check("convergence: match counts, periodic neighbour, radius, unmatched both ways, mutual", t_match_counts)
-    check("convergence: stacked profiles at both resolutions", t_stacked_profile)
-    check("plot_void_convergence: three rows, missing rows said, estimator table", t_figure_and_table)
-    check("plot_void_convergence: crossbox products read (b), none said; no DTFE grids -> (c) not drawn",
-          t_crossbox_and_missing)
-    check("plot_void_convergence: a --prefix run's names and row (c) carry its grid set", t_prefix_set)
-    check("plot_void_convergence: --help lists the options (the launcher's contract)", t_cli)
-    print("data-backed:")
-    check("TNG100-3-Dark z=0: 256^3 block-mean catalogue against the native one", t_tng100_grid)
-    print("-" * 60)
-    return summary()
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+for name, fn in (("five voids at two resolutions and by two estimators, matched one to one", t_known_voids),
+                 ("three rows, missing rows said, the table of the matched voids", t_figure_and_table),
+                 ("the other simulations' results read, their absence said; no DTFE grids, no third row", t_crossbox_and_missing),
+                 ("a --prefix run's names and its third row carry its grid set", t_prefix_set),
+                 ("--help lists the options", t_cli),
+                 ("TNG100-3-Dark z=0: 256^3 block-mean catalogue against the native one", t_tng100_grid)):
+    check(name, fn, required=not name.startswith("TNG100"))
+sys.exit(summary())

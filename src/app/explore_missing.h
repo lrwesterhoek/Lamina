@@ -5,15 +5,14 @@
 #include <string>
 #include <vector>
 
+#include <QDialog>
 #include <QPointer>
 #include <QPushButton>
 
 #include <boost/json.hpp>
 
-#include "../analysis/preset_needs.h"
+#include "../analysis/jobs/preset_needs.h"
 #include "looks.h"
-
-class QDialog;
 
 namespace lamina::app {
 

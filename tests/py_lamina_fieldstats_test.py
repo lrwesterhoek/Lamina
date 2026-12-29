@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina fieldstats (src/analysis/tool_fieldstats.cc) against what plot_PDF_CDF, plot_eigenvalues and
+"""Tests for ./lamina fieldstats (src/analysis/tools/tool_fieldstats.cc) against what plot_PDF_CDF, plot_eigenvalues and
 plot_tidal_correlation computed themselves before they only drew (their old numpy / scipy code, kept here as the
 reference), on a synthetic snapshot folder:
   * the critical points' heights nu = (float32 delta - mean) / std per kind: counts, number densities, shares, the
@@ -113,8 +113,7 @@ def tables():
         frame()
         _T["fl"] = lamina.fields_at("SIM", "050", "ps", None, TMP, tidal=True, say=quiet)
         _T["t"] = lamina.fieldstats_of("SIM", "050", "ps", None, TMP, tidal=True, seed=SEED, say=quiet)
-        _T["cat"] = lamina.voids_of(SimpleNamespace(fs=SimpleNamespace(method="ps"), method="ps", sim="SIM",
-                                                    snapshot="050", prefix=None, data_root=TMP), say=quiet)
+        _T["cat"] = lamina.read_catalogue(_T["fl"]["@catalogue"])
     return _T["fl"], _T["t"]
 
 

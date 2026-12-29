@@ -16,7 +16,7 @@
 #include <shared_mutex>
 #include <thread>
 
-#include "analysis/copy_kernels.cc"      // (this unit's own copy: the programs do not link lamina's objects)
+#include "analysis/base/copy_kernels.cc"      // (this unit's own copy: the programs do not link lamina's objects)
 #include "env_knobs.h"
 #include "field_table.h"
 #include "gb_units.h"
@@ -27,7 +27,7 @@ namespace gridCopies
 namespace
 {
 
-constexpr size_t BRICK = 32;              // (analysis/bricks.h: kBrick, kBricksFormat)
+constexpr size_t BRICK = 32;              // (analysis/grids/bricks.h: kBrick, kBricksFormat)
 constexpr char const *BRICKS_FORMAT = "lamina-bricks-1";
 
 double now() { return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count(); }
@@ -101,7 +101,7 @@ bool writeAt(int const fd, void const *const data, size_t bytes, size_t at)
 }
 
 struct Stamp { long long size = -1, mtime = -1; };
-Stamp stampOf(std::string const &path)          // (lamina's file_stamp, analysis/util.cc)
+Stamp stampOf(std::string const &path)          // (lamina's file_stamp, analysis/base/util.cc)
 {
     struct stat st;
     Stamp s;

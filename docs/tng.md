@@ -405,7 +405,7 @@ the time of the 128^3 twin as in the tables above, for pm an upper limit):
   While a snapshot or restart file is written the run also holds the next step's momenta, 12 bytes a particle, where that
   stays within 65% of the memory and twice as much is free. Else it makes the force again after the file. The results are
   the same to the bit.
-- Speed: one force a step on one mesh, slab by slab (`src/analysis/pm_force.cc`), with transforms of its own
+- Speed: one force a step on one mesh, slab by slab (`src/analysis/sim/pm_force.cc`), with transforms of its own
   (`batch_fft.cc`). Until a = 0.1 only the modes in use are transformed. The snapshots have the same bits whatever the
   number of threads.
 - Snapshots are compact: positions rounded to a thousandth of the particle spacing (the power of two below it; each

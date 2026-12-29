@@ -51,8 +51,8 @@ The Makefile also uses `tbb` (the parallel Delaunay insert), `libdeflate` (faste
 c-blosc (`c-blosc`, `libblosc-dev`, `blosc-devel`: the compressed snapshots of [Quijote](quijote.md) and CAMELS) when it
 finds them. `dtfelib`, the plot scripts and the tests need Python 3.10 or newer with numpy, h5py, scipy and
 matplotlib; the app (`./lamina-app`) needs Qt 6 (`brew install qt`; Debian/Ubuntu `qt6-base-dev`, with
-`qt6-base-private-dev qt6-shadertools-dev` for the 3D view on the GPU and `qt6-svg-dev` for saving .svg figures
-without Python), which `scripts/install_dependencies.sh` installs.
+`qt6-base-private-dev qt6-shadertools-dev` for the 3D view on the GPU, `qt6-svg-dev` for saving .svg figures and
+`qt6-image-formats-plugins` for .tif), which `scripts/install_dependencies.sh` installs.
 
 ## Building by hand
 

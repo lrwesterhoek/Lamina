@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina track (src/analysis/tool_track.cc, src/analysis/sublink.cc) against the tracker
-plot_void_tracking.py ran itself (tests/_tracking_ref.py: its track_voids_trees and track_voids_particles, on lamina's
-catalogues), on a synthetic simulation: four snapshot folders (lognormal densities that drift a little, merged particle
-files), SubLink merger trees (tracer subhalos drifting back along main branches that thin out and skip snapshots,
-secondary progenitors, trees that end early) as two chunks and as the merged file with h-free floats, and a group
-catalogue header:
-  * --link trees: the tracer pool (dtfelib.trees.TreeSet.positions_at, --min-mass), the selected tracers, their
-    branches, the walked centre, the matches and every tracked quantity; skipped voids (--min-tracers) keep their k;
+"""Tests for ./lamina track (src/analysis/tools/tool_track.cc, src/analysis/halos/sublink.cc) on a synthetic simulation: four snapshot
+folders (lognormal densities that drift a little, merged particle files), SubLink merger trees (tracer subhalos drifting back
+along main branches that thin out and skip snapshots, secondary progenitors, trees that end early) as two chunks and as the
+merged file with h-free floats, and a group catalogue header. Against the same steps in NumPy and stored numbers (_answers.py):
+  * --link trees: the tracer pool (--min-mass), the selected tracers, their branches, the walked centre, the matches and every
+    tracked quantity; skipped voids (--min-tracers) keep their k;
   * --link particles: the main progenitors of 'lamina fate's links, plain and --exclusive;
-  * both links track the same voids: the deepest of the distinct, deep, well-resolved voids with an R_v (the trees
-    reference takes them from lagrangian.void_sample; the old script's trees link took all deep, well-resolved ones);
-  * the redshift table (groupcat.redshift_table), the box in ckpc/h (environment.box_ckpc_h), the bands;
+  * both links track the same voids: the deepest of the distinct, deep, well-resolved voids with an R_v;
+  * the redshift table, the box in ckpc/h, the bands;
   * refusals; plot_void_tracking.py draws the table (both links) and keeps its .npz files.
 Usage:  python3 tests/py_lamina_track_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
@@ -19,13 +16,16 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 
+from _answers import Answers, shapes
 from _harness import REPO, Skip, check, setup, summary
+from _plain_sums import redshifts
+from _plain_trees import Trees
 
-TMP = Path(setup("lamina_track_", paths=("python", "python/plot", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_track_", paths=("python", "python/plot"), mpl_agg=True))
+answers = Answers("py_lamina_track_test", TMP)
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
 os.environ.pop("LAMINA_VOID_GATE", None)
 os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache")
@@ -40,6 +40,7 @@ NP = 24                                       # NP^3 particles
 SIMNAME = "SYN-1"
 SIM = TMP / SIMNAME
 CACHE = TMP / "links"
+SHAPES = {**shapes("band_e", "band_p", *(f"track*_{k}" for k in ("a", "b", "c", "e", "p", "ell", "prol"))), "track*_axis_cos": (3e-3, 1e-2)}
 BOX_H = BOX * 1000.0 * H                      # ckpc/h
 
 
@@ -224,113 +225,113 @@ def catalogues(t):
     return {int(s): LM.read_catalogue(p) for s, p in zip(t["catalogue_snaps"], files)}
 
 
-class _Config:
-    """config's box for the reference tracker (it reads config.BOX_SIZE): the synthetic box while inside."""
-
-    def __enter__(self):
-        from dtfelib import config
-        self.saved = config.BOX_SIZE, config.CELL_SIZE
-        config.BOX_SIZE, config.CELL_SIZE = BOX, BOX / N
-        return self
-
-    def __exit__(self, *a):
-        from dtfelib import config
-        config.BOX_SIZE, config.CELL_SIZE = self.saved
-
-
-def tree_set(paths=None):
-    from dtfelib.cli import use_data_root
-    from dtfelib.trees import TreeSet
-    use_data_root(TMP)
-    ts = TreeSet(SIMNAME)
-    if paths is not None:
-        ts.paths, ts._files, ts._id_cols = list(paths), {}, {}
-    return ts
-
-
-def ztab():
-    from dtfelib.cli import use_data_root
-    from dtfelib import groupcat as gc
-    use_data_root(TMP)
-    return gc.redshift_table(SIMNAME)
-
-
-def tracked_sample(cat, n_voids):
-    """The voids lamina tracks under either link: lagrangian.void_sample (distinct, well resolved, with an R_v) that
-    are deep, the deepest 'n_voids' (np.argsort's order)."""
-    from dtfelib import lagrangian as L
-    rows = L.void_sample(cat, int(cat["n_grid"]))
-    rows = rows[np.asarray(cat["deep"]).astype(bool)[rows]]
+def picked(cat, n_voids):
+    """The deepest of the resolved, distinct voids with an R_v that are deep."""
+    rows = np.flatnonzero(cat["well_resolved"] & cat["distinct"] & cat["deep"] & np.isfinite(cat["r_v_cells"]))
     return rows[np.argsort(cat["delta_values"][rows], kind="stable")][:n_voids]
 
 
-def ref_trees(t, ts, n_voids=5, sel=1.5, match=0.75, min_mass=0.0, max_tr=200, min_tr=3):
-    import _tracking_ref as R
-    from dtfelib import voids as V
-    from dtfelib import environment as env
+def measured(cat, j, axis0):
+    """A void's numbers from its row: the semi-axes 2 cell / sqrt|lambda| of --python, whether or not the gate takes them."""
+    lam = np.abs(cat["eigenvalues"][j].astype(float)) + 1e-12
+    order = np.argsort(lam)
+    a, b, c = 2 * float(cat["cell_mpc"]) / np.sqrt(lam[order])
+    axis = cat["eigenvectors"][j][:, order[0]].astype(float)
+    return {"r_v": cat["r_v_cells"][j] * float(cat["cell_mpc"]), "r_eff": (a * b * c) ** (1 / 3), "e": cat["bbks_params"][j][0], "p": cat["bbks_params"][j][1],
+            "ell": 1 - c / a, "prol": (a * a - b * b) / (a * a - c * c), "delta_min": cat["delta_values"][j], "a": a, "b": b, "c": c,
+            "axis_cos": abs(axis @ axis0) / np.sqrt((axis @ axis) * (axis0 @ axis0)), "well_resolved": cat["well_resolved"][j]}
+
+
+def distances(at, centre):
+    """From a centre, in units of the periodic box."""
+    d = at - centre
+    return np.sqrt(((d - np.rint(d)) ** 2).sum(axis=-1))
+
+
+def by_trees(t, trees, n_voids=5, sel=1.5, match=0.75, min_mass=0.0, most=200, least=3):
+    """The tracks as lamina's text has them: the tracers of a void are the subhaloes within 'sel' of its largest semi-axis, the nearest
+    first; its centre moves back in time by the median step of those at both snapshots, until fewer than 'least' are left; at every
+    snapshot with a catalogue it is the void nearest to that centre, within 'match' R_eff."""
     cats = catalogues(t)
-    ref = max(cats)
-    cat0 = cats[ref]
-    n0 = int(cat0["n_grid"])
-    picked = tracked_sample(cat0, n_voids)
-    box_h = env.box_ckpc_h(SIMNAME, ref)
-    pool = ts.positions_at(ref, min_mass=min_mass)
-    pool_frac = V.wrap_frac(pool["pos_ckpc_h"] / box_h)
-    args = SimpleNamespace(snap=ref, sel_factor=sel, max_tracers=max_tr, min_tracers=min_tr, match_factor=match)
-    with _Config():
-        out = R.track_voids_trees(cat0, n0, picked, {s: (c, int(c["n_grid"])) for s, c in cats.items()}, ts,
-                                  pool_frac, pool["subfind_id"], box_h, ztab(), args)
-    return out, box_h, len(pool["subfind_id"])
+    last = max(cats)
+    at = np.mod(trees["SubhaloPos"].astype(float) / BOX_H, 1.0)
+    pool = trees.at(last)
+    pool = pool[trees["SubhaloMass"][pool] >= min_mass]
+    out = []
+    for k, i in enumerate(picked(cats[last], n_voids)):
+        centre, axes = (cats[last]["coords"][i] + 0.5) / N, cats[last]["semi_axes"][i].astype(float)
+        r_eff, axis0 = np.prod(axes) ** (1 / 3), cats[last]["orientations"][i][:, 0].astype(float)
+        d = distances(at[pool], centre)
+        near = pool[np.argsort(d)][:np.count_nonzero(d <= sel * axes[0] / BOX)][:most]
+        if len(near) < least:
+            continue
+        branches = [dict(zip(trees["SnapNum"][rows].tolist(), at[rows])) for rows in map(trees.branch, near)]
+        centres, here = {last: centre}, last
+        for s in sorted({s for b in branches for s in b if s < last}, reverse=True):
+            steps = np.array([b[s] - b[here] for b in branches if s in b and here in b])
+            if len(steps) < least:
+                break
+            centres[s] = np.mod(centres[here] + np.median(steps - np.rint(steps), axis=0), 1.0)
+            here = s
+        track = {}
+        for s in sorted({*cats, *centres}, reverse=True):
+            track[s] = {"n_tracers": sum(s in b for b in branches) if s in centres else 0, "tree_identity": s >= here}
+            if s in cats:
+                d = distances((cats[s]["coords"] + 0.5) / N, centres.get(s, centres[here]))
+                if d.min() <= match * r_eff / BOX:
+                    track[s].update(measured(cats[s], d.argmin(), axis0), match_dist_mpc=d.min() * BOX)
+        out.append((k, i, r_eff, track))
+    return out, len(pool)
 
 
-def ref_particles(t_fate, t, n_voids=5):
-    """track_voids_particles on lamina's catalogues and 'lamina fate's links (lagrangian.main_progenitor's input)."""
-    import _tracking_ref as R
-    from dtfelib import lamina as LM
-    vs, links = [], []
-    for j in range(int(t_fate["@n_snaps"])):
-        cat = LM.read_catalogue(t_fate[f"@snap{j}_catalogue"])
-        vs.append(SimpleNamespace(snap=int(t_fate["snaps"][j]), cat=cat, n=int(cat["n_grid"]),
-                                  rows=np.asarray(t_fate[f"snap{j}_rows"], dtype=np.int64)))
-    for i in range(int(t_fate["@n_intervals"])):
-        pre = f"int{i}_link_"
-        nd = np.asarray(t_fate[pre + "n_desc_members"])
-        ns = int(t_fate[f"@{pre}n_desc_sample"])
-        links.append(SimpleNamespace(prog=np.asarray(t_fate[pre + "prog"]), desc=np.asarray(t_fate[pre + "desc"]),
-                                     count=np.asarray(t_fate[pre + "count"]), n_desc_members=nd,
-                                     n_followed=(lambda nd=nd, ns=ns: nd.size if ns < 0 else min(ns, nd.size))))
-    with _Config():
-        return R.track_voids_particles(vs, n_voids, ztab(), links=links)
+def by_particles(f, t, n_voids=5):
+    """... and of the links of 'lamina fate's table f: at each earlier snapshot the void that gave it the most of its particles."""
+    cats, snaps = catalogues(t), f["snaps"].tolist()
+    out = []
+    for k, i in enumerate(picked(cats[snaps[-1]], n_voids)):
+        cat0 = cats[snaps[-1]]
+        axis0 = cat0["orientations"][i][:, 0].astype(float)
+        track = {s: {"n_tracers": 0, "tree_identity": False, "catalog_row": -1} for s in snaps[::-1]}
+        q = np.flatnonzero(f[f"snap{len(snaps) - 1}_rows"] == i)[0]
+        for step in range(len(snaps) - 1, -1, -1):
+            s, j = snaps[step], f[f"snap{step}_rows"][q]
+            track[s].update(measured(cats[s], j, axis0), tree_identity=True, catalog_row=j)
+            pre = f"int{step - 1}_link_"
+            mine = np.flatnonzero(f[pre + "desc"] == q) if step else []
+            if not len(mine):
+                break
+            best = mine[f[pre + "count"][mine].argmax()]
+            track[snaps[step - 1]]["link_frac"] = f[pre + "count"][best] / f[pre + "n_desc_members"][q]
+            q = f[pre + "prog"][best]
+        out.append((k, i, np.prod(cat0["semi_axes"][i].astype(float)) ** (1 / 3), track))
+    return out
 
 
-def compare(t, ref, particles=False):
-    assert int(t["@n_tracks"]) == len(ref), (int(t["@n_tracks"]), len(ref))
-    for w, (k, tr, r_eff0, extra) in enumerate(ref):
+def compare(t, want, *more):
+    """The tracks of the table are those of by_trees or by_particles."""
+    z = redshifts({33: 2.0, 50: 0.997, 67: 0.5, 84: 0.2})
+    cats = catalogues(t)
+    assert int(t["@n_tracks"]) == len(want), (int(t["@n_tracks"]), len(want))
+    for w, (k, i, r_eff, track) in enumerate(want):
         pre = f"track{w}_"
-        assert int(t[f"@{pre}k"]) == k, (w, int(t[f"@{pre}k"]), k)
-        assert int(t[f"@{pre}catalog_index0"]) == int(extra["catalog_index0"]), w
-        assert t[f"@{pre}r_eff0"] == r_eff0, (w, t[f"@{pre}r_eff0"], r_eff0)
-        assert np.array_equal(t[pre + "center0_frac"], extra["center0_frac"]), w
-        assert np.array_equal(t[pre + "snap"], tr["snap"]), (w, t[pre + "snap"], tr["snap"])
-        assert np.allclose(t[pre + "redshift"], tr["redshift"], rtol=1e-13, atol=1e-15, equal_nan=True), w
-        for key in ("n_tracers", "tree_identity", "well_resolved") + (("link_frac", "catalog_row") if particles else ()):
-            a, b = np.asarray(t[pre + key]), np.asarray(tr[key])
-            assert np.array_equal(a.astype(float), b.astype(float), equal_nan=True), (w, key, a, b)
-        import _tracking_ref as R
-        for key in R.TRACK_KEYS:
-            a, b = np.asarray(t[pre + key], float), np.asarray(tr[key], float)
-            if key == "axis_cos":                            # numpy's norm of the float32 axis: BLAS sdot
-                assert np.allclose(a, b, rtol=1e-6, atol=0, equal_nan=True), (w, key, a, b)
-            else:
-                assert np.array_equal(a, b, equal_nan=True), (w, key, a, b, a - b)
+        assert (int(t[f"@{pre}k"]), int(t[f"@{pre}catalog_index0"])) == (k, i), (w, k, i)
+        assert t[pre + "snap"].tolist() == list(track), (w, t[pre + "snap"], list(track))
+        assert np.isclose(t[f"@{pre}r_eff0"], r_eff, rtol=3e-7) and np.allclose(t[pre + "center0_frac"], (cats[max(cats)]["coords"][i] + 0.5) / N, rtol=1e-15), w
+        assert np.allclose(t[pre + "redshift"], [z.get(s, np.nan) for s in track], rtol=1e-12, atol=1e-14, equal_nan=True), w
+        for key in ("n_tracers", "tree_identity", *more):
+            assert np.array_equal(t[pre + key].astype(float), [float(x.get(key, np.nan)) for x in track.values()], equal_nan=True), (w, key, t[pre + key])
+        for key in ("well_resolved", "r_v", "r_eff", "e", "p", "ell", "prol", "delta_min", "axis_cos", "a", "b", "c", "match_dist_mpc"):
+            b = [float(x.get(key, 0 if key == "well_resolved" else np.nan)) for x in track.values()]
+            assert np.allclose(t[pre + key].astype(float), b, rtol=1e-6 if key == "axis_cos" else 1e-9, atol=1e-13, equal_nan=True), (w, key, t[pre + key], b)
 
 
 def t_trees():
     out = TMP / "trees.h5"
     run(out, "--python")
+    answers.table("--link trees --python", out, loose=SHAPES)
     t = read_table(out)
-    ref, box_h, n_pool = ref_trees(t, tree_set())
-    assert t["@box_ckpc_h"] == box_h and int(t["@n_pool"]) == n_pool == N_SUB, (t["@box_ckpc_h"], box_h, n_pool)
+    ref, n_pool = by_trees(t, Trees(sorted((SIM / "Merger Trees").glob("*.hdf5"))))
+    assert np.isclose(t["@box_ckpc_h"], BOX_H, rtol=1e-15) and int(t["@n_pool"]) == n_pool == N_SUB, (t["@box_ckpc_h"], n_pool)
     assert len(ref) >= 3, f"only {len(ref)} voids tracked: the synthetic sim needs more deep voids"
     compare(t, ref)
     # the walked centre reaches back past the catalogues (tree-only snapshots are in the track) and freezes
@@ -338,25 +339,16 @@ def t_trees():
     assert set(SNAPS) <= set(snaps0.tolist()) and snaps0.size > len(SNAPS), snaps0
     assert np.isfinite(t["track0_e"]).sum() >= 3, t["track0_e"]
     # the redshift table (groups_050's header is the anchor there, groups_067's without Time is none)
-    z = dict(zip(t["ztab_snaps"].tolist(), t["ztab_redshift"].tolist()))
-    zr = ztab()
-    assert sorted(z) == sorted(zr) == list(range(33, 100)), (sorted(z)[:3], sorted(zr)[:3])
-    assert all(abs(z[s] - zr[s]) <= 1e-13 * max(1.0, abs(zr[s])) for s in z)
-    assert abs(z[50] - 0.997) < 1e-12 and abs(z[67] - 0.5) < 1e-12 and abs(z[99] - 0.2) < 1e-12
-    # the bands: plot_void_tracking.summary_bands over the tracks
+    want = redshifts({33: 2.0, 50: 0.997, 67: 0.5, 84: 0.2})
+    assert t["ztab_snaps"].tolist() == list(want) == list(range(33, 100)), t["ztab_snaps"]
+    assert np.allclose(t["ztab_redshift"], list(want.values()), rtol=1e-13, atol=1e-15), t["ztab_redshift"]
+    # the bands: 16, 50 and 84 per cent of the tracks' values, where half of them have one (and three)
+    snaps = t["band_snaps"].tolist()
+    assert snaps == sorted({s for *_, track in ref for s in track}, reverse=True), snaps
     for key in ("r_v", "r_eff", "e", "p"):
-        snaps = sorted({int(s) for _k, tr, _r, _e in ref for s in tr["snap"]}, reverse=True)
-        vals = np.full((len(ref), len(snaps)), np.nan)
-        for r, (_k, tr, _r, _e) in enumerate(ref):
-            for i, s in enumerate(tr["snap"]):
-                vals[r, snaps.index(int(s))] = tr[key][i]
-        pct = np.full((3, len(snaps)), np.nan)
-        for c in range(len(snaps)):
-            v = vals[:, c][np.isfinite(vals[:, c])]
-            if v.size >= max(3, len(ref) // 2):
-                pct[:, c] = np.percentile(v, (16, 50, 84))
-        assert t["band_snaps"].tolist() == snaps
-        assert np.array_equal(t[f"band_{key}"], pct, equal_nan=True), key
+        vals = [[v for w in range(len(ref)) for v in t[f"track{w}_{key}"][t[f"track{w}_snap"] == s] if np.isfinite(v)] for s in snaps]
+        pct = [np.percentile(v, (16, 50, 84)) if len(v) >= max(3, len(ref) // 2) else [np.nan] * 3 for v in vals]
+        assert np.allclose(t[f"band_{key}"], np.transpose(pct), rtol=1e-13, atol=0, equal_nan=True), key
     print(f"    {len(ref)} voids, {n_pool} tracers in the pool; void 0 over {snaps0.size} snapshots, matched at "
           f"{int(np.isfinite(t['track0_e']).sum())}")
 
@@ -367,22 +359,28 @@ def t_trees_options():
     run(out, "--python", "--trees", COMBINED, "--min-mass", "1.5", "--max-tracers", "7", "--n-voids", "6",
         "--sel-factor", "2.5")
     t = read_table(out)
-    ts = tree_set([COMBINED / "combined_tree_extended.hdf5"])
-    ref, _b, n_pool = ref_trees(t, ts, n_voids=6, sel=2.5, min_mass=1.5, max_tr=7)
+    ref, n_pool = by_trees(t, Trees([COMBINED / "combined_tree_extended.hdf5"]), n_voids=6, sel=2.5, min_mass=1.5, most=7)
     assert 0 < n_pool < N_SUB and int(t["@n_pool"]) == n_pool, n_pool
     compare(t, ref)
     assert all(np.nanmax(t[f"track{w}_n_tracers"]) <= 7 for w in range(int(t["@n_tracks"])))
     # --min-tracers above half of void 0's tracers: its centre freezes where half its branches have ended, and a
     # void with fewer tracers is skipped (the others keep their k)
-    t0 = read_table(TMP / "trees.h5")
+    t0, trees = read_table(TMP / "trees.h5"), Trees(sorted((SIM / "Merger Trees").glob("*.hdf5")))
     min_tr = int(t0["track0_n_tracers"][0]) // 2 + 1
     out = TMP / "trees_skip.h5"
     run(out, "--python", "--min-tracers", min_tr, "--match-factor", "0.4")
     t = read_table(out)
-    ref, _b, _n = ref_trees(t, tree_set(), match=0.4, min_tr=min_tr)
+    ref, _ = by_trees(t, trees, match=0.4, least=min_tr)
     compare(t, ref)
     ks = [int(t[f"@track{w}_k"]) for w in range(int(t["@n_tracks"]))]
     assert ks[0] == 0 and not t["track0_tree_identity"].all() and t["track0_tree_identity"][0], t["track0_tree_identity"]
+    # more than the poorest voids have in a smaller sphere: these are left out, the others keep their k
+    first = sorted(track[max(SNAPS)]["n_tracers"] for *_, track in by_trees(t0, trees, sel=0.6)[0])
+    run(out, "--python", "--sel-factor", "0.6", "--min-tracers", first[2])
+    few = read_table(out)
+    ref, _ = by_trees(few, trees, sel=0.6, least=first[2])
+    compare(few, ref)
+    assert len(ref) == sum(n >= first[2] for n in first) < len(first), (len(ref), first)
     print(f"    merged trees: {n_pool} tracers above the mass cut; --min-tracers {min_tr} keeps voids {ks} of 5, "
           f"void 0 frozen below snapshot {int(t['track0_snap'][t['track0_tree_identity'].astype(bool)].min())}")
 
@@ -400,10 +398,11 @@ def t_particles():
     for extra in ((), ("--exclusive",)):
         out = TMP / f"particles{len(extra)}.h5"
         p = run(out, "--python", "--link", "particles", *extra)
+        answers.table(f"--link particles --python {' '.join(extra)}".strip(), out, loose=SHAPES)
         t = read_table(out)
         assert t["linked_snaps"].tolist() == list(SNAPS)
-        ref = ref_particles(fate_table("--python", *extra), t)
-        compare(t, ref, particles=True)
+        ref = by_particles(fate_table("--python", *extra), t)
+        compare(t, ref, "link_frac", "catalog_row")
         reached = [int(np.min(t[f"track{w}_snap"][t[f"track{w}_catalog_row"] >= 0])) for w in range(len(ref))]
         assert "(cached)" in p.stderr or "particles" in p.stderr
         print(f"    {'--exclusive' if extra else 'plain'}: {len(ref)} voids, followed back to snapshots {reached}")
@@ -416,19 +415,14 @@ def t_particles():
 
 
 def t_same_sample():
-    """Both links track the same voids (and the table says which), where the old trees sample (every deep,
-    well-resolved void) would have taken others."""
+    """Both links track the same voids, distinct ones (and the table says so): the deepest of all, deep and resolved, are others."""
     a, b = read_table(TMP / "trees.h5"), read_table(TMP / "particles0.h5")
-    rows = lambda t: [int(t[f"@track{w}_catalog_index0"]) for w in range(int(t["@n_tracks"]))]
-    assert rows(a) == rows(b) and len(rows(a)) == 5, (rows(a), rows(b))
-    assert a["@n_sample"] == b["@n_sample"] > 5 and "distinct" in a["@sample"], (a["@n_sample"], b["@n_sample"])
+    rows = lambda t: [int(t[f"@track{w}_catalog_index0"]) for w in range(int(t["@n_tracks"]))]       # noqa: E731
     cat0 = catalogues(a)[max(SNAPS)]
-    good = np.nonzero(cat0["well_resolved"] & cat0["deep"])[0]
-    old = good[np.argsort(cat0["delta_values"][good], kind="stable")][:5].tolist()
-    new = tracked_sample(cat0, 5).tolist()
-    assert new == rows(a)
-    print(f"    tracked rows {new}; the old trees sample: {old} ({int(a['@n_sample'])} distinct of {good.size} deep, "
-          f"resolved)")
+    assert rows(a) == rows(b) == picked(cat0, 5).tolist() and len(rows(a)) == 5, (rows(a), rows(b))
+    assert a["@n_sample"] == b["@n_sample"] == len(picked(cat0, None)) > 5 and "distinct" in a["@sample"], (a["@n_sample"], b["@n_sample"])
+    good = np.flatnonzero(cat0["well_resolved"] & cat0["deep"])
+    assert not cat0["distinct"][good[np.argsort(cat0["delta_values"][good])][:5]].all(), "the field has no deep void inside a deeper one"
 
 
 def t_size_rule():
@@ -523,30 +517,37 @@ def t_script():
     print(f"    figures and tracks for both links in {outdir}")
 
 
-def t_redshifts():
-    """lamina redshifts (the figure scripts' lamina.redshift_table) == groupcat.redshift_table: the headers' redshifts
-    and, for a snapshot folder with no header, the log(a) interpolation."""
-    from dtfelib import groupcat as gc, lamina
-    from dtfelib.cli import use_data_root
-    use_data_root(TMP)
-    snaps = sorted(int(d.name.split("_")[1]) for d in SIM.glob("snapdir_*"))
-    gap = next((s for s in range(snaps[0] + 1, snaps[-1]) if s not in snaps), None) if len(snaps) > 1 else None
-    extra = SIM / f"snapdir_{gap:03d}" if gap is not None else None
+def t_script_names():
+    """The files' tag of another set of grids, another snapshot, the particles' link and --exclusive, which the trees refuse."""
+    import contextlib
+    import io
+    import plot_void_tracking as T
+    tags = []
+    for more, grids in (([], ("ps", "ps_output.")), (["--start-snap", "67"], ("dtfe", "output.")), (["--link", "particles"], ("ps", "ps_mw.")),
+                        (["--link", "particles", "--exclusive"], ("ps", "ps_output."))):
+        tags.append(T._set_tag(T.parse_args(more), grids))
+    assert tags == ["", "_dtfe_snap67", "_ps_mw_particles", "_particles_exclusive"], tags
+    said = io.StringIO()
     try:
-        if extra is not None:
-            extra.mkdir()                                       # no header: interpolated
-        gc.redshift_table.cache_clear()
-        want = gc.redshift_table(SIMNAME)
-        got = lamina.redshift_table(SIMNAME, TMP)
-        # equal up to numpy's own (SIMD) log / exp: the last bit or two of the interpolated ones
-        assert len(want) >= 2 and sorted(got) == sorted(want), (sorted(got), sorted(want))
-        bad = {s: (got[s], want[s]) for s in want if abs(got[s] - want[s]) > 1e-14 * max(1.0, abs(want[s]))}
-        assert not bad, bad
-        assert extra is None or gap in got, (gap, got)
+        with contextlib.redirect_stderr(said):
+            T.parse_args(["--exclusive"])
+    except SystemExit as e:
+        assert e.code == 2 and "--exclusive" in said.getvalue(), said.getvalue()
+    else:
+        raise AssertionError("--exclusive with the trees was taken")
+
+
+def t_redshifts():
+    """lamina redshifts: the headers' redshifts and, for a snapshot folder with no header, the interpolation in ln a."""
+    from dtfelib import lamina
+    gap = SIM / "snapdir_040"
+    gap.mkdir()
+    try:
+        got, want = lamina.redshift_table(SIMNAME, TMP), redshifts({33: 2.0, 50: 0.997, 67: 0.5, 84: 0.2})
+        assert list(got) == list(want) and np.allclose(list(got.values()), list(want.values()), rtol=1e-13, atol=1e-15), got
+        assert np.isclose(got[40], 3 * (1.997 / 3) ** (7 / 17) - 1, rtol=1e-13), got[40]
     finally:
-        if extra is not None:
-            extra.rmdir()
-        gc.redshift_table.cache_clear()
+        gap.rmdir()
 
 
 def t_redshifts_past_today():
@@ -636,15 +637,15 @@ def t_headers():
 
 
 def main():
-    print("lamina track: void tracking against plot_void_tracking's tracker")
-    check("--link trees: pool, tracers, branches, walked centre, matches and every quantity; the redshift table and "
+    answers.check("--link trees: pool, tracers, branches, walked centre, matches and every quantity; the redshift table and "
           "the bands", t_trees)
     check("--link trees: merged trees (h-free floats), --min-mass, --max-tracers, a centre frozen by --min-tracers", t_trees_options)
-    check("--link particles: the main progenitors of lamina fate's links, plain and --exclusive; one output", t_particles)
+    answers.check("--link particles: the main progenitors of lamina fate's links, plain and --exclusive; one output", t_particles)
     check("both links track the same voids: the deepest distinct, deep, well-resolved voids with an R_v", t_same_sample)
     check("lamina's default catalogue: the tracked sizes follow its half-depth rule (resolved: its semi-axes)", t_size_rule)
     check("refusals: --exclusive with trees, a bad --link, time order, no trees", t_errors)
     check("plot_void_tracking.py draws the table (both links) and keeps its .npz files", t_script)
+    check("plot_void_tracking.py: the names' tag, --exclusive refused with the trees", t_script_names)
     check("lamina redshifts: the headers' redshift table, a header-less snapshot interpolated", t_redshifts)
     check("lamina redshifts: the headers of snapshots 100 and 101, past z = 0", t_redshifts_past_today)
     check("lamina redshifts: each snapdir's header redshift and the box, for dtfelib.config", t_headers)

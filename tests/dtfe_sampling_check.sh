@@ -103,6 +103,10 @@ OMP_NUM_THREADS=1 "${DTFE_BIN}" --input-file "$TMP/snap.hdf5" --output-file "$TM
 run sphi "${DTFE_BIN}" --grid 8 --field density_a scalar_a --scalar-dataset Five --sph 32
 run sphe "${DTFE_BIN}" --grid 8 --field density_a scalar_a --scalar-dataset Five --sph 32 --scalars-extensive
 run sphc "${DTFE_BIN}" "${CONE[@]}" --field density_a --sph 32
+echo ">> the text output formats"
+run b "${DTFE_BIN}" --grid 8 --field density velocity
+for format in 111 112 113; do run "t$format" "${DTFE_BIN}" --grid 8 --field density velocity --output-format $format; done
+run t114 "${DTFE_BIN}" "${CONE[@]}" --field density velocity --output-format 114
 
 # user sampling: the driver against libDTFE (single precision only: the library is built single)
 USER_OK=0; USER_WHY=""
@@ -262,6 +266,14 @@ check("S11", bool((np.abs(five - 5.0) < 1e-4).all()) and float(sums.max()) < 10.
       f"mean {sums.mean():.3g} (3.75-6.25: random particles)")
 follows = float(np.corrcoef(np.log(rd("sphc", "a_den")), np.log(rd("c", "den")))[0, 1])
 check("S12", follows > 0.7, f"SPH on the cone: its log density correlates {follows:.3f} with DTFE's at the same points (> 0.7)")
+# S13 the text formats: what stands before the values, and every number read back exactly
+index = np.stack(np.meshgrid(*[np.arange(8)] * 3, indexing="ij"), -1).reshape(-1, 3)
+for form, binary, where in ((111, "b", None), (112, "b", index), (113, "b", grid_centres([lo] * 3, [hi] * 3, [8] * 3)), (114, "c", cone_centres())):
+    rows = [np.loadtxt(os.path.join(tmp, f"t{form}.{ext}"), ndmin=2) for ext in ("den", "vel")]
+    before = 0 if where is None else 3
+    exact = [bool((r[:, before:].astype(REAL) == rd(binary, ext, n).reshape(len(r), n)).all()) for r, ext, n in zip(rows, ("den", "vel"), (1, 3))]
+    check("S13", all(exact) and (where is None or all(np.abs(r[:, :3] - where).max() < 1e-5 for r in rows)),
+          f"--output-format {form}: density and velocity read back exactly ({exact}){'' if where is None else ', their places before them'}")
 # S7 the golden realizations
 golden = {"cone_density_a": rd("c", "a_den"), "cone_velocity_a": rd("c", "a_vel")}   # (gradient_a = A: S5, S6)
 if user_ok:

@@ -31,7 +31,7 @@ def commands():
         raise Skip(f"{LAMINA} is not built")
     rows = overview()
     names = [n for n, _ in rows]
-    header = (REPO / "src/analysis/tools.h").read_text(encoding="utf-8")
+    header = (REPO / "src/analysis/tools/tools.h").read_text(encoding="utf-8")
     # 'lamina runs list | grids | place' are dispatched by 'runs'
     wanted = {f.replace("_", "-") for f in re.findall(r"^int run_(\w+)\(int argc", header, re.M)
               if f not in ("runs_list", "runs_grids", "runs_place")} | {"voids", "resources"}

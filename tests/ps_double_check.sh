@@ -37,7 +37,7 @@ echo ">> standard DTFE cell averages, both pairs"
 run "$TMP/dt_f"  ./DTFE        "$SNAP" "$TMP/dt_f" "${COMMON[@]}" --field density_a velocity_a --sampled
 run "$TMP/dt_d"  ./DTFE-double "$SNAP" "$TMP/dt_d" "${COMMON[@]}" --field density_a velocity_a --sampled
 "$PY" - "$TMP" "$G" "$ROOT" <<'PYEOF'
-import sys, numpy as np
+import json, subprocess, sys, numpy as np
 from pathlib import Path
 tmp, G, root = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
 ok = True
@@ -89,16 +89,16 @@ check("D3 point stream counts identical", np.array_equal(sf, sd))
 fd, _ = rd(tmp / "dt_f.a_den"); dd, _ = rd(tmp / "dt_d.a_den")
 m, p, f = cmp(fd, dd)
 check("D4 standard-DTFE density, double vs single in the parity class", close(m, p, f), f"mean-rel {m:.1e} peak-rel {p:.1e} frac {f:.1e}")
-# D5 the GUI reader
-sys.path.insert(0, str(root / "tests"))
-from _harness import setup
-setup("ps_double_", paths=("tests/reference/gui",))             # the launcher's reader, kept as the parity reference
-import grids as GR
-o = GR.OutputSet(tmp / "ps_d")
-plane = o.slice("density", 2, G // 2) if o else None
-check("D5 the reference grids.py (tests/reference/gui) opens the float64 grids and reads a plane", bool(o) and o.n == G and plane is not None
-      and plane.shape == (G, G) and np.isfinite(plane).all() and abs(float(plane.mean()) - float(rd(tmp / "ps_d.a_den")[0].reshape(G, G, G)[:, :, G // 2].mean())) < 1e-9,
-      f"n={getattr(o, 'n', None)} dtype={getattr(o, 'dtype', None)}")
+# D5 Explore's reader (./lamina, which ci_suite.sh builds before this suite)
+if (root / "lamina").is_file():
+    ask = [{"output": str(tmp / "ps_d"), "name": "density", "axis": 2, "index": G // 2, "component": "value"}]
+    out = subprocess.run([str(root / "lamina"), "explore", "slice", "--dir", str(tmp)], input=json.dumps(ask), capture_output=True, text=True)
+    plane = np.array((json.loads(out.stdout or "[{}]")[0]).get("values", []), float)
+    want = rd(tmp / "ps_d.a_den")[0].reshape(G, G, G)[:, :, G // 2]
+    check("D5 lamina explore slice reads a plane of the float64 grids", plane.size == G * G and np.allclose(plane.ravel(), want.ravel(), rtol=1e-12, atol=0),
+          (out.stderr or out.stdout)[-300:])
+else:
+    print("   SKIP  D5 lamina explore slice: ./lamina is not built")
 print("RESULT:", "PASS  (the double pair matches the single pair to float rounding and writes float64)" if ok else "FAIL")
 sys.exit(0 if ok else 1)
 PYEOF

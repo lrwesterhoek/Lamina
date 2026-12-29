@@ -8,7 +8,11 @@ the results as they were, but for the last digits of single precision. New comma
 - **Velocities of `dtfelib.Estimator` from binary Gadget and SWIFT snapshots.** It read the expansion factor a from Gadget's
   HDF5 header only and took a = 1 for binary files and the cosmic time for SWIFT's: velocities and their gradients too large by
   1/√a and dispersions by 1/a (binary; a factor 2 and 4 at a = 0.25). *Redo* what was computed from such snapshots with
-  `Estimator`; the grids of DTFE and PS-DTFE and everything `lamina` makes are not touched.
+  `Estimator`; the grids of DTFE and PS-DTFE are not touched.
+- **Explore's velocities and the tables of your own runs on binary Gadget snapshots** took a = 1 (z = 0) in the same way: maps,
+  arrows, flow lines, exact zooms, values at a click, and what the tables make of velocity, divergence and cosmic time. The
+  redshift, the box, Ω_m, Ω_Λ and h come from the binary header now, also for runs made earlier; the last three were Planck
+  2015's. *Redo* their figures and tables.
 - **Radii at δ = −0.8 on the unsmoothed density** (`raw08_r_cells` and `raw08rc_r_cells` of `lamina voids`, `basin_r08_mpc` of
   `lamina basins`, `lamina population --size-rv delta08raw`, the presets' circles and spheres): every cell of the sphere counts
   now, not 256 directions. The old ones were 1 to 17% off (rms), up to 54% in one void. *Redo* tables and figures of these
@@ -30,6 +34,18 @@ the results as they were, but for the last digits of single precision. New comma
 - **DTFE and PS-DTFE grids**: faster deposits, other last digits. In units of a field's rms: DTFE 1e-11 to 1e-10 (rms), 6e-7
   (one cell); PS-DTFE 1e-9, and 5e-8 (rms), 1e-4 (one cell) where a run took partitions before and goes in one sweep now. *Redo*
   nothing.
+- **Standard DTFE's sweep** and the dark matter of `lamina tng-fields` take the particles in groups of 50,000 in every run. The
+  free memory chose 50,000 to 200,000 before, so that one command could give two sets of last digits (a quarter of the
+  gradient's values and 0.003% of the density's, by at most 4e-8 of the rms). *Redo* nothing.
+- **PS-DTFE with `--grid-window`** goes in one sweep as the whole box does, more than twice as fast: other last digits (the
+  density by 4e-8 of itself (rms) and 4e-6 (one cell), the velocity by at most 3e-6 of the rms, its gradient by 2e-5 (rms) and
+  2e-4 (one cell)). Its `.tetTouch` is written only with `--ps-diagnostics`. In windows on grids of 65,536 cells a side and more
+  the density came in steps (2e-4 of the mean there, half of it at a million cells); it no longer does. *Redo* only such windows.
+- **Standard DTFE on a very coarse grid** with most of millions of particles spread evenly in one cell: that cell's density wrapped
+  round (2.5 instead of 34.5 for half of two million particles in one cell of 4³). *Redo* such grids; no simulation's are.
+- **Text output** (`--output-format 111` to `114`): 9 digits (17 from the `-double` programs), which read back exactly, no longer
+  6. In the 2D programs a scalar field on a redshift cone (`114`) has x and y before each value, as the vector fields had, no
+  longer r and θ. *Redo* 2D cones whose first two columns are read.
 
 ## de155a2 (25 December 2026)
 

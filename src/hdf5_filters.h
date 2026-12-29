@@ -1,7 +1,7 @@
 // Compressed HDF5 snapshots: Blosc (HDF5 filter 32001), which Quijote and CAMELS store their snapshots with (hdf5plugin's
 // Blosc: a transpose, then zstandard), decompressed in this program when it was built with c-blosc (Makefile BLOSC);
 // any other build, and every other filter, needs HDF5's own plug-ins (HDF5_PLUGIN_PATH). C API only: DTFE and PS-DTFE
-// (io/gadget_reader_HDF5.cc) and lamina (analysis/h5util.cc) share it. Reading only: nothing here compresses.
+// (io/gadget_reader_HDF5.cc) and lamina (analysis/base/h5util.cc) share it. Reading only: nothing here compresses.
 #pragma once
 #include <cstdlib>
 #include <string>

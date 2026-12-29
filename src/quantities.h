@@ -324,8 +324,8 @@ struct Quantities
        checkpoint's field order and the merge spill's. Everything that walks the grids goes through it; a new grid is added HERE,
        plus its output file (input_output.cc writeOutputData) and, if derived, web_fields.cc. info.name: stable name; info.flag:
        the Field flag asking for it (nullptr: a PS accumulator the options size); info.sizing: FieldSizing tag; merge:
-       MergeTag<FIELD_SUM | FIELD_OR | FIELD_DERIVED> (for 'if constexpr'); member: &Quantities::<grid>. */
-    enum FieldMerge { FIELD_SUM, FIELD_OR, FIELD_DERIVED };
+       MergeTag<FIELD_SUM | FIELD_OR> (for 'if constexpr'); member: &Quantities::<grid>. */
+    enum FieldMerge { FIELD_SUM, FIELD_OR };
     template <int M> using MergeTag = std::integral_constant<int, M>;
     enum FieldSizing
     {
@@ -348,7 +348,6 @@ struct Quantities
         using Q = Quantities;
         MergeTag<FIELD_SUM> const sum{};
         MergeTag<FIELD_OR> const orMask{};
-        MergeTag<FIELD_DERIVED> const derived{};
         f( FieldInfo{ "density", &Field::density, SIZE_FIELD }, sum, &Q::density );
         f( FieldInfo{ "velocity", &Field::velocity, SIZE_VELOCITY }, sum, &Q::velocity );
         f( FieldInfo{ "velocity_gradient", &Field::velocity_gradient, SIZE_FIELD }, sum, &Q::velocity_gradient );

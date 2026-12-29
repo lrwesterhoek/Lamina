@@ -21,10 +21,11 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
-#include "../analysis/jobs_detail.h"
-#include "../analysis/launcher_text.h"
-#include "../analysis/preset_needs.h"
-#include "../analysis/tng_columns.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/jobs/launcher_text.h"
+#include "../analysis/jobs/preset_needs.h"
+#include "../analysis/grids/tng_columns.h"
+#include "app_style.h"
 #include "job_tabs.h"
 #include "mean_field_extras.h"
 #include "new_methods_ui.h"
@@ -61,12 +62,11 @@ QWidget* JobTabs::build_data_panel() {
     // the Grids tab's input: a simulation of the data folder (the GRIDS page) or a file of one's own (OWN)
     source_ = new ChoiceRadios({{"tng", "Simulation", ""}, {"file", "Own file", ""}});
     f->addRow("Input", source_);
-    root_name_ = new ElidedLabel("", Qt::ElideMiddle);
-    root_name_->setStyleSheet("");
+    root_name_ = new ElidedLabel("", Qt::ElideMiddle, false);
     auto* settings = new QPushButton(L("setup"));
     settings->setObjectName("settings");
     connect(settings, &QPushButton::clicked, this, [this] { settings_at(SetupDialog::FOLDERS, "data_folder"); });
-    auto* root = new QHBoxLayout;
+    auto* root = beside();
     root->addWidget(root_name_, 1);
     root->addWidget(settings);
     f->addRow("Data folder", root);
@@ -113,14 +113,14 @@ QWidget* JobTabs::build_data_panel() {
     f->addRow("File", file_row_);
     // a file that is a snapshot of a simulation in the data folder: said, with the way to the simulation's own page
     own_tng_ = new QWidget;
-    auto* tl = new QHBoxLayout(own_tng_);
-    tl->setContentsMargins(0, 0, 0, 0);
+    auto* tl = new WrapRow(own_tng_);
     own_tng_note_ = note();
     own_tng_note_->setWordWrap(true);
     auto* use = new QPushButton("Use the simulation");
     use->setObjectName("use_simulation");
     connect(use, &QPushButton::clicked, this, [this] { run_as_tng(); });
     tl->addWidget(own_tng_note_, 1);
+    tl->join();
     tl->addWidget(use);
     f->addRow("", own_tng_);
     return g;
@@ -128,7 +128,7 @@ QWidget* JobTabs::build_data_panel() {
 
 // ================================================================ Data tab
 QWidget* JobTabs::build_data_tab() {
-    auto* col = new QVBoxLayout;
+    auto* col = boxes();
     auto* g = new QGroupBox("Snapshots");
     auto* v = new QVBoxLayout(g);
     d_table_ = new QTableWidget(0, 4);
@@ -212,7 +212,7 @@ QWidget* JobTabs::build_data_tab() {
 QGroupBox* JobTabs::preset_group(const std::string& target) {
     auto* g = new QGroupBox(L("preset"));
     auto* v = new QVBoxLayout(g);
-    auto* row = new QHBoxLayout;
+    auto* row = beside();
     auto* combo = new QComboBox;
     auto* save = new QPushButton(L("save_preset"));
     auto* del = new QPushButton(L("delete_preset"));
@@ -312,7 +312,11 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
     f->addRow("", sh.brick_grids);
     const auto two_across = [](QWidget* box, auto& ticks, const std::string& option, QCheckBox* cb) {     // (three would widen the whole panel)
         auto* grid = static_cast<QGridLayout*>(box->layout());
-        if (!grid) grid = new QGridLayout(box), grid->setContentsMargins(0, 0, 0, 0);
+        if (!grid) {
+            grid = new QGridLayout(box);
+            grid->setContentsMargins(0, 0, 0, 0);
+            for (int half : {0, 1}) grid->setColumnStretch(half, 1), grid->setColumnMinimumWidth(half, 1);
+        }
         grid->addWidget(cb, int(ticks.size()) / 2, int(ticks.size()) % 2);
         ticks.emplace_back(option, cb);
     };
@@ -333,20 +337,10 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
     }
     f->addRow("For Explore's presets", sh.tables_box);
     sh.twins_box = new QWidget;
-    auto* trow = new WrapRow(sh.twins_box);
-    for (const auto& x : kStreamTwins) {
-        QCheckBox* cb = tick(qs(base_label(x.option)), QString::fromUtf8(x.tip));
-        trow->addWidget(cb);
-        sh.twins.emplace_back(x.option, cb);
-    }
+    for (const auto& x : kStreamTwins) two_across(sh.twins_box, sh.twins, x.option, tick(qs(base_label(x.option)), QString::fromUtf8(x.tip)));
     f->addRow("Stream-averaged derivatives", sh.twins_box);
     sh.rho_box = new QWidget;
-    auto* rrow = new WrapRow(sh.rho_box);
-    for (const auto& x : kDensityWeighted) {
-        QCheckBox* cb = tick(qs(base_label(x.option)), QString::fromUtf8(x.tip));
-        rrow->addWidget(cb);
-        sh.rho.emplace_back(x.option, cb);
-    }
+    for (const auto& x : kDensityWeighted) two_across(sh.rho_box, sh.rho, x.option, tick(qs(base_label(x.option)), QString::fromUtf8(x.tip)));
     f->addRow("Density-weighted", sh.rho_box);
     sh.precision = new QComboBox;
     sh.precision->addItem("Single", QString("single"));
@@ -385,7 +379,7 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
 
 // ================================================================ Grids tab
 QWidget* JobTabs::build_grids_tab() {
-    auto* col = new QVBoxLayout;
+    auto* col = boxes();
     col->addWidget(preset_group("grids"));
     auto* est = new WrapRow;
     ps_radio_ = new WrapRadio("PS-DTFE (phase space)");
@@ -559,7 +553,7 @@ QGroupBox* JobTabs::stack_group() {
 // The file itself is chosen in the data panel (its File row); this page holds what the file needs said about it
 // (format, units, box, initial positions) and then the groups of the Grids page in the same order.
 QWidget* JobTabs::build_own_tab() {
-    auto* col = new QVBoxLayout;
+    auto* col = boxes();
     col->addWidget(preset_group("custom"));
     auto* g = new QGroupBox("Snapshot");
     auto* f = new FormLayout(g);
@@ -629,7 +623,7 @@ QWidget* JobTabs::build_own_tab() {
     connect(o_ps_, &QRadioButton::toggled, this, [this](bool) { changed(); });
     est->addWidget(o_ps_);
     est->addWidget(o_dtfe_);
-    auto* lg = new QVBoxLayout;
+    auto* lg = below();
     flush(lg);
     o_lag_file_ = new WrapRadio("in the snapshot");
     o_lag_sep_ = new WrapRadio("in another file, matched by particle ID:");

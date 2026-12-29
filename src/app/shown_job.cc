@@ -9,12 +9,12 @@
 #include <set>
 #include <tuple>
 
-#include "../analysis/ascii.h"
-#include "../analysis/jobs_detail.h"
-#include "../analysis/json_get.h"
-#include "../analysis/preset_needs.h"
-#include "../analysis/run_plan.h"
-#include "../analysis/util.h"
+#include "../analysis/base/ascii.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/jobs/preset_needs.h"
+#include "../analysis/jobs/run_plan.h"
+#include "../analysis/base/util.h"
 #include "job_lists.h"
 
 namespace lamina::app {
@@ -55,11 +55,7 @@ std::string to_compute_text(const jobs::ToCompute& c) {
     return (c.unsure.empty() ? "" : "at most ") + std::to_string(n) +
            (n == c.total && !c.unsure.empty() ? "" : " of " + std::to_string(c.total)) + " snapshot" + plural(c.total) + " to compute";
 }
-std::string joined(const std::vector<std::string>& parts) {
-    std::string out;
-    for (const auto& p : parts) out += (out.empty() ? "" : "   ·   ") + p;
-    return out;
-}
+constexpr const char* kBetween = "   ·   ";       // two parts of the plan's line
 
 }  // namespace
 
@@ -245,7 +241,7 @@ std::string ShownJob::estimate(const std::vector<jobs::Step>& steps, const std::
         const auto t = c.unsure.empty() && !spec.plan_only ? jobs::snapshots_time(spec, records(), spec.sim, spec.data_root, c.todo, spec.grid, points) : std::nullopt;
         if (t) parts.push_back(time_text(*t, int64_t(c.todo.size())));
         parts.push_back(to_compute_text(c));
-        return joined(parts);
+        return joined(parts, kBetween);
     }
     if (job == OWN) {
         std::vector<std::string> parts;
@@ -257,7 +253,7 @@ std::string ShownJob::estimate(const std::vector<jobs::Step>& steps, const std::
         if (q.sliced) q.points = double(jobs::plane_points(custom.sample_points));
         if (const auto t = custom.grid > 0 ? runlog::time_estimate(records(), q) : std::nullopt) parts.push_back(times::about(*t, "≈ "));
         parts.push_back(custom.output_root() + ".*");
-        return joined(parts);
+        return joined(parts, kBetween);
     }
     if (job == PIPELINE) {
         std::vector<std::string> counts, slices;
@@ -302,7 +298,7 @@ std::string ShownJob::estimate(const std::vector<jobs::Step>& steps, const std::
         parts.insert(parts.end(), slices.begin(), slices.end());
         if (known && snapshots) parts.push_back(time_text(all, int64_t(snapshots)));
         parts.insert(parts.end(), counts.begin(), counts.end());
-        return joined(parts);
+        return joined(parts, kBetween);
     }
     return "";
 }
@@ -315,7 +311,7 @@ const json::object* ShownJob::plan_of(const std::string& key) const {
 }
 
 std::string ShownJob::plan_key(const jobs::JobSpec& s, const std::string& sim, std::optional<int64_t> nu) const {
-    const std::string program = jobs::places().repo + "/" + jobs::binary_name(s.estimator(), jobs::job_precision(s), s.dim());
+    const std::string program = jobs::places().repo + "/" + binary_name(s.estimator(), jobs::job_precision(s), s.dim());
     std::string key = s.memory_key() + "|" + s.mean_field_extra + "|" + s.tng_fields + "|" + sim + "|" + (nu ? std::to_string(*nu) : "") + "|" + jobs::detail::file_stamp(program);
     if (s.is_custom()) key += "|" + custom.output_dir + "|" + jobs::detail::file_stamp(jobs::detail::expanded(custom.input_file));
     return key;

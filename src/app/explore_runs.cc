@@ -7,7 +7,7 @@
 #include <QComboBox>
 #include <QStandardItemModel>
 
-#include "../analysis/run_layout.h"
+#include "../analysis/runs/run_layout.h"
 #include "widgets.h"
 
 namespace lamina::app {

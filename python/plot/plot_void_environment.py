@@ -23,7 +23,6 @@ criterion_arg = cli.choice_type("--criterion", CRITERION_ARGS,
                                 internal={c.replace("_", "-"): c for c in names.CRITERIA})
 
 FOLDER = "void_environment"
-PCT = (16, 50, 84)
 TYPE_COLORS = {"R": style.COLORS[0], "S": style.COLORS[1]}
 # the per-void quantities stored and drawn: (key, label, histogram range or None)
 QUANTITIES = (("r_v_mpc", "void radius $R_v$ [Mpc]", None),
@@ -308,7 +307,7 @@ def main(argv=None):
                         help=f"the unsmoothed density within this many void radii (default {names.ENV_FACTOR:g})")
     add_rv_definition_arg(parser, names.R_V_DEFINITIONS,
                           "which R_v: crossing (the mean, default), delta08 (enclosed contrast -0.8) or ridge (the "
-                          "compensation ridge); a catalogue without it is rebuilt by the pipeline or gives no void",
+                          "compensation ridge); a catalogue without it is built again or gives no void",
                           dest="r_v_definition")
     parser.add_argument("--keep-overlaps", action="store_true",
                         help="also voids whose centre lies inside a deeper void")

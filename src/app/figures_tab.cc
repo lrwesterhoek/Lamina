@@ -31,10 +31,11 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
-#include "../analysis/ascii.h"
-#include "../analysis/explore_slice.h"
-#include "../analysis/jobs.h"
-#include "../analysis/jobs_detail.h"
+#include "../analysis/base/ascii.h"
+#include "../analysis/explore/grid_reads.h"
+#include "../analysis/jobs/jobs.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "app_style.h"
 #include "figure_export.h"
 #include "folders.h"
 #include "quiet_work.h"
@@ -47,7 +48,7 @@ namespace fs = std::filesystem;
 
 FiguresTab::FiguresTab(QSettings* settings, QWidget* parent) : QWidget(parent), export_folder_(settings, "folders/export_figures") {
     QImageReader::setAllocationLimit(4096);
-    auto* top = new QHBoxLayout;
+    auto* top = beside();
     mode_ = new QComboBox;
     mode_->addItems({"From the last run", "All figures"});
     mode_->setObjectName("figures_mode");
@@ -105,6 +106,7 @@ FiguresTab::FiguresTab(QSettings* settings, QWidget* parent) : QWidget(parent), 
     split->addWidget(right);
     split->setStretchFactor(0, 2);
     split->setStretchFactor(1, 3);
+    split->setHandleWidth(sizes::kBeside);
     auto* v = new QVBoxLayout(this);
     v->addLayout(top);
     v->addWidget(split, 1);

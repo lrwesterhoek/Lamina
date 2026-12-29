@@ -2,8 +2,8 @@
 """The coarse and the fast-read copies that DTFE and PS-DTFE make with their grids ('--coarse-copies', '--fast-read-copies';
 src/grid_copies.h) against those that 'lamina coarse' and 'lamina bricks' make of the same grids.
   K1  every way a run makes its grids (standard DTFE's and PS-DTFE's sweep, their partitions, the lattice, grids in memory): the grids are
-      those of a run without the copies, the copies are lamina's byte for byte, lamina and dtfelib find them up to date, and the
-      manifest is then the one of lamina's own copies
+      those of a run without the copies, the copies are lamina's byte for byte, the run's record vouches for them, lamina finds them up to
+      date, and the manifest is then the one of lamina's own copies
   K2  the same where the cells a side are no multiple of a brick's 32, for levels that do not divide each other or the grid
   K3  one thread, many threads, hardly any memory (the planes are read again): the same copies
   K4  'lamina coarse' and 'lamina bricks' make what a run with fewer copies left out, and only that; the copies of an earlier run are not
@@ -31,9 +31,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
-from _harness import _oracle  # noqa: E402
-_oracle()
-from dtfelib import records as IO  # noqa: E402
+from _copies import coarse_copies  # noqa: E402
+from dtfelib import io as IO  # noqa: E402
 
 TMP = Path(os.environ.get("LAMINA_TEST_TMP", "/tmp/dtfe-tests")) / "grid_copies"
 SIX = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"]
@@ -128,9 +127,9 @@ def as_lamina(label, root, levels, used, without, but=()):
     check(f"{label}: lamina's copies byte for byte", bool(mine) and not differences(mine, its), differences(mine, its)[:6])
     a, b = grids(root), grids(without)
     check(f"{label}: the grids of a run without copies", set(a) == set(b) and not set(differences(a, b)) - set(but), differences(a, b)[:6])
-    # dtfelib before lamina has seen them, then lamina: nothing is made again, and its record is the usual one
-    found = {lv: set(IO.coarse_files(root, lv)) for lv in used}
-    check(f"{label}: dtfelib finds them", all(found.values()) and found == {lv: set(IO.coarse_files(other, lv)) for lv in used}, found)
+    # the run's record before lamina has seen it, then lamina: nothing is made again, and its record is the usual one
+    found = {lv: coarse_copies(root, lv) for lv in used}
+    check(f"{label}: the run's record vouches for them", all(found.values()) and found == {lv: coarse_copies(other, lv) for lv in used}, found)
     before = {f: f.stat().st_mtime_ns for d in root.parent.iterdir() if d.is_dir() for f in d.iterdir() if f.suffix != ".json"}
     said = (lamina("coarse", root, "--levels", *levels) if levels else "up to date") + lamina("bricks", root, "--all")
     after = {f: f.stat().st_mtime_ns for d in root.parent.iterdir() if d.is_dir() for f in d.iterdir() if f.suffix != ".json"}
@@ -205,8 +204,8 @@ def main():
     check("K4 ... in one record", IO.manifest_path(root).read_text() == IO.manifest_path(other).read_text())
     # a later run of that name: its own copies count over the manifest's, and what it did not make is made again
     root, _ = run(STD, waves, "fewer", "--grid", 64, "--field", "density_a", "velocity_a", "--exact", "--padding", 20, "--coarse-copies", 32, fresh=False)
-    check("K4 a later run's copies count, an earlier one's do not", {"a_den", "a_vel"} <= set(IO.coarse_files(root, 32)) and not {"a_den", "a_vel"} & set(IO.coarse_files(root, 16)),
-          (set(IO.coarse_files(root, 32)), set(IO.coarse_files(root, 16))))
+    check("K4 a later run's copies count, an earlier one's do not", {"a_den", "a_vel"} <= coarse_copies(root, 32) and not {"a_den", "a_vel"} & coarse_copies(root, 16),
+          (coarse_copies(root, 32), coarse_copies(root, 16)))
     for f in root.parent.glob("out.a_vel?*"):
         f.unlink()
     said = lamina("coarse", root, "--levels", 32, 16) + lamina("bricks", root)
@@ -229,7 +228,7 @@ def main():
     check("K5 a killed run leaves only unfinished copies", bool(left) and all(".unfinished." in f for f in left), left)
     root, _ = run(STD, waves, "killed", "--grid", 64, "--field", *two, *std, "--coarse-copies", 32, fresh=False)
     left = sorted(str(f.relative_to(folder)) for f in folder.glob("**/*.unfinished.*"))
-    check("K5 the next run of that name takes them away", not left and set(IO.coarse_files(root, 32)) == {"a_den", "a_vel"}, left)
+    check("K5 the next run of that name takes them away", not left and coarse_copies(root, 32) == {"a_den", "a_vel"}, left)
 
     # K6
     asked = ["--grid", 64, "--field", *two, *std, "--coarse-copies", 32, "--fast-read-copies", "main"]
@@ -312,17 +311,17 @@ def main():
 
     # K11
     root, _ = run(STD, waves, "ends", "--grid", 64, "--field", *two, "divergence_a", *std, "--coarse-copies", 32, 16)
-    was = {lv: IO.coarse_files(root, lv) for lv in (32, 16)}
+    was = {lv: coarse_copies(root, lv) for lv in (32, 16)}
     (root.parent / "coarse32" / "out.a_velDiv").unlink()
     (root.parent / "coarse32" / "out.a_velDiv.partial").mkdir()      # (it cannot write this one)
     p = subprocess.run([ROOT / "lamina", "coarse", root, "--levels", "32", "16"], capture_output=True, text=True)
     check("K11 'lamina coarse' ends before it is done", p.returncode == 1 and "cannot write" in p.stderr, p.stdout + p.stderr)
-    now = {lv: set(IO.coarse_files(root, lv)) for lv in (32, 16)}
+    now = {lv: coarse_copies(root, lv) for lv in (32, 16)}
     check("K11 the copies that it was not to write are still recorded", set(was[32]) == set(was[16]) == {"a_den", "a_vel", "a_velDiv"}
           and now == {32: {"a_den", "a_vel"}, 16: {"a_den", "a_vel", "a_velDiv"}}, now)
     (root.parent / "coarse32" / "out.a_velDiv.partial").rmdir()
     said = lamina("coarse", root, "--levels", 32, 16)
-    check("K11 the next one makes that copy alone", ": 1 grids at 32^3" in said and set(IO.coarse_files(root, 32)) == set(was[32]), said)
+    check("K11 the next one makes that copy alone", ": 1 grids at 32^3" in said and coarse_copies(root, 32) == was[32], said)
     shutil.rmtree(TMP)
     print(f"RESULT: {'all checks passed' if not failed else str(failed) + ' failed'}")
     return int(failed > 0)

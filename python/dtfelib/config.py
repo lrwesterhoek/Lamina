@@ -76,7 +76,7 @@ SMOOTHING_COMPARISON_SIGMAS = [5.0, 10.0, 20.0]
 
 FOOTPRINT_SIZE = 11
 # what every default figure and catalogue is made with: a run at another smoothing tags its outputs
-# (dtfelib.pipeline.smoothing_tag) instead of overwriting these
+# (dtfelib.settings.smoothing_tag) instead of overwriting these
 PRODUCTION_SMOOTHING = (SMOOTHING_SIGMA_CELLS, FOOTPRINT_SIZE)
 
 
@@ -116,19 +116,9 @@ CROSSBOX_SMOOTHING_MPC = 2.1625
 GRADIENT_THRESHOLD = 0.1
 
 DEEP_VOID_THRESHOLD = -0.1
-# The ellipsoid fit's resolution gate (a void's well_resolved flag) as RULES in the field's own scales; in Mpc
-# only at call time (dtfelib.pipeline.ellipsoid_cuts_mpc), so a script's --smooth reaches it. The semi-axes
-# are curvature lengths of the smoothed field and grow with the smoothing, so a fixed Mpc gate does not transfer.
-# Box clause: a semi-axis beyond L/2 overlaps its own periodic image (inert at sigma = 10 cells).
-ELLIPSOID_CUT_RULES = {
-    'min_axis_cells': 1.0,
-    'max_axis_sigma': 10.0,
-    'max_axis_box_frac': 0.5,
-    'max_axis_ratio': 10.0,
-}
-# The void sample gate, LAMINA_VOID_GATE: 'none' (default) = the gate above without its max-axis clauses, so the samples
-# hold voids of any size; 'ellipsoid' = the whole gate, which leaves out the largest voids (a semi-axis 2 / sqrt(eigenvalue)
-# above 10 sigma; outputs tagged 'gateellipsoid').
+# The void sample gate, LAMINA_VOID_GATE: 'none' (default) = the cuts on the fitted ellipsoid's axes without an upper limit, so
+# the samples hold voids of any size; 'ellipsoid' = all of them, which leaves out the largest voids (a semi-axis
+# 2 / sqrt(eigenvalue) above 10 sigma; outputs tagged 'gateellipsoid').
 VOID_GATE = (os.environ.get('LAMINA_VOID_GATE') or 'none').strip().lower()
 if VOID_GATE not in ('none', 'ellipsoid'):
     raise ValueError(f"LAMINA_VOID_GATE must be 'none' or 'ellipsoid', got {os.environ.get('LAMINA_VOID_GATE')!r}")
@@ -254,56 +244,6 @@ def _cache_dir_and_source():
 
 
 CACHE_DIR, CACHE_DIR_SOURCE = _cache_dir_and_source()
-
-
-ICLOUD_MARKER = os.path.join('Mobile Documents', 'com~apple~CloudDocs')
-
-
-def in_icloud(path):
-    """Whether 'path' lies in iCloud Drive (~/Library/Mobile Documents/com~apple~CloudDocs/...): synced, so a
-    cache of gigabytes there is uploaded on every rebuild and may be evicted to the cloud."""
-    return ICLOUD_MARKER in str(Path(os.path.expanduser(str(path))).resolve())
-
-
-def legacy_cache_dir():
-    """The folder the Python launcher kept its caches in, when it exists (a cache built there keeps being used):
-    ~/Library/Caches/DTFE on macOS; $XDG_CACHE_HOME/dtfe, ~/.cache/dtfe or ~/.cache/DTFE elsewhere. Else None.
-    lamina's util.cc legacy_cache_dir -- keep the two in step."""
-    import sys
-    if sys.platform == 'darwin':
-        found = [Path.home() / 'Library' / 'Caches' / 'DTFE']
-    else:
-        found = [Path(os.environ['XDG_CACHE_HOME']) / 'dtfe'] if os.environ.get('XDG_CACHE_HOME') else []
-        found += [Path.home() / '.cache' / 'dtfe', Path.home() / '.cache' / 'DTFE']
-    return next((d for d in found if d.is_dir()), None)
-
-
-def lamina_cache_root():
-    """lamina's own cache folder (util.cc cache_root): LAMINA_CACHE_DIR, else ~/Library/Caches/lamina on macOS,
-    $XDG_CACHE_HOME/lamina or ~/.cache/lamina elsewhere."""
-    import sys
-    if os.environ.get('LAMINA_CACHE_DIR'):
-        return Path(os.environ['LAMINA_CACHE_DIR'])
-    if sys.platform == 'darwin':
-        return Path.home() / 'Library' / 'Caches' / 'lamina'
-    return Path(os.path.expanduser(os.environ.get('XDG_CACHE_HOME') or os.path.join('~', '.cache'))) / 'lamina'
-
-
-def local_cache_dir():
-    """Where a cache outside the repository goes by default (never synced, never backed up by Time Machine): the
-    Python launcher's folder while it exists (legacy_cache_dir), else lamina's own (lamina_cache_root)."""
-    return legacy_cache_dir() or lamina_cache_root()
-
-
-def icloud_cache_offer(repo_root=None, cache_dir=None):
-    """The folder to offer for the caches (local_cache_dir) when the repository sits in iCloud Drive AND the cache
-    is still inside it (the setup's question); None when there is nothing to offer: the repository is
-    not synced, or the cache already lives elsewhere (LAMINA_ANALYSIS_CACHE or the setting)."""
-    repo = Path(_PYTHON_DIR.parent if repo_root is None else repo_root)
-    cache = Path(CACHE_DIR if cache_dir is None else cache_dir)
-    if not in_icloud(repo) or not in_icloud(cache):
-        return None
-    return local_cache_dir()
 
 
 PERCENTILE_CLIP = (0.5, 99.5)

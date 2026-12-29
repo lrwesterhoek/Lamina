@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""'lamina shear' (the velocity shear's magnitude and triaxiality on the three middle slices) against the Python
-plot_shear_triaxial computed them with (tests/_shear_ref.py: its compute_snapshot_slices on dtfelib's FieldSet), on
-synthetic snapshot folders:
+"""'lamina shear' (the velocity shear's magnitude and triaxiality on the three middle slices) against numpy and scipy on the
+whole grids, on synthetic snapshot folders:
   * a standard-DTFE output's 9-component gradient (float32, z = 0.5: the u-units factor) and a 5-component shear
-    (float64): the magnitude equal to the Python's to the last bit (the periodic Gaussian on the slabs the slices
+    (float64): the magnitude equal to the last bit (the periodic Gaussian on the slabs the slices
     need, scipy's passes; the nine squares summed in numpy's order), the triaxiality to the eigenvalues' rounding
     (LAPACK's float32 ones there, double here);
   * a PS-DTFE output: the mean flow's shear derived from the velocity grid (to the transforms' rounding), the grids
@@ -68,15 +67,41 @@ def lamina_table(snapdir, *extra, name="t.h5"):
     return lamina.read_table(out)
 
 
+def tensors(field, index, axis):
+    """(n, n, 3, 3): the traceless symmetric tensor on a plane of a grid of 9 gradient components, or of xx, xy, xz, yy, yz."""
+    c = field.take(index, axis=axis)
+    if c.shape[-1] == 9:
+        g = c.reshape(c.shape[:2] + (3, 3))
+        s = 0.5 * (g + np.swapaxes(g, -2, -1))
+        s[..., range(3), range(3)] -= (np.trace(s, axis1=-2, axis2=-1) / 3)[..., None]
+        return s
+    xx, xy, xz, yy, yz = np.moveaxis(c, -1, 0)
+    return np.stack([xx, xy, xz, xy, yy, yz, xz, yz, -(xx + yy)], axis=-1).reshape(xx.shape + (3, 3))
+
+
+def triaxiality(s):
+    """(l1 - l2) / (l1 - l3) of the eigenvalues from the largest on, 0 where they are one."""
+    l3, l2, l1 = np.moveaxis(np.linalg.eigvalsh(s), -1, 0)
+    return np.divide(l1 - l2, l1 - l3, out=np.zeros_like(l1), where=l1 - l3 > 1e-12)
+
+
 def reference(snapdir, method, sigma_stats, sigma_maps, mean_field=True):
-    from dtfelib import config, FieldSet
-    import _shear_ref as R
-    saved = config.SMOOTHING_SIGMA_CELLS, config.SHEAR_MAPS_SIGMA
-    config.SMOOTHING_SIGMA_CELLS, config.SHEAR_MAPS_SIGMA = sigma_stats, sigma_maps
-    try:
-        return R.compute_snapshot_slices(FieldSet(snapdir, method=method), mean_field=mean_field)
-    finally:
-        config.SMOOTHING_SIGMA_CELLS, config.SHEAR_MAPS_SIGMA = saved
+    """The magnitude and triaxiality on the middle planes of the grid smoothed per component."""
+    from scipy.ndimage import gaussian_filter
+    from dtfelib import FieldSet
+    fs = FieldSet(snapdir, method=method)
+    if method == "ps" and mean_field:
+        source, field = "5-component shear, mean field (FFT of the PS velocity grid)", fs.load("shear", mean_field=True)
+    elif fs.has("gradient"):
+        source, field = "9-component gradient", fs.load("gradient")
+    else:
+        source, field = "5-component shear", fs.load("shear")
+    out = {"source": source}
+    for name, sigma in (("stats_planes", sigma_stats), ("map_planes", sigma_maps)):
+        smooth = field if not sigma else np.stack([gaussian_filter(f, sigma, mode="wrap") for f in np.moveaxis(field, -1, 0)], axis=-1)
+        planes = [tensors(smooth, len(field) // 2, axis) for axis in (0, 1, 2)]
+        out[name] = [{"magnitude": np.sqrt(np.sum(s ** 2, axis=(-2, -1))), "triaxiality": triaxiality(s)} for s in planes]
+    return out
 
 
 def compare(t, ref, label, exact=True, rtol=0.0, tri_tol=1e-5, tri_frac=0.999):
@@ -110,7 +135,7 @@ def t_dtfe_gradient():
     t = lamina_table(d, "--estimator", "dtfe", "--sigma-stats", "3.0", "--sigma-maps", "1.0", name="g.h5")
     w = compare(t, reference(d, "dtfe", 3.0, 1.0), "9-component gradient, float32")
     assert t["@grid_bytes"] == 4 and t["@maps_are_stats"] == 0
-    print(f"    triaxiality: 99.9% of the cells within {w:.1e} of the Python's")
+    print(f"    triaxiality: 99.9% of the cells within {w:.1e} of numpy's")
 
 
 def t_shear_float64():
@@ -165,8 +190,8 @@ def t_ps_mean_field():
 
 def cube_reference(snapdir, method, sigma, mean_field=True):
     """numpy/scipy over the whole cube: the five traceless components (9-component gradient: sym(G) - tr/3 per cell
-    first, as lamina takes it), each smoothed with scipy's periodic gaussian_filter, |S| as the Python summed it, T
-    from numpy's eigvalsh in double; the statistics."""
+    first, as lamina takes it), each smoothed with scipy's periodic gaussian_filter, |S|, T from numpy's eigvalsh in double; the
+    statistics."""
     from scipy.ndimage import gaussian_filter
     from dtfelib import FieldSet
     fs = FieldSet(snapdir, method=method)
@@ -187,8 +212,7 @@ def cube_reference(snapdir, method, sigma, mean_field=True):
     xx, xy, xz, yy, yz = comps
     S = np.stack([xx, xy, xz, xy, yy, yz, xz, yz, -(xx + yy)], axis=-1).reshape(xx.shape + (3, 3))
     mag = np.sqrt(np.sum(S ** 2, axis=(-2, -1)))
-    import _shear_ref as R
-    T = R.triaxiality_from_eigenvalues(np.linalg.eigvalsh(S.astype(np.float64).reshape(-1, 3, 3)))
+    T = triaxiality(S.astype(np.float64).reshape(-1, 3, 3))
     m = mag.astype(np.float64).ravel()
     return {"mean_magnitude": np.mean(m), "std_magnitude": np.std(m), "p995_magnitude": np.percentile(m, 99.5),
             "max_magnitude": np.max(m), "mean_triaxiality": np.mean(T), "std_triaxiality": np.std(T), "mag": mag}

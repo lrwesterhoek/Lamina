@@ -1,5 +1,5 @@
-"""The app's Settings window and the steps of its first start (src/app/setup_dialog.cc, src/analysis/jobs_setup.cc). The
-steps against the launcher's (tests/reference/gui/setup_wizard.py SetupDialog): the build commands, the cache-move command,
+"""The app's Settings window and the steps of its first start (src/app/setup_dialog.cc, src/analysis/jobs/jobs_setup.cc). The
+steps against stored answers (_answers.py): the build commands, the cache-move command,
 the API key saved or not, the demo job and the analysis Python. Each page as the owner sees it is in
 tests/golden/app/py_lamina_setup_test.json (_app_golden.py).
 HOME is a temp folder for both (the API key file, ~/Lamina, ~/DTFE-data), so nothing of the user's is read or
@@ -15,22 +15,20 @@ from pathlib import Path
 from _app_golden import AppGolden, outline, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_setup_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_setup_", paths=("python", "tests"), mpl_agg=True))
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 HOME = TMP / "home"
 HOME.mkdir(exist_ok=True)
 os.environ.pop("LAMINA_DATA_ROOT", None)
 os.environ.pop("TNG_API_KEY", None)
-os.environ["HOME"] = str(HOME)                           # before runspec reads Path.home()
+os.environ["HOME"] = str(HOME)                           # before anything reads Path.home()
 os.environ["USERPROFILE"] = str(HOME)     # (Windows: Path.home() reads this, not HOME)
 os.environ["XDG_CONFIG_HOME"] = str(HOME / ".config")    # the cache setting: none (never the user's)
 os.environ["XDG_CACHE_HOME"] = str(HOME / ".cache")
 os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "cache")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import _job_reports  # noqa: E402
-import _reference_patches  # noqa: E402
-import runspec as rs  # noqa: E402
+from _answers import COMMANDS, Answers  # noqa: E402
 
 KEY = HOME / ".tng_api_key"
 
@@ -43,37 +41,12 @@ def old_folder(case):
         old.rmdir()
 
 
-def python_side(qa, case):
-    import setup_wizard as SW
-    from dtfelib import config
-    _reference_patches.apply_setup(SW)
-    old_folder(case)
-    KEY.unlink(missing_ok=True)
-    if case.get("cache") is not None:
-        config.CACHE_DIR = Path(case["cache"])
-    dlg = SW.SetupDialog(None, case.get("data_root", ""))
-    key = case.get("key")
-    for p in case.get("pages", []):
-        if key is not None and dlg.pages.currentIndex() == 2 and p == 3 and key.strip():
-            SW.save_api_key(key)                          # (the app's Next saves a key typed in; the launcher has a button)
-        dlg._go(p - dlg.pages.currentIndex())
-    offer = config.icloud_cache_offer()
-    out = {"build": [SW.build_command(), SW.build_command(double=True), SW.build_command(dim=2)],
-           "cache_move": SW.cache_move_command("~/caches"),
-           "demo": rs.demo_spec().to_dict(), "python": rs.PYTHON,
-           "offer": None if offer is None else str(offer), "data_root": dlg.data_root()}
-    dlg.deleteLater()
-    qa.processEvents()
-    config.CACHE_DIR = Path(os.environ["LAMINA_ANALYSIS_CACHE"])
-    return out, key_state()
-
-
 def app_side(case, env=None):
     KEY.unlink(missing_ok=True)
     old_folder(case)
     req = TMP / "setup.json"
     req.write_text(json.dumps(case))
-    env = dict(env or {**os.environ, "LAMINA_REPO": str(REPO), "PYTHON": rs.PYTHON})
+    env = dict(env or {**os.environ, "LAMINA_REPO": str(REPO), "PYTHON": sys.executable})
     if case.get("cache") is not None:
         env["LAMINA_ANALYSIS_CACHE"] = case["cache"]
     if sys.platform == "win32":   # how each program's '--version' ended (the programs page, Windows CI)
@@ -122,21 +95,23 @@ def cases():
     ]
 
 
-def t_setup(qa):
-    bad = []
+def t_setup():
+    same = None
     for case in cases():
         there = Path(os.environ["HOME"]) / case.get("home", "")
         there.mkdir(exist_ok=True)
-        (py, py_key), (cc, cc_key) = python_side(qa, case), app_side(case)
+        cc, key = app_side(case)
         if "home" in case:
             there.rmdir()
             assert cc["data_root"] == str(there), cc["data_root"]
         assert cc.pop("pressed") == []
         cc.pop("pages")
-        diff = _job_reports.settings_differ({"custom": cc.pop("demo")}, {"custom": py.pop("demo")})
-        if diff or cc != py or py_key != cc_key:
-            bad.append((case["name"], diff, cc, py, py_key, cc_key))
-    assert not bad, json.dumps(bad, indent=1, default=str)[:4000]
+        every = {k: cc.pop(k) for k in ("build", "cache_move", "demo", "python")}
+        if same is None:
+            assert every["build"][0][-1] == f"-j{os.cpu_count()}", every["build"]
+            answers.hold("the commands, the Python and the demo of every case", every)
+        assert every == (same := same or every), (case, every)
+        answers.hold(case["name"], {**cc, "key": key})
     return f"{len(cases())} cases"
 
 
@@ -307,14 +282,15 @@ words = AppGolden("py_lamina_setup_test", TMP, mask=[(r"⚠ (\S+ \S+ \(built [^|
                                                   (r"(DTFE\S*|lamina) \S+ \(built [^)]*\)", r"\1 <build>"), (r" -j\d+", " -j<n>")])
 
 
+answers = Answers("py_lamina_setup_test", TMP, mask=[(r"^-j\d+$", "-j<n>")])
+
+
 def main():
     check("a very short run of DTFE and PS-DTFE always ends", t_programs_end)
     if not APP.is_file():
         raise Skip("./lamina-app is not built (make lamina-app)")
-    from PySide6.QtWidgets import QApplication
-    qa = QApplication.instance() or QApplication([])
-    check("the Setup dialog: the build and cache-move commands, the API key saved or not, the data folder, the demo job, "
-          "the analysis Python (the Qt app == the launcher)", lambda: t_setup(qa), required=True)
+    answers.check("the Setup dialog: the build and cache-move commands, the API key saved or not, the data folder, the demo job, "
+                  "the analysis Python", t_setup, required=True, windows=COMMANDS)
     words.check("the Setup dialog's pages: data folder notes, programs, API key saved or not, demo", t_setup_words, required=True)
     posix = "a shell script stands in for make"
     words.check("a key that cannot be saved: Setup stays on its page", t_key_not_saved, required=True, windows="no /dev/stdin")

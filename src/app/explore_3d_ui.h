@@ -1,6 +1,6 @@
-// The Explore tab's 3D page (explore_3d.py's View3DMixin, reviewed): View 3D puts the View3D widget in place of the
-// map; the map's field as a volume (choice 46's ray-march, 47's Shade tick, 48's computed fields) or on three planes,
-// the voids at their true size (with their periodic images across the box's faces: choice 36), a void's close-up.
+// The Explore tab's 3D page: View 3D puts the View3D widget in place of the
+// map; the map's field as a volume (ray-marched, with a Shade tick, computed fields too) or on three planes,
+// the voids at their true size (with their periodic images across the box's faces), a void's close-up.
 #pragma once
 
 #include <QObject>
@@ -17,11 +17,11 @@
 #include <thread>
 #include <vector>
 
-#include "../analysis/explore_contours.h"
-#include "../analysis/explore_data.h"
-#include "../analysis/explore_voids.h"
-#include "../analysis/presets3d.h"
-#include "../analysis/volume3d.h"
+#include "../analysis/explore/explore_contours.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_voids.h"
+#include "../analysis/explore/presets3d.h"
+#include "../analysis/explore/volume3d.h"
 #include "explore_missing.h"
 #include "view3d_ui.h"
 
@@ -29,13 +29,13 @@ class QImage;
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
+class QFormLayout;
 class QLabel;
 class QLineEdit;
 class QPushButton;
 class QSlider;
 class QSpinBox;
 class QTimer;
-class QVBoxLayout;
 class QWidget;
 
 namespace lamina::app {
@@ -50,7 +50,7 @@ struct Ctx3D {
     bool log = false, symmetric = false, smooth3d = false, contours = false;
     double clip = 0.0, smooth_mpc = 0;
     int contour_detail = 0;                               // the Contours slider (contours::kDetail)
-    std::string scalar_dataset;                           // the run's scalar ('Potential': choice 51 shells)
+    std::string scalar_dataset;                           // the run's scalar ('Potential': its shells)
     int axis = 0;
     int64_t index = 0;
     std::optional<std::pair<double, double>> fixed;       // the map's fixed range (bar units)
@@ -68,7 +68,7 @@ struct VoidSource3D {
 
 class View3DPanel : public QObject {
 public:
-    View3DPanel(QVBoxLayout* page, ExploreView* view, QWidget* owner);
+    View3DPanel(QFormLayout* page, ExploreView* view, QWidget* owner);
     ~View3DPanel() override;
 
     std::function<std::optional<Ctx3D>()> context;
@@ -137,7 +137,7 @@ public:
     std::optional<std::pair<view3d::V3, view3d::V3>> around(int64_t row) const;     // the window a close-up shows (Mpc)
 
 private:
-    void build(QVBoxLayout* page);
+    void build();
     void buttons();
     void preset_changed();
     void list_presets(const std::shared_ptr<const explore::OutputSet>& o);     // which of them this output can show
@@ -159,6 +159,12 @@ private:
     void style_changed();
     void planes_only(const Ctx3D& c, const std::string& why);
     void request();
+    // request's parts: what a preset, the map's volume or the planes ask for goes into q. True: it is to be made; false: it is
+    // there already ('back': from before the map was shown) or on its way, or it cannot be made, and the page says why
+    bool preset_wanted(const explore::presets::Preset& p, struct Request3D& q, bool back);
+    bool volume_wanted(struct Request3D& q, bool back);
+    bool planes_wanted(struct Request3D& q);
+    bool on_screen(const struct Request3D& q) const;
     bool under_way(const std::string& vkey) const;
     void start(std::shared_ptr<struct Request3D> q);
     void drop_request();
@@ -172,6 +178,7 @@ private:
     void failed(uint64_t serial, const std::string& why, bool cancelled);
     void volume_shown();
     void planes_shown();
+    static constexpr const char* kNoRange = "Once the volume is drawn";       // the range's tooltips until then
     std::pair<double, double> span() const;
     void sliders();
     double opacity_value() const;
@@ -210,6 +217,8 @@ private:
     ExploreView* view_;
     View3D* v3_;
     QWidget* owner_;
+    QFormLayout* form_;
+    std::vector<int> planes_rows_, volume_rows_;          // the rows of one style alone
     QPushButton *reset_ = nullptr, *default_ = nullptr, *close_btn_ = nullptr, *back_ = nullptr;
     QComboBox *preset_ = nullptr, *style_ = nullptr, *detail_ = nullptr, *void_ = nullptr;
     MissingPresets* missing_ = nullptr;
@@ -218,15 +227,11 @@ private:
     QSpinBox* plane_opacity_ = nullptr;
     QDoubleSpinBox* smoothing_ = nullptr;
     QComboBox* cluster_ = nullptr;
-    QWidget* cluster_box_ = nullptr;
     QComboBox* later_ = nullptr;
-    QWidget* later_box_ = nullptr;
-    QWidget *smoothing_box_ = nullptr, *planes_box_ = nullptr, *volume_box_ = nullptr;
     QSlider *lo_ = nullptr, *hi_ = nullptr, *opacity_ = nullptr;
     QLineEdit *lo_box_ = nullptr, *hi_box_ = nullptr;     // the range's ends in the field's unit
     QString lo_said_, hi_said_;                           // ... as last written there: another text was typed
     QLabel *seen_ = nullptr, *opacity_text_ = nullptr, *state_ = nullptr, *gpu_ = nullptr;
-    QLabel* detail_label_ = nullptr;
     QTimer *ticker_ = nullptr, *ahead_ = nullptr;
 
     bool shown_ = false, refit_ = false;
@@ -258,7 +263,7 @@ private:
     std::map<std::string, std::pair<double, double>> ranges_;      // the volume's ranges set by hand, by field (Tf::of)
     std::shared_ptr<struct Result3D> res_;                // what is shown
     std::string planes_said_;                             // ... its planes' places, as the title gives them
-    // the contour shells (choices 49-51): the plan drawn
+    // the contour shells: the plan drawn
     std::optional<explore::contours::ShellPlan> shells_;
     std::shared_ptr<const struct Shells3D> shells_found_;      // a close-up's, from the worker
     std::unique_ptr<struct ShellWork3D> shell_work_;

@@ -17,6 +17,7 @@
 # names one (the release uses conda-forge's Qt 6.10: Qt's RHI and Shader Tools, so the AppImage's 3D view runs on the
 # GPU through Vulkan); else the system's (qt6-base-dev, qmake6; Ubuntu 24.04's Qt 6.4 has no RHI: the CPU does that
 # work).
+
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION=""; PYRT=""; OUT="$REPO/dist"; BUILD=1
@@ -111,6 +112,11 @@ QMAKE="${QMAKE:-$(command -v qmake6 || echo /usr/lib/qt6/bin/qmake6)}" \
 EXTRA_PLATFORM_PLUGINS="${EXTRA_PLATFORM_PLUGINS:-libqoffscreen.so}" \
     linuxdeploy-x86_64.AppImage --appdir "$APPDIR" --executable "$APPDIR/usr/bin/lamina-app" "${EXES[@]}" \
         --desktop-file "$WORK/lamina.desktop" --icon-file "$WORK/lamina.png" --plugin qt
+
+# (Explore saves figures as .svg and .tif with them: src/app/figure_io.cc)
+for f in lib/libQt6Svg.so.6 plugins/imageformats/libqtiff.so; do
+    [ -e "$APPDIR/usr/$f" ] || { echo "error: no usr/$f in the AppDir (Qt's SVG module and image formats; docs/building.md)" >&2; exit 1; }
+done
 
 # every program in the tree finds the libraries linuxdeploy copied into usr/lib
 for b in "$TREE"/lamina "$TREE"/DTFE* "$TREE"/PS-DTFE*; do

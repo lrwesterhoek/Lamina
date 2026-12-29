@@ -190,9 +190,7 @@ static inline void psMassAuditCount(PSPassCtx const &passCtx, bool const massAud
         };
         for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
         {
-#ifdef TEST_PADDING
             if ( vit->info().isDummy() ) continue;
-#endif
             double p[NO_DIM];
             for (int d = 0; d < NO_DIM; ++d) p[d] = double(vit->point()[d]);
             if ( !owned(p) ) continue;
@@ -219,9 +217,7 @@ static inline void psMassAuditCount(PSPassCtx const &passCtx, bool const massAud
                 continue;
             }
             bool dummy = false;
-#ifdef TEST_PADDING
             for (int v = 0; v <= NO_DIM; ++v) dummy = dummy || cell->vertex(v)->info().isDummy();
-#endif
             double cen[NO_DIM];
             for (int d = 0; d < NO_DIM; ++d)
             {
@@ -239,9 +235,7 @@ static inline void psMassAuditCount(PSPassCtx const &passCtx, bool const massAud
             std::unordered_map<uint64_t, std::vector<Vertex_handle> > copies;
             for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
             {
-#ifdef TEST_PADDING
                 if ( vit->info().isDummy() ) continue;
-#endif
                 copies[ vit->info().particleID() ].push_back( vit );
             }
             PS_FOREACH_FINITE_CELL
@@ -294,22 +288,18 @@ static inline void psAllocMoments(PSPassCtx const &passCtx, bool const haveVel, 
         quantities->velocity_gradient.assign(totalGrid, Pvector<Real,noGradComp>::zero());
     if ( field.velocity_dispersion && !fxMomWanted )
         quantities->velocity_dispersion.assign(totalGrid, Pvector<Real,noDispComp>::zero());
-#ifdef SCALAR
     if ( field.scalar && !fxMomWanted )
         quantities->scalar.assign(totalGrid, Pvector<Real,noScalarComp>::zero());
     if ( field.scalar_gradient && !fxMomWanted )
         quantities->scalar_gradient.assign(totalGrid, Pvector<Real,noScalarGradComp>::zero());
-#endif
     if ( fxMomWanted )
     {   // a grid left over from an earlier use of 'quantities' is released here, as the density is by the caller
         // (interpolateGrid_phaseSpace, ps_interpolation.cc)
         std::vector< Pvector<Real,noVelComp> >().swap( quantities->velocity );
         std::vector< Pvector<Real,noGradComp> >().swap( quantities->velocity_gradient );
         std::vector< Pvector<Real,noDispComp> >().swap( quantities->velocity_dispersion );
-#ifdef SCALAR
         std::vector< Pvector<Real,noScalarComp> >().swap( quantities->scalar );
         std::vector< Pvector<Real,noScalarGradComp> >().swap( quantities->scalar_gradient );
-#endif
     }
 }
 
@@ -393,9 +383,7 @@ static inline double psVertexMassBound(DT &dt, User_options const &userOptions)
     for (int d = 0; d < NO_DIM; ++d) { lagLo[d] = std::numeric_limits<double>::max(); lagHi[d] = -lagLo[d]; }
     for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
     {
-#ifdef TEST_PADDING
         if ( vit->info().isDummy() ) continue;   // the filters drop every tet that touches one
-#endif
         wSum += std::fabs( double(vit->info().weight()) );
         for (int d = 0; d < NO_DIM; ++d)
         {

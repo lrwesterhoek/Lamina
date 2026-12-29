@@ -23,10 +23,6 @@ PDH = "Porciani et al. (2002)"
 
 # ---------------------------------------------------------------------------------------------------------- labels
 
-def _names(t, key):
-    return [x.decode() if isinstance(x, bytes) else str(x) for x in t[key]]
-
-
 def _rows(t):
     """The rows with statistics (enough halos), every row's label and colour."""
     labels = style.mass_labels(t["mass_edges"])
@@ -41,7 +37,7 @@ def plot_alignment(t, where, path):
     rows, labels, colors = _rows(t)
     if not rows:
         return False
-    names = _names(t, "stat_names")
+    names = lamina.names(t, "stat_names")
     for p, (_cos, _angle, pair, name, _color) in enumerate(PAIRS):
         fig, ax = style.line_figure()
         for r in rows:
@@ -69,7 +65,7 @@ def plot_amplitude(t, where, path):
     rows, labels, colors = _rows(t)
     if not rows:
         return False
-    names = _names(t, "stat_names")
+    names = lamina.names(t, "stat_names")
     fig, ax = style.line_figure()
     for r in rows:
         ax.stairs(t["hist_log_ratio"][r], 10 ** np.asarray(t["log_ratio_edges"], float), color=colors[r], lw=1.8, label=labels[r])
@@ -145,7 +141,7 @@ def plot_axes(t, where, path):
 
 
 def summary(t) -> str:
-    names = _names(t, "stat_names")
+    names = lamina.names(t, "stat_names")
     s = t["stat"][-1]
     if not np.isfinite(s[0, 0]):
         return f"{int(t['@n_halos'])} halos, too few for statistics"

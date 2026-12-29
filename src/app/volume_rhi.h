@@ -1,8 +1,8 @@
 // The 3D view's volume drawn on the GPU through Qt's RHI (Metal on macOS, Vulkan or OpenGL elsewhere): a ray-march
-// of the levels (choice 46): one sample per smallest cell length along each ray, the level interpolated trilinearly
+// of the levels: one sample per smallest cell length along each ray, the level interpolated trilinearly
 // and only then given its colour, each sample's opacity from its own path length, blocks holding only transparent
-// levels skipped exactly, an optional gradient shading (choice 47). Rendered offscreen and read back as a QImage the
-// 3D view paints its outlines over (volume_gl.py's role; volume3d's raymarch_cpu is the reference it is tested on).
+// levels skipped exactly, an optional gradient shading. Rendered offscreen and read back as a QImage the
+// 3D view paints its outlines over (volume3d's raymarch_cpu is what it is tested against).
 #pragma once
 
 #include <QImage>
@@ -14,8 +14,8 @@
 #include <string>
 #include <vector>
 
-#include "../analysis/scene3d.h"
-#include "../analysis/volume3d.h"
+#include "../analysis/explore/scene3d.h"
+#include "../analysis/explore/volume3d.h"
 
 namespace lamina::app {
 
@@ -51,7 +51,7 @@ public:
     void forget();
     int64_t held_bytes() const;
     void set_table(const explore::vol::MarchTable& t);
-    void set_surfaces(const explore::vol::Surfaces& s);     // choice 49-50: the shells' surfaces and their region
+    void set_surfaces(const explore::vol::Surfaces& s);     // the shells' surfaces and their region
     // the picture of the cube on the GPU as 'cam' sees it: width x height pixels, premultiplied RGBA; 'half' the
     // half cube when it is there (while turning). The numbers used are left in last_params(). With 'stop' it is drawn
     // in strips, the same picture, and given up (vol::Cancelled) between two of them once 'stop' is raised

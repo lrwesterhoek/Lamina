@@ -215,9 +215,6 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // partitionGiven, not only partitionOn: '--partition 1 1 1' asks for one triangulation, which
     // leaves partitionOn false -- reading that as "not given" would split the data anyway
     bool const autoPart = not (u.partitionOn or u.partitionGiven);
-    // ... and a user's split that is not one domain on every axis ('--partition 1 2 2': partition[0] is 1, but it
-    // runs the partition path): the model's n == 1 is the single-domain path only without it (partitionBytes)
-    bool const userPartitionOn = u.partitionOn;
     bool const autoConc = not u.maxConcurrentOn;
     AutoTuneReport report;
     // a plan given in full still gets its prediction: the run's memory gate and RAM parking room come from this
@@ -225,10 +222,6 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     if ( u.partNo>=0 or u.redshiftConeOn or userSampling or u.psServe )
         return report;  // a mode where partitioning is unavailable
                         // (--serve keeps its single triangulation alive for every request)
-
-    double minN = kAutoMinN;
-    if ( double const v = Env::real( "LAMINA_AUTO_MINN", 0. ); v > 0. )
-        minN = v;
 
     double const N = double(nParticles);
     double const ramBytes = autoTunePhysicalRAM();
@@ -390,9 +383,12 @@ AutoTuneReport autoTunePartitioning(User_options &u,
 
     AutoTunePSInputs in;
     in.autoPart        = autoPart;
-    in.userPartitionOn = userPartitionOn;
+    // a user's split that is not one domain on every axis ('--partition 1 2 2': partition[0] is 1, but it runs the
+    // partition path): the model's n == 1 is the single-domain path only without it (partitionBytes)
+    in.userPartitionOn = u.partitionOn;
     in.autoConc        = autoConc;
-    in.minN            = minN;
+    double const minN  = Env::real( "LAMINA_AUTO_MINN", 0. );
+    in.minN            = minN > 0. ? minN : kAutoMinN;
     in.N               = N;
     in.ramBytes        = ramBytes;
     in.budgetWhy       = budgetWhy;
@@ -455,7 +451,8 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     in.ptsRecordBytes  = ptsRecordBytes;
     in.ptsOutputBytes  = ptsOutputBytes;
     in.particleBytes   = particleBytes;
-    in.fixed           = fixed;
+    // (a window's planes, thin beside the tetrahedra, leave the threads' own blocks of the mesh's deposit as large as its grids)
+    in.fixed           = fixed + ( u.psWindowOn and psExact and not ps.tetTouch and NO_DIM == 3 ? double(cores) * kMeshThreadBytes : 0. );
     in.psExact         = psExact;
     in.fxCell          = fxCell;
     in.mapCell         = mapCell;
@@ -574,8 +571,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
        deposits, over the cells of the sub-domain, beside the Real grids until the loop ends; one set per concurrent sub-domain
        call (together covering the partition, as faceCell). Only for a grid with a run-wide unit (RunUnits::has: not the scalar
        and its gradient under '--approx-phase-space-density'); the gradient only where the face pass does not supply it. 0 in
-       double and MY_SCALAR builds. */
-#ifndef MY_SCALAR
+       the double build. */
     bool const cpuWords = u.DTFE and u.method == 1 and u.exactAverage and sizeof(Real) == 4
                           and u.aField.selected();
     // (the gradient's words under '--per-tet-gradient', for the warning's way out below: the loop's own test)
@@ -597,9 +593,6 @@ AutoTuneReport autoTunePartitioning(User_options &u,
                                  + ( sgrad ? double(noScalarGradComp) : 0. ) + ( mom ? double(noVelComp) : 0. )
                                  + ( dgrad ? double(NO_DIM) : 0. ) );
     }
-#else
-    bool const cpuGradWords = false;
-#endif
     // ... and what '--per-tet-gradient' would book less per sub-domain cell, for the 'no split fits' warning's way out
     // (text only): the face sums, less the gradient words that route deposits in their place (the face default without
     // LAMINA_FACE_CHECK=1 skips them)

@@ -1,4 +1,4 @@
-"""lamina fold-class (src/analysis/tool_foldclass.cc, nearest_grid.cc): void, wall, filament or halo from the axes along which a
+"""lamina fold-class (src/analysis/tools/tool_foldclass.cc, nearest_grid.cc): void, wall, filament or halo from the axes along which a
 particle has crossed another one (ORIGAMI), on displaced lattices, against NumPy, which compares every pair on a line.
   * waves along one, two and three axes: the pairs' classes, and for one wave the folded range known beforehand.
   * the grid: every cell the class of the particle nearest to its sampled point; the shares of mass and volume.

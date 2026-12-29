@@ -9,6 +9,7 @@
 #include <QToolButton>
 #include <QWidget>
 
+#include "app_style.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -16,7 +17,7 @@ namespace lamina::app {
 class JobStrip : public QWidget {
 public:
     explicit JobStrip(std::function<void()> on_stop) {
-        auto* h = new QHBoxLayout(this);
+        auto* h = beside(this);
         h->setContentsMargins(0, 0, 0, 0);
         setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
         name_ = new ElidedLabel;
@@ -24,7 +25,7 @@ public:
         name_->setMaximumWidth(kMost);
         bar_ = new QProgressBar;
         bar_->setTextVisible(false);
-        bar_->setFixedSize(110, 10);
+        bar_->setFixedWidth(110);
         time_ = new QLabel;
         time_->setStyleSheet("color: gray");
         stop_ = new QToolButton;

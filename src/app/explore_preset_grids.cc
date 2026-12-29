@@ -2,10 +2,6 @@
 // fields. Every panel has a place of its own (GridPlace): about the void, where it is at that panel's redshift.
 #include "explore_presets_ui.h"
 
-#include <QCheckBox>
-#include <QSpinBox>
-#include <QTimer>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -13,19 +9,24 @@
 #include <mutex>
 #include <utility>
 
-#include "../analysis/expansion.h"
-#include "../analysis/explore_flow.h"
-#include "../analysis/explore_view.h"
-#include "../analysis/explore_voids.h"
-#include "../analysis/preset_needs.h"
-#include "../analysis/presets3d.h"
-#include "../analysis/void_tables.h"
+#include <QCheckBox>
+#include <QSpinBox>
+#include <QTimer>
+
+#include "../analysis/base/expansion.h"
+#include "../analysis/explore/explore_flow.h"
+#include "../analysis/explore/explore_slice.h"
+#include "../analysis/explore/explore_voids.h"
+#include "../analysis/jobs/preset_needs.h"
+#include "../analysis/explore/presets3d.h"
+#include "../analysis/voids/void_tables.h"
 #include "explore_grid_ui.h"
+#include "explore_outputs.h"
 #include "explore_save.h"
 #include "explore_tab.h"
 #include "explore_tables.h"
 #include "explore_voids_ui.h"
-#include "widgets.h"
+#include "text.h"
 
 namespace lamina::app {
 
@@ -216,18 +217,18 @@ std::optional<double> emptied_divergence(const ex::OutputSet& o) {
     return 1.5 * growth * a * ex::flow::hubble_rate(a, c);
 }
 
-void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
+void MapPresets::add_grid_presets(std::vector<ViewPreset>& to) {
     // why the output shown has no void to show
     const auto no_voids = [this]() -> std::string {
-        const ex::OutputSet& o = *current_;
+        const ex::OutputSet& o = *c_.current_;
         if (o.dim != 3) return "needs a 3D output";
         if (!o.box) return "needs the box's size";
         if (!o.has("density")) return "needs the density";
-        return ex::voids_applicable(current_.get());
+        return ex::voids_applicable(c_.current_.get());
     };
     // the void a page is about: the one clicked, else where this output has the one it showed last (nullopt: its own choice)
     const auto chosen = [this](const ex::VoidCatalogue& c) -> std::optional<int64_t> {
-        if (const auto row = voids_->picked_row()) return row;
+        if (const auto row = c_.voids_->picked_row()) return row;
         const json::value* v = preset_on_->set.if_contains("void");
         if (!v || !v->is_object()) return std::nullopt;
         const json::array& at = v->as_object().at("at").as_array();
@@ -244,21 +245,21 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
     };
     // the void shown, kept with the preset; another one, or another axis: the slice goes to it
     const auto about = [this](const V3& centre, double radius) {
-        const json::object now{{"at", json::array{centre[0], centre[1], centre[2]}}, {"radius", radius}, {"axis", panels_axis()}, {"root", current_->root}};
+        const json::object now{{"at", json::array{centre[0], centre[1], centre[2]}}, {"radius", radius}, {"axis", c_.panels_axis()}, {"root", c_.current_->root}};
         const json::value* was = preset_on_->set.if_contains("void");
         if (was && *was == json::value(now)) return;
         preset_on_->set["void"] = now;
-        set_value(index_, cell_of(*current_, size_t(panels_axis()), centre[size_t(panels_axis())]));
-        preset_on_->set["~index"] = value_of(index_);
+        c_.set_value(c_.index_, cell_of(*c_.current_, size_t(c_.panels_axis()), centre[size_t(c_.panels_axis())]));
+        preset_on_->set["~index"] = c_.value_of(c_.index_);
     };
     const auto outlined = [this] {
-        const auto* tick = qobject_cast<const QCheckBox*>(widget("voids"));
+        const auto* tick = qobject_cast<const QCheckBox*>(c_.widget("voids"));
         return tick && tick->isChecked();
     };
     // another slice axis: the slice goes through the void again
     const auto turned = [this](int axis, const GridRequest& q) {
         if (q.axis == axis) return false;
-        QTimer::singleShot(0, this, [this] { preset_place(); });
+        QTimer::singleShot(0, &c_, [this] { preset_place(); });
         return true;
     };
 
@@ -268,23 +269,23 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
     time.voids = true, time.needs = {"density"};
     time.why = [this, no_voids]() -> std::string {
         if (const std::string why = no_voids(); !why.empty()) return why;
-        if (!current_->wraps()) return "needs a whole periodic box";
-        const bool alone = run_of(outputs_, current_).size() < 2;
-        const auto other = [&](const auto& x) { return !current_->sim.empty() && x.second->sim == current_->sim && ex::output_moment(*x.second) != ex::output_moment(*current_); };
-        if (alone && std::none_of(outputs_.begin(), outputs_.end(), other)) return "needs another snapshot";
-        if (!tb::no_particles(current_->file("density")->path).empty()) return "needs the particles beside the grids";
+        if (!c_.current_->wraps()) return "needs a whole periodic box";
+        const bool alone = run_of(c_.outputs_->list(), c_.current_).size() < 2;
+        const auto other = [&](const auto& x) { return !c_.current_->sim.empty() && x.second->sim == c_.current_->sim && ex::output_moment(*x.second) != ex::output_moment(*c_.current_); };
+        if (alone && std::none_of(c_.outputs_->list().begin(), c_.outputs_->list().end(), other)) return "needs another snapshot";
+        if (!tb::no_particles(c_.current_->file("density")->path).empty()) return "needs the particles beside the grids";
         return alone ? "needs another snapshot's particles" : "";
     };
     const auto time_rows = [this] {
         std::vector<std::array<std::string, 3>> rows;
-        for (const Output& o : through_time(run_of(outputs_, current_))) rows.push_back({o->root, "density", "value"});
+        for (const Output& o : through_time(run_of(c_.outputs_->list(), c_.current_))) rows.push_back({o->root, "density", "value"});
         return rows;
     };
     time.settings = [this, time_rows] {
-        tables_->again();
+        c_.tables_->again();
         const auto rows = time_rows();
         return json::object{{"hires", 0}, {"field", "density"}, {"~cmap", "magma"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.5}, {"~voids", true},
-                            {"~index", grid_index()}, {"~grid_range_field", true}, {"~grid_merge", true}, {"grid_layout", layout_of(rows.size())},
+                            {"~index", c_.grid_index()}, {"~grid_range_field", true}, {"~grid_merge", true}, {"grid_layout", layout_of(rows.size())},
                             {"grid_rows", panel_rows(rows)}};
     };
     const auto reading = std::make_shared<Reading>();
@@ -309,21 +310,21 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
         return nullptr;
     };
     time.place = [=, this]() -> ViewPreset::Placed {
-        const auto cat = voids_->shown_catalogue();
-        const double sigma = tb::fates_smoothing(current_->length()[0]);
-        const std::vector<Output> run = to_follow(run_of(outputs_, current_), sigma);
+        const auto cat = c_.voids_->shown_catalogue();
+        const double sigma = tb::fates_smoothing(c_.current_->length()[0]);
+        const std::vector<Output> run = to_follow(run_of(c_.outputs_->list(), c_.current_), sigma);
         const auto rows = time_rows();
         preset_page(layout_of(rows.size()), panel_rows(rows));
-        const auto asked = tables_->fates(run, sigma, tb::kCells);
+        const auto asked = c_.tables_->fates(run, sigma, tb::kCells);
         if (const std::string before = std::exchange(reading->making, asked.coming ? asked.file : ""); !before.empty() && before != reading->making)
-            tables_->forget(before);
+            c_.tables_->forget(before);
         const auto t = asked.ready() ? table(asked.file) : nullptr;
-        const V3 lo{current_->lo()[0], current_->lo()[1], current_->lo()[2]};
+        const V3 lo{c_.current_->lo()[0], c_.current_->lo()[1], c_.current_->lo()[2]};
         const auto row = chosen(*cat);
         std::map<std::string, size_t> output;          // an output's place in the table
         for (size_t s = 0; s < run.size(); s++) output[run[s]->root] = s;
         const auto from_corner = [&](int64_t k) {
-            V3 p = inside(*current_, cat->centres[size_t(k)]);
+            V3 p = inside(*c_.current_, cat->centres[size_t(k)]);
             for (size_t a = 0; a < 3; a++) p[a] -= lo[a];
             return p;
         };
@@ -344,7 +345,7 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
                 for (const auto& r : rows) {
                     const There at = there(*t, b, output.at(r[0]), lo);
                     lives = lives && at.lives;
-                    n += at.radius >= current_->cell(0);
+                    n += at.radius >= c_.current_->cell(0);
                 }
                 if (n = lives ? n + 1 : 0; n > most) v = b, most = n;
             }
@@ -359,16 +360,16 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
                 at.push_back(there(*t, *v, output.at(r[0]), lo));
             } else {
                 There h;
-                h.centre = inside(*current_, cat->centres[size_t(*first)]);
-                if (r[0] == current_->root) h.outlined = h.centre, h.radius = ex::presets::void_radius(*cat, *first);
+                h.centre = inside(*c_.current_, cat->centres[size_t(*first)]);
+                if (r[0] == c_.current_->root) h.outlined = h.centre, h.radius = ex::presets::void_radius(*cat, *first);
                 at.push_back(h);
             }
         }
-        const V3 centre = v ? there(*t, *v, 0, lo).centre : inside(*current_, cat->centres[size_t(*first)]);
+        const V3 centre = v ? there(*t, *v, 0, lo).centre : inside(*c_.current_, cat->centres[size_t(*first)]);
         // (the title's radius: at the output shown, else at the last where it is as empty as its outline tells)
         std::optional<size_t> told;
         for (size_t i = 0; i < at.size(); i++)
-            if (at[i].radius >= current_->cell(0) && at[i].fate.empty() && (!told || rows[*told][0] != current_->root)) told = i;
+            if (at[i].radius >= c_.current_->cell(0) && at[i].fate.empty() && (!told || rows[*told][0] != c_.current_->root)) told = i;
         const double radius = told ? at[*told].radius : v ? t->radius[*v] : ex::presets::void_radius(*cat, *first);
         double widest = radius;                        // (the window holds it at every redshift)
         for (const There& h : at)
@@ -376,15 +377,15 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
         const bool coming = asked.coming || reading->going;
         const bool settled = v || !coming;             // (else the table may choose another void: the slice stays, the page is about this one)
         if (settled) about(centre, radius);
-        const int axis = panels_axis();
-        const double cell = current_->cell(axis), plane = cell_centre(*current_, size_t(axis), centre[size_t(axis)]), half = window_half(*current_, widest);
-        const std::string whose = current_->sim + " · ", title =
+        const int axis = c_.panels_axis();
+        const double cell = c_.current_->cell(axis), plane = cell_centre(*c_.current_, size_t(axis), centre[size_t(axis)]), half = window_half(*c_.current_, widest);
+        const std::string whose = c_.current_->sim + " · ", title =
             whose + (coming ? "following the voids" : "void " + (told ? "of radius " + fmt("%.1f", radius) + " Mpc " : "") + "at " +
-                                                           at_redshift(told ? *run[output.at(rows[*told][0])] : *current_) + (v ? "" : ", not followed"));
+                                                           at_redshift(told ? *run[output.at(rows[*told][0])] : *c_.current_) + (v ? "" : ", not followed"));
         const bool lined = std::any_of(rows.begin(), rows.end(), [&](const auto& r) { return run[output.at(r[0])]->has("streams"); });
         const std::string axis_name(1, "xyz"[axis]);
         const std::string stem = "void-through-time-at-" + fmt("%.1f-%.1f-%.1fMpc", centre[0], centre[1], centre[2]);
-        grid_->dress = [=](GridRequest& q) {
+        c_.grid_->dress = [=](GridRequest& q) {
             if (q.zoom || q.panels.size() < at.size()) return;
             const double off = turned(axis, q) || !settled ? 0 : q.position - plane;            // (the slice moved by hand: in every panel)
             const bool rings = outlined();
@@ -402,12 +403,12 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
             q.title = title + (std::fabs(off) < 0.5 * cell ? "" : " · " + axis_name + " − " + axis_name + "ᵥ = " + fmt("%+.1f", off) + " Mpc") + (lined ? " · line at 2 streams" : "");
             q.stem = stem;
         };
-        grid_->refresh();
+        c_.grid_->refresh();
         return {coming ? "" : why, coming};
     };
     time.leave = [this, reading] {
-        if (const std::string file = std::exchange(reading->making, ""); !file.empty()) tables_->forget(file);
-        grid_->undress();
+        if (const std::string file = std::exchange(reading->making, ""); !file.empty()) c_.tables_->forget(file);
+        c_.grid_->undress();
     };
     to.push_back(time);
 
@@ -417,22 +418,22 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
     six.voids = true, six.needs = {"density", "streams", "velocity", "divergence", "shear", "vorticity"};
     six.why = [this, no_voids]() -> std::string {
         if (const std::string why = no_voids(); !why.empty()) return why;
-        const std::string missing = six_fields(*current_).missing;
+        const std::string missing = six_fields(*c_.current_).missing;
         return missing.empty() ? "" : "needs " + missing;
     };
     const auto six_rows = [this] {
         std::vector<std::array<std::string, 3>> rows;
-        for (const std::string& f : six_fields(*current_).field) {
-            const auto has = ex::map_components(*current_, f);
+        for (const std::string& f : six_fields(*c_.current_).field) {
+            const auto has = ex::map_components(*c_.current_, f);
             const auto may = [&](const std::string& c) { return f == "velocity" || c != ex::kVectors; };
             const auto c = std::find_if(has.begin(), has.end(), may);
-            rows.push_back({current_->root, f, c == has.end() ? "value" : *c});
+            rows.push_back({c_.current_->root, f, c == has.end() ? "value" : *c});
         }
         return panel_rows(rows);
     };
     six.settings = [this, six_rows] {
         return json::object{{"hires", 0}, {"field", "density"}, {"~cmap", "magma"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.5}, {"~voids", true},
-                            {"~index", grid_index()}, {"~grid_merge", false}, {"grid_layout", "2x3"}, {"grid_rows", six_rows()}};
+                            {"~index", c_.grid_index()}, {"~grid_merge", false}, {"grid_layout", "2x3"}, {"grid_rows", six_rows()}};
     };
     struct Known {                                     // the last void's, for the next picture of it
         std::mutex lock;
@@ -441,21 +442,21 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
     };
     const auto known = std::make_shared<Known>();
     six.place = [=, this]() -> ViewPreset::Placed {
-        const auto cat = voids_->shown_catalogue();
+        const auto cat = c_.voids_->shown_catalogue();
         auto row = chosen(*cat);
         if (!row) row = preset_void();
         if (!row) return "no voids here";
         preset_page("2x3", six_rows());
-        const V3 centre = inside(*current_, cat->centres[size_t(*row)]);
+        const V3 centre = inside(*c_.current_, cat->centres[size_t(*row)]);
         const double radius = ex::presets::void_radius(*cat, *row);
         about(centre, radius);
-        const int axis = panels_axis();
-        const double half = window_half(*current_, radius);
-        const Output out = current_;
+        const int axis = c_.panels_axis();
+        const double half = window_half(*c_.current_, radius);
+        const Output out = c_.current_;
         const std::string title = (out->sim.empty() ? "" : out->sim + " · ") + (out->redshift ? at_redshift(*out) + " · " : "") + "void of radius " +
                                   fmt("%.1f", radius) + " Mpc · ";
         const std::string stem = "one-void-six-fields-at-" + fmt("%.1f-%.1f-%.1fMpc", centre[0], centre[1], centre[2]);
-        grid_->dress = [=](GridRequest& q) {
+        c_.grid_->dress = [=](GridRequest& q) {
             if (q.zoom || q.panels.size() != 6) return;
             const bool again = turned(axis, q), rings = outlined();
             for (size_t i = 0; i < 6; i++) {
@@ -490,10 +491,10 @@ void ExploreControls::add_grid_presets(std::vector<ViewPreset>& to) {
                 for (size_t i : {4, 5}) fix(i, std::log10(s.most) - 1.5, std::log10(s.most) + 1);
             };
         };
-        grid_->refresh();
+        c_.grid_->refresh();
         return "";
     };
-    six.leave = [this] { grid_->undress(); };
+    six.leave = [this] { c_.grid_->undress(); };
     to.push_back(six);
 }
 

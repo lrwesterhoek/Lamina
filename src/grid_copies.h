@@ -1,6 +1,6 @@
 /* The coarse copies and the fast-read copies of a run's grids ('--coarse-copies', '--fast-read-copies'), made from the planes while the run
    computes them (output_planes.h) or from the grids in memory (writeOutputData), so that nobody reads the files again for them. The bytes and
-   the records are those of 'lamina coarse' and 'lamina bricks' (analysis/tool_coarse.cc, analysis/bricks.h). No DTFE types here.
+   the records are those of 'lamina coarse' and 'lamina bricks' (analysis/tools/tool_coarse.cc, analysis/grids/bricks.h). No DTFE types here.
 
    The copies are written as '<copy>.unfinished.<pid>' and put in place after the grids are (place()): a copy never lies beside a grid of
    another run that a record vouches for. Their records then go into 'coarse<L>/<prefix>.coarse.json' and 'bricks/<prefix>.bricks.json', which

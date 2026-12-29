@@ -1,0 +1,42 @@
+{
+ "ps_output": [
+  "<REPO>/PS-DTFE",
+  "<TMP>/root/SERVE-1-Dark/snapdir_099/combined_099.hdf5",
+  "WORK/serve",
+  "--serve",
+  "--input-format",
+  "105",
+  "--verbose",
+  "1",
+  "--run-mode",
+  "balanced",
+  "--periodic",
+  "--ps-per-stream",
+  "--pts-vel-grad",
+  "--ps-caustics",
+  "--ps-per-stream-lagrangian",
+  "--tessellation-cache",
+  "<TMP>/cache",
+  "--flat-mesh",
+  "--serve-progress"
+ ],
+ "output": [
+  "<REPO>/DTFE",
+  "<TMP>/root/SERVE-1-Dark/snapdir_099/combined_099.hdf5",
+  "WORK/serve",
+  "--serve",
+  "--input-format",
+  "105",
+  "--verbose",
+  "1",
+  "--run-mode",
+  "balanced",
+  "--periodic",
+  "--pts-vel-grad",
+  "--tessellation-cache",
+  "<TMP>/cache",
+  "--serve-progress",
+  "--padding",
+  "15"
+ ]
+}

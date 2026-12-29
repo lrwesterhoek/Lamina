@@ -25,7 +25,6 @@ OUTPUT_DIR = Path(config.figures_path(FOLDER))
 DEFAULT_RV_RANGE = (2.5, 5.0)              # the overlay's R_v bin in smoothing lengths (the middle of DEFAULT_EDGES_SIGMA)
 RATIO_X = (0.5, 1.0)                       # panel (d): v_r / v_lin at these r / R_v
 DEFINITIONS = tuple(names.R_V_DEFINITIONS)
-_PER_VOID = ("density", "v_r", "single", "single_interior", "r_mpc", "r_v_mpc", "r_eff_mpc", "index", "delta_c")
 
 
 def grids_tag(method: str, prefix) -> str:

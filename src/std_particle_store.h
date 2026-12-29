@@ -48,7 +48,7 @@ public:
 bool stdOpenParticleStore(User_options *userOptions);
 
 // The predicted peak of a sweep of N particles with their list in memory and with records of 'record' bytes on disk, how many times as
-// fast it goes with the room that the disk leaves (more threads, more planes that may wait), the least that a partitioned run takes, and
+// fast it goes with the room that the disk leaves (more threads, more planes that may wait), what a partitioned run takes, and
 // the budget (dtfe/std_sweep_run.cc). False: the box is none for a sweep
 struct StdMemoryPlan { double inMemory = 0., onDisk = 0., gain = 0., partitions = 0., budget = 0.; };
 bool stdMemoryPlan(User_options const &userOptions, size_t N, size_t record, StdMemoryPlan &plan);

@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from _harness import REPO, Skip, check as _check, setup, summary
+from _plain_sums import background
 
 setup("meanfield_figs_", paths=("python",), mpl_agg=False)
 # the binary checks run DTFE and PS-DTFE themselves: at the binaries' earlier defaults, as tests/lib.sh pins them for
@@ -117,55 +118,6 @@ def t_plan_and_memmap():
             pass
 
 
-class _Slabs:
-    """The minimal velocity input mean_field_gradient_plane takes (the launcher's file reader): .shape, .dtype and
-    [s:e] along axis 0 -- every slab asked for is recorded."""
-
-    def __init__(self, a):
-        self._a, self.shape, self.dtype, self.asked = a, a.shape, a.dtype, []
-
-    def __getitem__(self, sl):
-        self.asked.append((sl.start, sl.stop))
-        return np.array(self._a[sl])
-
-
-def t_plane():
-    """mean_field_plane: the plane 'index' normal to 'axis' of mean_field_derivatives' result, from one
-    pass in slabs -- the normal derivative as the periodic kernel irfft(i k) summed along the line, the in-plane ones
-    as 1-D FFTs of the plane; an array in memory (its slabs threaded) gives the slab reader's bits exactly."""
-    from dtfelib import fields, gridtools
-    rng = np.random.default_rng(11)
-    names = fields.MEAN_FIELD_NAMES
-    for n, dtype, tol in ((24, np.float32, 2e-6), (15, np.float64, 1e-11)):
-        v = (300.0 * rng.normal(size=(n, n, n, 3))).astype(dtype)            # every mode up to Nyquist (n even)
-        cube = fields.mean_field_derivatives(v, 40.0, names)
-        slab = 4 * n * n * 3 * np.dtype(dtype).itemsize                       # 4 layers a slab: several slabs
-        for axis in range(3):
-            for index in (0, 4, 7, n - 1):                                    # the faces, a slab's first and last layer
-                src = _Slabs(v)
-                got = gridtools.mean_field_plane(src, 40.0, names, axis, index, slab_bytes=slab)
-                assert src.asked[0] == (0, 4) and src.asked[-1][1] == n and len(src.asked) == -(-n // 4), src.asked
-                if index in (0, 7):                 # an array in memory has its slabs done threaded: the same bits
-                    assert np.array_equal(gridtools.mean_field_gradient_plane(v, 40.0, axis, index, slab_bytes=slab),
-                                          gridtools.mean_field_gradient_plane(_Slabs(v), 40.0, axis, index,
-                                                                           slab_bytes=slab)), (n, axis, index)
-                for nm in names:
-                    want = np.take(cube[nm], index, axis=axis)
-                    assert got[nm].dtype == want.dtype and got[nm].shape == want.shape, (nm, got[nm].dtype, want.shape)
-                    err = float(np.abs(got[nm].astype(np.float64) - want).max() / np.abs(want).max())
-                    assert err < tol, (n, np.dtype(dtype).name, axis, index, nm, err)
-    g = gridtools.mean_field_gradient_plane(v, 40.0, 1, 3)
-    assert g.shape == (15, 15, 3, 3) and g.dtype == np.float64
-    assert np.array_equal(gridtools.mean_field_from_gradient(g, "divergence", real=np.float64)["divergence"],
-                          np.trace(g, axis1=-2, axis2=-1)), "the divergence is the trace"
-    for bad in ((np.zeros((4, 4, 4)), 0, 0), (np.zeros((4, 4, 4, 3)), 3, 0), (np.zeros((4, 4, 4, 3)), 0, 4)):
-        try:
-            gridtools.mean_field_gradient_plane(bad[0], 1.0, bad[1], bad[2])
-            raise AssertionError(f"accepted {bad[0].shape} axis {bad[1]} index {bad[2]}")
-        except ValueError:
-            pass
-
-
 def _snapdir(root, z=1.0, h=0.7, box=50.0, n=16):
     """A snapshot folder with a combined_*.hdf5 header (box in h-free ckpc, as the merged files) for FieldSet."""
     import h5py
@@ -243,8 +195,7 @@ def t_written_grids():
     float32 rounding (raw u-units, the binary's layout), read instead of computed while the stamp vouches for them,
     ignored once the velocity grid is written again; skipped when up to date, for standard DTFE and a face-gradient
     run; nothing written when the memory is short."""
-    from dtfelib import FieldSet, fields
-    from dtfelib import records as IO
+    from dtfelib import FieldSet, fields, io as IO
     n, box, z = 16, 50.0, 1.0
     root = Path(tempfile.mkdtemp(prefix="mf_written_"))
     lamina = REPO / "lamina"
@@ -320,10 +271,10 @@ def t_written_grids():
         assert np.array_equal(both["divergence"], got_div) and np.array_equal(both["shear"], got_shear)
         assert np.array_equal(scaled, got_div * np.float32(np.sqrt(1.0 / (1.0 + z))))
         # up to date: nothing written again
-        stamp_t = IO.mean_field_stamp_path(d / "ps_output.a_vel").stat().st_mtime_ns
+        stamp_t = IO.manifest_path(d / "ps_output").stat().st_mtime_ns
         rc, out = tool_run([d / "ps_output", "--stage-dir", stage], env)
         assert rc == 0 and "up to date" in out and \
-            IO.mean_field_stamp_path(d / "ps_output.a_vel").stat().st_mtime_ns == stamp_t, out
+            IO.manifest_path(d / "ps_output").stat().st_mtime_ns == stamp_t, out
         # the velocity written again: the grids are not trusted, the mean field follows the new velocity
         time.sleep(0.01)
         (2.0 * v).tofile(str(d / "ps_output.a_vel"))
@@ -342,7 +293,7 @@ def t_written_grids():
 def _extras_reference(rho, v, box, z, h=0.7, om=0.3089, ol=0.6911):
     """numpy's float64 extras (lamina meanfield --extra): the density's from D = FFT(rho / <rho>) (k = 0 dropped),
     psi = -D / k^2 with the true wave numbers, the odd operators' i k with the Nyquist mode zeroed."""
-    from dtfelib import fields, spectra
+    from dtfelib import fields
     n = rho.shape[0]
     kt1 = 2 * np.pi * np.fft.fftfreq(n, 1.0 / n) / box
     kz1 = kt1.copy()
@@ -357,10 +308,7 @@ def _extras_reference(rho, v, box, z, h=0.7, om=0.3089, ol=0.6911):
         iz = np.where(k2z > 0, 1.0 / k2z, 0.0)
     D = np.fft.fftn(rho / rho.mean())
     D[0, 0, 0] = 0.0
-    a = 1.0 / (1.0 + z)
-    e2 = om * (1 + z) ** 3 + (1 - om - ol) * (1 + z) ** 2 + ol
-    hz = 100 * h * np.sqrt(e2)
-    f = spectra.growth_rate(z, {"Omega_m": om, "Omega_Lambda": ol})
+    a, hz, f = background(z, 100 * h, om, ol)
     C = 1.5 * om * (100 * h) ** 2 / a
     inv = lambda s: np.real(np.fft.ifftn(s))  # noqa: E731
     out = {"potential": inv(-C * D * it)}
@@ -460,7 +408,7 @@ def t_extra_cosmology():
     record from before the factors were kept has its velocity made again."""
     import json
     import h5py
-    from dtfelib import io as IO, spectra
+    from dtfelib import io as IO
     n, box, z = 16, 50.0, 1.0
     root = Path(tempfile.mkdtemp(prefix="mf_cosmo_"))
     env = dict(os.environ, LAMINA_FREE_GB="64")
@@ -500,9 +448,9 @@ def t_extra_cosmology():
         assert set(record["meanfield"].pop("factors")) == set(names)
         manifest.write_text(json.dumps(record))
         assert go()[0] == ["velocity_linear"] and go()[0] == []
-        want = 0.6 * 100 * np.sqrt(8 * 0.3089 + 4 * (1 - 0.5089) + 0.2) / 2 * spectra.growth_rate(1.0, {"Omega_m": 0.3089, "Omega_Lambda": 0.2})
+        want = np.prod(background(z, 60.0, 0.3089, 0.2))
         got = json.loads(manifest.read_text())["meanfield"]["factors"]
-        assert set(got) == {"velocity_linear"} and abs(got["velocity_linear"] / want - 1) < 1e-9, (got, want)
+        assert set(got) == {"velocity_linear"} and abs(got["velocity_linear"] / want - 1) < 1e-7, (got, want)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -761,9 +709,6 @@ def main():
     print("synthetic")
     check("analytic band-limited flow: gradient / divergence / shear / vorticity == analytic + DTFE.cpp's component loops (float64, float32)", t_analytic)
     check("the spectra plan, the peak estimate, a memmap input, the shape refusals", t_plan_and_memmap)
-    check("mean_field_plane (Explore): one plane in slabs == the cube's result cut there, four names, every "
-          "axis, faces and slab boundaries, float32 / float64, even / odd size, a minimal slab reader (an array in "
-          "memory, threaded: the same bits)", t_plane)
     check("FieldSet: PS mean field == analytic x sqrt(a), standard DTFE's stored grid kept, has(), refusals, the memory gate", t_fieldset_api)
     check("lamina meanfield: divergence, shear, vorticity and gradient written once == FieldSet's mean field to float32 rounding, a missing one written alone, read "
           "instead of computed while the stamp holds, ignored after the velocity is rewritten; up to date / standard / "

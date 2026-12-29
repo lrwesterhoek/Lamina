@@ -1,0 +1,100 @@
+{
+ "command lines": {
+  "./PS-DTFE /data/TNG50-3/snapdir_099/snap_099.0.hdf5 /data/TNG50-3/snapdir_099/ps_output --grid 512": {
+   "exe": "PS-DTFE",
+   "input": "/data/TNG50-3/snapdir_099/snap_099.0.hdf5",
+   "output": "/data/TNG50-3/snapdir_099/ps_output",
+   "sim": "TNG50-3",
+   "snap": 99,
+   "etime": null,
+   "own_kind": "run",
+   "other_kind": "run"
+  },
+  "/Volumes/T7 Shield/DTFE/PS-DTFE-double /Volumes/T7 Shield/TNG300-3/snapdir_033/snap_033.0.hdf5 /Volumes/T7 Shield/TNG300-3/snapdir_033/ps out --grid 256 --partition 2 2 2": {
+   "exe": "PS-DTFE-double",
+   "input": "/Volumes/T7 Shield/TNG300-3/snapdir_033/snap_033.0.hdf5",
+   "output": "/Volumes/T7 Shield/TNG300-3/snapdir_033/ps out",
+   "sim": "TNG300-3",
+   "snap": 33,
+   "etime": null,
+   "own_kind": "run",
+   "other_kind": "run"
+  },
+  "/Users/me/Mobile Documents/DTFE/DTFE /a/b.hdf5 /a/out": {"exe": "DTFE", "input": "/a/b.hdf5", "output": "/a/out", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE-2d x.h5 y": {"exe": "DTFE-2d", "input": "x.h5", "output": "y", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "PS-DTFE-2d-double in.bin out.root   ": {"exe": "PS-DTFE-2d-double", "input": "in.bin", "output": "out.root", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE input.txt.0 out --serve": {"exe": "DTFE", "input": "input.txt.0", "output": "out", "sim": "", "snap": null, "etime": null, "own_kind": "server", "other_kind": "server"},
+  "DTFE input.0 out --serve-resident 4": {"exe": "DTFE", "input": "input.0", "output": "out", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE in.dat /x/dtfe-zoom-ab12/zoom --grid-window 1 2 3": {"exe": "DTFE", "input": "in.dat", "output": "/x/dtfe-zoom-ab12/zoom", "sim": "", "snap": null, "etime": null, "own_kind": "own", "other_kind": "run"},
+  "DTFE in.dat /x/dtfe-zoom-a b/zoom": {"exe": "DTFE", "input": "in.dat", "output": "/x/dtfe-zoom-a b/zoom", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE in.dat /x/dtfe-zoom-ab/zoomed": {"exe": "DTFE", "input": "in.dat", "output": "/x/dtfe-zoom-ab/zoomed", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE in.dat /x/lamina-zoom-ab12/zoom --grid-window 1 2 3": {"exe": "DTFE", "input": "in.dat", "output": "/x/lamina-zoom-ab12/zoom", "sim": "", "snap": null, "etime": null, "own_kind": "own", "other_kind": "run"},
+  "DTFE in.dat /x/lamina-zoom-ab/zoomed": {"exe": "DTFE", "input": "in.dat", "output": "/x/lamina-zoom-ab/zoomed", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE in.hdf5 out --auto-tune-report": {"exe": "DTFE", "input": "in.hdf5", "output": "out", "sim": "", "snap": null, "etime": null, "own_kind": "report", "other_kind": "report"},
+  "DTFE in.hdf5 out--x --grid 4": {"exe": "DTFE", "input": "in.hdf5", "output": "out--x", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE in.hdf5.bak out --grid 4": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE a.hdf5 b.hdf5 c --grid 4": {"exe": "DTFE", "input": "a.hdf5", "output": "b.hdf5 c", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE snapdir_099/snap.hdf5 snapdir_0991/out": {"exe": "DTFE", "input": "snapdir_099/snap.hdf5", "output": "snapdir_0991/out", "sim": "", "snap": 99, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE /r/snapdir_099 /r/S/snapdir_007/": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE x.hdf5 snapdir_042/o": {"exe": "DTFE", "input": "x.hdf5", "output": "snapdir_042/o", "sim": "", "snap": 42, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE x.hdf5 ./snapdir_042/o": {"exe": "DTFE", "input": "x.hdf5", "output": "./snapdir_042/o", "sim": "", "snap": 42, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE x.hdf5 /./S/./snapdir_042/o": {"exe": "DTFE", "input": "x.hdf5", "output": "/./S/./snapdir_042/o", "sim": "S", "snap": 42, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFEx a.hdf5 b": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "/opt/DTFE/bin/DTFE\ta.hdf5\tb\t--grid 3": {"exe": "DTFE", "input": "a.hdf5", "output": "b", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "lamina stack --grid 64": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE a.hdf5": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "DTFE a.12 b -- c": {"exe": "DTFE", "input": "a.12", "output": "b", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "/x/PS-DTFE/DTFE-y_z a.hdf5 b": {"exe": "DTFE-y_z", "input": "a.hdf5", "output": "b", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "05:03": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": 303.0, "own_kind": "run", "other_kind": "run"},
+  "1:05:03": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": 3903.0, "own_kind": "run", "other_kind": "run"},
+  "3-01:00:00": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": 262800.0, "own_kind": "run", "other_kind": "run"},
+  " 12:34 ": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": 754.0, "own_kind": "run", "other_kind": "run"},
+  "x": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "1-2": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  ":5": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "12:34:56:78": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "1-:2:3": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": null, "own_kind": "run", "other_kind": "run"},
+  "00:00": {"exe": "", "input": "", "output": "", "sim": "", "snap": null, "etime": 0.0, "own_kind": "run", "other_kind": "run"}
+ },
+ "running": [
+  {
+   "name": "PS-DTFE",
+   "sim": "TNG50-3",
+   "snap": 99,
+   "output": "<TMP>/data root/TNG50-3/snapdir_099/ps_output",
+   "progress": {
+    "phase": "deposit",
+    "done": 3,
+    "total": 8,
+    "eta_s": 4000.4,
+    "rss_gb": 1.5,
+    "gpu_retries": 3,
+    "gpu_retries_by_cause": {"timeout": 2, "oom": 1},
+    "elapsed_s": 75,
+    "state": "running"
+   },
+   "state": "running"
+  },
+  {
+   "name": "",
+   "gb": null,
+   "elapsed_s": 3725.6,
+   "sim": "TNG100-3",
+   "snap": 33,
+   "output": "<TMP>/data root/IllustrisTNG/TNG100-3/snapdir_033/ps_a",
+   "progress": {"phase": "merge", "done": 4, "total": 4, "elapsed_s": 3725.6, "rss_gb": "2.5", "state": "died"},
+   "state": "died"
+  },
+  {
+   "name": "",
+   "gb": null,
+   "elapsed_s": null,
+   "sim": "",
+   "snap": null,
+   "output": "<TMP>/my outputs/mine",
+   "progress": {"done": "x", "total": 0, "eta_s": -1, "gpu_retries": 2, "state": "died"},
+   "state": "died"
+  }
+ ]
+}

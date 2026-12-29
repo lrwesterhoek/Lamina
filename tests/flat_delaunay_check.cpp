@@ -2,7 +2,8 @@
 // sweep over a periodic box that is made of it (std_sweep.h), whose deposit is taken by a stand-in here. No data.
 //   T1 the tetrahedra whose spheres lie among the points are CGAL's, ties included: random points, a jittered and a perfect lattice,
 //      one whose places are rounded, a halo, coincident, coplanar, collinear and cospherical ones, a handful; made at once, in the tessellation's own order
-//      (arrange), and with points put in later (add)
+//      (arrange), and with points put in later (add); one point among 10,000 neighbours, on a sphere around it, without a table of
+//      their pairs
 //   T2 its links: each one's partner leads back over the same three vertices
 //   T3 a sphere's bound holds the cell's four points, and within() speaks of no sphere that leaves the box
 //   T4 the exact sign of an in-sphere test, where the kernel forms it itself, against CGAL's: lattices, points all but on one sphere,
@@ -12,11 +13,14 @@
 //   S2 beside a bin that holds many times a task's particles its searches look at few of them
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
 #include <random>
 #include <set>
 #include <string>
@@ -34,6 +38,22 @@ typedef CGAL::Triangulation_data_structure_3<CGAL::Triangulation_vertex_base_wit
 typedef CGAL::Delaunay_triangulation_3<K, Tds> Reference;
 typedef std::array<uint32_t, 4> Four;
 typedef std::array<uint32_t, 3> Three;
+
+// the largest block of memory asked for
+static std::atomic<size_t> largest( 0 );
+void *operator new(size_t const n, std::nothrow_t const &) noexcept
+{
+    for (size_t was = largest; n > was && !largest.compare_exchange_weak( was, n );) {}
+    return std::malloc( n ? n : 1 );
+}
+void *operator new(size_t const n)
+{
+    if ( void *const p = operator new( n, std::nothrow ) ) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void *const p) noexcept { std::free( p ); }
+void operator delete(void *const p, std::nothrow_t const &) noexcept { std::free( p ); }
+void operator delete(void *const p, size_t) noexcept { std::free( p ); }
 
 static int failures = 0;
 static void check(bool const ok, std::string const &what)
@@ -220,6 +240,14 @@ static void tessellations()
     addHalo( halo, 15000, 0.4, 0.5, 0.6, 0.1 );
     sets.push_back( { "a halo", halo } );
     sets.push_back( { "coincident, coplanar, collinear, cospherical", degenerate() } );
+    Points star = lattice( 2, 0. );                  // (so that the sphere lies among the points)
+    for (int i = 0; i < 10000; ++i)
+    {
+        double const u = normal(), v = normal(), w = normal(), l = 5. * std::sqrt( u * u + v * v + w * w );
+        for (double const a : { u, v, w }) star.push_back( 0.5 + a / l );
+    }
+    star.insert( star.end(), 3, 0.5 );
+    sets.push_back( { "a point within a sphere of 10000", star } );
     for (int const n : { 4, 5, 9, 40 }) sets.push_back( { std::to_string( n ) + " points", randomOnes( size_t( n ) ) } );
     flatDelaunay::Tessellation T;                    // (one for all: its storage is kept)
     for (auto const &s : sets)
@@ -234,6 +262,7 @@ static void tessellations()
         std::vector<uint32_t> same( n + 4 ), order;
         for (size_t i = 0; i < same.size(); ++i) same[i] = uint32_t( i );
         std::string const count = " (" + std::to_string( want.size() ) + ")";
+        largest = 0;
         T.build( p.data(), n );
         check( flat( T, p, range, first, same ) == want && T.left.size() == n - distinct, "T1 " + s.first + ": CGAL's tetrahedra" + count );
         check( linked( T ), "T2 ... its links" );
@@ -256,6 +285,7 @@ static void tessellations()
         std::vector<uint32_t> late( same );                 // (the outer tetrahedron's four stand between the first and the later ones)
         for (size_t i = m + 4; i < n + 4; ++i) late[i] = uint32_t( i - 4 );
         check( flat( T, p, range, first, late ) == want && linked( T ) && T.left.size() == n - distinct, "T1 ... with a quarter of the points put in later" );
+        check( largest < 3000 * n + 1000000, "T1 ... no block of memory above " + std::to_string( 3 * n / 1000 + 1 ) + " MB (" + std::to_string( largest / 1000000 ) + ")" );
     }
 }
 

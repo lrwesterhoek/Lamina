@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The options of the five halo figures (void-halos, halo-assembly, phase-halos, tidal-torque, satellites) have their
 defaults in one place, the lamina command, which prints them with --options-json:
-  * the app's settings (src/analysis/figure_sets.json, its halo sets and the void figures' halo part) have the same
+  * the app's settings (src/analysis/jobs/figure_sets.json, its halo sets and the void figures' halo part) have the same
     defaults and choices;
   * a default that an option's help text names is the default;
   * python/plot's scripts offer lamina's options without defaults and hand on what was typed, also a value that is the
@@ -32,7 +32,7 @@ COMMANDS = {"voidhalos": "void-halos", "haloassembly": "halo-assembly", "phaseha
 # the switches, by name: a listing without them (as on a Mac once) would pass every check that walks through what is listed
 SWITCHES = {"void-halos": {"keep-overlaps", "python", "sparse"}, "halo-assembly": {"keep-overlaps", "python", "sparse"},
             "phase-halos": {"accretion"}, "tidal-torque": set(), "satellites": {"no-merged"}}
-SETS = json.loads((REPO / "src/analysis/figure_sets.json").read_text(encoding="utf-8"))
+SETS = json.loads((REPO / "src/analysis/jobs/figure_sets.json").read_text(encoding="utf-8"))
 
 
 def table(cmd) -> dict:

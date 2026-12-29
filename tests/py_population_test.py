@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Tests for the void-population theory and figures: dtfelib.theory (EH98 sigma(R), D(z), the SvdW / Vdn size
-function, the BBKS shapes of Gaussian-field minima)
-Usage:  python3 tests/py_population_test.py            (exit 0 = pass)"""
+"""Tests for plot_void_population.py on the tables of 'lamina population' (whose numbers py_lamina_population_test.py checks): the
+size function's figures and the arrays kept with them, its own smoothing (--size-smooth), the raw radius (delta08raw), the comparison at
+fixed radius; the tags of the files, and which void scripts analyze.py runs.
+Usage:  python3 tests/py_population_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import io
-import math
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from argparse import Namespace
@@ -16,275 +17,169 @@ from pathlib import Path
 import numpy as np
 
 from _harness import REPO, Skip, check, data_root, setup, summary
+from _linear_theory import Linear
+from _synthetic import fixed_r_table, snapshot
 
-_FIGS_TMP = setup("population_figs_")
+TMP = Path(setup("population_figs_"))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
+THREE = ("cumulative", "differential", "against_theory")
+REDSHIFTS = {50: 1.0, 99: 0.0}
 
 
-_trapz = getattr(np, "trapezoid", None) or np.trapz
+def statistics(size_rv, **kw):
+    """stats_of 'lamina population' of a simulation SYN of two snapshots, 64^3 cells of 1 Mpc of a lognormal field, at 1.5 cells."""
+    import plot_void_population as pop
+    from dtfelib import cli
+    from scipy import ndimage
+    if not Path(os.environ.get("LAMINA_BIN") or REPO / "lamina").is_file():
+        raise Skip("lamina is not built (make lamina)")
+    data, old = TMP / "data", cli._data_root_override
+    for s, z in REDSHIFTS.items():
+        if not (data / "SYN" / f"snapdir_{s:03d}").is_dir():
+            g = ndimage.gaussian_filter(np.random.default_rng(s).standard_normal((64, 64, 64)), 2.0, mode="wrap")
+            rho = np.exp(1.2 * g / g.std())
+            snapshot(data / "SYN" / f"snapdir_{s:03d}", z, 64.0, density=rho / rho.mean())
+    try:
+        cli.use_data_root(data)
+        with pop.smoothing_cells(mpc=1.5):
+            return {s: pop.stats_of(pop.population_table("SYN", s, "ps", None, TMP, Namespace(size_rv=size_rv, keep_overlaps=False), tag=size_rv))
+                    for s in REDSHIFTS}
+    finally:
+        cli.use_data_root(old)
 
 
-# ---------------------------------------------------------------- theory
-def t_sigma8_growth():
-    """sigma(8/h Mpc, z=0) = the simulation's sigma_8; D(0) = 1; D(z)(1+z) flat in the matter era; D(1) of Planck 2015."""
-    from dtfelib import theory
-    s8 = theory.sigma_tophat(8.0 / theory.HUBBLE_H)
-    assert abs(s8 / theory.COSMOLOGY["sigma8"] - 1.0) < 1e-4, s8
-    assert abs(float(theory.growth(0.0)) - 1.0) < 1e-12
-    d50, d100 = float(theory.growth(50.0)), float(theory.growth(100.0))
-    assert abs(d50 * 51.0 / (d100 * 101.0) - 1.0) < 2e-3, (d50 * 51, d100 * 101)
-    assert 0.60 < float(theory.growth(1.0)) < 0.62, theory.growth(1.0)        # Om 0.31 flat LCDM: D(1) ~ 0.61
-    # sigma(R) falls with R and scales with D(z)
-    s = theory.sigma_tophat(np.array([1.0, 5.0, 20.0]))
-    assert np.all(np.diff(s) < 0), s
-    assert np.allclose(theory.sigma_tophat(np.array([1.0, 5.0]), z=1.0), s[:2] * float(theory.growth(1.0)), rtol=1e-12)
-
-
-def t_vdn_limits():
-    """The two-barrier multiplicity: equal to its one-barrier limit at small x, integral over ln sigma =
-    delta_c / (delta_c + |delta_v|) (gambler's ruin); Vdn's volume fraction is that integral over the sigma range of
-    the radii; SvdW = Vdn x 1.71^3; n(>R) is dn/dlnR integrated."""
-    from dtfelib import theory as T
-    dv, dc = abs(T.DELTA_V_LINEAR), T.DELTA_C
-    D = dv / (dc + dv)
-    x = np.array([0.1001, 0.15, 0.2])
-    sig = x * dv / D
-    one = np.sqrt(2.0 / np.pi) * (dv / sig) * np.exp(-0.5 * (dv / sig) ** 2)
-    assert np.allclose(T.svdw_multiplicity(sig), one, rtol=1e-6), T.svdw_multiplicity(sig) / one
-    s = np.geomspace(1e-2, 1e3, 20000)
-    tot = _trapz(T.svdw_multiplicity(s), np.log(s))
-    assert abs(tot - dc / (dc + dv)) < 1e-6, (tot, dc / (dc + dv))
-    one_tot = _trapz(T.svdw_multiplicity(s, delta_c=np.inf), np.log(s))      # one barrier: every walk, but for the
-    want_one = math.erf(dv / (math.sqrt(2.0) * s[0])) - math.erf(dv / (math.sqrt(2.0) * s[-1]))   # sigma range's ends
-    assert abs(one_tot - want_one) < 1e-6, (one_tot, want_one)
-    r = np.geomspace(0.5, 80.0, 3000)
-    vfrac = _trapz(4.0 / 3.0 * np.pi * r ** 3 * T.void_size_function(r, 0.0), np.log(r))
-    sl = T.sigma_tophat(r / T.linear_radius_ratio())
-    s_rng = np.geomspace(sl.min(), sl.max(), 4000)
-    want = _trapz(T.svdw_multiplicity(s_rng), np.log(s_rng))
-    assert abs(vfrac / want - 1.0) < 2e-3 and vfrac < dc / (dc + dv), (vfrac, want)
-    assert abs(T.linear_radius_ratio() - 1.70998) < 1e-4, T.linear_radius_ratio()
-    assert np.allclose(T.void_size_function(r[::300], 0.0, "svdw"),
-                       T.void_size_function(r[::300], 0.0) * T.linear_radius_ratio() ** 3, rtol=1e-10)
-    r1, r2 = 3.0, 6.0
-    g = np.geomspace(r1, r2, 2001)
-    diff = T.void_cumulative(r1) - T.void_cumulative(r2)
-    assert abs(diff / _trapz(T.void_size_function(g), np.log(g)) - 1.0) < 1e-3, diff
-    # fewer large voids at high z (sigma smaller): dn/dlnR(10 Mpc) falls with z
-    assert T.void_size_function(10.0, 1.0) < T.void_size_function(10.0, 0.0)
-
-
-def t_bbks_shapes():
-    """BBKS: f(x) -> x^3 - 3x at large x; P(e, p | x) integrates to 1 with the analytic normalisation (the test of
-    f, eq A15, against eq 7.6); all minima's shapes do not depend on gamma; higher peaks are rounder (median e
-    falls with nu); gamma of the smoothed spectrum is in (0, 1)."""
-    from dtfelib import theory as T
-    assert abs(float(T.bbks_f(6.0)) / (6.0 ** 3 - 18.0) - 1.0) < 1e-3, T.bbks_f(6.0)
-    for x in (1.5, 3.0):
-        e, p, pdf = T.bbks_ep_pdf(x)
-        tot = pdf.sum() * (e[1] - e[0]) * (p[1] - p[0])
-        assert abs(tot - 1.0) < 2e-3, (x, tot)
-    a, b = T.minima_shape_percentiles(None, 0.3), T.minima_shape_percentiles(None, 0.8)
-    assert np.allclose(a["e"], b["e"]) and np.allclose(a["p"], b["p"])
-    assert 0.15 < a["e"][1] < 0.25 and 0.0 < a["p"][1] < 0.05, a        # e ~ 0.19, p small and positive
-    meds = [T.minima_shape_percentiles(np.array([nu]), 0.6)["e"][1] for nu in (0.5, 2.0, 4.0)]
-    assert meds[0] > meds[1] > meds[2], meds
-    g, rstar = T.bbks_gamma(2.1625)
-    assert 0.0 < g < 1.0 and rstar > 0, (g, rstar)
-    pdf = T.minima_shape_pdf(np.array([1.0, 2.0]), g)
-    assert abs(pdf["pdf_e"].sum() * (pdf["e"][1] - pdf["e"][0]) - 1.0) < 1e-9
-
-
-# ---------------------------------------------------------------- the population script
-def _cat(n=40, seed=3, with_delta08=False):
-    """A hand-made catalogue: n minima, all resolved and BBKS-valid, R_v crossing in cells, deep ones first."""
-    rng = np.random.default_rng(seed)
-    coords = rng.integers(0, 512, size=(n, 3))
-    e = rng.uniform(0.05, 0.3, n)
-    cat = {"coords": coords, "bbks_params": np.c_[e, rng.uniform(-0.5, 0.5, n) * e],
-           "well_resolved": np.ones(n, bool), "delta_values": np.sort(rng.uniform(-0.9, -0.2, n)),
-           "semi_axes": np.tile([4.0, 3.0, 2.0], (n, 1)).astype(np.float32),
-           "r_v_cells": np.full(n, 0.5), "cell_mpc": np.float64(1.0)}
-    if with_delta08:
-        cat["r_v_delta08_cells"] = np.full(n, 0.4)
-    return cat
-
-
-def t_size_rv_fallback():
-    """r_v_definition (the reference lamina population is checked against, tests/_population_ref.py): 'delta08'
-    falls back to 'crossing' for a catalogue (or a catalog module) without it, and is used when there;
-    snapshot_stats' size-function sample and n_rv_all follow."""
-    import _population_ref as R
-    from dtfelib import catalog
-    cat = _cat()
-    r, d = R.r_v_definition(cat, "delta08")
-    assert d == "crossing" and np.allclose(r, catalog.r_v_mpc(cat)), d
-    st = R.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08")
-    assert st["rv_sf_definition"] == "crossing" and st["n_rv_all"] == 40 and st["_r_v_sf"].size == 40, st["n_sf"]
-    assert st["_delta_valid"].size == st["n_bbks"]
-    if "delta08" in getattr(catalog, "R_V_DEFINITIONS", ()):        # the definition exists: the key is read
-        cat8 = _cat(with_delta08=True)
-        r8, d8 = R.r_v_definition(cat8, "delta08")
-        assert d8 == "delta08" and np.allclose(r8[np.isfinite(r8)], 0.4), (d8, r8[:3])
-
-
-def t_ratio_at():
-    """ratio_at (the reference): the counts within exp(+-0.25) of R0 over V dlnR, divided by the theory averaged over
-    that window."""
-    import _population_ref as R
-    from dtfelib import theory
-    r = np.r_[np.full(30, 5.0), np.full(70, 50.0)]
-    ratio, err, n = R.ratio_at(r, 100.0, 5.0, 0.0)
-    th = np.mean(theory.void_size_function(5.0 * np.exp(np.linspace(-0.25, 0.25, 41)), 0.0))
-    assert n == 30 and abs(ratio - 30 / (1e6 * 0.5) / th) < 1e-12 and abs(err / ratio - 1 / math.sqrt(30)) < 1e-12
-    assert np.isnan(R.ratio_at(r, 100.0, 5.0, np.nan)[0])            # no redshift: no theory
+def size_figure(stats, size_rv, stem):
+    """size_function_figure's arrays and what it says."""
+    import plot_void_population as pop
+    (TMP / "sf").mkdir(exist_ok=True)
+    with redirect_stdout(io.StringIO()) as said:
+        sf = pop.size_function_figure(stats, [50, 99], REDSHIFTS, {s: 64.0 for s in stats}, Namespace(size_rv=size_rv, sim="SYN"), ["ps"], TMP / "sf" / f"{stem}.png")
+    assert {f.name for f in (TMP / "sf").glob(f"{stem}_[cda]*")} == {f"{stem}_{k}.{e}" for k in THREE for e in ("png", "pdf")}, list((TMP / "sf").iterdir())
+    return sf, said.getvalue()
 
 
 def t_size_function_figure():
-    """size_function_figure on hand-made statistics at two snapshots (lamina population tables built by the
-    reference): the PNG, the npz arrays (theory per snapshot, the ratio at the median), and the note when the asked
-    R_v definition is missing."""
-    import _population_ref as R
-    import plot_void_population as pop
-    from dtfelib import pipeline
-    out = Path(_FIGS_TMP) / "sf"
-    out.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(5)
-    stats = {}
-    for s, z in ((50, 1.0), (99, 0.0)):
-        st = R.snapshot_stats(_cat(200, seed=s), 512, keep_overlaps=True)
-        st["_r_v_sf"] = rng.lognormal(math.log(4.0), 0.3, 300)
-        stats[s] = pop.stats_of(R.table_of(st, 100.0, z, pipeline.smoothing_length_mpc(), max_axis_mpc=12.0))
-    args = Namespace(size_rv="delta08", sim="SYN")
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        sf = pop.size_function_figure(stats, [50, 99], {50: 1.0, 99: 0.0}, {50: 100.0, 99: 100.0}, args, ["ps"],
-                                      out / "population_size_function.png")
-    assert {f.name for f in out.glob("*.p*")} >= {f"population_size_function_{k}.{e}" for k in ("cumulative", "differential", "against_theory")
-                                                  for e in ("png", "pdf")}, list(out.iterdir())
-    assert "no delta08 radius in these catalogues" in buf.getvalue(), buf.getvalue()[:300]
+    stats = statistics("crossing")
+    sf, said = size_figure(stats, "delta08", "population_size_function")
+    assert "no delta08 radius in these catalogues" in said, said[:300]
     assert sf["size_function_rv"] == "crossing" and sf["size_function_model"] == "vdn"
-    for s in (50, 99):
-        assert sf[f"size_function_{s}_theory_dn_dlnr"].shape == sf["size_function_theory_r_mpc"].shape
-        assert np.isfinite(sf[f"size_function_{s}_ratio_at_median"]) and sf[f"size_function_{s}_ratio_at_median"] > 0
-    np.savez_compressed(out / "sf.npz", **sf)                               # every value is npz-able
+    for s, z in REDSHIFTS.items():
+        t = stats[s]["table"]
+        assert np.array_equal(sf[f"size_function_{s}_n_cum"], t["sf_n_cum"]) and sf[f"size_function_{s}_ratio_at_median"] == t["@sf_ratio_at_median"] > 0
+        assert np.allclose(sf[f"size_function_{s}_theory_dn_dlnr"], Linear().dn_dlnr(sf["size_function_theory_r_mpc"], z), rtol=1e-7, atol=0)
+    np.savez_compressed(TMP / "sf.npz", **sf)                               # every value is npz-able
+
+
+def t_raw_figure():
+    import plot_void_population as pop
+    stats = statistics("delta08raw")
+    sf, said = size_figure(stats, "delta08raw", "population_size_function_delta08raw")
+    assert sf["size_function_rv"] == "delta08raw", sf["size_function_rv"]
+    for s, st in stats.items():
+        assert sf[f"size_function_{s}_n_capped"] == st["n_sf_capped"] and sf[f"size_function_{s}_n_never_below"] == st["n_sf_never_below"]
+        assert 0 < st["frac_sf_defined"] < 1 and f"{st['frac_sf_defined']:.0%}" in said, (st["frac_sf_defined"], said[-400:])
+    assert "raw density" in said and pop.SIZE_FUNCTION_CAVEAT["delta08raw"] in said, said[-400:]          # why it is not a test
 
 
 def t_size_smooth():
-    """--size-smooth: smoothing_cells sets the size function's catalogue smoothing (its own cache namespace, the
-    production footprint) and restores the process's even on an exception; the names are untagged at the default
-    and '_ss<cells>' otherwise."""
-    import subprocess
-    from dtfelib import config
+    """smoothing_cells sets the smoothing of the size function's catalogue, with the production footprint, and puts the process's
+    back even on an exception; files of another one than the default carry it."""
+    from dtfelib import config, settings
     import plot_void_population as pop
-    from dtfelib import pipeline
-    saved = (config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC)
-    ns0 = pipeline._param_hash()
+    now = lambda: (config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC, settings._param_hash())         # noqa: E731
+    saved = now()
     try:
         with pop.smoothing_cells(5.0):
-            assert config.SMOOTHING_SIGMA_CELLS == 5.0 and config.FOOTPRINT_SIZE == int(config.PRODUCTION_SMOOTHING[1])
-            assert pipeline._param_hash() != ns0 and "_s5_" in pipeline._param_hash(), pipeline._param_hash()
+            assert now()[:2] == (5.0, int(config.PRODUCTION_SMOOTHING[1])) and "_s5_" in settings._param_hash() != saved[3], now()
             raise KeyError("inside")
     except KeyError:
         pass
-    assert (config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC) == saved
-    assert pipeline._param_hash() == ns0
-    assert pop.size_smooth_tag(pop.SIZE_SMOOTH_CELLS) == "" and pop.size_smooth_tag(3) == "_ss3"
-    assert pop.size_smooth_tag(0) == "_ss0"
+    assert now() == saved, (now(), saved)
+    assert [pop.size_smooth_tag(c) for c in (pop.SIZE_SMOOTH_CELLS, 3, 0)] == ["", "_ss3", "_ss0"]
     assert pop.size_smooth_active(5.0) == (float(config.SMOOTHING_SIGMA_CELLS) != 5.0)
     assert not pop.size_smooth_active(0) and not pop.size_smooth_active(config.SMOOTHING_SIGMA_CELLS)
-    cat = _cat(with_delta08=True)
-    cat["r_v_delta08_cells"][::4] = np.nan                    # a quarter without an enclosed -0.8 sphere
-    import _population_ref as R
-    st = R.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08")
-    if st["rv_sf_definition"] == "delta08":
-        assert abs(st["frac_sf_defined"] - 0.75) < 1e-12, st["frac_sf_defined"]
-    pr = subprocess.run([sys.executable, str(REPO / "python" / "plot" / "plot_void_population.py"), "--help"],
-                        capture_output=True, text=True, timeout=120)
-    assert pr.returncode == 0 and "--size-smooth" in pr.stdout, pr.stdout[-400:]
 
 
-# ---------------------------------------------------------------- the cross-box shape row
-def _crossbox_result(sim, box, seed):
-    """A worker result as measure() writes it, two snapshots, the shape keys included."""
-    import _crossbox_ref as xb
-    from dtfelib import catalog, profiles, theory
-    rng = np.random.default_rng(seed)
-    nb = len(profiles.DEFAULT_BINS)
-    snaps, zs = np.array([50, 99]), np.array([1.0, 0.0])
-    e = [rng.uniform(0.05, 0.35, 120) for _ in snaps]
-    p = [rng.uniform(-0.5, 0.5, 120) * x for x in e]
-    dmin = [rng.uniform(-0.9, -0.3, 120) for _ in snaps]
-    rv = [rng.lognormal(1.2, 0.3, 50) for _ in snaps]
-    grf = [xb.grf_shapes(d, z, 2.1625) for d, z in zip(dmin, zs)]
-    allm = theory.minima_shape_percentiles(None)
-    res = {"sim": sim, "method": "ps", "sigma_mpc": 2.1625, "sigma_cells": 10.0, "footprint": 11,
-           "cache_namespace": "x", "box_mpc": box, "cell_mpc": box / 512, "n_grid": 512,
-           "refused": np.zeros(0, int), "snaps": snaps, "redshift": zs, "box_per_snap": np.full(2, box),
-           "r_v_pct": np.array([np.percentile(x, (16, 50, 84)) for x in rv]), "r_v_concat": np.concatenate(rv),
-           "r_v_count": np.array([50, 50]), "n_total": np.array([600, 500]), "n_resolved": np.array([200, 100]),
-           "n_deep": np.array([50, 40]), "n_counted": np.array([50, 50]), "n_no_rv": np.array([3, 4]),
-           "n_overlapping": np.array([10, 9]), "n_rv_all": np.array([550, 480]), "n_bbks": np.array([120, 120]),
-           "e_med": np.array([xb.median_ci(x, 50, 1) for x in e]), "p_med": np.array([xb.median_ci(x, 50, 2) for x in p]),
-           "e_pct": np.array([np.percentile(x, (16, 50, 84)) for x in e]),
-           "p_pct": np.array([np.percentile(x, (16, 50, 84)) for x in p]),
-           "grf_e_pct": np.array([g[0] for g in grf]), "grf_p_pct": np.array([g[1] for g in grf]),
-           "grf_all_e_pct": allm["e"], "grf_all_p_pct": allm["p"], "grf_gamma": theory.bbks_gamma(2.1625)[0],
-           "e_concat": np.concatenate(e), "p_concat": np.concatenate(p), "delta_valid_concat": np.concatenate(dmin),
-           "e_count": np.array([120, 120]), "pz_target": np.array([0.0]), "pz_rv_range_mpc": np.array([5.0, 10.0]),
-           "pz_rv_range_sigma": np.array([2.5, 5.0]), "pz_snap": np.array([99]), "pz_redshift": np.array([0.0]),
-           "pz_count": np.array([0]), "pz_profiled": np.array([0]), "pz_dropped": np.array([0]),
-           "pz_bins": np.asarray(profiles.DEFAULT_BINS, float)}
-    for k in ("density", "v_r", "single"):
-        for part in ("mean", "lo", "hi"):
-            res[f"pz_{k}_{part}"] = np.full((1, nb), np.nan)
-    # what lamina population adds per snapshot: densities, dn/dlnR_v, the Gaussian field's e pdf at the heights
-    vol = box ** 3
-    res.update(resolved_fraction=res["n_resolved"] / np.maximum(res["n_total"], 1),
-               counted_per_mpc3=res["n_counted"] / vol, counted_per_mpc3_err=np.sqrt(res["n_counted"]) / vol,
-               total_per_mpc3=res["n_total"] / vol, rv_all_per_mpc3=res["n_rv_all"] / vol)
-    edges = np.geomspace(0.3 * 2.1625, 30.0 * 2.1625, 16)
-    dn = [catalog.void_dn_dlnr(x, box, edges) for x in rv]
-    res.update(dn_edges_mpc=np.array([edges, edges]), dn_dlnr=np.array([d[0] for d in dn]),
-               dn_dlnr_err=np.array([d[1] for d in dn]), dn_count=np.array([d[2] for d in dn]))
-    gamma = res["grf_gamma"]
-    pdfs = [theory.minima_shape_pdf(-d / theory.spectral_moments(2.1625, z)[0], gamma) for d, z in zip(dmin, zs)]
-    res.update(grf_pdf_e_x=pdfs[0]["e"], grf_pdf_e=np.array([q["pdf_e"] for q in pdfs]))
-    return res
+def t_help():
+    said = subprocess.run([sys.executable, str(REPO / "python" / "plot" / "plot_void_population.py"), "--help"], capture_output=True, text=True,
+                          timeout=120, check=True).stdout
+    for option in ("--size-smooth", "delta08raw", "--size-fixed-r", "--fixed-r-smooth-mpc", "--fixed-r-recentre", "--fixed-r-distinct"):
+        assert option in said, (option, said[-600:])
 
 
-def t_crossbox_shapes():
-    """median_ci brackets the median; grf_shapes is NaN without a redshift and rounder for deeper minima; the figure
-    from two boxes' results gets its shape row and the table its e, p columns; a legacy result (no shape
-    keys) still draws."""
-    import plot_void_crossbox as xb
-    import _crossbox_ref as ref
-    x = np.random.default_rng(0).normal(0.2, 0.05, 400)
-    m, lo, hi = ref.median_ci(x, 200)
-    assert lo < m < hi and hi - lo < 0.02, (m, lo, hi)
-    assert np.isnan(ref.grf_shapes(np.array([-0.5]), np.nan, 2.0)[0]).all()
-    shallow, deep = ref.grf_shapes(np.full(5, -0.2), 0.0, 2.1625), ref.grf_shapes(np.full(5, -3.0), 0.0, 2.1625)
-    assert deep[0][1] < shallow[0][1], (deep[0], shallow[0])
-    out = Path(_FIGS_TMP) / "xb"
-    out.mkdir(parents=True, exist_ok=True)
-    results = [_crossbox_result("TNG100-3-Dark", 110.7, 1), _crossbox_result("TNG300-3-Dark", 302.6, 2)]
-    args = Namespace(smooth_mpc=2.1625, method="ps", prefix=None)
-    figures = {f"crossbox_TNG100-3-Dark+TNG300-3-Dark_ps_{xb.sigma_tag(args.smooth_mpc)}_z0.00_{k}" for k in ("sizes", "ellipticity")}     # (no stacks here)
-    drawn = xb.draw(results, 0.0, args, out)
-    assert {Path(f).stem for f in drawn} == figures and all(Path(f).is_file() for f in drawn), drawn
-    lines = xb.summary_lines(results)
-    assert any("GRF e" in ln for ln in lines) and any("Gaussian field, all minima" in ln for ln in lines), lines[:3]
-    old = [{k: v for k, v in r.items() if k not in ("e_med",)} for r in results]
-    assert {Path(f).stem for f in xb.draw(old, 0.0, args, out)} == {f for f in figures if not f.endswith("ellipticity")}
-    assert not any("GRF e" in ln for ln in xb.summary_lines(old))
-    # an .npz from before lamina gave the densities and dn/dlnR: refused by name, not drawn wrong
-    stale = out / "stale.npz"
-    np.savez(stale, **{k: v for k, v in results[0].items() if k not in ("dn_dlnr", "counted_per_mpc3")})
+def compared(sigmas, samples, box, z=0.0, snap=99, r_range=None):
+    """fixed_r_statistics of samples made by hand, per smoothing length the voids' (radii, centres)."""
+    import plot_void_population as pop
+    work = Path(tempfile.mkdtemp(prefix="fixed_", dir=TMP))
+    entries = [{"label": f"s{k}", "sigma_mpc": sigma, "tables": {snap: work / f"{k}.h5"}} for k, (sigma, _) in enumerate(zip(sigmas, samples))]
+    for e, (r, at) in zip(entries, samples):
+        fixed_r_table(e["tables"][snap], e["sigma_mpc"], box, z, r, at)
+    return pop.fixed_r_statistics(entries, {snap: z}, [snap], work, r_range)[snap]
+
+
+def t_fixed_r_names():
+    """The smoothings: the default ones, some in Mpc, a length asked for twice; their tags."""
+    from dtfelib import config
+    import plot_void_population as pop
+    default = pop.fixed_r_smoothings()
+    assert [(k, v) for k, v, _ in default] == [("cells", 10.0), ("cells", 5.0), ("cells", 3.0)], default
+    with redirect_stdout(io.StringIO()) as said:
+        one = pop.fixed_r_smoothings([10.0], [10.0 * config.CELL_SIZE * 1.0002])
+    assert len(one) == 1 and "counted once" in said.getvalue(), one
+    assert pop.fixed_r_tag(default) == "" and pop.fixed_r_tag(pop.fixed_r_smoothings([3.0], [2.1625])) == "_c3_m2.1625"
+    assert pop.fixed_r_tag(default, (6.5, 12.0)) == "_R6.5-12"
+
+
+def t_fixed_r():
+    """What is said of each comparison, for voids drawn from the Vdn function: all three smoothings hold them, 40 per cent of
+    them, or one of the three does; the figures of a redshift with a common range and of one without."""
+    import plot_void_population as pop
+    rng, box, sigmas = np.random.default_rng(7), 400.0, (2.0, 1.0, 0.6)
+    r, at = Linear().draw(rng, box, 3.0, 40.0)
+
+    def of(*shares, r=r, at=at, box=box, **kw):
+        kept = [rng.uniform(size=r.size) < share for share in shares]
+        return compared(sigmas, [(r[k], at[k]) for k in kept], box, **kw)
+    good, few, none = of(1, 1, 1), of(1, 1, 1, r_range=(39.0, 40.0)), compared((2.0,), [([1.0, 2.0], np.zeros((2, 3)))], box, 2.0, 33)
+    for st, parts in ((good, ("no significant difference", "CONSISTENT with Vdn")), (few, ("too few voids",)), (none, ("no common complete range",)),
+                      (of(.4, .4, .4), ("no significant difference", "NOT consistent")), (of(1, 1, .4), ("smoothings disagree", "NOT consistent"))):
+        said = pop.fixed_r_verdict(st)
+        assert all(p in said for p in parts) and ("NOT" in said) == ("NOT consistent" in parts), said
+    # a tenth missing among a few hundred voids shows in the paired test alone
+    r, at = Linear().draw(np.random.default_rng(11), 200.0, 3.0, 40.0)
+    small = of(1, .9, r=r, at=at, box=200.0)
+    assert small["chi2"] <= small["chi2_95"] < small["paired_chi2"] and "smoothings disagree (paired" in pop.fixed_r_verdict(small), pop.fixed_r_verdict(small)
+    out = TMP / "fixed_figures"
+    out.mkdir()
+    with redirect_stdout(io.StringIO()):
+        arrays = pop.fixed_r_figure({99: good, 33: none}, [99, 33], "SYN", ["ps"], out / "fixedR.png")
+    assert {f.name for f in out.glob("*.png")} == {f"fixedR_z0.00_{k}.png" for k in THREE}, list(out.iterdir())
+    assert ["Vdn" in v for v in arrays["fixed_r_verdicts"]] == [True, False] and arrays["fixed_r_99_consistent"]
+    assert arrays["fixed_r_99_2_ratio"] == good["per"][2]["ratio"] and "fixed_r_33_edges_mpc" not in arrays
+
+
+def t_fixed_r_gate():
+    """The ellipsoid gate cuts the large voids differently at each smoothing: there is nothing to compare."""
+    from dtfelib import config
+    import plot_void_population as pop
+    saved, config.VOID_GATE = config.VOID_GATE, "ellipsoid"
     try:
-        xb.load(stale)
-        raise AssertionError("an old .npz was loaded")
-    except ValueError as e:
-        assert "older version" in str(e) and "measure" in str(e), e
+        pop.fixed_r_main(Namespace(sim="SYN"), {})
+        raise AssertionError("fixed_r_main ran under the ellipsoid gate")
+    except SystemExit as e:
+        assert "LAMINA_VOID_GATE=none" in str(e), e
+    finally:
+        config.VOID_GATE = saved
+
+
+def t_output_tag():
+    """The tag names figures and arrays: nothing for PS-DTFE's own grids, else the estimators, or the prefix of a set of another name,
+    each once and in order, and whether overlapping voids stay."""
+    from dtfelib.names import output_tag
+    own, ps, dtfe = ("ps", "ps_output."), ("ps", "ps_mw."), ("dtfe", "output.")
+    for used, tag in (((own,), ""), ((dtfe,), "_dtfe"), ((ps,), "_ps_mw"), ((own, dtfe), "_dtfe+ps"), ((dtfe, own, dtfe), "_dtfe+ps"),
+                      ((ps, dtfe, ps), "_dtfe+ps_mw"), ((("dtfe", "dtfe_hr."),), "_dtfe_hr"), ((("ps", "output."),), "_output"), ((("dtfe", "ps_output."),), "_ps_output")):
+        assert output_tag(used) == tag and output_tag(used, True) == tag + "_overlaps", (used, output_tag(used))
 
 
 # ---------------------------------------------------------------- analyze.py
@@ -313,7 +208,6 @@ def t_analyze_void_scripts():
 def t_analyze_gate_refusal():
     """'analyze.py plot' under LAMINA_VOID_GATE=ellipsoid at the production smoothing is refused for the GATE, by name
     (smoothing_tag() carries 'gateellipsoid'; LAMINA_SMOOTH_MPC, which is not set, is not blamed)."""
-    import subprocess
     env = {k: v for k, v in os.environ.items() if k != "LAMINA_SMOOTH_MPC"}
     env.update(LAMINA_SIM="TNG50-3-Dark", LAMINA_VOID_GATE="ellipsoid", LAMINA_ANALYSIS_CACHE=tempfile.mkdtemp(prefix="analyze_gate_cache_"))
     try:
@@ -381,69 +275,40 @@ def t_tng100_size_smooth():
         shutil.rmtree(work, ignore_errors=True)
 
 
-def t_output_tag():
-    """catalog.output_tag == the three rules it replaces, copied here verbatim (plot_void_population's main and
-    fixed-R tags, plot_void_environment.name_tag's head), over PS-DTFE / standard DTFE, their own and other prefixes,
-    mixed snapshots and --keep-overlaps: the tag names the figures and caches, a wrong one orphans them."""
-    import itertools
-    from dtfelib import catalog
-    pairs = [("ps", "ps_output."), ("dtfe", "output."), ("ps", "ps_mw."), ("ps", "ps_caustic."), ("dtfe", "dtfe_hr."),
-             ("ps", "output."), ("dtfe", "ps_output.")]
-
-    def old_main(method_used, prefix_used, keep_overlaps):            # plot_void_population.main / name_tag (env)
-        default_prefix = {"ps": "ps_output.", "dtfe": "output."}
-        grids = "+".join(sorted({m if prefix_used[s] == default_prefix.get(m) else prefix_used[s].rstrip(".")
-                                 for s, m in method_used.items()}))
-        return ("" if grids == "ps" else f"_{grids}") + ("_overlaps" if keep_overlaps else "")
-
-    def old_fixed_r(used):                                             # plot_void_population.fixed_r_main
-        default_prefix = {"ps": "ps_output.", "dtfe": "output."}
-        grids = "+".join(sorted({m if p == default_prefix.get(m) else p.rstrip(".") for m, p in used.values()}))
-        return "" if grids == "ps" else f"_{grids}"
-
-    seen = set()
-    for k in (1, 2, 3):
-        for combo in itertools.product(pairs, repeat=k):
-            snaps = (99, 50, 17)[:k]
-            method_used = {s: m for s, (m, _p) in zip(snaps, combo)}
-            prefix_used = {s: p for s, (_m, p) in zip(snaps, combo)}
-            used = dict(zip(snaps, combo))
-            for keep in (False, True):
-                new = catalog.output_tag(((m, prefix_used[s]) for s, m in method_used.items()), keep)
-                assert new == old_main(method_used, prefix_used, keep), (combo, keep, new)
-                seen.add(new)
-            new = catalog.output_tag(used.values())
-            assert new == old_fixed_r(used), (combo, new)
-    assert {"", "_overlaps", "_dtfe", "_ps_mw", "_dtfe+ps", "_dtfe+ps_mw_overlaps"} <= seen, sorted(seen)
-    assert catalog.output_tag([("ps", "ps_output.")]) == "" and catalog.output_tag([("dtfe", "output.")], True) == "_dtfe_overlaps"
+def t_tng100_raw():
+    """TNG100-3-Dark z = 0 (LAMINA_DATA_ROOT), lamina population with --size-rv delta08raw: the raw radius is defined
+    for >= 90% of the distinct voids (the smoothed delta08: 30%) and its median is 1.5-3 sigma (the smoothed
+    delta08's 0.72 sigma follows the smoothing)."""
+    from dtfelib import config
+    if config.SIMULATION != "TNG100-3-Dark":
+        raise Skip("needs LAMINA_SIM=TNG100-3-Dark")
+    from dtfelib import cli
+    if not (cli.sim_dir("TNG100-3-Dark", data_root()) / "snapdir_099").is_dir():
+        raise Skip("no TNG100-3-Dark z = 0 grids")
+    import plot_void_population as pop
+    work = Path(tempfile.mkdtemp(prefix="sf_tng100_raw_"))
+    try:
+        st = pop.stats_of(pop.population_table("TNG100-3-Dark", 99, "ps", None, work,
+                                               Namespace(size_rv="delta08raw", keep_overlaps=False)))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    med = float(np.median(st["_r_v_sf"]))
+    assert st["frac_sf_defined"] >= 0.9, st["frac_sf_defined"]
+    assert 1.5 < med / st["sigma_mpc"] < 3.0, (med, st["sigma_mpc"])
 
 
-def main():
-    print("=" * 60)
-    print(" void population: theory, size function, cross-box shapes, analyze.py")
-    print("=" * 60)
-    print("synthetic:")
-    check("theory: sigma_8 reproduced, D(0) = 1, D(z)(1+z) flat in the matter era, sigma(R) x D(z)", t_sigma8_growth)
-    check("theory: SvdW/Vdn multiplicity limits (one barrier, delta_c/(delta_c+|delta_v|)), Vdn volume fraction, "
-          "SvdW = Vdn x 1.71^3, n(>R) = integral of dn/dlnR", t_vdn_limits)
-    check("theory: BBKS f(x) asymptote, P(e,p|x) normalised, all-minima shapes gamma-free, higher minima rounder",
-          t_bbks_shapes)
-    check("population: R_v definition fallback (delta08 -> crossing), size-function sample, n_rv_all", t_size_rv_fallback)
-    check("population: ratio_at = window counts / window-averaged theory", t_ratio_at)
-    check("population: size function figure + npz arrays + the missing-definition note", t_size_function_figure)
-    check("population: --size-smooth window restores the smoothing, names tagged, fraction defined, in --help",
-          t_size_smooth)
-    check("crossbox: median_ci, grf_shapes, the shape row and table columns, an old .npz still drawn", t_crossbox_shapes)
-    check("catalog.output_tag == the population / fixed-R / environment tag rules it replaces, over estimators, "
-          "prefixes, mixed snapshots and --keep-overlaps", t_output_tag)
-    check("analyze.py: VOID_SCRIPTS registered, a missing script skipped with a note", t_analyze_void_scripts)
-    check("analyze.py: LAMINA_VOID_GATE=ellipsoid refuses 'plot' for the gate, not the smoothing", t_analyze_gate_refusal)
-    print("data-backed:")
-    check("TNG100-3-Dark z=0: size-function sample and measured/Vdn at the median R_v", t_tng100_size_function)
-    check("TNG100-3-Dark z=0, 1: the --size-smooth catalogue's delta08 fraction and measured/Vdn", t_tng100_size_smooth)
-    print("-" * 60)
-    return summary()
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+for name, fn in (("size function: three figures, arrays that are the table's and the model's, a radius that the catalogues lack is said", t_size_function_figure),
+                 ("size function with the raw radius: what is defined, never below and capped, and why it is no test", t_raw_figure),
+                 ("--size-smooth: its smoothing ends with it, the files' tags", t_size_smooth),
+                 ("--help names the size function's options", t_help),
+                 ("fixed radius: the smoothings and their tags", t_fixed_r_names),
+                 ("fixed radius: the verdicts, the figures where there is a common range", t_fixed_r),
+                 ("fixed radius: refused under the ellipsoid gate", t_fixed_r_gate),
+                 ("the files' tag for estimators, prefixes and overlaps", t_output_tag),
+                 ("analyze.py: the void scripts are registered, a missing script is skipped with a note", t_analyze_void_scripts),
+                 ("analyze.py: LAMINA_VOID_GATE=ellipsoid refuses 'plot' for the gate, not the smoothing", t_analyze_gate_refusal),
+                 ("TNG100-3-Dark z=0: size-function sample and measured/Vdn at the median R_v", t_tng100_size_function),
+                 ("TNG100-3-Dark z=0, 1: the --size-smooth catalogue's delta08 fraction and measured/Vdn", t_tng100_size_smooth),
+                 ("TNG100-3-Dark z=0: the raw radius is defined and not the smoothing length", t_tng100_raw)):
+    check(name, fn, required=not name.startswith("TNG100"))
+sys.exit(summary())

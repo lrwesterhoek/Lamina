@@ -1,7 +1,11 @@
 // Explore's presets that draw over the map, the caustic skeleton and the tides (explore_presets_ui.h), and the Overlays rows
 // that draw them (explore_marks_ui.h).
 #include "explore_marks_ui.h"
-#include "explore_presets_ui.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <thread>
 
 #include <QCheckBox>
 #include <QDoubleSpinBox>
@@ -9,20 +13,16 @@
 #include <QLabel>
 #include <QTimer>
 
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <thread>
-
-#include "../analysis/explore_data.h"
-#include "../analysis/explore_voids.h"
-#include "../analysis/json_get.h"
-#include "../analysis/util.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_voids.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/base/util.h"
 #include "../gb_units.h"
+#include "explore_presets_ui.h"
 #include "explore_rows.h"
 #include "explore_tab.h"
 #include "overlay_search.h"
-#include "widgets.h"
+#include "text.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
@@ -313,7 +313,7 @@ void MarksPanel::start(Row& r, std::shared_ptr<Job> j) {
                 j->ask = !j->memory.run.empty() && !memory_fits(j->need / gb::kMemory, j->memory);
             }
             if (!j->ask) j->made = j->make(&j->progress);
-        } catch (const vol::Cancelled&) {
+        } catch (const lamina::Cancelled&) {
         } catch (const std::exception& e) {
             j->error = e.what();
             if (j->error.empty()) j->error = "failed";
@@ -513,26 +513,26 @@ json::object MarksPanel::dump() const {
 }
 
 // ------------------------------------------------------------------------------------------------- the presets
-void ExploreControls::add_overlay_presets(std::vector<ViewPreset>& to) {
+void MapPresets::add_overlay_presets(std::vector<ViewPreset>& to) {
     ViewPreset p;
     p.id = "caustic_skeleton", p.name = "Caustic skeleton", p.menu = "map";
     p.needs = {"density"};
-    p.why = [this]() -> std::string { return !current_->has("density") ? "needs the density" : marks_->skeleton_why(); };
+    p.why = [this]() -> std::string { return !c_.current_->has("density") ? "needs the density" : c_.marks_->skeleton_why(); };
     p.settings = [] {
         return json::object{{"field", "density"}, {"compare", 0}, {"~cmap", "gray_r"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.1}, {"~smooth", 0.0},
                             {"skeleton", true}};
     };
-    p.place = [this]() -> ViewPreset::Placed { return marks_->note("skeleton"); };
+    p.place = [this]() -> ViewPreset::Placed { return c_.marks_->note("skeleton"); };
     to.push_back(p);
     p.id = "tides", p.name = "Tides around voids", p.voids = true;
-    p.why = [this]() -> std::string { return marks_->tides_why(); };
+    p.why = [this]() -> std::string { return c_.marks_->tides_why(); };
     p.settings = [this] {
         return json::object{{"field", "density"}, {"compare", 0}, {"~cmap", "gray_r"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.1}, {"~smooth", 0.0},
-                            {"~void_shape", "largest"}, {"~void_rmin", least_void(marks_->tides_smoothing(), voids_->shown_catalogue().get())}, {"voids", true}, {"tides", true}};
+                            {"~void_shape", "largest"}, {"~void_rmin", least_void(c_.marks_->tides_smoothing(), c_.voids_->shown_catalogue().get())}, {"voids", true}, {"tides", true}};
     };
     p.place = [this]() -> ViewPreset::Placed {            // the voids are found, or are those of another output
-        preset_again("void_rmin", json::value(least_void(marks_->tides_smoothing(), voids_->shown_catalogue().get())));
-        return marks_->note("tides");
+        preset_again("void_rmin", json::value(least_void(c_.marks_->tides_smoothing(), c_.voids_->shown_catalogue().get())));
+        return c_.marks_->note("tides");
     };
     to.push_back(std::move(p));
 }

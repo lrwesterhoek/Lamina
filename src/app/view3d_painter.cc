@@ -355,7 +355,7 @@ struct Painter3D::Impl {
                     }
                 }
                 load(*g);
-            } catch (const vol::Cancelled&) {
+            } catch (const lamina::Cancelled&) {
             } catch (const std::exception& e) {
                 gpu_failed(e.what());
             }
@@ -369,7 +369,7 @@ struct Painter3D::Impl {
         try {
             QImage img = fine(*a, a->cpu_sharp, &running);
             show(3, std::move(img), ms_since(t0), true);
-        } catch (const vol::Cancelled&) {
+        } catch (const lamina::Cancelled&) {
         }
     }
 

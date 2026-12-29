@@ -5,7 +5,7 @@
    the optional extras 'lamina meanfield' writes after it. Its readers:
      - the binaries' output plan ('--list-outputs', input_output.cc), so tests/output_plan_check.sh holds the table to
        the files real runs write;
-     - lamina (src/analysis/fieldset.cc): FieldSet's fields, the mean-field grids' files, the coarse copies' rules,
+     - lamina (src/analysis/grids/fieldset.cc): FieldSet's fields, the mean-field grids' files, the coarse copies' rules,
        the velocity units, the disk plan;
      - Python's dtfelib.io, through python/dtfelib/field_table.json, which is 'lamina field-table --json' written out
        (tests/py_field_table_test.py checks the two agree);
@@ -111,13 +111,13 @@ inline constexpr Row kRows[] = {
      "annihilation signal ⟨ρ²⟩/ρ̄²", false, true},
     {"annihilation_same", kAux, "annihilationSame", 1, 1, true, -1, "mean", false, "", "PS-DTFE --ps-annihilation", "",
      "annihilation signal within one stream", false, true},
-    // 'lamina fold-class' (analysis/tool_foldclass.cc); 3D only
+    // 'lamina fold-class' (analysis/tools/tool_foldclass.cc); 3D only
     {"fold_class", kAux, "foldClass", 1, 1, true, -1, "mean", false, "", "lamina fold-class", "",
      "fold class", false, false},
-    // 'lamina nexus' (analysis/tool_nexus.cc); 3D only
+    // 'lamina nexus' (analysis/tools/tool_nexus.cc); 3D only
     {"nexus_class", kAux, "nexusClass", 1, 1, false, -1, "mean", false, "", "lamina nexus", "",
      "NEXUS+ class", false, false},
-    // 'lamina tng-fields' (analysis/tool_tngfields.cc): the values of TNG's own snapshot files; 3D only
+    // 'lamina tng-fields' (analysis/tools/tool_tngfields.cc): the values of TNG's own snapshot files; 3D only
     {"tng_potential", kAux, "tngPhi", 1, 1, false, -1, "mean", false, "", "lamina tng-fields", "(km/s)²",
      "TNG's potential φ", true, false},
     {"tng_dispersion", kAux, "tngVelDisp", 1, 1, false, -1, "mean", false, "", "lamina tng-fields", "(km/s)²",

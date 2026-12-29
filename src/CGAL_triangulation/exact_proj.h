@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "../env_knobs.h"
+
 namespace exactProj {
 
 // a convex polygon in the xy plane with z linear on it (a face, or its part in a strip or column)
@@ -123,7 +125,7 @@ struct SlabFoot
 {
     static constexpr long kMinColumns = 6;                 // x strips times y columns of the bbox, below which: off
     // LAMINA_TEST_EXACT_NO_FOOTPRINT=1: never on (tests/ps_exact_proj_check.sh J7: the same bytes either way)
-    static bool disabled() { static bool const v = std::getenv( "LAMINA_TEST_EXACT_NO_FOOTPRINT" ) != nullptr; return v; }
+    static bool disabled() { static bool const v = Env::flag("LAMINA_TEST_EXACT_NO_FOOTPRINT"); return v; }
     bool on = false;
     double eta = 0., x0 = 0., x1 = 0., y0 = 0., y1 = 0.;   // the footprint's bbox, widened by eta
     int nh = 0;                                            // its hull (counter-clockwise; fewer than 3: the bbox alone)
@@ -209,7 +211,7 @@ struct SlabFoot
         if ( !on ) { lo = -HUGE_VAL; hi = HUGE_VAL; return; }
         lo = y0; hi = y1;
         if ( nh < 3 ) return;
-        double ax[12], ay[12], bx[12], by[12];
+        double ax[12], ay[12], by[12];
         int na = 0, nb = 0;
         double const c0 = xl - eta, c1 = xh + eta;
         for (int i = 0; i < nh; ++i)                      // x >= c0
@@ -227,11 +229,11 @@ struct SlabFoot
         {
             int const j = i + 1 < na ? i + 1 : 0;
             bool const ia = ax[i] <= c1, ib = ax[j] <= c1;
-            if ( ia ) { bx[nb] = ax[i]; by[nb] = ay[i]; ++nb; }
+            if ( ia ) by[nb++] = ay[i];
             if ( ia != ib )
             {
                 double const t = ( c1 - ax[i] ) / ( ax[j] - ax[i] );
-                bx[nb] = c1; by[nb] = ay[i] + t * ( ay[j] - ay[i] ); ++nb;
+                by[nb++] = ay[i] + t * ( ay[j] - ay[i] );
             }
         }
         if ( nb == 0 ) return;                            // (rounding at the bbox's edge: keep the bbox's range)
@@ -533,7 +535,14 @@ inline void sweepMoments( double const (&p)[4][3], int const cLo[3], int const c
             };
             int nextIdx = cLo[2] - 1;
             double vPrev = 0.;
+#if defined( __GNUC__ ) && !defined( __clang__ )
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"   // (mPrev is the pass before's, which set nextIdx)
+#endif
             double mPrev[10], mLo[10], mHi[10], mom[10];
+#if defined( __GNUC__ ) && !defined( __clang__ )
+#pragma GCC diagnostic pop
+#endif
             for (idx[2] = cLo[2]; idx[2] < cHi[2]; ++idx[2])
             {
                 double const zl = edge( 2, idx[2] ), zh = edge( 2, idx[2] + 1 );

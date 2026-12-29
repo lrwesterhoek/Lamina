@@ -1,4 +1,4 @@
-// The Quijote box window: a box of the Quijote simulations (analysis/quijote.h) from Globus to the Grids tab, in three steps:
+// The Quijote box window: a box of the Quijote simulations (analysis/runs/quijote.h) from Globus to the Grids tab, in three steps:
 // choose it; download it (the window says which folders into which, and opens them on Globus, which wants the user's own
 // sign-in); set it up here with 'lamina quijote', in the run panel. Opened from the Simulations menu and the Data tab.
 #pragma once

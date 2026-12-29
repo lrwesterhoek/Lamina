@@ -1,4 +1,4 @@
-"""lamina twin (src/analysis/tool_twin.cc): the settings it writes for monofonIC and Gadget-4, its refusals, and its
+"""lamina twin (src/analysis/tools/tool_twin.cc): the settings it writes for monofonIC and Gadget-4, its refusals, and its
 seed check, without either program (they are separate installs).
   * settings: --write-only for TNG300 writes monofonic.conf (GridRes, BoxLength, the GenIC seed, the NGENIC generator,
     the lattice load), Gadget-4's outputs.txt (ascending scale factors), param.txt and Config.sh, and twin.json with
@@ -257,13 +257,18 @@ with h5py.File(sw, "w") as f:
     g = f.create_group("PartType1")
     g.create_dataset("Coordinates", data=np.zeros((10, 3)))
     g.create_dataset("ParticleIDs", data=np.arange(10))
-spec = [{"input_file": str(sw), "input_type": 105, "dim": 3, "box": [], "estimator": "ps", "mpc_unit": 1,
-         "output_dir": str(TMP / "swift_out")}]
+swr = TMP / "swift_round.hdf5"                               # sides that differ by a rounding: a cube all the same
+shutil.copy(sw, swr)
+with h5py.File(swr, "r+") as f:
+    f["Header"].attrs["BoxSize"] = np.array([21.0, 21.0, np.nextafter(21.0, 22.0)])
+spec = [{"input_file": str(s), "input_type": 105, "dim": 3, "box": [], "estimator": "ps", "mpc_unit": 1,
+         "output_dir": str(TMP / "swift_out")} for s in (sw, swr)]
 p = subprocess.run([str(LAMINA), "job", "custom", "--python", sys.executable, "--now", "2026-01-02 03:04"],
                    input=json.dumps(spec), capture_output=True, text=True)
-side = json.loads(p.stdout)[0].get("sidecar", {}) if p.returncode == 0 else {}
-check("a SWIFT snapshot's 3-vector BoxSize reaches the Custom job's settings sidecar (the box Explore reads)",
-      side.get("box_mpc") == [0.0, 21.0] * 3 and side.get("redshift") == 0.0, p.stderr[-300:] + str(side)[:300])
+for i, what in enumerate(("", ", with sides that differ by a rounding too")):
+    side = json.loads(p.stdout)[i].get("sidecar", {}) if p.returncode == 0 else {}
+    check(f"a SWIFT snapshot's 3-vector BoxSize reaches the Custom job's settings sidecar (the box Explore reads){what}",
+          side.get("box_mpc") == [0.0, 21.0] * 3 and side.get("redshift") == 0.0, p.stderr[-300:] + str(side)[:300])
 
 # ---- --code pm: settings, refusals, and a plane wave that must follow the Zel'dovich solution ----
 rc, log = twin(TMP / "pm", *small, "--code", "pm", "--redshifts", "1,0")

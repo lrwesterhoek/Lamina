@@ -207,7 +207,7 @@ void Quantities::addFrom(Quantities const &other)
 #endif
         if constexpr ( decltype( merge )::value == FIELD_SUM )
             addField( other.*member, &(this->*member) );
-        else if constexpr ( decltype( merge )::value == FIELD_OR )
+        else
             orField( other.*member, &(this->*member) );
     } );
 }
@@ -541,13 +541,10 @@ void Quantities::addFromSubgrid(Quantities const &other, size_t const *fullGrid,
     // Grow every unsized destination (zero-filled, so accumulation starts from zero) HERE, on the merging thread and
     // before any row is merged: each block is fully grown, its zero-fill scope (ScratchAlloc) closed, before a thread
     // writes into it. (scratch: an empty dst's zeros write nothing)
-    forEachField( [&](FieldInfo const &, auto merge, auto member)
+    forEachField( [&](FieldInfo const &, auto, auto member)
     {
-        if constexpr ( decltype( merge )::value == FIELD_SUM || decltype( merge )::value == FIELD_OR )
-        {
-            auto &dst = this->*member;
-            if ( !( other.*member ).empty() && dst.size() < map.dstTotal ) zeroGrid( dst, map.dstTotal );
-        }
+        auto &dst = this->*member;
+        if ( !( other.*member ).empty() && dst.size() < map.dstTotal ) zeroGrid( dst, map.dstTotal );
     } );
     // the summed grids '+=', the masks OR (bit masks stored as Real: small exact integers, see orField)
     auto add = [](auto &d, auto const &v) { d += v; };
@@ -563,7 +560,7 @@ void Quantities::addFromSubgrid(Quantities const &other, size_t const *fullGrid,
             if ( src.empty() || ( dispersion && fi.flag == &Field::velocity_dispersion ) ) return;
             if constexpr ( decltype( merge )::value == FIELD_SUM )
                 mergeSubgridRows( src, this->*member, map, r0, r1, add );
-            else if constexpr ( decltype( merge )::value == FIELD_OR )
+            else
                 mergeSubgridRows( src, this->*member, map, r0, r1, bitOr );
         } );
     };
@@ -579,7 +576,7 @@ void Quantities::addFromSubgrid(Quantities const &other, size_t const *fullGrid,
                                                   || p == &other.disp_velocity ) ) ) return;
             if constexpr ( decltype( merge )::value == FIELD_SUM )
                 mergeSubgridCells( src, this->*member, o, m, fullGrid, wo, wd, add );
-            else if constexpr ( decltype( merge )::value == FIELD_OR )
+            else
                 mergeSubgridCells( src, this->*member, o, m, fullGrid, wo, wd, bitOr );
         } );
         return;
@@ -618,7 +615,7 @@ void Quantities::reserveMemory(size_t *gridSize, Field &field, User_options cons
         default:               break;   // SIZE_AT_MERGE: the merge grows it
         }
 #ifdef PHASE_SPACE
-        // '--ps-no-diagnostics': no hidden-stream flags; the tet-touch count only where User_options::psTetTouchOut
+        // '--ps-no-diagnostics': no hidden-stream flags; the tet-touch count only with '--ps-diagnostics'
         // (pass_close.cc psExportStreams)
         if ( want and psRun and psRun->psNoDiagnostics and std::strcmp( fi.name, "hidden_streams" ) == 0 )
             want = false;

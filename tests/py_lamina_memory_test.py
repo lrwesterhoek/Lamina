@@ -1,4 +1,4 @@
-"""The memory and the disk space a job needs, said before it runs (src/analysis/run_plan.cc, src/app/job_tabs_plan.cc):
+"""The memory and the disk space a job needs, said before it runs (src/analysis/jobs/run_plan.cc, src/app/job_tabs_plan.cc):
   * the programs' plan from the snapshot's header alone (--auto-tune-plan) never under the exact one (--auto-tune-report),
     with the same split and nothing written; what the drivers print of it with AUTO_TUNE_REPORT=plan;
   * lamina diskplan: the fast-read copies and the kept tessellation;

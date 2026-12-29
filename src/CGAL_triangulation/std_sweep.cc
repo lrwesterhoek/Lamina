@@ -1173,12 +1173,14 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     }
     B.build();
     std::vector<Task> tasks;
-    makeTasks( B, spacing, in.taskPoints ? in.taskPoints : size_t( 200000 ), threads, tasks );
-    R.tasks = tasks.size();
-    std::vector<double> taskBytes( tasks.size(), 0. );
+    std::vector<double> taskBytes;
     double room = in.taskBytes;
-    if ( room > 0. )
-    {   // some 700 bytes to a particle, its tetrahedra and what they ask for
+    for (R.taskPoints = in.taskPoints ? in.taskPoints : taskPoints;; R.taskPoints /= 2)
+    {
+        makeTasks( B, spacing, R.taskPoints, threads, tasks );
+        taskBytes.assign( tasks.size(), 0. );
+        if ( not ( room > 0. ) ) break;
+        // some 700 bytes to a particle, its tetrahedra and what they ask for
         Bins::ranges( tasks.size(), threads, [&](size_t const a, size_t const b)
         {
             for (size_t k = a; k < b; ++k)
@@ -1191,17 +1193,20 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         } );
         double const largest = *std::max_element( taskBytes.begin(), taskBytes.end() );
         if ( largest > room and in.moreRoom ) room = in.moreRoom();
-        if ( largest > room and not in.onlyWay )
-        {
-            char some[32];
-            std::snprintf( some, sizeof some, "%.2g", largest / gb::kMemory );
-            why = "its unevenly spread particles want a tessellation of " + std::string( some ) + " GB, more than the memory budget leaves";
-            return false;
-        }
+        if ( largest <= room ) break;
+        if ( R.taskPoints >= 10000 ) continue;       // (smaller than some 5000 none gets by itself: one bin of a crowd)
+        if ( in.onlyWay ) break;
+        R.wanted = largest;
+        char some[32];
+        std::snprintf( some, sizeof some, "%.2g", largest / gb::kMemory );
+        why = "its unevenly spread particles want a tessellation of " + std::string( some ) + " GB, more than the memory budget leaves";
+        return false;
     }
+    R.tasks = tasks.size();
 
-    // the words' units: a cell's density is far below the most that a bin's particles make of it (checked: a sum near the end of its
-    // word shows), the velocities' sums are at most the largest velocity
+    // the words' units: a cell's density is far below 256 times what the fullest bin's particles make of it (checked: a sum near the
+    // end of its word shows, but one of four times that is small again), unless the cell and the bins around it are more than twice as
+    // many bins. Then it is at most all the mass there is. The velocities' sums are at most the largest velocity
     Store S;
     S.planes.fields = in.withGradient ? 13 : in.withVelocity ? 4 : 1;
     long const nx = in.grid[0], ny = in.grid[1], nz = in.grid[2];
@@ -1213,7 +1218,10 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         size_t crowd = 0;
         for (size_t c = 0; c < B.count(); ++c) crowd = std::max( crowd, size_t( B.start[c + 1] - B.start[c] ) );
         double const cellVolume = volume / ( double( nx ) * double( ny ) * double( nz ) );
-        double const top = 256. * double( crowd ) * ( massSum / double( in.n ) ) / ( in.meanDensity * cellVolume );
+        double const one = ( massSum / double( in.n ) ) / ( in.meanDensity * cellVolume );
+        double bins = 1.;
+        for (int d = 0; d < 3; ++d) bins *= std::ceil( double( B.n[d] ) / double( in.grid[d] ) ) + 3.;
+        double const top = one * ( bins <= 512. ? 256. * double( crowd ) : std::max( 256. * double( crowd ), double( in.n ) ) );
         S.planes.densityScale = std::ldexp( 1., 61 - std::max( 0, int( std::ceil( std::log2( std::max( 1., top ) ) ) ) ) );
         S.planes.velocityScale = std::ldexp( 1., 60 - int( std::ceil( std::log2( std::max( vMost, 1e-30 ) ) ) ) );
     }

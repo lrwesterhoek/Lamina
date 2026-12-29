@@ -1,4 +1,4 @@
-// The void tables a preset reads (analysis/void_tables.h): the ones not kept yet are made by 'lamina void-tree' and
+// The void tables a preset reads (analysis/voids/void_tables.h): the ones not kept yet are made by 'lamina void-tree' and
 // 'lamina basins' in a helper process, one at a time, in the order they were asked for.
 #pragma once
 #include <QObject>
@@ -11,8 +11,8 @@
 #include <string>
 #include <vector>
 
-#include "../analysis/explore_data.h"
-#include "../analysis/void_tables.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/voids/void_tables.h"
 
 class QProcess;
 class QWidget;

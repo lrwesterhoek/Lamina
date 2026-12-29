@@ -26,7 +26,6 @@
 
 
 #include <vector>
-#include <list>
 #include <string>
 #include <cmath>
 
@@ -66,8 +65,7 @@ void TSC_interpolation(vector<Particle_data> *particles,
 
 
 
-// TSC kernel policy for the shared engine: quadratic weights over a 3-cell stencil; boundary
-// particles use the stencil clipped to the grid (see the engine).
+// TSC kernel policy for the shared engine: quadratic weights over a 3-cell stencil.
 struct TSC_kernel
 {
     static int const STENCIL = 3;
@@ -80,13 +78,6 @@ struct TSC_kernel
         weight[0] = .5 * (0.5-temp) * (0.5-temp);
         weight[1] = .75 - temp * temp;
         weight[2] = .5 * (0.5+temp) * (0.5+temp);
-    }
-
-    static void boundaryCells( int tempInt, Real temp, size_t nGridJ, int j,
-                               int cell[3], Real weight[3], int &cellCount )
-    {
-        if ( temp<-0.5 or temp>0.5 ) cout << temp << "\t" << j << "\t" << tempInt << "\n";
-        clipStencil<TSC_kernel>( tempInt, temp, nGridJ, cell, weight, cellCount );
     }
 };
 

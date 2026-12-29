@@ -1,7 +1,7 @@
 """A lattice twin against its mirror universe (lamina twin --invert: the same initial field with its sign flipped), where every
 void of the twin is made of the matter that forms a halo in the mirror (an anti-halo). The two universes side by side, how
 opposite they stay, how dense, large and round the anti-halos are for the mass of their halo, how they grow, and, with a
-void catalogue, how the twin's voids match them. 'lamina anti-halos' measures everything (src/analysis/tool_antihalos.cc);
+void catalogue, how the twin's voids match them. 'lamina anti-halos' measures everything (src/analysis/tools/tool_antihalos.cc);
 this script draws its table, one thing per figure, each as a PNG and a PDF, and keeps the table beside them.
 
   plot_anti_halos.py --twin twin300 --mirror mirror300 [--voids twin300/grids/ps_output.voids_gatenone.h5] [--out DIR]

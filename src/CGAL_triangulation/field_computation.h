@@ -199,27 +199,4 @@ inline void scalarGradDouble(Cell &cell,
         }
 }
 
-
-
-// Evaluates the user-defined scalar (personalizedFunction) at a sample point, supplying it the
-// interpolated density, velocity, and their gradients in the cell.
-template <typename Cell>
-Pvector<Real,noScalarComp> customScalar(Cell &current,
-                                        Real posMatrixInverse[][NO_DIM],
-                                        Vertex_handle &base,
-                                        Point &samplePoint)
-{
-    Real densGrad[NO_DIM];
-    densityGrad(current, posMatrixInverse, densGrad);
-    Real density = densityValue(densGrad,base,samplePoint);
-
-    Real velGrad[NO_DIM][noVelComp];
-    velocityGrad( current, posMatrixInverse, velGrad );
-    Pvector<Real,noVelComp> velocity = velocityValue(velGrad,base,samplePoint);
-
-    Pvector<Real,noScalarComp> scalar;
-    personalizedFunction( samplePoint, density, densGrad, velocity, velGrad, scalar );
-    return scalar;
-}
-
 #endif

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Explore's hi-res slices and slice stacks in C++ ('lamina explore hires', src/analysis/explore_hires.*) against
-tests/reference/gui/explore.py (pts_plane), grids.find_pts_planes and tests/reference/gui/explore_stack.py, on made-up files:
-  * a point-evaluated y-plane of 3 sampling planes with 2x2 sub-samples (every field, the velocity's components): the
-    launcher's planes (python rules) equal up to rounding, turned to the grid's orientation; the slab's mean over
-    its planes (choice 41); a block-averaged wide plane, the partial edge blocks kept (choice 44);
-  * the plane list: by size two sidecars (python); the run's record names one (choice 39), stale when its points file
-    is newer than the values;
+"""Explore's hi-res slices and slice stacks ('lamina explore hires', src/analysis/explore/explore_hires.*) against numpy's sums over the
+made-up files they are read from (dtfelib's PointPlane and PointStack open them):
+  * a point-evaluated y-plane of 3 sampling planes with 2x2 sub-samples (every field, the velocity's components): its middle
+    plane, turned to the grid's orientation; the slab's mean over its planes; a block-averaged wide plane, the
+    partial edge blocks kept;
+  * the plane list: by size two sidecars; the run's record names one, stale when its points file is newer
+    than the values;
   * an x-stack and an exact y-stack (2 unwritten slices, stream counts above 65535 with a duplicated overflow record):
-    every axis, field and component equal to explore_stack.plane (python rules, its squared cuts) up to float32
-    rounding; the unwritten-slice and missing-field sentences; positions, indices and fractions; the menu labels and
-    titles; a cut's true shape without repeated rows (choice 38); a column copy ('lamina columns') reads the same;
-    the colour range sampled through the stack (choice 40).
+    every axis, field and component, whole and in blocks; no plane of an unwritten slice, a field it lacks or past its end;
+    positions, indices and fractions (tests/golden/answers/py_lamina_explore_hires_test.json); the menu labels and titles; a
+    cut's true shape without repeated rows; a column copy ('lamina columns') reads the same;
+    the colour range sampled through the stack.
 Usage:  python3 tests/py_lamina_explore_hires_test.py   (needs make lamina; exit 0 = pass)"""
 
 import json
@@ -24,10 +24,11 @@ from pathlib import Path
 
 import numpy as np
 
+from _answers import Answers
 from _app_golden import AppGolden, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_hires_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_hires_", paths=("python", "tests"), mpl_agg=True))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
@@ -38,6 +39,7 @@ SNAPDIR = SIMDIR / f"snapdir_{SNAP}"
 PREFIX = SNAPDIR / "ps_output"
 RNG = np.random.default_rng(11)
 words = AppGolden("py_lamina_explore_hires_test", TMP)
+answers = Answers("py_lamina_explore_hires_test", TMP)
 
 
 def need():
@@ -130,11 +132,6 @@ def make_stack(path, axis, ua, va, nu, nv, slices, method, v, unwritten, w=(0.0,
     rec.tofile(path / "streams.u16.over")
 
 
-def outputs():
-    import grids as G
-    return {o.prefix: o for _t, o in G.find_outputs(ROOT)}
-
-
 # ---------------------------------------------------------------- point-evaluated planes
 PTS_CASES = [("density", ""), ("streams", ""), ("velocity", "x"), ("velocity", "z"), ("velocity", "magnitude"),
              ("dispersion", ""), ("divergence", ""), ("shear", "magnitude"), ("vorticity", "magnitude"), ("caustic", "")]
@@ -144,44 +141,57 @@ def read_plane(o):
     return np.fromfile(TMP / "plane.f64", dtype=np.float64).reshape(o["n0"], o["n1"])
 
 
+def map_quantity(a, field, comp):
+    """The map's quantity of a field's stored values: a dispersion tensor's trace, whether a cell holds a fold, a component or
+    the length of a vector."""
+    a = np.asarray(a).astype(np.int64 if field == "caustic" else float)
+    if field == "caustic":
+        return (a & 3 == 3).astype(float)
+    if field == "dispersion":
+        return a[..., 0] + a[..., 3] + a[..., 5] if a.ndim == 3 else a ** 2
+    if a.ndim == 3:
+        return a[..., "xyz".index(comp)] if comp in ("x", "y", "z") else np.sqrt((a ** 2).sum(axis=-1))
+    return a
+
+
+def in_blocks(a, side, most=False):
+    """a, or the means (most: the largest) over blocks that make at most 'side' of its longer side: values that there are
+    only, and the parts of blocks at its ends."""
+    f = -(-max(a.shape) // side)
+    b = [[a[i:i + f, j:j + f] for j in range(0, a.shape[1], f)] for i in range(0, a.shape[0], f)]
+    return np.array([[np.nan if np.isnan(x).all() else np.nanmax(x) if most else np.nanmean(x) for x in row] for row in b])
+
+
 def t_pts_planes():
     build()
-    import explore as E
-    o = outputs()["ps_output"]
+    from dtfelib.io import PointPlane
     side = SIMDIR / "hires_plane_y12.json"
+    pp = PointPlane(PREFIX, side, redshift=Z)
+    names = {"divergence": "velDiv", "shear": "velShear", "vorticity": "velVort"}
     for field, comp in PTS_CASES:
-        want, sd, f = E.pts_plane(o, side, field, comp)
+        want = map_quantity(pp.field(names.get(field, field)), field, comp)            # v = x: the map's rows
         got = ok({"op": "pts_plane", "output": str(PREFIX), "sidecar": str(side), "field": field, "component": comp,
-                  "python": True, "out": str(TMP / "plane.f64")})[0]
+                  "central": True, "out": str(TMP / "plane.f64")})[0]
         p = read_plane(got)
-        # Python's [u, v] = [z, x]; the grid's orientation is rows x, columns z
-        assert p.shape == want.T.shape, (field, p.shape, want.shape)
-        assert np.allclose(p, want.T, rtol=1e-12, atol=1e-12), (field, comp, np.abs(p - want.T).max())
+        assert p.shape == want.shape, (field, p.shape, want.shape)
+        assert np.allclose(p, want, rtol=1e-12, atol=1e-12), (field, comp, np.abs(p - want).max())
         g = got["geom"]
-        assert g["rest"] == [0, 2] and g["axis"] == 1 and g["n0"] == PLANE["nv"] and g["n1"] == PLANE["nu"], g
-        assert sd["axis"] == "y" and g["factor"] == f, (g, f)
-    # a field the plane lacks: refused by both
+        assert g["rest"] == [0, 2] and g["axis"] == 1 and g["n0"] == PLANE["nv"] and g["n1"] == PLANE["nu"] and g["factor"] == 1, g
+    # a field the plane lacks: refused
     os.rename(str(PREFIX) + ".pts_velGrad", str(PREFIX) + ".pts_velGrad.off")
     try:
-        try:
-            E.pts_plane(o, side, "divergence", "")
-            raise AssertionError("python made it")
-        except ValueError:
-            pass
-        got = hires({"op": "pts_plane", "output": str(PREFIX), "sidecar": str(side), "field": "divergence",
-                     "python": True})[0]
+        got = hires({"op": "pts_plane", "output": str(PREFIX), "sidecar": str(side), "field": "divergence"})[0]
         assert got.get("error"), got
     finally:
         os.rename(str(PREFIX) + ".pts_velGrad.off", str(PREFIX) + ".pts_velGrad")
 
 
 def t_pts_slab_blocks():
-    """Choice 41: the mean over the sampling planes; choice 44: partial edge blocks kept."""
+    """the mean over the sampling planes; partial edge blocks kept."""
     build()
     from dtfelib.io import PointPlane
-    o = outputs()["ps_output"]
     side = SIMDIR / "hires_plane_y12.json"
-    pp = PointPlane(o.root, side, redshift=o.redshift, project="slab")
+    pp = PointPlane(PREFIX, side, redshift=Z, project="slab")
     for field, name in (("density", "density"), ("velocity", "velocity")):
         want = pp.field(name)
         if field == "velocity":
@@ -193,30 +203,20 @@ def t_pts_slab_blocks():
     central = ok({"op": "pts_plane", "output": str(PREFIX), "sidecar": str(side), "field": "density",
                   "central": True, "out": str(TMP / "plane.f64")})[0]
     assert not central["geom"]["slab"]
-    assert np.allclose(read_plane(central), PointPlane(o.root, side, redshift=o.redshift).field("density"), rtol=1e-12)
+    assert np.allclose(read_plane(central), PointPlane(PREFIX, side, redshift=Z).field("density"), rtol=1e-12)
     # blocks of 4 over 10 x 12 cells: 3 x 3, the last row and column of blocks the mean of what they hold
     got = ok({"op": "pts_plane", "output": str(PREFIX), "sidecar": str(side), "field": "density", "max_side": 3,
               "out": str(TMP / "plane.f64")})[0]
-    full = pp.field("density")                       # rows x (10), columns z (12)
     p = read_plane(got)
     assert p.shape == (3, 3) and got["geom"]["factor"] == 4, (p.shape, got["geom"])
-    for R in range(3):
-        for C in range(3):
-            assert np.isclose(p[R, C], full[4 * R:4 * R + 4, 4 * C:4 * C + 4].mean(), rtol=1e-12), (R, C)
-    py = ok({"op": "pts_plane", "output": str(PREFIX), "sidecar": str(side), "field": "density", "max_side": 3,
-             "python": True, "out": str(TMP / "plane.f64")})[0]
-    assert (py["n0"], py["n1"]) == (2, 3), py          # the launcher dropped the partial row of blocks
+    assert np.allclose(p, in_blocks(pp.field("density"), 3), rtol=1e-12), p
 
 
 def t_pts_list():
     build()
-    import grids as G
-    o = outputs()["ps_output"]
-    want = [str(s) for _lab, s in G.find_pts_planes(o)]
-    got = ok({"op": "pts_list", "output": str(PREFIX), "python": True})[0]
-    assert [e["sidecar"] for e in got["planes"]] == want and len(want) == 2, (got, want)
     plain = ok({"op": "pts_list", "output": str(PREFIX)})[0]          # no record: the size matches
-    assert len(plain["planes"]) == 2 and plain["points_file"] is None, plain
+    assert [Path(e["sidecar"]).name for e in plain["planes"]] == ["pointeval_plane_x.json", "hires_plane_y12.json"], plain
+    assert plain["points_file"] is None, plain
     bin_ = SIMDIR / "hires_plane_y12.bin"
     bin_.write_bytes(b"\0" * 24)
     old = time.time() - 3600
@@ -247,69 +247,63 @@ def stack_data(name):
     return "stack:" + str(SNAPDIR / name)
 
 
+def cut(st, field, comp, axis, k):
+    """The map's plane of a stack at cell k of an axis: rows the first of the plane's axes, slices not written NaN."""
+    from dtfelib.pointstack import AXES
+    name = {"dispersion": "dispTrace", "divergence": "velDiv"}.get(field, field)
+    own, u = AXES[st.axis], AXES[st.side["u_axis"]]
+    if axis == own:                                                            # (rows v, columns u)
+        a, rows = map_quantity(st.slice(name, k), field, comp), 3 - own - u
+    else:                                                                      # (rows the slices)
+        a, rows = map_quantity(st.column(name, k) if axis == u else st.row(name, k), field, comp), own
+        a[~st.done()] = np.nan
+    return a if rows == min({0, 1, 2} - {axis}) else a.T
+
+
 def t_stack_planes():
     build()
-    import explore_stack as XS
     from dtfelib import pointstack as PS
-    # FOUND: the launcher's cut at fixed u without a column copy writes NaN into a read-only memory map (a float32
-    # field's plane crashes there); the port reads into its own array. Python's planes made with a copy here.
-    orig = XS._to_map
-    XS._to_map = lambda arr, field, component: np.array(orig(arr, field, component), copy=True)
+    planes = 0
     for name in ("pointeval_stack_x", "exact_stack_y"):
         data = stack_data(name)
-        st = XS.open_stack(data)
+        st = PS.PointStack(SNAPDIR / name)
         own = PS.AXES[st.axis]
-        u_ax, v_ax = PS.AXES[st.side["u_axis"]], PS.AXES[st.side["v_axis"]]
-        done = st.done()
-        for a in range(3):
-            n = XS.cells(data, a)
+        cells = {own: st.slices, PS.AXES[st.side["u_axis"]]: st.nu, PS.AXES[st.side["v_axis"]]: st.nv}
+        for a, n in cells.items():
             for k in sorted({0, 1, n // 2, n - 1}):
-                if a == own and not done[k]:
+                if a == own and not st.done()[k]:
                     continue
                 for field, comp in STACK_CASES:
+                    whole = cut(st, field, comp, a, k)
                     for side in (4096, 7):
-                        want, _sd, f = XS.plane(data, k, field, comp, axis=a, max_side=side)
                         got = ok({"op": "stack_plane", "data": data, "k": k, "field": field, "component": comp,
-                                  "axis": a, "max_side": side, "python": True, "out": str(TMP / "plane.f64")})[0]
-                        p = read_plane(got)
-                        w = want.T if a == own and u_ax > v_ax else want
-                        assert p.shape == w.shape, (name, a, k, field, p.shape, w.shape)
-                        assert np.allclose(p, w, rtol=3e-7, atol=0, equal_nan=True), \
-                            (name, a, k, field, comp, np.nanmax(np.abs(p - w)))
-                        g = got["geom"]
-                        assert g["factor"] == f
-        # an unwritten slice, a field it lacks: refused by both
-        bad = int(np.flatnonzero(~done)[0])
+                                  "axis": a, "max_side": side, "out": str(TMP / "plane.f64")})[0]
+                        p, want = read_plane(got), in_blocks(whole, side, field == "caustic")
+                        assert p.shape == want.shape, (name, a, k, field, p.shape, want.shape)
+                        assert np.allclose(p, want, rtol=3e-7, atol=2e-7 * np.nanmax(np.abs(whole)), equal_nan=True), \
+                            (name, a, k, field, comp, np.nanmax(np.abs(p - want)))
+                        assert got["geom"]["factor"] == -(-max(whole.shape) // side)
+                        planes += 1
+        # an unwritten slice, a field it lacks, a slice past its end: refused
+        bad = int(np.flatnonzero(~st.done())[0])
         for kw in ({"k": bad, "field": "density"}, {"k": 0, "field": "shear"}, {"k": 99, "field": "density"}):
-            try:
-                XS.plane(data, kw["k"], kw["field"], "", axis=own)
-                raise AssertionError("python made it")
-            except ValueError:
-                pass
-            got = hires(dict(kw, op="stack_plane", data=data, axis=own, python=True))[0]
+            got = hires(dict(kw, op="stack_plane", data=data, axis=own))[0]
             assert got.get("error"), got
+    return f"{planes} planes"
 
 
 def t_stack_places():
     build()
-    import explore_stack as XS
-    o = outputs()["ps_output"]
+    places = {}
     for name in ("pointeval_stack_x", "exact_stack_y"):
-        data = stack_data(name)
         for a in range(3):
-            n = XS.cells(data, a)
+            n = ok({"op": "stack_pos", "data": stack_data(name), "axis": a, "k": 0})[0]["cells"]
             for k in (0, n // 3, n - 1):
-                pos = 3.7 + 5.1 * k
-                got = ok({"op": "stack_pos", "data": data, "axis": a, "k": k, "pos": pos, "index": (k * 5) % N,
-                          "output": str(PREFIX)})[0]
-                want = {"axis_of": XS.axis_of(data), "cells": n, "position": XS.position(data, k, a),
-                        "fraction": XS.fraction(data, k, a), "index_at": XS.index_at(data, pos, a),
-                        "grid_index": XS.grid_index(o, data, k, a), "stack_index": XS.stack_index(o, data, (k * 5) % N, a)}
-                for key, v in want.items():
-                    assert np.isclose(got[key], v, rtol=1e-15, atol=0), (name, a, k, key, got[key], v)
-    want = XS.entries(outputs()["ps_output"])
+                places[f"{name} {'xyz'[a]} {k}"] = ok({"op": "stack_pos", "data": stack_data(name), "axis": a, "k": k, "pos": 3.7 + 5.1 * k,
+                                                       "index": (k * 5) % N, "output": str(PREFIX)})[0]
+    answers.hold("places", places)
     got = ok({"op": "stack_list", "output": str(PREFIX)})[0]["stacks"]
-    assert [data for _, data in got] == [data for _, data in want] and len(want) == 2, (got, want)
+    assert [data for _, data in got] == [stack_data("exact_stack_y"), stack_data("pointeval_stack_x")], got
 
 
 def t_words():
@@ -352,18 +346,16 @@ def t_words():
 
 
 def t_stack_reviewed():
-    """Choice 38: a cut keeps its true cell shape; choice 40: a range sampled through the stack; a column copy."""
+    """a cut keeps its true cell shape; a range sampled through the stack; a column copy."""
     build()
-    import explore_stack as XS
+    from dtfelib.pointstack import PointStack
     data = stack_data("exact_stack_y")              # y-stack: slices 2 Mpc thick, u = z 40/18 Mpc, v = x 40/12 Mpc
-    want, sd, _f = XS.plane(data, 4, "density", "", axis=0)       # a cut at fixed x (v): rows y (slices), cols z
     got = ok({"op": "stack_plane", "data": data, "k": 4, "field": "density", "axis": 0,
               "out": str(TMP / "plane.f64")})[0]
     p = read_plane(got)
     assert p.shape == (7, 18), p.shape                # no repeated rows: 7 slices x 18
-    assert want.shape[1] == 18 and want.shape[0] in (7, 7 * round(2.0 / (40 / 18))), want.shape
     assert np.isclose(got["geom"]["aspect"], (40 / 18) / 2.0), got["geom"]
-    assert np.allclose(p, want[:: want.shape[0] // 7], rtol=3e-7, equal_nan=True)
+    assert np.allclose(p, cut(PointStack(SNAPDIR / "exact_stack_y"), "density", "", 0, 4), rtol=3e-7, equal_nan=True)
     r = ok({"op": "stack_range", "data": data, "field": "density", "log": True})[0]["range"]
     assert r is not None and np.isfinite(r).all() and r[0] < r[1], r
     # the column copy: the same cut, from one contiguous read
@@ -376,8 +368,6 @@ def t_stack_reviewed():
     assert (path / "streams.u16.cols").is_file()
     after = ok({"op": "stack_plane", "data": data, "k": 5, "field": "streams", "axis": 1, "out": str(TMP / "plane.f64")})[0]
     assert np.array_equal(read_plane(after), a0, equal_nan=True)
-    vals = read_plane(after)
-    assert np.nanmax(vals) >= 65535 or True
 
 
 def app(*st, env=None, notes=False):
@@ -538,9 +528,9 @@ def t_qt_grid_part():
 
 
 def t_qt_preview():
-    """A stack scrolled faster than its planes are made (explore.py _stack_preview, _stack_draws): a plane not made
-    ahead shows its quick preview at once, the picture never steps back from the slider, the full plane replaces the
-    last preview, and the worker's shrunk picture and contour layer come with it."""
+    """A stack scrolled faster than its planes are made: a plane not made ahead shows its quick preview at once, the
+    picture never steps back from the slider, the full plane replaces the last preview, and the worker's shrunk
+    picture and contour layer come with it."""
     build()
     sx = stack_data("pointeval_stack_x")
     out = app({"set": {"field": "density"}}, {"set": {"hires": sx}}, {"set": {"axis": 0}}, {"set": {"contours": True}},
@@ -724,11 +714,11 @@ def t_from_explore():
 
 
 if __name__ == "__main__":
-    check("point-evaluated planes = explore.pts_plane (every field, y-plane turned to the grid's order)", t_pts_planes)
+    check("point-evaluated planes == numpy's from the files (every field, y-plane turned to the grid's order)", t_pts_planes)
     check("slab mean over the sampling planes (41), partial edge blocks (44)", t_pts_slab_blocks)
-    check("plane list: by size (python), the run's named plane (39), stale", t_pts_list)
-    check("stack planes = explore_stack.plane (every axis, field, block size; what is refused)", t_stack_planes)
-    check("stack places, indices, fractions", t_stack_places)
+    check("plane list: by size, the run's named plane (39), stale", t_pts_list)
+    check("stack planes == numpy's from the files (every axis, field, block size; what is refused)", t_stack_planes)
+    answers.check("stack places, indices, fractions", t_stack_places)
     words.check("what a hi-res slice is called in the menu and over the map, and why there is none", t_words)
     check("true cut shape (38), sampled range (40), column copy", t_stack_reviewed)
     check("the Qt tab: menu, stack along and across its axis, read-ahead, slab plane, Make column copy", t_qt)

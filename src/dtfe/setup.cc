@@ -37,7 +37,6 @@ static void runUnitsSetup(User_options &u, ParticleFacts const &facts)
         warning << "fixed-point units (run-wide): the unit of " << out << " lies outside 2^-120 .. 2^120; that grid "
                 << "keeps its per-batch or per-pass unit.\n" << MESSAGE::EndWarning;
     }
-#ifdef SCALAR
     // '--approx-phase-space-density' replaces each particle's scalar by f = rho g after this point (DTFE()'s
     // computeVelocitySpaceDensity, then the vertex loop after the tessellation, triangulation.cpp), so smax measured
     // the file's scalar, not the f the scalar grids sum: those two take no run-wide unit (has() false) and keep
@@ -48,8 +47,22 @@ static void runUnitsSetup(User_options &u, ParticleFacts const &facts)
         message << "fixed-point units (run-wide): the scalar and scalar gradient grids keep float sums "
                 << "('--approx-phase-space-density' sets the scalar to f = rho g later).\n" << MESSAGE::Flush;
     }
-#endif
 }
+
+#if NO_DIM==3
+// The peak of this run of N particles in partitions, as the tuner plans it without a look at them (0: it cannot tell)
+static double stdPartitionsNeed(User_options const &userOptions, size_t const N)
+{
+    User_options o = userOptions;
+    o.verboseLevel = 0;
+    o.tunePlanOnly = true;
+    o.updateEntries( N, false );
+    if ( o.averageDensity < Real(0.) ) o.averageDensity = Real(1.);   // (not known yet, and not the plan's)
+    runUnitsSetup( o, ParticleFacts() );
+    AutoTuneReport const report = autoTunePartitioning( o, N, false, nullptr );
+    return report.valid ? report.predicted : 0.;
+}
+#endif
 #endif
 
 

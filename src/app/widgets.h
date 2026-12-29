@@ -1,4 +1,4 @@
-// The app's own small widgets and widget helpers, as the launcher's (tests/reference/gui/app_widgets.py): the run tabs' choice
+// The app's own small widgets and widget helpers: the run tabs' choice
 // rows, folding groups, grey notes, the tick-box delegate and the form helpers. No moc: a widget's "signal" is a list
 // of callbacks (on_changed, on_opened).
 #pragma once
@@ -11,6 +11,7 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QStyledItemDelegate>
+#include <QTabWidget>
 #include <QWidget>
 
 #include <boost/json.hpp>
@@ -22,12 +23,12 @@ class QComboBox;
 class QFormLayout;
 class QGridLayout;
 class QHBoxLayout;
+class QVBoxLayout;
 class QLayout;
 class QLineEdit;
 class QListWidget;
 class QRadioButton;
 class QScrollArea;
-class QTabWidget;
 class QSettings;
 class QCheckBox;
 class QSpinBox;
@@ -39,7 +40,7 @@ class WrapRow;                                          // (wrap_row.h)
 using Callbacks = std::vector<std::function<void()>>;
 void emit_all(const Callbacks& cbs);
 
-inline constexpr int kGap = 2, kGroupMargin = 4, kIndent = 24, kSectionGap = 12, kWideComboPx = 300;
+inline constexpr int kWideComboPx = 300;
 inline constexpr const char* kOpenKey = "open_sections";
 // a section's state among those the settings keep, by its key; without settings: dflt
 bool section_open(QSettings* settings, const std::string& key, bool dflt);
@@ -47,6 +48,7 @@ void keep_section(QSettings* settings, const std::string& key, bool open);
 inline const int kGridPresets[] = {512, 1024, 2048, 4096};
 
 QLayout* flush(QLayout* layout);
+QVBoxLayout* boxes(QWidget* parent = nullptr);          // a page: its boxes under each other
 QGroupBox* group(const QString& title);                 // a titled group with a form (form_of)
 QFormLayout* form_of(QWidget* w);
 void set_tip(QWidget* w, const std::string& text);
@@ -74,6 +76,13 @@ QLabel* note(const QString& text = QString());
 QScrollArea* scroll(QWidget* inner);
 // only the page shown counts for the tab widget's size (otherwise its widest and tallest page's)
 void size_by_current_page(QTabWidget* tabs);
+// The pages of a tab bar in a box as high as the page shown (Qt's is as high as the highest)
+class PagesBox : public QTabWidget {
+public:
+    explicit PagesBox(QWidget* parent = nullptr);
+    bool hasHeightForWidth() const override { return true; }
+    int heightForWidth(int width) const override;
+};
 // a list as tall as its rows, from 'least' to 'most' rows (more scroll)
 void fit_rows(QListWidget* list, int least, int most);
 // the left panel's forms: the fields fill their row on every platform, and one too wide to stand beside its label goes
@@ -86,7 +95,7 @@ void forget_sizes(QWidget* root);
 QListWidget* checkable(QListWidget* view);
 void checkable_view(QWidget* view);                     // a list or table: CheckDelegate
 std::string state_text(int64_t chunks, bool merged, int64_t of = 0);      // of: how many chunks there are to be
-int64_t to_int(const QString& text);                    // _int: 0 when not a number
+int64_t to_int(const QString& text);                    // 0 when not a number
 
 // One choice among a few, as radio buttons in a row (or a column); the first ticked at the start.
 class ChoiceRadios : public QWidget {
@@ -115,7 +124,7 @@ private:
 // tooltip).
 class ElidedLabel : public QLabel {
 public:
-    explicit ElidedLabel(const QString& text = QString(), Qt::TextElideMode where = Qt::ElideRight);
+    explicit ElidedLabel(const QString& text = QString(), Qt::TextElideMode where = Qt::ElideRight, bool grey = true);
     void set_full_text(const QString& text);
     const QString& full_text() const { return full_; }
 
@@ -197,11 +206,10 @@ private:
     std::vector<boost::json::value> values_{nullptr};
 };
 
-// Draws the tick boxes of a checkable list or table itself (the native macOS style paints the current row's only).
+// The rows of a checkable list or table: its coloured ones greyed with the list
 class CheckDelegate : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
-    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
 
 protected:
     void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override;

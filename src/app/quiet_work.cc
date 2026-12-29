@@ -9,8 +9,9 @@
 #include <omp.h>
 #endif
 
-#include "../analysis/cancel.h"
-#include "../analysis/explore_slice.h"
+#include "../analysis/base/cancel.h"
+#include "../analysis/explore/work_turns.h"
+#include "../env_knobs.h"
 
 namespace lamina::app {
 
@@ -33,7 +34,7 @@ QuietWork::~QuietWork() {
 }
 
 void QuietWork::want(const std::string& owner, std::vector<Job> jobs, int rank, std::chrono::milliseconds rest) {
-    static const bool none = std::getenv("LAMINA_NO_QUIET_WORK") != nullptr;
+    static const bool none = Env::flag("LAMINA_NO_QUIET_WORK");
     if (none) return;
     {
         std::lock_guard<std::mutex> l(m_);
@@ -104,8 +105,7 @@ bool QuietWork::wait_idle(int ms) const {
 void QuietWork::run() {
     const lamina::explore::BackgroundWork background;    // (its passes let the maps being made go first)
 #ifdef _OPENMP
-    const char* e = std::getenv("LAMINA_QUIET_THREADS");
-    const int most = e && std::atoi(e) > 0 ? std::atoi(e) : std::min(kThreads, omp_get_num_procs() / 2);
+    const int asked = int(Env::integer("LAMINA_QUIET_THREADS", 0)), most = asked > 0 ? asked : std::min(kThreads, omp_get_num_procs() / 2);
     omp_set_num_threads(std::max(1, most));              // (this thread's own parallel regions only)
 #endif
     for (;;) {

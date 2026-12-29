@@ -1,5 +1,5 @@
 // What Explore's maps are computed with against the plain formulas in double precision: the circular line filters
-// (src/analysis/line_filter.h: smoothing, derivatives), the weighted sums of a grid's lines (line_sums.cc) and a
+// (src/analysis/base/line_filter.h: smoothing, derivatives), the weighted sums of a grid's lines (line_sums.cc) and a
 // field derived from a whole velocity grid at once (derived_cube.cc).
 #include <cmath>
 #include <cstdio>
@@ -10,9 +10,9 @@
 
 #include <omp.h>
 
-#include "derived_cube.h"
-#include "line_filter.h"
-#include "line_sums.h"
+#include "../src/analysis/explore/derived_cube.h"
+#include "../src/analysis/base/line_filter.h"
+#include "../src/analysis/base/line_sums.h"
 
 using namespace lamina;
 

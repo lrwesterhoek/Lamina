@@ -1,4 +1,4 @@
-"""Explore's two zoom presets (src/analysis/void_targets.cc, src/app/explore_preset_zooms.cc) on a small box made here:
+"""Explore's two zoom presets (src/analysis/explore/void_targets.cc, src/app/explore_preset_zooms.cc) on a small box made here:
   * Lowest wall between voids: the walls, their order, slice, angle and window from the table of 'lamina void-tree' with
     numpy; each wall's ratio on the grid itself, smoothed with numpy's FFT; the marks, the title and the line over the map,
     in a saved figure too; the buttons, another void chosen, another view, 'none' (all as before the preset);
@@ -10,12 +10,11 @@ Usage:  python3 tests/py_lamina_explore_targets_test.py      (exit 0 = pass; nee
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
 
-from _app_golden import plain_env
+from _app_golden import draw_figure, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_targets_", paths=("python", "tests"), mpl_agg=True))
@@ -346,7 +345,7 @@ def t_walls_fine():
 
 
 def t_walls_saved():
-    """The saved figure has the marks in Mpc, the title with the wall, and is drawn by python/plot/plot_explore_figure.py."""
+    """The saved figure has the marks in Mpc and the title with the wall; both of the marks' colours are in the picture."""
     out = bundle("wall_bundle")
     d = steps(pick("lowest_wall"), {"dump": True}, {"save_bundle": {"dir": str(out), "options": {}}})
     r = walls(table(ROOT))[0]
@@ -455,9 +454,7 @@ def bundle(name):
 
 
 def draw(name):
-    p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_explore_figure.py"), str(TMP / name), str(TMP / f"{name}.png")],
-                       capture_output=True, text=True, timeout=300)
-    assert p.returncode == 0, p.stderr[-2000:]
+    draw_figure(TMP, TMP / name, TMP / f"{name}.png")
     from PIL import Image
     return np.asarray(Image.open(TMP / f"{name}.png").convert("RGB")).astype(int)
 
@@ -531,7 +528,5 @@ def t_greyed():
 
 if __name__ == "__main__":
     for t in (t_walls, t_walls_undone, t_walls_follow, t_walls_corner, t_walls_fine, t_walls_saved, t_fold, t_fold_follows, t_remembered, t_greyed):
-        if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
-            continue
         check(t.__name__, t)
     raise SystemExit(summary())

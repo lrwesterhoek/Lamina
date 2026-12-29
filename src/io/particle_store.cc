@@ -208,7 +208,7 @@ static std::string particleStoreRefusal(User_options const &u)
     if ( not u.psStackFile.empty() or u.psPointValues ) return "a sweep of the box needs them all at hand";
     if ( u.psAnnihilation ) return "a sweep for the annihilation signal needs them all at hand";
     if ( u.interlace ) return "'--interlace' takes the particles twice";
-    if ( u.regionOn or u.poisson != 0 or u.randomSample >= Real(0.) or u.transformToRedshiftSpaceOn or u.redshiftConeOn )
+    if ( u.regionOn or u.poisson != 0 or u.randomSample >= Real(0.) or u.redshiftConeOn )
         return "the particles are selected or changed after they are read";
     if ( not u.readParticleData[0] ) return "no positions are read";
     bool scalars = not u.scalarDataset.empty();
@@ -283,11 +283,7 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     // what a copy holds
     I.unit = PosReal( u.MpcValue );
     I.lagUnit = u.MpcValue;
-#ifdef VELOCITY
     I.velocities = u.readParticleData[2];
-#else
-    I.velocities = false;
-#endif
     I.wide = false;
     for (auto const &s : I.segs)
     {
@@ -508,7 +504,6 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
             if ( I.lagFile >= 0 and not particlestore::writeAt( I.lagFile, reinterpret_cast<char const *>( lag.data() ), lag.size() * sizeof(Real), uint64_t( b->at ) * NO_DIM * sizeof(Real) ) )
             {
                 std::string const why = "The particle store cannot write to '" + I.dir + "': " + std::strerror( errno ) + ".";
-                in.stop();
                 if ( named ) throwError( why );
                 MESSAGE::Warning warning( userOptions->verboseLevel );
                 warning << why << " The particles are read into memory after all: expect swapping. '--particle-store DIR' names another folder." << MESSAGE::EndWarning;
@@ -799,7 +794,6 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
     };
     auto full = [&]()   // (nothing under way when this returns)
     {
-        in.stop();
         wrote();
         held = std::max( held, double( end ) );
         if ( keepLag ) { ::close( lagFile ); lagFile = -1; }   // (gives its room back: the next try writes it anew)
@@ -1007,10 +1001,8 @@ void PSParticleStore::load(int const pi, std::vector<Particle_data> *const wante
                 o.position( d ) = y;
             }
             for (int d = 0; d < NO_DIM; ++d) get( &o.lagrangianPosition( d ), sizeof(Real) );
-#ifdef VELOCITY
             if ( I.velocities )
                 for (int d = 0; d < NO_DIM; ++d) get( &o.velocity( d ), sizeof(Real) );
-#endif
             if ( I.masses ) get( &o.weight(), sizeof(Real) );
             else o.weight() = I.mass;
             if ( I.longIDs ) { uint64_t id; get( &id, 8 ); o.particleID() = I.minID + id; }

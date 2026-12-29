@@ -42,13 +42,12 @@
 #endif
 
 // --exact: analytic cell∩tet moments (vendored r3d, Powell & Abel 2015, in 3D; the
-// triangle clipper ps_clip2d.h in 2D; MY_SCALAR is not linear inside a tet, so it keeps the MC
-// loop -- rejected at parsing). r3d.h carries its own extern "C" guard.
-#if NO_DIM==3 && !defined(MY_SCALAR)
+// triangle clipper ps_clip2d.h in 2D). r3d.h carries its own extern "C" guard.
+#if NO_DIM==3
 #include "../../third_party/r3d/r3d.h"
 #include "exact_sweep.h"
 #include "exact_proj.h"
-#elif NO_DIM==2 && !defined(MY_SCALAR)
+#elif NO_DIM==2
 #include "ps_clip2d.h"
 #endif
 
@@ -430,22 +429,18 @@ static inline void avg1Normalize(Field &field, Avg1Grids const &grids, Real cons
     if (field.density)
         for (vector<Real>::iterator it=density->begin(); it!=density->end(); ++it)
             *it /= gridCellVolume;
-#ifdef VELOCITY
     if (field.velocity)
         for (vector< Pvector<Real,noVelComp> >::iterator it=velocity->begin(); it!=velocity->end(); ++it)
             *it /= gridCellVolume;
     if (field.velocity_gradient)
         for (vector< Pvector<Real,noGradComp> >::iterator it=velocity_gradient->begin(); it!=velocity_gradient->end(); ++it)
             *it /= gridCellVolume;
-#endif
-#ifdef SCALAR
     if (field.scalar)
         for (vector< Pvector<Real,noScalarComp> >::iterator it=scalar->begin(); it!=scalar->end(); ++it)
             *it /= gridCellVolume;
     if (field.scalar_gradient)
         for (vector< Pvector<Real,noScalarGradComp> >::iterator it=scalar_gradient->begin(); it!=scalar_gradient->end(); ++it)
             *it /= gridCellVolume;
-#endif
     if (field.momentum)
         for (Pvector<Real,noVelComp> &x : *grids.momentum) x /= gridCellVolume;
     if (field.density_gradient)
@@ -525,16 +520,13 @@ struct Avg1CpuCtx
     bool owns(int const th, int const gi) const { return nT == 1 or ( gi / slabW ) % nT == th; }
 };
 
-// TEST_PADDING: one cell's dummy flags and the calling thread's lists of the grid cells they flag (empty without it)
+// The padding test: one cell's dummy flags and the calling thread's lists of the grid cells they flag
 struct Avg1Dummy
 {
-#ifdef TEST_PADDING
     bool dummyNeighbors, dummyVertices;
     std::vector<size_t> *incompleteCells_d, *incompleteCells;
-#endif
 };
 
-#ifndef MY_SCALAR
 // A cell inside ONE grid cell (index): its centroid value times its volume, which is exact for the linear interpolant
 // (shared by the sampled and the exact average).
 static inline void avg1SingleCell(Avg1CpuCtx const &C, McCell &mc, Real posMatrixInverse[][NO_DIM], Real const cellVolume,
@@ -543,7 +535,6 @@ static inline void avg1SingleCell(Avg1CpuCtx const &C, McCell &mc, Real posMatri
     Field const &field = C.field;
     std::vector<Real>                             * const &density = C.grids.density;
     if (field.density) (*density)[index] += averageDensity(mc) * cellVolume;
-#ifdef VELOCITY
     std::vector< Pvector<Real,noVelComp> >        * const &velocity = C.grids.velocity;
     std::vector< Pvector<Real,noGradComp> >       * const &velocity_gradient = C.grids.velocity_gradient;
     if (field.velocity) (*velocity)[index] += averageVelocity(mc) * cellVolume;
@@ -553,8 +544,6 @@ static inline void avg1SingleCell(Avg1CpuCtx const &C, McCell &mc, Real posMatri
         velocityGrad( mc, posMatrixInverse, velGrad );
         (*velocity_gradient)[index] += velocityGradient(velGrad) * cellVolume;
     }
-#endif
-#ifdef SCALAR
     std::vector< Pvector<Real,noScalarComp> >     * const &scalar = C.grids.scalar;
     std::vector< Pvector<Real,noScalarGradComp> > * const &scalar_gradient = C.grids.scalar_gradient;
     if (field.scalar) (*scalar)[index] += averageScalar(mc) * cellVolume;
@@ -564,11 +553,8 @@ static inline void avg1SingleCell(Avg1CpuCtx const &C, McCell &mc, Real posMatri
         scalarGrad( mc, posMatrixInverse, sGrad );
         (*scalar_gradient)[index] += scalarGradient(sGrad) * cellVolume;
     }
-#endif
-#ifdef TEST_PADDING
     if ( dummy.dummyNeighbors ) updateDummyGridCells( index, dummy.incompleteCells_d );
     if ( dummy.dummyVertices ) updateDummyGridCells( index, dummy.incompleteCells );
-#endif
 }
 // The same for the exact average: its gradients in double (posInvD, matrixInverseDouble's), each share
 // narrowed once, then added by thread th into the run-wide words (Avg1Words) or, without them, into the Real grid.
@@ -584,7 +570,6 @@ static inline void avg1SingleCellExact(Avg1CpuCtx const &C, int const th, McCell
         if ( W and W->on[RU_DENSITY] ) W->add( th, RU_DENSITY, index, averageDensity(mc) * cellVolume );
         else (*density)[index] += averageDensity(mc) * cellVolume;
     }
-#ifdef VELOCITY
     std::vector< Pvector<Real,noVelComp> >        * const &velocity = C.grids.velocity;
     std::vector< Pvector<Real,noGradComp> >       * const &velocity_gradient = C.grids.velocity_gradient;
     if (field.velocity)
@@ -633,7 +618,6 @@ static inline void avg1SingleCellExact(Avg1CpuCtx const &C, int const th, McCell
             (*C.grids.momentum)[index] += pm;
     }
 #endif
-#endif
     if (field.density_gradient)
     {
         double densGrad[NO_DIM];
@@ -645,7 +629,6 @@ static inline void avg1SingleCellExact(Avg1CpuCtx const &C, int const th, McCell
         else
             (*C.grids.density_gradient)[index] += pd;
     }
-#ifdef SCALAR
     std::vector< Pvector<Real,noScalarComp> >     * const &scalar = C.grids.scalar;
     std::vector< Pvector<Real,noScalarGradComp> > * const &scalar_gradient = C.grids.scalar_gradient;
     if (field.scalar)
@@ -671,16 +654,12 @@ static inline void avg1SingleCellExact(Avg1CpuCtx const &C, int const th, McCell
         else
             (*scalar_gradient)[index] += pg;
     }
-#endif
-#ifdef TEST_PADDING
     if ( dummy.dummyNeighbors ) updateDummyGridCells( index, dummy.incompleteCells_d );
     if ( dummy.dummyVertices ) updateDummyGridCells( index, dummy.incompleteCells );
-#endif
 }
-#endif
 
 
-#if NO_DIM==3 && !defined(MY_SCALAR)
+#if NO_DIM==3
 // ----- exact volume average (--exact): analytic cell∩tet integration -----
 // The interpolant is LINEAR inside the tet, so the integral over each piece is the centroid value times the piece
 // volume (order-1 r3d moments; Powell & Abel 2015). The geometry is the grid frame's (GridFrame / TetFrame), the same
@@ -694,29 +673,21 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
     int const nT = C.nT;
     Avg1Words * const W = C.words;
     std::vector<Real>                             * const &density = C.grids.density;
-#ifdef VELOCITY
     std::vector< Pvector<Real,noVelComp> >        * const &velocity = C.grids.velocity;
     std::vector< Pvector<Real,noGradComp> >       * const &velocity_gradient = C.grids.velocity_gradient;
-#endif
-#ifdef SCALAR
     std::vector< Pvector<Real,noScalarComp> >     * const &scalar = C.grids.scalar;
     std::vector< Pvector<Real,noScalarGradComp> > * const &scalar_gradient = C.grids.scalar_gradient;
-#endif
     size_t index;
 
     double densGrad[NO_DIM];
     densityGradDouble( mc, posInvD, densGrad );
     double const dens0 = double( mc.v[0]->info().density() );
-#ifdef VELOCITY
     double velGrad[NO_DIM][noVelComp], vel0[noVelComp];
     velocityGradDouble( mc, posInvD, velGrad );
     for (size_t j = 0; j < noVelComp; ++j) vel0[j] = double( mc.v[0]->info().velocity(j) );
-#endif
-#ifdef SCALAR
     double sGrad[NO_DIM][noScalarComp], sc0[noScalarComp];
     scalarGradDouble( mc, posInvD, sGrad );
     for (size_t j = 0; j < noScalarComp; ++j) sc0[j] = double( mc.v[0]->info().myScalar()[j] );
-#endif
 
     r3d_rvec3 tv[NO_DIM+1];
     for (int d = 0; d < NO_DIM; ++d) tv[0].xyz[d] = 0.;
@@ -765,7 +736,6 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             else
                 (*density)[index] += Real( v * dV );
         }
-#ifdef VELOCITY
         if (field.velocity)
         {
             Pvector<Real,noVelComp> pv;
@@ -822,7 +792,6 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             else
                 (*C.grids.momentum)[index] += pm;
         }
-#endif
         if (field.density_gradient)   // (the density interpolant is continuous: the cell's integral is its pieces')
         {
             Pvector<Real,NO_DIM> pd;
@@ -832,7 +801,6 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             else
                 (*C.grids.density_gradient)[index] += pd;
         }
-#ifdef SCALAR
         if (field.scalar)
         {
             Pvector<Real,noScalarComp> ps;
@@ -859,11 +827,8 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             else
                 (*scalar_gradient)[index] += pg;
         }
-#endif
-#ifdef TEST_PADDING
         if ( dummy.dummyNeighbors ) updateDummyGridCells( index, dummy.incompleteCells_d );
         if ( dummy.dummyVertices ) updateDummyGridCells( index, dummy.incompleteCells );
-#endif
     };
     // 'momentum_a' integrates a product of two linear fields: the pieces' second moments too (the lower moments are
     // the same sums either way, so the other grids keep their bytes)
@@ -893,7 +858,7 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
                 piece( g, mom );
             } );
 }
-#elif NO_DIM==2 && !defined(MY_SCALAR)
+#elif NO_DIM==2
 // ----- exact area average (--exact), 2D: the same integral with the triangle clipped
 // against each cell by ps_clip2d.h (area and first moments: the centroid of each piece), in the grid frame
 // (TetFrame) with the gradients in double, and the shares into the run-wide words, as the 3D path -----
@@ -906,29 +871,21 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
     int const nT = C.nT;
     Avg1Words * const W = C.words;
     std::vector<Real>                             * const &density = C.grids.density;
-#ifdef VELOCITY
     std::vector< Pvector<Real,noVelComp> >        * const &velocity = C.grids.velocity;
     std::vector< Pvector<Real,noGradComp> >       * const &velocity_gradient = C.grids.velocity_gradient;
-#endif
-#ifdef SCALAR
     std::vector< Pvector<Real,noScalarComp> >     * const &scalar = C.grids.scalar;
     std::vector< Pvector<Real,noScalarGradComp> > * const &scalar_gradient = C.grids.scalar_gradient;
-#endif
     size_t index;
 
     double densGrad[NO_DIM];
     densityGradDouble( mc, posInvD, densGrad );
     double const dens0 = double( mc.v[0]->info().density() );
-#ifdef VELOCITY
     double velGrad[NO_DIM][noVelComp], vel0[noVelComp];
     velocityGradDouble( mc, posInvD, velGrad );
     for (size_t j = 0; j < noVelComp; ++j) vel0[j] = double( mc.v[0]->info().velocity(j) );
-#endif
-#ifdef SCALAR
     double sGrad[NO_DIM][noScalarComp], sc0[noScalarComp];
     scalarGradDouble( mc, posInvD, sGrad );
     for (size_t j = 0; j < noScalarComp; ++j) sc0[j] = double( mc.v[0]->info().myScalar()[j] );
-#endif
     double tri[3][2] = { {0., 0.},
                          {vertexMatrix[0][0], vertexMatrix[0][1]},
                          {vertexMatrix[1][0], vertexMatrix[1][1]} };
@@ -974,7 +931,6 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             else
                 (*density)[index] += Real( v * dV );
         }
-#ifdef VELOCITY
         if (field.velocity)
         {
             Pvector<Real,noVelComp> pv;
@@ -1000,8 +956,6 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             else
                 (*velocity_gradient)[index] += pg;
         }
-#endif
-#ifdef SCALAR
         if (field.scalar)
         {
             Pvector<Real,noScalarComp> ps;
@@ -1028,11 +982,8 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             else
                 (*scalar_gradient)[index] += pg;
         }
-#endif
-#ifdef TEST_PADDING
         if ( dummy.dummyNeighbors ) updateDummyGridCells( index, dummy.incompleteCells_d );
         if ( dummy.dummyVertices ) updateDummyGridCells( index, dummy.incompleteCells );
-#endif
     }
 }
 #endif  // exact average (3D r3d / 2D ps_clip2d)
@@ -1052,16 +1003,10 @@ static inline void avg1McTet(Avg1CpuCtx const &C, McCell &mc, double vertexMatri
     size_t * const &nGrid = C.nGrid;
     Real * const &dx = C.dx;
     std::vector<Real>                             * const &density = C.grids.density;
-#ifdef VELOCITY
     std::vector< Pvector<Real,noVelComp> >        * const &velocity = C.grids.velocity;
     std::vector< Pvector<Real,noGradComp> >       * const &velocity_gradient = C.grids.velocity_gradient;
-#endif
-#ifdef SCALAR
     std::vector< Pvector<Real,noScalarComp> >     * const &scalar = C.grids.scalar;
-#ifndef MY_SCALAR
     std::vector< Pvector<Real,noScalarGradComp> > * const &scalar_gradient = C.grids.scalar_gradient;
-#endif
-#endif
     size_t index;
 
     if ( randomPoints.size() < noRandomPoints )
@@ -1093,14 +1038,10 @@ static inline void avg1McTet(Avg1CpuCtx const &C, McCell &mc, double vertexMatri
 
     Real densGrad[NO_DIM];
     densityGrad( mc, posMatrixInverse, densGrad );
-#ifdef VELOCITY
     Real velGrad[NO_DIM][noVelComp];
     velocityGrad( mc, posMatrixInverse, velGrad );
-#endif
-#ifdef SCALAR
     Real sGrad[NO_DIM][noScalarComp];
     scalarGrad( mc, posMatrixInverse, sGrad );
-#endif
     for (size_t i=0; i<noRandomPoints; ++i) // scatter each sample point's field value into its grid cell
     {
         if constexpr ( Slabs )
@@ -1119,23 +1060,12 @@ static inline void avg1McTet(Avg1CpuCtx const &C, McCell &mc, double vertexMatri
         }
 
         if (field.density) (*density)[index] += densityValue(densGrad,base,evalPoint) * factor;
-#ifdef VELOCITY
         if (field.velocity) (*velocity)[index] += velocityValue(velGrad,base,evalPoint) * factor;
         if (field.velocity_gradient) (*velocity_gradient)[index] += velocityGradient(velGrad) * factor;
-#endif
-#ifdef SCALAR
-#ifdef MY_SCALAR
-        // the user's function (any C++, not linear) sees the sample itself; only linear fields are centred
-        (*scalar)[index] +=  customScalar(mc, posMatrixInverse, base, randomPoints[i]) * factor;
-#else
         if (field.scalar) (*scalar)[index] += scalarValue(sGrad,base,evalPoint) * factor;
         if (field.scalar_gradient) (*scalar_gradient)[index] += scalarGradient(sGrad) * factor;
-#endif
-#endif
-#ifdef TEST_PADDING
         if ( dummy.dummyNeighbors ) updateDummyGridCells( index, dummy.incompleteCells_d );
         if ( dummy.dummyVertices ) updateDummyGridCells( index, dummy.incompleteCells );
-#endif
     }
 }
 
@@ -1164,7 +1094,7 @@ static void avg1ForBlocks(int const threads, size_t const nBlocks, Work const &w
 }
 #endif
 
-#if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
+#if NO_DIM==3
 /* '--face-gradient': the cell average of the velocity gradient from the faces (Gauss; face_sweep.h), in the grid frame.
    Sums: gridSize x 9 ([j*3+i] = dv_j/dx_i). words (not null): fixed-point words at the face unit 2^-K (RU_FACE), each
    flux ONE integer added below the plane and subtracted above (a NaN or a flux beyond wordCap is dropped and counted:
@@ -1489,7 +1419,7 @@ void interpolateGrid_averaged_1(DT &dt,
         warning << "Because there are less than " << NO_DIM+1 << " vertices in the Delaunay triangulation there is no cell and hence there is no information that can be used to interpolate the fields to a grid. All field values will be initialized to 0.\n" << MESSAGE::EndWarning;
         return;
     }
-#if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
+#if NO_DIM==3
     // --face-gradient (the default): the face pass at the end supplies the velocity gradient and overwrites the
     // deposit's, so the deposit loops, which read this 'field', skip their per-tetrahedron gradient (9 of the 13
     // components of a velocity run). LAMINA_FACE_CHECK=1 keeps it: the check compares the two. The grids were zeroed
@@ -1510,10 +1440,8 @@ void interpolateGrid_averaged_1(DT &dt,
         for (int d=0; d<NO_DIM; ++d) v *= frame.dxG[d];
         gridCellVolume = Real(v);
     }
-#ifdef TEST_PADDING
     vector<size_t> incompleteCells_d;// grid cells with a dummy-point error in the density field
     vector<size_t> incompleteCells;  // grid cells with a dummy-point error in the other fields
-#endif
 
 
     // The Monte-Carlo average: every tetrahedron maps the first n entries of ONE shared Sobol table into itself. From
@@ -1550,23 +1478,17 @@ void interpolateGrid_averaged_1(DT &dt,
     // planes are dealt out in interleaved slabs of slabW planes; EVERY thread walks every Delaunay cell in order but
     // deposits only into its own slabs, so each grid cell gets its contributions in the single-threaded order:
     // bit-identical at any thread count. A thread skips a cell outside its slabs before the inverse and the clipping or
-    // sampling. MY_SCALAR keeps one thread: the user's scalar function is arbitrary C++, not assumed thread-safe.
-#ifdef MY_SCALAR
-    bool constexpr userScalar = true;
-#else
-    bool constexpr userScalar = false;
-#endif
-    int const nT = userScalar ? 1 : exactAverageThreads();
+    // sampling.
+    int const nT = exactAverageThreads();
     int const slabW = std::max( 1, int( nGrid[0] / size_t( 8 * nT ) ) );   // ~8 slabs per thread: the load balances
     if ( nT > 1 )
         message << ( exactAvg ? "(exact average on " : "(Monte-Carlo average on " ) << nT << " CPU threads, slabs of "
                 << slabW << " x planes) " << MESSAGE::Flush;
-    std::vector< std::vector<size_t> > incD( static_cast<size_t>( nT ) ), incF( static_cast<size_t>( nT ) );   // TEST_PADDING's flagged cells, per thread
+    std::vector< std::vector<size_t> > incD( static_cast<size_t>( nT ) ), incF( static_cast<size_t>( nT ) );   // the padding test's flagged cells, per thread
     // --exact: the run-wide words of the grids this loop deposits (Avg1Words; avg1RunWords says when), zeroed, 8 B per
     // component beside the Real grids until the loop's end.
     Avg1Words words;
     bool wordsOn = false;
-#ifndef MY_SCALAR
     if ( exactAvg and avg1RunWords( userOptions ) )
     {
         RunUnits const &ru = userOptions.runUnits;
@@ -1576,14 +1498,10 @@ void interpolateGrid_averaged_1(DT &dt,
         bool sel[RU_N] = { field.density, false, false, false, false };
         sel[RU_MOMENTUM] = field.momentum;
         sel[RU_DENSITY_GRADIENT] = field.density_gradient;
-#ifdef VELOCITY
         sel[RU_VELOCITY] = field.velocity;
         sel[RU_GRADIENT] = field.velocity_gradient;   // (off under the face default: the face pass supplies it)
-#endif
-#ifdef SCALAR
         sel[RU_SCALAR] = field.scalar;
         sel[RU_SCALAR_GRADIENT] = field.scalar_gradient;
-#endif
         for (int g = 0; g < RU_N; ++g)
         {
             if ( not sel[g] or not ru.has( g ) ) continue;
@@ -1610,7 +1528,6 @@ void interpolateGrid_averaged_1(DT &dt,
                   << ". Split the run into more partitions ('--partition')." << MESSAGE::EndError;
         }
     }
-#endif
     // the single-cell share's volume: canonicalTetVolume, the same whatever CGAL's labelling of the cell, where the
     // exact sums take the run-wide words; CGAL's for the Monte-Carlo average and the sample count
     bool const canonicalVolumes = exactAvg and avg1RunWords( userOptions );
@@ -1660,11 +1577,7 @@ void interpolateGrid_averaged_1(DT &dt,
         }
 
 
-#ifdef TEST_PADDING
         Avg1Dummy const dummy{ hasDummyNeighbor( itC ), hasDummyVertex( itC ), &incompleteCells_d, &incompleteCells };
-#else
-        Avg1Dummy const dummy{};
-#endif
 
 
         McCell mc = mcVertexOrder( itC );   // vertex order (base = mc.v[0]): the hashed one
@@ -1730,7 +1643,6 @@ void interpolateGrid_averaged_1(DT &dt,
         }
 
         Real cellVolume = volume( dt, itC );
-#ifndef MY_SCALAR
         // --exact: the inverse and the gradients in double and the grid frame's windows. A cell
         // inside one grid cell adds its centroid value times its volume (exact for the linear interpolant); the others
         // the analytic cell∩tet (3D r3d) / cell∩triangle (2D ps_clip2d) integration.
@@ -1749,19 +1661,16 @@ void interpolateGrid_averaged_1(DT &dt,
                 avg1ExactTet( cpu, th, mc, vertexMatrix, tf, frame, posInvD, dummy );
             continue;
         }
-#endif
         Real posMatrixInverse[NO_DIM][NO_DIM];  // inverse vertex position-difference matrix
         if ( not mcSlabs )   // (avg1McTet<true> inverts it for a cell with a sample of this thread's only)
             matrixInverse( vertexMatrix, posMatrixInverse );
 
         // cell fits in one grid cell -> add its centroid value times volume, no MC sampling needed
-#ifndef MY_SCALAR
         if ( single and isGridCellIndex( baseGridCell, nGrid, &index ) )
         {
             avg1SingleCell( cpu, mc, posMatrixInverse, cellVolume, index, dummy );
             continue;
         }
-#endif
 
 
         // cell spans multiple grid cells -> MC-sample inside it
@@ -1798,13 +1707,11 @@ void interpolateGrid_averaged_1(DT &dt,
         cpuLoop( 0, incD[0], incF[0] );
         for (std::thread &x : pool) x.join();
     }
-#ifdef TEST_PADDING
     for (int th = 0; th < nT; ++th)   // (showCellsContainingDummyPoints sorts and de-duplicates them)
     {
         incompleteCells_d.insert( incompleteCells_d.end(), incD[size_t(th)].begin(), incD[size_t(th)].end() );
         incompleteCells.insert( incompleteCells.end(), incF[size_t(th)].begin(), incF[size_t(th)].end() );
     }
-#endif
     // the run-wide words into the Real grids, before the face pass (whose LAMINA_FACE_CHECK reads the deposit's
     // gradient): the threads' carry lists summed, then every component rounded once (fixed_units.h fxToReal) and
     // assigned (the loop added nothing to these grids). The words are freed here.
@@ -1817,14 +1724,10 @@ void interpolateGrid_averaged_1(DT &dt,
         for (int g = 0; g < RU_N; ++g)
             if ( words.on[g] ) fxCarryFinish( words.f[g], words.lists[g], what[g] );
         if ( words.on[RU_DENSITY] ) fxToRealGrid( words.f[RU_DENSITY], density->data(), gridSize );
-#ifdef VELOCITY
         if ( words.on[RU_VELOCITY] ) avg1WordsToGrid( words.f[RU_VELOCITY], *velocity );
         if ( words.on[RU_GRADIENT] ) avg1WordsToGrid( words.f[RU_GRADIENT], *velocity_gradient );
-#endif
-#ifdef SCALAR
         if ( words.on[RU_SCALAR] ) avg1WordsToGrid( words.f[RU_SCALAR], *scalar );
         if ( words.on[RU_SCALAR_GRADIENT] ) avg1WordsToGrid( words.f[RU_SCALAR_GRADIENT], *scalar_gradient );
-#endif
         if ( words.on[RU_MOMENTUM] ) avg1WordsToGrid( words.f[RU_MOMENTUM], *grids.momentum );
         if ( words.on[RU_DENSITY_GRADIENT] ) avg1WordsToGrid( words.f[RU_DENSITY_GRADIENT], *grids.density_gradient );
         for (FxWords &f : words.f)
@@ -1835,7 +1738,7 @@ void interpolateGrid_averaged_1(DT &dt,
     }
 
 
-#if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
+#if NO_DIM==3
     // --face-gradient: the velocity gradient's cell integrals from the faces (avg1FacePass) replace the deposit's;
     // LAMINA_FACE_CHECK=1 first compares them (one 'FACE-CHECK' line on stderr per call, i.e. per sub-domain)
     // (the run-wide words at the face unit, fixed_units.h RU_FACE, whatever the deposit; the double build sums in double)
@@ -1897,12 +1800,10 @@ void interpolateGrid_averaged_1(DT &dt,
     message << "100%\n" << MESSAGE::Flush;
     
     
-#ifdef TEST_PADDING
     if (field.density)
         showCellsContainingDummyPoints( &incompleteCells_d, userOptions, userOptions.outputFilename+"_density", "density" ); // report cells whose density may be wrong (incomplete tessellation)
     if ( field.velocity or field.velocity_gradient or field.scalar or field.scalar_gradient )
         showCellsContainingDummyPoints( &incompleteCells, userOptions, userOptions.outputFilename+"_fields", "fields" ); // report cells whose other fields may be wrong (incomplete tessellation)
-#endif
 }
 
 

@@ -18,11 +18,12 @@
 #include "../box.h"
 #include "../message.h"
 #include "../miscellaneous.h"
+#include "../interpolations.h"
+#include "triangulation.h"
 
 using namespace std;
 
 #include "triangulation_miscellaneous.h"
-#include "my_function.h"
 #include "padding_test.h"
 #include "field_computation.h"
 #include "ps_cell_filter.h"

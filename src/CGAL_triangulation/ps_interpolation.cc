@@ -58,9 +58,6 @@ void psFlatTetsTaken(long long &kept, long long &dropped, double &mass, bool res
     if ( reset ) psFlatMass = 0.;
 }
 
-// the TBB allocator's kept tessellation blocks back to the system (triangulation.cpp)
-void dtfeReleaseTessellationMemory();
-
 // Wall time of the phases inside 'field interpolation', in microseconds over every pass of the run; each pass prints its
 // own split and the run's totals so far.
 namespace {
@@ -468,9 +465,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     // psDeferNormalization leaves the moments un-normalized so they sum linearly across partitions (the mean is non-linear).
     bool const deferNorm = userOptions.psDeferNormalization;
     bool const needWeight = field.velocity || field.velocity_gradient || field.velocity_dispersion
-#ifdef SCALAR
                             || field.scalar || field.scalar_gradient
-#endif
                             ;
     // the moment normalizer sum(V_s): a grid of its own
     std::vector<Real> massWeight;
@@ -491,11 +486,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     // ---- the moment grids as fixed-point sums (see fxg above) ----
     // which grids this pass accumulates (ps_deposit_params.h PSFxGrid): MOMW is massWeight (the volume shares), DW
     // dispWeight, RM releasedMult
-#ifdef SCALAR
     bool const fxScalSel = field.scalar, fxSGradSel = field.scalar_gradient;
-#else
-    bool const fxScalSel = false, fxSGradSel = false;
-#endif
     bool const fxSel[PS_FX_N] = { haveVel, bool(field.velocity_dispersion), bool(field.velocity_gradient),
                                       needWeight, psExact, dispNeedsOwnWeight, dispNeedsOwnWeight,
                                       fxScalSel, fxSGradSel, !releasedMult.empty() };
@@ -633,9 +624,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     double accBytes = vecBytes(releasedMult) + vecBytes(exactMult) + vecBytes(dispWeight) + vecBytes(massWeight)
                     + vecBytes(dispVel) + vecBytes(quantities->density) + vecBytes(quantities->velocity)
                     + vecBytes(quantities->velocity_gradient) + vecBytes(quantities->velocity_dispersion);
-#ifdef SCALAR
     accBytes += vecBytes(quantities->scalar) + vecBytes(quantities->scalar_gradient);
-#endif
     // (the thread setup below -- slab binning, private copies -- is booked to the deposit it serves)
     lap( PS_PH_SETUP );
     int nDepThreads = 1;
@@ -1176,7 +1165,6 @@ void interpolateGrid_phaseSpace(DT &dt,
             }
 
             // Constant scalar gradient across this cell.
-    #ifdef SCALAR
             Real sGrad[NO_DIM][noScalarComp];
             if (fScalL || fSGradL)
             {
@@ -1186,7 +1174,6 @@ void interpolateGrid_phaseSpace(DT &dt,
                         temp[v][i] = cell->vertex(v+1)->info().myScalar()[i] - cell->vertex(0)->info().myScalar()[i];
                 matrixMultiplication<noScalarComp>(posMatInv, temp, sGrad);
             }
-    #endif
 
     #if NO_DIM==3
             if ( mapT )   // --ps-map: from the tetrahedron's edges (one too thin for it: its pieces below, mapCell)
@@ -1561,7 +1548,6 @@ void interpolateGrid_phaseSpace(DT &dt,
                                 for (size_t j = 0; j < noVelComp; ++j) fxAddL( PS_FX_DV, flatIdx*noVelComp + j, velBar[j] * massShare );
                             else dispVel[flatIdx] += velBar * massShare;
                         }
-    #ifdef SCALAR
                         if (fScalL)
                         {
                             // exact mean of the linear scalar profile (same construction as velBar)
@@ -1590,7 +1576,6 @@ void interpolateGrid_phaseSpace(DT &dt,
                                 for (size_t q = 0; q < noScalarGradComp; ++q) fxAddL( PS_FX_SG, flatIdx*noScalarGradComp + q, sgrad[q] * momShare );
                             else quantities->scalar_gradient[flatIdx] += sgrad * momShare;
                         }
-    #endif
                         psAddCount( streamCount[flatIdx], countAtomicL );   // raw tet-touch count -> '.tetTouch'
                         if ( fxWL[PS_FX_SV] ) fxAddL( PS_FX_SV, flatIdx, Real( m[0] / double(cellVolumeL) ) );
                         else if ( !mapped ) exactMult[flatIdx] += Real( m[0] / double(cellVolumeL) );   // exact multiplicity share
@@ -1852,7 +1837,6 @@ void interpolateGrid_phaseSpace(DT &dt,
                     else dispVel[flatIdx] += velVal * massShare;
                 }
 
-    #ifdef SCALAR
                 if (fScalL)
                 {
                     Pvector<Real,noScalarComp> scalarVal = cell->vertex(0)->info().myScalar();
@@ -1873,7 +1857,6 @@ void interpolateGrid_phaseSpace(DT &dt,
                         for (size_t q = 0; q < noScalarGradComp; ++q) fxAddL( PS_FX_SG, flatIdx*noScalarGradComp + q, sgrad[q] * momShare );
                     else quantities->scalar_gradient[flatIdx] += sgrad * momShare;
                 }
-    #endif
 
                 // the stream multiplicity (see streamCount): one count per real SAMPLE; a released
                 // tet (never sampled) adds its volume fraction; a sampled tet that caught no sample
@@ -2045,10 +2028,8 @@ void interpolateGrid_phaseSpace(DT &dt,
                     addInto( quantities->velocity, D.ownQ.velocity );
                     addInto( quantities->velocity_gradient, D.ownQ.velocity_gradient );
                     addInto( quantities->velocity_dispersion, D.ownQ.velocity_dispersion );
-#ifdef SCALAR
                     addInto( quantities->scalar, D.ownQ.scalar );
                     addInto( quantities->scalar_gradient, D.ownQ.scalar_gradient );
-#endif
                     addInto( releasedMult, D.ownReleasedMult ); addInto( exactMult, D.ownExactMult );
                     addInto( dispWeight, D.ownDispWeight );     addInto( dispVel, D.ownDispVel );
                     addInto( massWeight, D.ownMassWeight );

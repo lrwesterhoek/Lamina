@@ -192,10 +192,9 @@ def choice_type(flag: str, choices, internal: dict | None = None):
 
 
 # The void scripts' smoothing length fixed in Mpc, from the environment (the flag is --smooth-mpc). One reader
-# -- config.py at import, the cache inventory --, and the name for whoever strips it from a child's environment (the
-# Explore void outlines, plot_void_crossbox's workers: their smoothing is the command line's, never the shell's).
+# -- config.py at import, the cache inventory --, and the name for whoever strips it from a child's environment
+# (plot_void_crossbox's workers: their smoothing is the command line's, never the shell's).
 SMOOTH_MPC_ENV = "LAMINA_SMOOTH_MPC"
-SMOOTH_MPC_ENV_NAMES = (SMOOTH_MPC_ENV,)     # that one name as a tuple (the Explore void outlines strip each)
 
 
 def smooth_mpc_env(environ=None) -> str:

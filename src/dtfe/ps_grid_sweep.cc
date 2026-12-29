@@ -319,7 +319,7 @@ static bool psGridSweepTakes(User_options &u, std::string &why)
     else if ( not u.tessellationCacheDir.empty() ) why = "it keeps no tessellation";
     else if ( others.selected() ) why = "it has the density, the velocity and the velocity's gradients alone";
     else if ( u.psFlatTets ) why = "it has no place for the tetrahedra of '--ps-flat-tets'";
-    else if ( window and u.psTetTouchOut() ) why = "a window's '.tetTouch' counts tetrahedra cell by cell; '--ps-no-diagnostics' leaves it out";
+    else if ( u.psTetTouchOut() ) why = "the '.tetTouch' of '--ps-diagnostics' counts tetrahedra cell by cell";
     else if ( not flat ) why = "an option needs the partitions' own ways";
     return why.empty();
 }
@@ -362,8 +362,8 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
     std::string budgetIs;
     double const budget = autoTuneBudget( autoTunePhysicalRAM(), budgetIs );
     S.sample = sample;
-    auto const reach = S.reach();
     S.a = x0; S.end = x0 + nx; S.b = S.end + S.faces;          // (one more plane for the faces above the last)
+    auto const reach = S.reach();
     S.listTasks( reach );
     long const G = PSGridSweep::G, planes = Env::integer( "LAMINA_STACK_PLANES", 0 );
     long const asked = planes < 16 ? 0 : std::max( ( planes + G - 1 ) / G * G, S.faces ? 24L : 16L );      // (fewer leave a tetrahedron no room: 'tall')

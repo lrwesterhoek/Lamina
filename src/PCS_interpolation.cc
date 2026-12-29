@@ -31,7 +31,6 @@
 
 
 #include <vector>
-#include <list>
 #include <string>
 #include <cmath>
 
@@ -71,8 +70,7 @@ void PCS_interpolation(vector<Particle_data> *particles,
 
 
 // PCS kernel policy for the shared engine. Kernel W(x) = (1/6)(4-6x^2+3|x|^3) for |x|<1,
-// (1/6)(2-|x|)^3 for 1<=|x|<2, else 0; support radius 2, so 4 cells per dimension. Boundary
-// particles use the same weights with out-of-grid cells clipped (clipStencil, the engine).
+// (1/6)(2-|x|)^3 for 1<=|x|<2, else 0; support radius 2, so 4 cells per dimension.
 struct PCS_kernel
 {
     static int const STENCIL = 4;
@@ -99,12 +97,6 @@ struct PCS_kernel
         weight[1] = one_sixth * (Real(4.) - Real(6.) * d1 * d1 + Real(3.) * d1 * d1 * d1);
         weight[2] = one_sixth * (Real(4.) - Real(6.) * d2 * d2 + Real(3.) * d2 * d2 * d2);
         weight[3] = one_sixth * (Real(2.) - d3) * (Real(2.) - d3) * (Real(2.) - d3);
-    }
-
-    static void boundaryCells( int tempInt, Real temp, size_t nGridJ, int /*j*/,
-                               int cell[4], Real weight[4], int &cellCount )
-    {
-        clipStencil<PCS_kernel>( tempInt, temp, nGridJ, cell, weight, cellCount );
     }
 };
 

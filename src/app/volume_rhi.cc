@@ -3,6 +3,7 @@
 
 #include "metal_pool.h"
 #include "scene_rhi.h"
+#include "../env_knobs.h"
 
 #include <QByteArray>
 #include <QGuiApplication>
@@ -104,7 +105,7 @@ layout(std140, binding = 0) uniform March {
     vec4 nb;      // blocks along axes 0, 1, 2; w: the step (Mpc)
     vec4 view;    // the view's pixels per picture pixel; z: a ray ends once this opaque; w: masked
     vec4 opts;    // transparent levels c0..c1; z: shade; w: jitter
-    vec4 sinfo;   // choice 49: x the surfaces' count; y: a region (choice 50); z: cells per region block
+    vec4 sinfo;   // x the surfaces' count; y: a region; z: cells per region block
     vec4 sreg;    // the region's blocks along axes 0, 1, 2
     vec4 slev[2]; // the surfaces' level positions
     vec4 scol[8]; // their straight colours and opacities
@@ -214,7 +215,7 @@ void main() {
         float g;
         float lv = levelAt(P, inv, g);
         if (g <= 0.002) { have = false; continue; }
-        if (ns > 0 && have) {                  // choice 49: the surfaces crossed since the last sample, in order
+        if (ns > 0 && have) {                  // the surfaces crossed since the last sample, in order
             float lastf = -1.0;
             for (int it = 0; it < ns; ++it) {
                 float best = 2.0;
@@ -239,7 +240,7 @@ void main() {
                 }
                 float fc = va != vb ? fa + (fb - fa) * (va / (va - vb)) : 0.5 * (fa + fb);
                 vec3 Pc = Pp + fc * (P - Pp);
-                if (rf > 0.0) {                // choice 50: only inside the void's basin
+                if (rf > 0.0) {                // only inside the void's basin
                     ivec3 rb = clamp(ivec3(floor(Pc / rf)), ivec3(0), ivec3(u.sreg.xyz) - 1);
                     if (texelFetch(reg, rb.zyx, 0).r < 0.5) continue;
                 }
@@ -265,7 +266,7 @@ void main() {
         if (e.a <= 0.0) continue;
         float a = e.a >= 1.0 ? 1.0 : 1.0 - pow(1.0 - e.a, k);
         float sh = 1.0;
-        if (u.opts.z > 0.5) {                  // choice 47: the level's gradient (per Mpc) against the ray
+        if (u.opts.z > 0.5) {                  // the level's gradient (per Mpc) against the ray
             float gg;
             vec3 gr = vec3(levelAt(P + vec3(1.0, 0.0, 0.0), inv, gg) - levelAt(P - vec3(1.0, 0.0, 0.0), inv, gg),
                            levelAt(P + vec3(0.0, 1.0, 0.0), inv, gg) - levelAt(P - vec3(0.0, 1.0, 0.0), inv, gg),
@@ -356,7 +357,7 @@ struct VolumeGpu::Impl {
     QRhiSampler* nearest = nullptr;
     QRhiBuffer* ubuf = nullptr;
     QRhiTexture* lut = nullptr;
-    QRhiTexture* regt = nullptr;             // the surfaces' region (choice 50): its blocks, or 1 x 1 x 1 inside
+    QRhiTexture* regt = nullptr;             // the surfaces' region: its blocks, or 1 x 1 x 1 inside
     vol::Surfaces surfaces;
     bool reg_dirty = true;
     vol::MarchTable table;
@@ -552,10 +553,7 @@ struct VolumeGpu::Impl {
 
 namespace {
 std::string env_rhi() {
-    const char* e = std::getenv("LAMINA_RHI");
-    std::string s = e ? e : "";
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    return s;
+    return Env::lower(Env::text("LAMINA_RHI").c_str());
 }
 
 // the backends tried, in turn
@@ -759,7 +757,7 @@ void VolumeGpu::begin_upload(std::shared_ptr<const vol::Prepared> p) {
             d->made_half = h, d->made_half_shape = hs, d->made_half_occ = std::move(hocc), d->made_half_nb = hnb;
             d->made_half_masked = hmask;
             d->made = true;
-        } catch (const vol::Cancelled&) {
+        } catch (const lamina::Cancelled&) {
         } catch (const std::exception&) {
             std::lock_guard<std::mutex> l(d->made_lock);
             d->made = true;                  // no half; the blocks are missing too: upload_step says so
@@ -986,7 +984,7 @@ QImage VolumeGpu::render_scene(const view3d::Camera& cam, const view3d::V3& lo, 
         return img;
     } catch (const GpuLost&) {
         throw;
-    } catch (const vol::Cancelled&) {
+    } catch (const lamina::Cancelled&) {
         throw;
     } catch (const std::exception& e) {
         d->scenes.reset();

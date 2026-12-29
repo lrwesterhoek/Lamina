@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the additions of ./lamina halos (src/analysis/tool_halos.cc, halo_env.cc) on the synthetic simulation of
+"""Tests for the additions of ./lamina halos (src/analysis/tools/tool_halos.cc, halo_env.cc) on the synthetic simulation of
 tests/_halo_sim.py (grids at two snapshots of the branches, particles in FoF-group order whose groups are ellipsoids
 1.7 : 1 : 0.55 turned at random), against Python's own numbers:
   * --env-smooth: the density smoothed by scipy's Gaussian (periodic) on each radius, trilinear at the halo, at every

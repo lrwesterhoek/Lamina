@@ -13,10 +13,10 @@
 #include <QTabWidget>
 
 #include "job_tabs.h"
-#include "../analysis/jobs_detail.h"
-#include "../analysis/launcher_text.h"
-#include "../analysis/run_layout.h"
-#include "../analysis/util.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/jobs/launcher_text.h"
+#include "../analysis/runs/run_layout.h"
+#include "../analysis/base/util.h"
 #include "twin_dialog.h"
 #include "widgets.h"
 

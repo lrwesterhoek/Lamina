@@ -18,10 +18,12 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
-#include "../analysis/runlog.h"
-#include "../analysis/util.h"
-#include "../analysis/zoom_ics.h"
+#include "../analysis/runs/runlog.h"
+#include "../analysis/base/util.h"
+#include "../analysis/sim/zoom_ics.h"
+#include "app_style.h"
 #include "widgets.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -37,7 +39,6 @@ std::string text_of(const char* f, double v) {
     std::snprintf(b, sizeof b, f, v);
     return b;
 }
-std::string name_of(const std::string& folder) { return fs::path(folder).filename().generic_string(); }
 }  // namespace
 
 ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std::string& twin)
@@ -57,7 +58,7 @@ ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std:
         const QString d = QFileDialog::getExistingDirectory(this, "A finished run's folder", twin_->currentData().toString());
         if (!d.isEmpty()) choose_twin(ss(d));
     });
-    auto* tr = new QHBoxLayout;
+    auto* tr = beside();
     tr->addWidget(twin_, 1);
     tr->addWidget(other);
     f->addRow("Simulation", tr);
@@ -84,9 +85,9 @@ ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std:
                         [this] { find_clusters(); });
     table_note_ = note();
     table_note_->setObjectName("found_clusters");
-    auto* cl = new QVBoxLayout;
+    auto* cl = below();
     cl->addWidget(table_, 1);
-    auto* under = new QHBoxLayout;
+    auto* under = beside();
     under->addWidget(find_);
     under->addWidget(table_note_, 1);
     cl->addLayout(under);
@@ -121,8 +122,9 @@ ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std:
     path_row(f, "Folder", folder_, [this] { return QFileDialog::getExistingDirectory(this, "The zoom's folder", folder_->text()); });
     needs_ = new RowText("needs");
     estimate_ = make_button("estimate", "Work it out", "", [this] { estimate(); });
-    auto* nr = new QHBoxLayout;
-    nr->addWidget(estimate_, 0, Qt::AlignTop);
+    auto* nr = new WrapRow;
+    nr->addWidget(estimate_);
+    nr->join();
     nr->addWidget(needs_, 1);
     f->addRow("Needs", nr);
     ask_ = new Ask(this);
@@ -154,7 +156,7 @@ void ZoomDialog::end_search() {
 void ZoomDialog::drop_estimate() {
     if (estimating_) ask_->stop(), estimating_ = false;
     refused_ = false;
-    needs_->set("");
+    needs_->say("");
 }
 
 std::string ZoomDialog::twin() const { return ss(twin_->currentData().toString()); }
@@ -302,7 +304,7 @@ void ZoomDialog::estimate() {
     a.erase(a.begin());
     a.push_back("--write-only");
     refused_ = false;
-    needs_->set("Working it out…");
+    needs_->say("Working it out…");
     estimating_ = true;
     ask_->start(a, [this](int code, const std::string&, const QString& err) {
         estimating_ = false;
@@ -310,7 +312,7 @@ void ZoomDialog::estimate() {
         // (the line on the region and its lattice sites is for the log)
         QStringList l = err.split('\n');
         l.removeIf([](const QString& s) { return s.contains(kZoomSites); });
-        needs_->set(code == 0 ? needs_text(l.join('\n')) : refusal(err));
+        needs_->say(code == 0 ? needs_text(l.join('\n')) : refusal(err));
         refresh();
         if (runs_changed_) runs_changed();
     });

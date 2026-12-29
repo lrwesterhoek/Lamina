@@ -427,23 +427,31 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     double const flatSpacing = psLagMeanSpacing( Real(1.), state.options.psParticleStore ? double( state.options.psParticleStore->N )
                                                            : double( state.particles.size() ), plan.eulerLen );
     bool const flatRun = plan.periodicCopies and flatSpacing > 0. and psFlatWanted( state.options );
-    PSLagrangianBins flatBins;
+    // (the bins, made when the first partition selects from them: the others' selections go by them too)
+    PSLagrangianBins bins;
+    std::once_flag binsMade;
+    auto const makeBins = [&]()
+    {
+        std::call_once( binsMade, [&]()
+        {
+            auto const t0 = std::chrono::steady_clock::now();
+            bins.build( state.particles, plan, dtfeOmpMax() );
+            if ( userOptions.verboseLevel >= 3 )
+                message << "PS-DTFE: the particles binned by Lagrangian position in "
+                        << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s.\n" << MESSAGE::Flush;
+        } );
+        return bins.on;
+    };
+    auto const near = [&](double const (&lo)[3], double const (&hi)[3], std::vector<uint32_t> &out)
+    {
+        double share = 1.;      // (of the period: over a quarter the bins give no short list, so none are made for it)
+        for (int d = 0; d < 3; ++d) share *= std::min( 1., ( hi[d] - lo[d] ) / double( plan.eulerLen[d] ) );
+        return share <= 0.25 and plan.periodicCopies and plan.selectionExtent() and makeBins() and bins.near( lo, hi, out );
+    };
     std::mutex flatMutex;                      // (what the partitions tell: below)
     double flatVolume = 0.;
     int nFlat = 0, nFlatTries = 0, nFlatRefused = 0;
     std::string flatRefusal;
-    if ( flatRun and not state.options.psParticleStore )
-    {
-        auto const t0 = std::chrono::steady_clock::now();
-#ifdef OPEN_MP
-        flatBins.build( state.particles, plan, dtfeOmpMax() );
-#else
-        flatBins.build( state.particles, plan, 1 );
-#endif
-        if ( userOptions.verboseLevel >= 3 )
-            message << "PS-DTFE: the particles binned by Lagrangian position in "
-                    << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s.\n" << MESSAGE::Flush;
-    }
     // a prepared flat partition's tessellation; where that path does not take it, its particles as for CGAL's. With '--flat-mesh'
     // its flat mesh too, unless the cache has it: written here, before the deposit has any grids, so that the lane holds no
     // more than the build did
@@ -456,12 +464,12 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         int tries = 0;
         if ( store != nullptr )
         {
-            PSLagrangianBins bins;
-            bins.build( P.mine, plan, 1, store->N );
-            if ( bins.on ) P.opt.psFlat = psFlatPartition( P.mine, bins, plan, pi, flatSpacing, P.opt, why, tries, keep or points );
+            PSLagrangianBins own;
+            own.build( P.mine, plan, 1, store->N );
+            if ( own.on ) P.opt.psFlat = psFlatPartition( P.mine, own, plan, pi, flatSpacing, P.opt, why, tries, keep or points );
             else why = "no particles";
         }
-        else P.opt.psFlat = psFlatPartition( state.particles, flatBins, plan, pi, flatSpacing, P.opt, why, tries, keep or points );
+        else P.opt.psFlat = psFlatPartition( state.particles, bins, plan, pi, flatSpacing, P.opt, why, tries, keep or points );
         if ( points and P.opt.psFlat )             // '--sample-points': from its tetrahedra, before the deposit has any grids
         {
             psPointEvalSetPartition( pi );         // (the checkpoint keeps the records by partition)
@@ -473,8 +481,9 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         {
             Box lagRegion, lagPadded;
             plan.regions( pi, lagRegion, lagPadded );
-            findParticlesInBoxLagrangianPeriodic( store != nullptr ? P.mine : state.particles, &P.part, lagPadded, plan.eulerLen,
-                                                  plan.periodicCopies, 0, plan.selectionExtent(), store != nullptr ? store->N : 0 );
+            if ( store != nullptr )
+                findParticlesInBoxLagrangianPeriodic( P.mine, &P.part, lagPadded, plan.eulerLen, plan.periodicCopies, 0, plan.selectionExtent(), store->N );
+            else findParticlesInBoxLagrangianPeriodic( state.particles, &P.part, lagPadded, plan.eulerLen, plan.periodicCopies, 0, plan.selectionExtent(), 0, near );
             P.emptyPartition = P.part.empty();
         }
         vector<Particle_data>().swap( P.mine );
@@ -550,11 +559,13 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             }
         }
 #if NO_DIM==3
-        else if ( flatRun and not P.skipped and not P.cacheOnly and flatBins.on ) P.flat = true;
-#endif
+        else if ( flatRun and not P.skipped and not P.cacheOnly and makeBins() ) P.flat = true;
         else if ( not P.skipped and not P.cacheOnly )
-            findParticlesInBoxLagrangianPeriodic( state.particles, &P.part, lagPadded,
-                                                  plan.eulerLen, plan.periodicCopies, 0, plan.selectionExtent() );
+            findParticlesInBoxLagrangianPeriodic( state.particles, &P.part, lagPadded, plan.eulerLen, plan.periodicCopies, 0, plan.selectionExtent(), 0, near );
+#else
+        else if ( not P.skipped and not P.cacheOnly )
+            findParticlesInBoxLagrangianPeriodic( state.particles, &P.part, lagPadded, plan.eulerLen, plan.periodicCopies, 0, plan.selectionExtent() );
+#endif
         // an empty (or skipped) partition builds nothing but still takes its turn in the ordered merge
         P.emptyPartition = P.skipped or ( not P.cacheOnly and not P.flat and P.part.empty() );
         P.opt.psCacheOnly = P.cacheOnly;

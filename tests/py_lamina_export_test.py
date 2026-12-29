@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina export (src/analysis/tool_export.cc): the void catalogue as CSV + HDF5 for other programs, against
-the export dtfelib/catalog.py wrote before (tests/_export_ref.py, its void_table, COLUMNS and number format as they
-were) applied to the same lamina catalogue, on a synthetic snapshot folder (lognormal density, a header at z = 0.5):
-  * every column the Python export had, value for value (the HDF5 exactly; R_eff to the float32 step numpy's power
-    may differ from powf by), in its order and unit; the CSV's fields its HDF5 values to 9 digits;
-  * lamina's own columns: the region edge flag, the raw density's -0.8 radii and the re-centred centre;
-  * the descriptions that follow the catalogue's rules (half-depth or curvature semi-axes, the ridge, the gate), the
-    units and descriptions alike in both files, dtfelib.catalog's readers, pandas;
+"""Tests for ./lamina export (src/analysis/tools/tool_export.cc): the void catalogue as CSV + HDF5 for other programs, on a synthetic
+snapshot folder (lognormal density, a header at z = 0.5):
+  * every column from the catalogue it was made of, value for value (R_eff to the float32 step numpy's power may differ from
+    powf by); the CSV's fields its HDF5 values to 9 digits;
+  * the names, order, units and descriptions, which follow the catalogue's rules (half-depth or curvature semi-axes, the ridge,
+    the gate), against the stored ones (tests/_answers.py) and alike in both files; the csv module's reader, pandas;
   * the provenance (the catalogue's own settings, the snapshot, the files) alike in both files;
   * the default name, --stem, --format, the command line's refusals.
 Usage:  python3 tests/py_lamina_export_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
@@ -18,9 +16,11 @@ from pathlib import Path
 
 import numpy as np
 
+from _answers import Answers
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_export_", paths=("python", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_export_", paths=("python",), mpl_agg=True))
+answers = Answers("py_lamina_export_test", TMP)
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
 os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -76,38 +76,58 @@ def export(rules="default"):
     return _RUNS[rules]
 
 
-def reference(h5):
-    """The catalogue the export read (its file named in the table) as the Python catalogue dict, and the old export's
-    columns of it (_export_ref.void_table)."""
-    import _export_ref as R
-    from dtfelib import catalog, lamina as lam
-    _t, prov = catalog.read_hdf5(h5)
-    cat = lam.read_catalogue(prov["catalogue_file"])
-    return cat, R.void_table(cat, N)
+def read_hdf5(path):
+    """(the columns, the flags as booleans; the header)."""
+    import h5py
+    with h5py.File(path, "r") as f:
+        table = {str(k): f["voids"][str(k)][()] for k in f.attrs["columns"]}
+        return {k: v.astype(bool) if v.dtype == np.int8 else v for k, v in table.items()}, dict(f.attrs)
+
+
+def read_csv(path):
+    """(the rows below the comments, the names first; the header's 'key: value' lines as text, the columns' lines left out)."""
+    import csv
+    lines = path.read_text().splitlines()
+    rows = list(csv.reader(ln for ln in lines if not ln.startswith("#")))
+    said = [ln[2:].split(": ", 1) for ln in lines if ln.startswith("#")]
+    return rows, {k: v for k, v in said if k.split(" [")[0] not in rows[0]}
+
+
+def wanted(cat):
+    """The columns that are the catalogue's own numbers: cells from their centres in Mpc, the eigenvalues in Mpc^-2, no ellipsoid of
+    a void whose fit the gate refuses."""
+    at, res = cat["coords"], cat["well_resolved"].astype(bool)
+    pos, ev = (at + 0.5) * CELL, cat["eigenvalues"] / CELL ** 2
+    fit = lambda x: np.where(res, x, np.nan)       # noqa: E731
+    axes, turn = cat["semi_axes"], cat["orientations"]
+    return {"id": np.arange(len(at)), "ix": at[:, 0], "iy": at[:, 1], "iz": at[:, 2], "x_mpc": pos[:, 0], "y_mpc": pos[:, 1], "z_mpc": pos[:, 2],
+            "delta_c": cat["delta_values"], "lambda1": ev[:, 0], "lambda2": ev[:, 1], "lambda3": ev[:, 2],
+            "e_bbks": cat["bbks_params"][:, 0], "p_bbks": cat["bbks_params"][:, 1], "b_over_a": cat["axis_ratios"][:, 0], "c_over_a": cat["axis_ratios"][:, 1],
+            "well_resolved": res, "deep": cat["deep"].astype(bool), "a_mpc": fit(axes[:, 0]), "b_mpc": fit(axes[:, 1]), "c_mpc": fit(axes[:, 2]),
+            "r_eff_mpc": fit(np.prod(axes, axis=1) ** (1 / 3)), "r_v_mpc": cat["r_v_cells"] * CELL, "r_v_delta08_mpc": cat["r_v_delta08_cells"] * CELL,
+            "r_v_ridge_mpc": cat["r_v_ridge_cells"] * CELL, "distinct": cat["distinct"].astype(bool),
+            "ellipticity_fit": fit(cat["fit_ellipticity"]), "prolateness_fit": fit(cat["fit_prolateness"]),
+            **{f"{name}_{x}": fit(turn[:, i, k]) for name, k in (("major", 0), ("minor", 2)) for i, x in enumerate("xyz")}}
 
 
 def t_columns(rules):
-    """The Python export's columns, value for value, and lamina's own."""
-    import _export_ref as R
-    from dtfelib import catalog
+    """The catalogue's columns, value for value, and the re-centred centres."""
+    from dtfelib.lamina import read_catalogue
     csv, h5 = export(rules)
-    th, _p = catalog.read_hdf5(h5)
-    cat, ref = reference(h5)
-    names = [c[0] for c in R.COLUMNS]
-    assert list(th)[:len(names)] == names, list(th)[:len(names)]
-    res = np.asarray(cat["well_resolved"]).astype(bool)
+    th, prov = read_hdf5(h5)
+    cat = read_catalogue(prov["catalogue_file"])
+    want = wanted(cat)
+    assert list(th)[:len(want)] == list(want), list(th)[:len(want)]
+    res = want["well_resolved"]
     assert len(th["id"]) == len(cat["coords"]) and 3 <= res.sum() <= len(res), (len(th["id"]), res.sum())
     assert (res.sum() < len(res)) == (rules != "default"), "the ellipsoid gate leaves some of these out, the default none"
-    for name in names:
-        got, want = th[name], np.asarray(ref[name])
+    for name, w in want.items():
+        got = th[name]
         if name == "r_eff_mpc":
-            assert np.allclose(got, want, rtol=F32, atol=0, equal_nan=True), (name, got[:4], want[:4])
-            assert np.array_equal(np.isnan(got), ~res)
-        elif got.dtype == bool or name in R._INT:
-            assert np.array_equal(got, want.astype(got.dtype)), (name, got, want)
+            assert np.allclose(got, w, rtol=F32, atol=0, equal_nan=True), (name, got[:4], w[:4])
         else:
-            assert got.dtype == np.float64 and np.array_equal(got, want.astype(np.float64), equal_nan=True), \
-                (name, got[:4], want[:4], np.nanmax(np.abs(got - want)))
+            assert got.dtype == (w.dtype if w.dtype.kind in "bi" else np.float64) and np.array_equal(got, w, equal_nan=got.dtype.kind == "f"), \
+                (name, got[:4], w[:4])
     assert th["distinct"].any() and th["deep"].any(), (th["distinct"].sum(), th["deep"].sum())
     # lamina's own: the edge flag (a periodic box: none), the raw -0.8 radii and the re-centred centre of the measured
     for k in ("raw08_measured", "raw08rc_coords", "raw08_r_cells", "raw08rc_r_cells", "edge"):
@@ -122,74 +142,49 @@ def t_columns(rules):
         assert np.array_equal(th[k], np.where(meas, rc[:, a], np.nan), equal_nan=True), k
     moved = meas & np.any(np.asarray(cat["raw08rc_coords"]) != np.asarray(cat["coords"]), axis=1)
     print(f"    {len(res)} minima, {res.sum()} resolved, {th['distinct'].sum()} distinct; {moved.sum()} re-centred elsewhere")
-    # the CSV: the HDF5 values to 9 digits ('nan' for NaN), the flags 0/1, the integers as they are -- the old
-    # export's number format (_export_ref._fmt), field by field
-    lines = csv.read_text().splitlines()
-    data = [ln.split(",") for ln in lines if not ln.startswith("#")]
-    assert data[0] == list(th), (data[0], list(th))
+    # the CSV: the HDF5 values to 9 digits ('nan' for NaN), the flags 0/1, the integers as they are
+    data, _ = read_csv(csv)
+    assert data[0] == list(th) and all(len(r) == len(th) for r in data), (data[0], list(th))
     for j, name in enumerate(data[0]):
         col = [r[j] for r in data[1:]]
-        want = [R._fmt(name, v) if name in names else ("1" if v else "0") if th[name].dtype == bool else
-                ("nan" if not np.isfinite(v) else f"{float(v):.9g}") for v in th[name]]
+        want = [f"{v:.9g}" if th[name].dtype.kind == "f" else str(int(v)) for v in th[name]]
         assert col == want, (name, [(a, b) for a, b in zip(col, want) if a != b][:3])
 
 
 def t_layout():
-    """Units and descriptions: the old export's names and units, its descriptions but where lamina's rules differ,
-    alike in both files; the readers, a stdlib csv parse, pandas."""
-    import csv as _csv
+    """Names, order, units and descriptions under each rule set; alike in the CSV's comments; pandas reads it."""
     import re
     import h5py
-    import _export_ref as R
-    from dtfelib import catalog
-    csv, h5 = export()
-    with h5py.File(h5, "r") as f:
-        names = [str(c) for c in f.attrs["columns"]]
-        cols = [(nm, str(f["voids"][nm].attrs["unit"]), str(f["voids"][nm].attrs["description"])) for nm in names]
-        kinds = {nm: f["voids"][nm].dtype for nm in names}
-    old = {c[0]: c for c in R.COLUMNS}
-    assert names[:len(R.COLUMNS)] == [c[0] for c in R.COLUMNS]
-    assert names[len(R.COLUMNS):] == ["edge", "r_v_raw08_mpc", "r_v_raw08rc_mpc", "xrc_mpc", "yrc_mpc", "zrc_mpc"], names
-    assert all(c[1] == old[c[0]][1] for c in cols if c[0] in old), [c for c in cols if c[0] in old and c[1] != old[c[0]][1]]
-    changed = sorted(c[0] for c in cols if c[0] in old and c[2] != old[c[0]][2])
-    assert changed == sorted(["id", "x_mpc", "lambda1", "well_resolved", "deep", "a_mpc", "r_v_mpc", "r_v_ridge_mpc"]), changed
-    assert all(kinds[nm] == np.int8 for nm in ("well_resolved", "deep", "distinct", "edge")) and kinds["id"] == np.int64
-    lines = csv.read_text().splitlines()
-    comments = [ln for ln in lines if ln.startswith("#")]
-    pat = re.compile(r"# (\S+)(?: \[([^\]]*)\])?: (.*)")
-    described = [pat.fullmatch(ln) for ln in comments[-len(names):]]
-    assert all(described) and [(m.group(1), m.group(2) or "", m.group(3)) for m in described] == cols
-    data = [ln for ln in lines if not ln.startswith("#")]
-    rows = list(_csv.reader(data))
-    assert rows[0] == names and all(len(r) == len(names) for r in rows[1:]) and not any("#" in ln for ln in data)
-    th, ph = catalog.read_hdf5(h5)
-    tc, pc = catalog.read_csv(csv)
-    assert list(th) == list(tc) == names and set(ph) == set(pc)
-    for nm in names:
-        if th[nm].dtype.kind == "f":
-            assert np.allclose(tc[nm], th[nm], rtol=1e-8, atol=0, equal_nan=True), nm
-        else:
-            assert tc[nm].dtype == th[nm].dtype and np.array_equal(tc[nm], th[nm]), nm
+    for rules in ("default", "ellipsoid", "python"):
+        csv, h5 = export(rules)
+        with h5py.File(h5, "r") as f:
+            names = [str(c) for c in f.attrs["columns"]]
+            cols = [[nm, str(f["voids"][nm].attrs["unit"]), str(f["voids"][nm].attrs["description"])] for nm in names]
+            kinds = {nm: f["voids"][nm].dtype for nm in names}
+        answers.hold(f"the columns, {rules} rules", cols)
+        assert all(kinds[nm] == np.int8 for nm in ("well_resolved", "deep", "distinct", "edge")) and kinds["id"] == np.int64
+        comments = [ln for ln in csv.read_text().splitlines() if ln.startswith("#")][-len(names):]
+        described = [re.fullmatch(r"# (\S+)(?: \[([^\]]*)\])?: (.*)", ln) for ln in comments]
+        assert all(described) and [[m.group(1), m.group(2) or "", m.group(3)] for m in described] == cols
     try:
         import pandas as pd
         df = pd.read_csv(csv, comment="#")
-        assert list(df.columns) == names and len(df) == len(th["id"])
+        assert list(df.columns) == names and len(df) == len(read_csv(csv)[0]) - 1
     except ImportError:
         print("    (pandas is not installed here: its read_csv(comment='#') check skipped)")
 
 
 def t_provenance():
     """The settings, snapshot and files in the header, alike in both files (the CSV's text = the HDF5 values)."""
-    from dtfelib import catalog
-    from dtfelib import lamina as lam
+    from dtfelib.lamina import read_catalogue
     csv, h5 = export()
-    _t, ph = catalog.read_hdf5(h5)
-    _t, pc = catalog.read_csv(csv)
+    ph, pc = read_hdf5(h5)[1], read_csv(csv)[1]
+    del ph["columns"]
     assert set(ph) == set(pc), sorted(set(ph) ^ set(pc))          # h5py lists attributes by name, the CSV as written
     for k, v in ph.items():
         txt = v if isinstance(v, str) else "Infinity" if v == np.inf else repr(float(v)) if isinstance(v, (float, np.floating)) else str(int(v))
         assert pc[k] == txt, (k, pc[k], txt)
-    cat = lam.read_catalogue(ph["catalogue_file"])
+    cat = read_catalogue(ph["catalogue_file"])
     want = {"sim": "SIM", "snapshot": "050", "method": "ps", "prefix": "ps_output", "rules": "default", "box_source": "header",
             "size_rule": cat["@size_rule"], "gate_rule": cat["@gate_rule"], "ridge_rule": cat["@ridge_rule"],
             "criterion": cat["@criterion"], "hessian": cat["@hessian"], "void_gate": "none", "grid": f"{ROOT}.a_den",
@@ -206,7 +201,7 @@ def t_provenance():
     assert settings[0] == ph["sigma_cells"] and settings[1] == ph["footprint_cells"] and settings[2] == ph["deep_void_threshold"]
     for k, v in nums.items():
         assert float(ph[k]) == v or abs(float(ph[k]) - v) <= 1e-12 * max(1.0, abs(v)), (k, ph[k], v)
-    _t, pe = catalog.read_hdf5(export("ellipsoid")[1])                 # the old gate: its limit in the header
+    pe = read_hdf5(export("ellipsoid")[1])[1]                          # this gate's limit in the header
     assert pe["void_gate"] == "ellipsoid" and abs(pe["cut_max_axis_mpc"] - min(10 * SMOOTH * CELL, BOX / 2)) < 1e-9, pe
     assert Path(ph["catalogue_file"]).is_file() and Path(ph["catalogue_file"]).parent == SNAP, ph["catalogue_file"]
     t = datetime.fromisoformat(str(ph["created"]))
@@ -214,13 +209,12 @@ def t_provenance():
 
 
 def t_rules():
-    """The semi-axes as labelled: half depth a^2 |lambda| = |delta_c| (default), curvature a^2 |lambda| = 4 (--python,
-    the old export's pin); the descriptions follow; the gate's and the ridge's words too."""
-    from dtfelib import catalog
+    """The semi-axes as labelled: half depth a^2 |lambda| = |delta_c| (default), curvature a^2 |lambda| = 4 (--python); the
+    descriptions follow; the gate's and the ridge's words too."""
     for rules, pin, size_word, ridge_word in (("default", "depth", "delta_c / 2", "first maximum"),
                                              ("python", 4.0, "2 cell / sqrt(|lambda|)", "the maximum of")):
         csv, h5 = export(rules)
-        th, ph = catalog.read_hdf5(h5)
+        th, ph = read_hdf5(h5)
         import h5py
         with h5py.File(h5, "r") as f:
             desc = {nm: str(f["voids"][nm].attrs["description"]) for nm in ("a_mpc", "r_v_ridge_mpc", "well_resolved")}
@@ -264,12 +258,10 @@ def t_names_and_errors():
 
 def main():
     print("lamina export (synthetic):")
-    check("the Python export's 33 columns value for value on lamina's catalogue (default rules), the edge flag, the raw "
-          "-0.8 radii, the re-centred centre; the CSV = the HDF5 to 9 digits", lambda: t_columns("default"))
+    check("every column value for value the catalogue's (default rules); the CSV = the HDF5 to 9 digits", lambda: t_columns("default"))
     check("the same under --gate ellipsoid", lambda: t_columns("ellipsoid"))
-    check("the same under --python (the Python pipeline's rules)", lambda: t_columns("python"))
-    check("units and descriptions alike in both files (the old export's but where lamina's rules differ), the readers, "
-          "a stdlib csv parse, pandas", t_layout)
+    check("the same under --python", lambda: t_columns("python"))
+    answers.check("names, order, units and descriptions, alike in both files; pandas", t_layout)
     check("the provenance: the catalogue's settings, the snapshot and the files, alike in both files", t_provenance)
     check("the semi-axes as labelled under each rule set, the descriptions that follow them", t_rules)
     check("the default name, --stem, --format, a grid set's prefix in the name, the refusals", t_names_and_errors)

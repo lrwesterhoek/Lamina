@@ -55,8 +55,8 @@ inline std::string key(User_options const &u)
     if ( not u.scalarDataset.empty() ) d << "scalarDataset=" << u.scalarDataset << '\n';
     d << cacheBlocksLine( u );      // (without the masses the mean density is another)
     d << "randomSample=" << hexReal( double(u.randomSample) ) << " poisson=" << u.poisson << '\n';
-    d << "redshiftSpace=" << (u.transformToRedshiftSpaceOn ? 1 : 0) << ' ';
-    for (size_t i = 0; i < u.transformToRedshiftSpace.size(); ++i) d << hexReal( double(u.transformToRedshiftSpace[i]) ) << ',';
+    d << "redshiftSpace=0 ";                              // (no such option: the line is in every stored key)
+    for (int i = 0; i < NO_DIM; ++i) d << hexReal( 0. ) << ',';
     d << '\n';
     return d.str();
 }
@@ -169,7 +169,7 @@ inline bool eligible(User_options const &u)
 #if defined(PHASE_SPACE) && NO_DIM==3
     return u.psWindowOn and not u.tessellationCacheDir.empty() and u.periodic and u.partitionOn
         and u.partNo < 0 and not u.regionOn and u.poisson == 0 and u.randomSample < Real(0.)
-        and not u.transformToRedshiftSpaceOn and u.psSamplePointsFile.empty() and not u.psServe
+        and u.psSamplePointsFile.empty() and not u.psServe
         and not u.interlace and not u.redshiftConeOn and not ( u.averageDensity > Real(0.) )
         and ( u.inputFileType == 101 or u.inputFileType == 105 );
 #else

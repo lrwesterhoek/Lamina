@@ -10,9 +10,9 @@
 #include <QString>
 #include <boost/json.hpp>
 
-#include "../analysis/jobs.h"
-#include "../analysis/jobs_detail.h"
-#include "../analysis/tess_cache.h"
+#include "../analysis/jobs/jobs.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/grids/tess_cache.h"
 
 namespace lamina::app {
 

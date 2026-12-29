@@ -29,7 +29,6 @@
 #ifndef PADDING_TEST_HEADER
 #define PADDING_TEST_HEADER
 
-#ifdef TEST_PADDING
 /* Padding-efficiency tests: flag grid cells whose interpolation is unreliable because the
    Delaunay tessellation is incomplete (their cell has dummy vertices/neighbors). */
 #include <cstdio>
@@ -200,6 +199,5 @@ inline void showCellsContainingDummyPoints(vector<size_t> *dummyGridCells,
     outputFile.close();
 }
 
-#endif  // end " #ifdef TEST_PADDING "
 
 #endif  // PADDING_TEST_HEADER

@@ -8,6 +8,7 @@
 #include <QDialog>
 
 #include "folders.h"
+#include "sign_text.h"
 
 class QCheckBox;
 class QLabel;
@@ -82,7 +83,8 @@ private:
     bool first_;
     AppSettings was_;
     std::string cache_was_;
-    QLabel *step_ = nullptr, *root_info_ = nullptr, *cache_info_, *prog_info_, *key_state_, *busy_;
+    QLabel *step_ = nullptr, *root_info_ = nullptr, *cache_info_, *key_state_, *busy_;
+    SignLabel* prog_info_;
     QStackedWidget* pages_ = nullptr;
     QTabWidget* tabs_ = nullptr;
     QPushButton *skip_, *back_ = nullptr, *next_, *cache_btn_ = nullptr, *build_btn_, *demo_btn_ = nullptr;

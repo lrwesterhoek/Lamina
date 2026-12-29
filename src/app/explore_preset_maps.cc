@@ -2,24 +2,22 @@
 // and the flow in and around one void.
 #include "explore_presets_ui.h"
 
-#include <QComboBox>
-#include <QSpinBox>
-
 #include <algorithm>
 #include <cmath>
 #include <memory>
 #include <numbers>
 #include <utility>
 
-#include "../analysis/explore_data.h"
-#include "../analysis/explore_flow.h"
-#include "../analysis/explore_voids.h"
-#include "../analysis/presets3d.h"
-#include "explore_canvas.h"
+#include <QComboBox>
+#include <QSpinBox>
+
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_voids.h"
+#include "../analysis/explore/presets3d.h"
+#include "explore_answers.h"
+#include "explore_layers.h"
 #include "explore_tab.h"
 #include "explore_voids_ui.h"
-#include "explore_zoom_ui.h"
-#include "widgets.h"
 
 namespace lamina::app {
 
@@ -90,9 +88,9 @@ std::optional<MarkLayer> sphere_mark(const ex::OutputSet& o, const SliceGeom& g,
 }
 }  // namespace
 
-bool ExploreControls::cosmology_read(bool place) {
-    if (current_->root == cosmology_of_ || ex::cosmology_known(*current_)) return true;
-    preset_read([o = std::shared_ptr<const ex::OutputSet>(current_)] { (void)ex::cosmology(*o); }, [this, root = current_->root, place] {
+bool MapPresets::cosmology_read(bool place) {
+    if (c_.current_->root == cosmology_of_ || ex::cosmology_known(*c_.current_)) return true;
+    preset_read([o = std::shared_ptr<const ex::OutputSet>(c_.current_)] { (void)ex::cosmology(*o); }, [this, root = c_.current_->root, place] {
         cosmology_of_ = root;
         if (place) preset_place();
     });
@@ -100,25 +98,25 @@ bool ExploreControls::cosmology_read(bool place) {
 }
 
 // the top of a divergence's colours: what a void tends to as it empties
-std::string ExploreControls::divergence_reach() {
+std::string MapPresets::divergence_reach() {
     const bool known = cosmology_read(true);
     const lamina::LastAnswers last;
-    return std::to_string(std::lround(known ? emptied_divergence(*current_).value_or(60) : 60));
+    return std::to_string(std::lround(known ? emptied_divergence(*c_.current_).value_or(60) : 60));
 }
 
-void ExploreControls::add_map_presets(std::vector<ViewPreset>& all) {
+void MapPresets::add_map_presets(std::vector<ViewPreset>& all) {
     all.push_back({
         .id = "expansion",
         .name = "Expanding and collapsing",
         .menu = "map",
         .needs = {"velocity", "density"},
-        .why = [this] { return without(*current_, "divergence", "needs the divergence"); },
+        .why = [this] { return without(*c_.current_, "divergence", "needs the divergence"); },
         .settings = [this] {
             // (one cell's smoothing takes the noise out of the walls and haloes)
             const std::string top = divergence_reach();
             return json::object{{"compare", ""}, {"field", "divergence"}, {"~ps_gradient", "mean-field"}, {"light", true}, {"~cmap", "RdBu_r"},
                                 {"~log", false}, {"~range_mode", "fixed"}, {"~vmin", "-" + top}, {"~vmax", top},
-                                {"~smooth", one_cell(*current_)}};
+                                {"~smooth", one_cell(*c_.current_)}};
         },
         .place = [this]() -> ViewPreset::Placed {        // another redshift: its own reach, unless another was typed
             const std::string top = divergence_reach();
@@ -133,7 +131,7 @@ void ExploreControls::add_map_presets(std::vector<ViewPreset>& all) {
         .name = "Density and streams",
         .menu = "map",
         .needs = {"streams", "density"},
-        .why = [this] { return without(*current_, "streams", "needs PS-DTFE's streams"); },
+        .why = [this] { return without(*c_.current_, "streams", "needs PS-DTFE's streams"); },
         .settings = [] {
             return json::object{{"compare", ""}, {"field", "streams"}, {"light", true}, {"~cmap", "streams"}, {"~log", false}, {"~smooth", 0.0}};
         },
@@ -144,7 +142,7 @@ void ExploreControls::add_map_presets(std::vector<ViewPreset>& all) {
     // it was on when the last session ended: the void it showed then
     const auto last = [this](const ex::VoidCatalogue& c) -> std::optional<int64_t> {
         const json::value* v = preset_on_->restored ? preset_on_->set.if_contains("void") : nullptr;
-        if (!v || !v->is_object() || v->as_object().at("root") != json::value(current_->root)) return std::nullopt;
+        if (!v || !v->is_object() || v->as_object().at("root") != json::value(c_.current_->root)) return std::nullopt;
         const json::array& at = v->as_object().at("at").as_array();
         for (size_t k = 0; k < c.size(); k++) {
             double off = 0;
@@ -159,46 +157,46 @@ void ExploreControls::add_map_presets(std::vector<ViewPreset>& all) {
         .menu = "map",
         .voids = true,
         .needs = {"density", "velocity"},
-        .why = [this] { return without(*current_, "velocity", "needs the velocity"); },
+        .why = [this] { return without(*c_.current_, "velocity", "needs the velocity"); },
         .settings = [this, before] {
-            *before = {.back = slice_kept()};
+            *before = {.back = c_.steps_->slice_kept()};
             return json::object{{"compare", ""}, {"~field", "density"}, {"~cmap", "gray_r"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.1},
-                                {"~smooth", one_cell(*current_)}, {"~voids", false}, {"flow_mode", "stream"},
+                                {"~smooth", one_cell(*c_.current_)}, {"~voids", false}, {"flow_mode", "stream"},
                                 {"~flow_colour", "speed"}, {"~flow_spread", "area"}, {"~flow_count", kFlowLines}, {"frame", "void"}};
         },
         .place = [this, before, last]() -> ViewPreset::Placed {
-            const auto cat = voids_->shown_catalogue();
-            const auto row = !cat ? std::nullopt : voids_->picked_row() ? voids_->picked_row() : last(*cat) ? last(*cat) : clear_void(*current_, *cat, axis_->currentIndex());
+            const auto cat = c_.voids_->shown_catalogue();
+            const auto row = !cat ? std::nullopt : c_.voids_->picked_row() ? c_.voids_->picked_row() : last(*cat) ? last(*cat) : clear_void(*c_.current_, *cat, c_.axis_->currentIndex());
             const double r = row ? ex::presets::void_radius(*cat, *row) : 0;
             if (!(r > 0)) return "no voids here";
-            if (voids_->picked_row() != row) voids_->pick_row(*row);
+            if (c_.voids_->picked_row() != row) c_.voids_->pick_row(*row);
             const auto& at = cat->centres[size_t(*row)];
-            preset_on_->set["void"] = json::object{{"at", json::array{at[0], at[1], at[2]}}, {"root", current_->root}};
-            mark_sources_["void_flow"] = [this](const SliceGeom& g) -> std::optional<MarkLayer> {
-                const auto voids = voids_->shown_catalogue();
-                const auto k = voids ? voids_->picked_row() : std::nullopt;
+            preset_on_->set["void"] = json::object{{"at", json::array{at[0], at[1], at[2]}}, {"root", c_.current_->root}};
+            c_.mark_sources_["void_flow"] = [this](const SliceGeom& g) -> std::optional<MarkLayer> {
+                const auto voids = c_.voids_->shown_catalogue();
+                const auto k = voids ? c_.voids_->picked_row() : std::nullopt;
                 const double radius = k ? ex::presets::void_radius(*voids, *k) : 0;
-                if (!current_ || !(radius > 0)) return std::nullopt;
-                return sphere_mark(*current_, g, voids->centres[size_t(*k)], radius);
+                if (!c_.current_ || !(radius > 0)) return std::nullopt;
+                return sphere_mark(*c_.current_, g, voids->centres[size_t(*k)], radius);
             };
             std::array<double, 3> from = cat->centres[size_t(*row)], to = from;
             for (size_t a = 0; a < 3; a++) from[a] -= kFlowReach * r, to[a] += kFlowReach * r;
-            if (stack_coming()) {                    // (its frame is its plane's)
+            if (c_.stack_coming()) {                    // (its frame is its plane's)
                 place_when_drawn_ = true;
                 return {"", true};
             }
-            if (!before->back) before->back = slice_kept();           // (it was on when the last session ended)
-            void_window(from, to);
+            if (!before->back) before->back = c_.steps_->slice_kept();           // (it was on when the last session ended)
+            c_.answers_->void_window(from, to);
             before->placed = true;
-            preset_on_->axis_set = keep_axis_, preset_on_->as_set["axis"] = axis_->currentIndex();      // (turned by hand: it goes along, and back)
+            preset_on_->axis_set = c_.keep_axis_, preset_on_->as_set["axis"] = c_.axis_->currentIndex();      // (turned by hand: it goes along, and back)
             preset_on_->turned = preset_on_->squares_over = false;
-            voids_redraw();
+            c_.voids_redraw();
             return "";
         },
         .leave = [this, before] {
-            mark_sources_.erase("void_flow");
+            c_.mark_sources_.erase("void_flow");
             const Before was = std::exchange(*before, {});
-            if (was.placed && preset_back_ && current_) was.back(preset_slice_);
+            if (was.placed && preset_back_ && c_.current_) was.back(preset_slice_);
         },
     });
 }

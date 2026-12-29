@@ -102,12 +102,13 @@ struct Input
     double meanDensity = 1.;             // the unit of the densities
     bool withVelocity = true, withGradient = true;
     int threads = 1;
-    size_t taskPoints = 0;               // particles to a task (0: the default)
+    size_t taskPoints = 0;               // particles to a task (0: stdSweep::taskPoints)
     size_t mostPlanes = 0;               // the planes of the grid in memory: no task of a further slab starts that would pass it (0: no limit)
     double taskBytes = 0.;               // the memory for the threads' tessellations: as many tasks at once as it holds. A sweep with one that is
-                                         // larger says no (0: no limit) ...
-    std::function<double()> moreRoom;    // ... after it has asked this, once, for the memory with everything gone that the run can do without
-    bool onlyWay = false;                // ... unless nothing else can make the grids: it makes that one alone, then
+                                         // larger (0: no limit) ...
+    std::function<double()> moreRoom;    // ... asks this for the memory with everything gone that the run can do without, then goes on
+                                         // with smaller tasks, and says no where they don't help either ...
+    bool onlyWay = false;                // ... unless nothing else can make the grids: it makes the largest one alone, then
 };
 
 // One row (all z) of the plane x = i at y = j, any thread: the mean density, the velocity (3 to a cell; null when not asked for) and
@@ -118,6 +119,8 @@ using Progress = std::function<void(size_t done, size_t of)>;
 
 struct Report
 {
+    size_t taskPoints = 0;                      // the size of the tasks that it took
+    double wanted = 0.;                         // bytes: it says no for want of so much memory for one task
     size_t tasks = 0, points = 0, cells = 0, tets = 0, looked = 0, rounds = 0, merged = 0, flat = 0;   // points: every task's, its shell's too
     size_t tried = 0;                           // particles that the 'looked' searches around spheres held against them
     double selectSec = 0., delaunaySec = 0., certifySec = 0., densitySec = 0., depositSec = 0., rowSec = 0., planSec = 0.;
@@ -128,36 +131,33 @@ struct Report
     meshDeposit::Report deposit;
 };
 
-/* How many threads and how large tasks fit into 'left' bytes, on at most 'most' threads. The planes that wait: about 85 mean
-   spacings of them when no thread ever waits, 50 when the box's slabs (26 spacings) are made one after the other, at some 15% more
-   time. A task of half the particles takes about half the memory, with more of its surroundings made twice. Of what fits the
-   fastest; where nothing does (fits: false), the least there is. */
+// The particles of a task, and a thread's memory for one. The same in every run, as the last digits depend on it
+constexpr size_t taskPoints = 50000;
+constexpr double taskBytes = 105e6;
+/* How many threads fit into 'left' bytes, of at most 'most'. The planes that wait: about 85 mean spacings of them when no thread
+   ever waits, 50 when the box's slabs (26 spacings) are made one after the other, at some 15% more time. Of what fits the fastest;
+   where nothing does (fits: false), the least there is. */
 struct Share
 {
     int threads = 1;
-    size_t taskPoints = 0;
     double tasks = 0., planes = 0.;       // bytes
     double speed = 0.;                    // (in threads that never wait)
     bool fits = false;
 };
-struct TaskKind { size_t points; double bytes, speed; };
-constexpr TaskKind taskKinds[3] = { { 200000, 350e6, 1. }, { 100000, 190e6, .97 }, { 50000, 105e6, .93 } };
 // spacing: the particles' mean one, in cells along x; plane: bytes of one plane in the making; nx: the grid's planes
 inline Share share(double const left, double const nx, double const spacing, double const plane, int const most)
 {
     Share P;
     double const all = std::min( nx, 85. * spacing + 10. ) * plane, least = std::min( nx, 50. * spacing + 12. ) * plane;
-    double best = 0.;
-    for (TaskKind const &k : taskKinds)
-        for (int t = most; t >= 1; --t)
-        {
-            double const tasks = k.bytes * double( t ), rest = left - tasks, speed = double( t ) * k.speed * ( rest < all ? .85 : 1. );
-            if ( rest < least or speed <= best ) continue;
-            best = speed;
-            P.threads = t; P.taskPoints = k.points; P.tasks = tasks; P.planes = std::min( rest, all );
-            P.speed = speed; P.fits = true;
-        }
-    if ( not P.fits ) { P.threads = 1; P.taskPoints = taskKinds[2].points; P.tasks = taskKinds[2].bytes; P.planes = least; }
+    P.tasks = taskBytes;
+    P.planes = least;
+    for (int t = most; t >= 1; --t)
+    {
+        double const tasks = taskBytes * double( t ), rest = left - tasks, speed = double( t ) * ( rest < all ? .85 : 1. );
+        if ( rest < least or speed <= P.speed ) continue;
+        P.threads = t; P.tasks = tasks; P.planes = std::min( rest, all );
+        P.speed = speed; P.fits = true;
+    }
     return P;
 }
 

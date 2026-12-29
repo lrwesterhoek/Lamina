@@ -17,7 +17,7 @@
 # LAMINA_EXACT_AVERAGE, LAMINA_RUN_MODE, ...) go on to run_ps_dtfe.sh.
 
 set -uo pipefail
-# The batch driver is 'lamina run pipeline' (src/analysis/tool_run.cc): the options, knobs, outputs and logs above are
+# The batch driver is 'lamina run pipeline' (src/analysis/tools/tool_run.cc): the options, knobs, outputs and logs above are
 # its. This script hands its arguments over untouched ('make lamina' builds it; LAMINA_BIN names another lamina).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"   # the binaries and lamina live one level up

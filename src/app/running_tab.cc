@@ -18,6 +18,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include "app_style.h"
+
 namespace lamina::app {
 
 namespace mc = lamina::machine;
@@ -56,7 +58,7 @@ RunningTab::RunningTab(QWidget* parent) : QWidget(parent) {
     table_->setColumnHidden(ncol - 1, true);         // (until a row says more than 'running': show_entries)
     connect(table_, &QTableWidget::itemSelectionChanged, this, [this] { sync(); });
     v->addWidget(table_, 1);
-    auto* row = new QHBoxLayout;
+    auto* row = beside();
     b_stop_ = new QPushButton("Stop\xE2\x80\xA6");
     connect(b_stop_, &QPushButton::clicked, this, [this] { stop(); });
     row->addWidget(b_stop_);

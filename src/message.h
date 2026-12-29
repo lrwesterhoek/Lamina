@@ -32,8 +32,10 @@
 
 #include <iostream>
 #include <iomanip>
+#include <mutex>
 #include <string>
 #include <sstream>
+#include <cstdio>
 #include <cstdlib>
 #include "posix_compat.h"
 
@@ -140,70 +142,52 @@ std::string asWritten(T const &x)
 }
 
 
-// Sentinel ending an error message; printing it terminates the program (must be sent).
-struct EndErrorMessage
+// Sentinel ending an error message: the program ends there (must be sent).
+struct EndErrorMessage {};
+
+// What there is still to do when an error ends the program (run_progress.h and main.cpp set it)
+inline void (*atErrorEnd)() = nullptr;
+
+/* The end of the program at an error, in whatever thread, while the others are at work: the message in one piece, and no
+   exit(), which would destroy what they use under them. The first error has the word. */
+[[noreturn]] inline void endWithError(std::string const &message)
 {
-    inline friend std::ostream& operator << (std::ostream& out, EndErrorMessage &end)
-    {
-        out << " The program ended unsuccessfully!\n\n";
-        exit( EXIT_FAILURE );
-        return out;
-    }
-};
+    static std::mutex first;      // (never unlocked)
+    first.lock();
+    held().write();
+    OUT << message << std::flush;
+    std::fflush( stdout );
+    std::fflush( stderr );
+    if ( atErrorEnd ) atErrorEnd();
+    std::_Exit( EXIT_FAILURE );
+}
 
 
 // Sentinel ending a warning message.
-struct EndWarningMessage
-{
-    inline friend std::ostream& operator << (std::ostream& out, EndWarningMessage &end)
-    {
-        out << "\n\n" << std::flush;
-        return out;
-    }
-};
+struct EndWarningMessage {};
 
 
 // Flushes a message from the buffer.
-struct FlushMessage
-{
-    inline friend std::ostream& operator << (std::ostream& out, FlushMessage &end)
-    {
-        out << std::flush;
-        return out;
-    }
-};
+struct FlushMessage {};
 
 
 
 // Error message; always printed. Must end with 'EndError' to terminate the program.
 struct Error
 {
-    int _verboseLevel;  // unused; kept for consistency with the other message classes
-    int iterationNo;
+    std::ostringstream text;
 
-    Error(void)
-    {
-        _verboseLevel = 0;
-        iterationNo = 0;
-    }
-    Error(int const verboseLevel)
-    {
-        if ( verboseLevel<0 )
-            OUT << "\n\n~~~ ERROR ~~~ " << "The constructor of the 'Error' class must receive an integer value >= " << 0 << ". This represents the verbose level of the program - check 'message.h' for additional details." << " The program ended unsuccessfully!\n";
-        _verboseLevel = verboseLevel;
-        iterationNo = 0;
-    }
-    
+    Error() { text.copyfmt( OUT ); }
+
     template <typename T>
     inline Error& operator << (T right)
     {
-        if ( (iterationNo++)==0 )
-        {
-            held().write();
-            OUT << "\n\n" << cRed() << "~~~ ERROR ~~~ " << cReset();
-        }
-        OUT << right;
+        text << right;
         return *this;
+    }
+    [[noreturn]] inline void operator << (EndErrorMessage)
+    {
+        endWithError( std::string( "\n\n" ) + cRed() + "~~~ ERROR ~~~ " + cReset() + text.str() + " The program ended unsuccessfully!\n\n" );
     }
 };
 
@@ -332,7 +316,7 @@ static const FlushMessage      Flush      = FlushMessage();
 
 // Throw an error message (1 to 5 parts) and stop the program; for more parts use MESSAGE::Error directly.
 template <typename T1, typename T2, typename T3, typename T4, typename T5>
-void throwError(T1 message_1,
+[[noreturn]] void throwError(T1 message_1,
                 T2 message_2,
                 T3 message_3,
                 T4 message_4,
@@ -342,22 +326,22 @@ void throwError(T1 message_1,
     error << message_1 << message_2 << message_3 << message_4 <<  message_5 << MESSAGE::EndError;
 }
 template <typename T1, typename T2, typename T3, typename T4>
-void throwError(T1 m1, T2 m2, T3 m3, T4 m4)
+[[noreturn]] void throwError(T1 m1, T2 m2, T3 m3, T4 m4)
 {
     throwError( m1, m2, m3, m4, "" );
 }
 template <typename T1, typename T2, typename T3>
-void throwError(T1 m1, T2 m2, T3 m3)
+[[noreturn]] void throwError(T1 m1, T2 m2, T3 m3)
 {
     throwError( m1, m2, m3, "", "" );
 }
 template <typename T1, typename T2>
-void throwError(T1 m1, T2 m2)
+[[noreturn]] void throwError(T1 m1, T2 m2)
 {
     throwError( m1, m2, "", "", "" );
 }
 template <typename T1>
-void throwError(T1 m1)
+[[noreturn]] void throwError(T1 m1)
 {
     throwError( m1, "", "", "", "" );
 }

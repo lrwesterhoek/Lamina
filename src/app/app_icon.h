@@ -1,5 +1,5 @@
-// The app's icon: a small cosmic web, haloes joined by filaments of particles (the launcher's make_icon.py, drawn the
-// same way with Qt). Deterministic: its own random numbers, the same on every platform.
+// The app's icon: a small cosmic web, haloes joined by filaments of particles, drawn with Qt. Deterministic: its own
+// random numbers, the same on every platform.
 #pragma once
 
 #include <QImage>

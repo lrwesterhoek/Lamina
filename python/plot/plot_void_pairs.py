@@ -1,7 +1,7 @@
 """The same voids in two runs of one box: two ways to make the grids (curved against standard cells), or two universes that
 started from the same field (without dark energy, with it). How much of the voids is multi-stream, how their shape
 evolves, how much every measure of the same void differs, and one void in both. 'lamina convergence --pair' finds, matches
-and measures the voids (src/analysis/tool_convergence.cc); this script draws its tables, one thing per figure, each as a
+and measures the voids (src/analysis/tools/tool_convergence.cc); this script draws its tables, one thing per figure, each as a
 PNG and a PDF, and keeps the tables beside them.
 
   plot_void_pairs.py --sim twin300 --snaps 4 6 8 --other-prefix ps_curved --labels "standard cells" "curved cells"

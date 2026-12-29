@@ -77,11 +77,6 @@ def slice_coords(w0: float, w1: float, n: int) -> np.ndarray:
     return w0 + (np.arange(n) + 0.5) * (w1 - w0) / n
 
 
-def field_bytes(name: str, slices: int, nv: int, nu: int) -> int:
-    _, dt, comps, _, _ = FIELDS[name]
-    return slices * nv * nu * comps * np.dtype(dt).itemsize
-
-
 def field_shape(name: str, slices: int, nv: int, nu: int) -> tuple:
     comps = FIELDS[name][2]
     return (slices, nv, nu) + ((comps,) if comps > 1 else ())
@@ -272,13 +267,6 @@ class PointStack:
             return self._exact(name, self._speed(name, self._read(fname + COLUMN_SUFFIX, shape, dt, [i * step], step)),
                                i=i)
         return self._exact(name, self._derived(name, (slice(None), slice(None), i)), i=i)
-
-    def column_cost(self, name: str) -> int:
-        """Bytes a column read touches: one column's own size with a current column copy, else the whole field file."""
-        base = "velocity" if name == "speed" else name
-        if self.columns_ready(name):
-            return field_bytes(base, self.slices, self.nv, 1)
-        return field_bytes(base, self.slices, self.nv, self.nu)
 
     def index_of(self, w: float) -> int:
         """The slice nearest the position w along the stack's axis."""

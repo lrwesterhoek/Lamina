@@ -1,5 +1,5 @@
 """The figure grid's panels with places of their own, and the two presets made of them (src/app/explore_preset_grids.cc,
-explore_grid_ui.cc: GridPlace, GridLevel), on a small run made here: eight snapshots of voids that move and grow, one over
+explore_grid_request.h: GridPlace, GridLevel), on a small run made here: eight snapshots of voids that move and grow, one over
 the box's edge, two of which merge and one of which is filled again.
   * Void through time: at most six redshifts, evenly in the scale factor, the one shown among them; each panel centred on
     the void where it is then (the known tracks), one window; the values are the grids' own cells, wrapped (numpy), also of
@@ -8,7 +8,7 @@ the box's edge, two of which merge and one of which is filled again.
   * One void, six fields: the same cells of each; the arrows are the density-weighted block means less the void's own
     velocity (numpy); the fixed ranges, from 1.5 f a H worked out here;
   * the readout says the true place and value of a cell beyond the box's edge;
-  * the saved figure: its values and axes, by the app and by plot_explore_figure.py alike; full resolution pixel for pixel;
+  * the saved figure: its values and axes, the picture against a stored one; full resolution pixel for pixel;
   * a void clicked on the map is the page's; a row changed by hand ends the preset; none puts back what was there; the
     state brings it back; a run without the data greys it and says why;
   * a job that starts ends the search for the voids' fates, which the page says; the picture says what it waits for.
@@ -23,13 +23,15 @@ from pathlib import Path
 
 import numpy as np
 
-from _app_golden import plain_env
+from _answers import Answers
+from _app_golden import draw_figure, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_grid_places_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
+answers = Answers("py_lamina_explore_grid_places_test", TMP)
 N, BOX, NP = 48, 60.0, 40                   # cells and particles a side, Mpc
 CELL = BOX / N
 OM, HUB = 0.3089, 0.6774
@@ -406,10 +408,8 @@ def t_six():
 
 
 def t_drawn():
-    """The saved figures: the app's and the script's alike, with the axes' names, in every format; full resolution, whose
-    pixels are the cells in the colour map's colours."""
-    import re
-
+    """The saved figures, with the axes' names, in every format; full resolution, whose pixels are the cells in the colour map's
+    colours."""
     from matplotlib import colormaps
     from PIL import Image
     steps(TIME, bundle("d0"), bundle("d2"), SIX, bundle("d1"))
@@ -418,26 +418,13 @@ def t_drawn():
     for q in fig["panels"]:
         q["ext"], q["overlay"] = [-20.1, 20.1, -20.1, 20.1], {**q["overlay"], "contours": []}
     (TMP / "d2" / "figure.json").write_text(json.dumps(fig))
-    for tag, cmd in (("app", [str(APP), "--draw-figure"]), ("script", [sys.executable, str(REPO / "python/plot/plot_explore_figure.py")])):
-        f = TMP / f"d2_{tag}.svg"
-        p = subprocess.run([*cmd, str(TMP / "d2"), str(f)], capture_output=True, text=True, env=plain_env(TMP, MPLBACKEND="Agg"))
-        assert p.returncode == 0, p.stderr[-1500:]
-        said = re.findall(r">([−\d]+)</text>", f.read_text(encoding="utf-8"))
-        # (three columns and two rows of panels: five axes with numbers, three seams)
-        assert said.count("−20") == 5 and said.count("20") == 2, (tag, said)
-    off = []
-    for name in ("d0", "d1"):
-        pictures = []
-        for tag, cmd in (("app", [str(APP), "--draw-figure"]), ("script", [sys.executable, str(REPO / "python/plot/plot_explore_figure.py")])):
-            f = TMP / f"{name}_{tag}.png"
-            p = subprocess.run([*cmd, str(TMP / name), str(f)], capture_output=True, text=True, env=plain_env(TMP, MPLBACKEND="Agg"))
-            assert p.returncode == 0 and f.exists(), p.stderr[-1500:]
-            pictures.append(Image.open(f).convert("RGB"))
-        a, b = pictures
-        assert abs(a.size[0] - b.size[0]) <= 60 and abs(a.size[1] - b.size[1]) <= 60, (a.size, b.size)          # (other fonts, other margins)
-        small = [np.asarray(im.resize((150, 150), Image.Resampling.BOX)).astype(float) for im in pictures]
-        off.append(np.abs(small[0] - small[1]).mean())
-        assert off[-1] < 14, (name, off)
+    draw_figure(TMP, TMP / "d2", TMP / "d2.svg")
+    said = re.findall(r">([−\d]+)</text>", (TMP / "d2.svg").read_text(encoding="utf-8"))
+    # (three columns and two rows of panels: five axes with numbers, three seams)
+    assert said.count("−20") == 5 and said.count("20") == 2, said
+    for name, page in (("d0", "void through time"), ("d1", "one void, six fields")):
+        draw_figure(TMP, TMP / name, TMP / f"{name}.png")
+        answers.picture(page, TMP / f"{name}.png")
     full = TMP / "full.png"
     out = steps(TIME, {"dump": True}, {"save": {"path": str(full), "options": {"kind": "full", "margins": "none", "voids": False, "title": False,
                                                                                     "panel_titles": False, "colorbar": False}}},
@@ -459,7 +446,6 @@ def t_drawn():
         d = np.abs(got - want).max(-1)
         # (the line at 2 streams is drawn over them)
         assert np.median(d) <= 3 and (d <= 4).mean() > 0.35, (j, np.median(d), (d <= 4).mean())
-    return "app against script: {:.1f} and {:.1f} of 255".format(*off)
 
 
 def t_kept():
@@ -550,7 +536,7 @@ check("voids clicked on the map: over the edge, merged, collapsed", t_picked)
 check("stopped for a job, chosen again", t_job)
 check("what it waits for", t_waits)
 check("One void, six fields: cells, the void's own frame, fixed ranges", t_six)
-check("the saved figures of both", t_drawn)
+answers.check("the saved figures of both", t_drawn)
 check("none, a panel changed by hand, the state, what is missing", t_kept)
 check("a run with snapshots that lack their particles, or streams", t_lacking)
 check("left while the voids are followed", t_left)

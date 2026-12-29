@@ -21,11 +21,6 @@
 #include "ps_flat_window.h"
 
 
-// '--tessellation-cache' load or build of a tessellation plus its vertex densities (triangulation.cpp,
-// the first half of DTFE_interpolation); true when it came from the cache. Composite --serve only.
-bool buildTessellation(std::vector<Particle_data> *p, User_options &userOptions, DT &dt);
-
-
 /* --serve protocol (client: python/dtfelib/estimator.py). Integers little-endian, doubles native. Server -> client once: "DTFESRV2", uint32 flags
    (bit0 PS build, 1 per-stream, 2 per-stream-ids, 3 den-grad, 4 vel-grad, 5 caustics, 6 reserved 0, 7 periodic, 8 scalar,
    9 per-stream-lagrangian, 10 composite, 11 2D), uint32 S (scalar components), uint64 vertex count, double region[2 NO_DIM],

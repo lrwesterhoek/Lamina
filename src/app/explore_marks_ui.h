@@ -14,8 +14,8 @@
 
 #include <boost/json.hpp>
 
-#include "../analysis/slice_marks.h"
-#include "explore_canvas.h"
+#include "../analysis/explore/slice_marks.h"
+#include "explore_layers.h"
 #include "explore_voids_ui.h"
 
 class QCheckBox;

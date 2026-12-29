@@ -2,10 +2,9 @@
 """The field table (src/field_table.h) is the one list of the grid files an output holds; everything else reads it:
   * python/dtfelib/field_table.json is exactly 'lamina field-table --json' (regenerate it with that command after a
     change to the table);
-  * dtfelib.io's tables (FIELDS, MEAN_FIELD_FILES, EXTRA_FIELDS, _VELOCITY_SCALE_EXP) and the tests' reference's (dtfelib.records.COARSE_*)
-    are views of it;
+  * dtfelib.io's tables (FIELDS, MEAN_FIELD_FILES, EXTRA_FIELDS, _VELOCITY_SCALE_EXP) are views of it;
   * the rows are consistent (one file per suffix, the extras' words are the options, u-units carry km/s);
-  * Explore (src/analysis/explore_data.cc) takes its labels, units, 2D components and colour hints from it, and its
+  * Explore (src/analysis/explore/explore_data.cc) takes its labels, units, 2D components and colour hints from it, and its
     menu lists every run, auxiliary and extra field.
 The binaries' side: input_output.cc holds the table's components to the writer's counts at compile time, and
 tests/output_plan_check.sh holds its files and sizes to real runs.
@@ -40,7 +39,7 @@ def t_json_is_lamina_s():
 
 
 def t_io_views():
-    from dtfelib import io, records
+    from dtfelib import io
     rows = json.loads(JSON.read_text(encoding="utf-8"))["fields"]
     grid = [r for r in rows if r["group"] == "grid"]
     assert list(io.FIELDS) == [r["name"] for r in grid]
@@ -50,8 +49,9 @@ def t_io_views():
     assert list(io.EXTRA_FIELDS) == [r["name"] for r in rows if r["group"] == "extra"]
     assert io.EXTRA_FIELDS["potential"] == ("phi", 1, True) and io.EXTRA_FIELDS["qcriterion"] == ("velQ", 1, False)
     assert io.FIELD_TABLE["extra_options"]["helmholtz"] == ["velocity_curl_free", "velocity_rotational"]
-    assert records.COARSE_LEVELS == (512, 256) and records.COARSE_OR == ("hidden_streams", "caustic", "causticClass")
-    assert records.COARSE_MASS == ("velDisp", "velDispTensor")
+    coarse = lambda mode: [r["suffix"] for r in rows if r["coarse"] == mode]                    # noqa: E731
+    assert io.FIELD_TABLE["coarse_levels"] == [512, 256] and coarse("or") == ["hidden_streams", "caustic", "causticClass"]
+    assert coarse("mass") == ["velDisp", "velDispTensor"]
     assert io._VELOCITY_SCALE_EXP["velocity"] == 0.5 and io._VELOCITY_SCALE_EXP["dispersion"] == 1.0
     assert "potential" not in io._VELOCITY_SCALE_EXP and "density" not in io._VELOCITY_SCALE_EXP
     assert all(isinstance(v, float) for v in io._VELOCITY_SCALE_EXP.values())
@@ -79,7 +79,7 @@ def t_rows_consistent():
 
 
 def t_explore_reads_table():
-    src = (REPO / "src" / "analysis" / "explore_data.cc").read_text(encoding="utf-8")
+    src = (REPO / "src" / "analysis" / "explore" / "explore_data.cc").read_text(encoding="utf-8")
     for name in ("kLabels", "kUnits", "kNcomp2d", "kLogDefault", "kDiverging"):
         m = re.search(r"\b" + name + r"\s*=\s*\{", src)
         assert not m, f"explore_data.cc writes out {name} again: take it from src/field_table.h"

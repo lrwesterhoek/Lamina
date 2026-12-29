@@ -1,4 +1,4 @@
-// The Explore tab's 3D view (explore_3d.py's View3D): the box turned in 3D -- the map's field as a translucent volume
+// The Explore tab's 3D view: the box turned in 3D -- the map's field as a translucent volume
 // (ray-marched: on the GPU through volume_rhi, else volume3d's raymarch_cpu, the same picture) or on three orthogonal
 // planes, the voids at their true size, the box's edges, an axis triad and a scale bar. The mouse turns (left drag),
 // moves (right or middle drag, shift) and zooms (wheel) it. The pictures are drawn on another thread
@@ -17,21 +17,21 @@
 #include <string>
 #include <vector>
 
-#include "../analysis/scene3d.h"
-#include "../analysis/view3d.h"
-#include "../analysis/volume3d.h"
+#include "../analysis/explore/scene3d.h"
+#include "../analysis/explore/view3d.h"
+#include "../analysis/explore/volume3d.h"
 #include "view3d_draw.h"
 #include "view3d_painter.h"
 
 namespace lamina::app {
 
-struct Transfer3D {                          // volume3d.transfer's inputs
+struct Transfer3D {                          // what the volume's colours and opacities are made from (explore::vol::transfer)
     double lo = 0, hi = 1, opacity = explore::vol::kDefaultOpacity;
     std::string cmap = "viridis";
     bool symmetric = false;
     double gamma = explore::vol::kDefaultGamma;
     std::vector<explore::vol::Shell> shells;
-    bool shade = false;                      // choice 47
+    bool shade = false;                      // lit by the gradient
     std::vector<std::array<uint8_t, 3>> colours;     // a preset's (256), in place of cmap
     bool operator==(const Transfer3D& o) const;
 };
@@ -63,7 +63,7 @@ public:
     std::shared_ptr<const explore::vol::Prepared> volume() const { return prep_; }
     void set_transfer(const Transfer3D& t);
     const std::optional<Transfer3D>& transfer() const { return tf_; }
-    // the contour shells' surfaces (choices 49-51; null: none); compared by their key
+    // the contour shells' surfaces (null: none); compared by their key
     void set_surfaces(std::shared_ptr<const explore::vol::Surfaces> s);
     const std::shared_ptr<const explore::vol::Surfaces>& surfaces() const { return surfaces_; }
     // a preset's shapes, drawn in and around the volume (null: none)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The particle-mesh force of 'lamina twin --code pm' and its transforms (src/analysis/{pm_force,batch_fft}.cc) against FFTW in
+# The particle-mesh force of 'lamina twin --code pm' and its transforms (src/analysis/{sim/pm_force,base/batch_fft}.cc) against FFTW in
 # double precision (tests/pm_force_check.cpp): for this CPU as Lamina is built, and for a plain one (4 lines at a time).
 # Usage: tests/pm_force_check.sh [--no-build]   (the flag is accepted for the battery; this always compiles)
 set -uo pipefail
@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-FLAGS=( -std=c++20 -O3 -Wall -Wno-sign-compare -ffp-contract=fast -D_USE_MATH_DEFINES -Isrc/analysis ${EXTRA_FLAGS:-} )
+FLAGS=( -std=c++20 -O3 -Wall -Wno-sign-compare -ffp-contract=fast -D_USE_MATH_DEFINES ${EXTRA_FLAGS:-} )
 native=-march=native
 if [ "$(uname -s)" = Darwin ]; then   # the compiler and OpenMP of the Makefile: Homebrew's
     brew="$( [ -d /opt/homebrew ] && echo /opt/homebrew || echo /usr/local )"
@@ -23,7 +23,7 @@ fi
 fails=0
 for arch in "$native" ""; do
     echo "== ${arch:-the plain instruction set}"
-    if ! "$CXX" "${FLAGS[@]}" ${arch:+"$arch"} tests/pm_force_check.cpp src/analysis/pm_force.cc src/analysis/batch_fft.cc -lfftw3 -lm -o "$TMP/check"; then
+    if ! "$CXX" "${FLAGS[@]}" ${arch:+"$arch"} tests/pm_force_check.cpp src/analysis/sim/pm_force.cc src/analysis/base/batch_fft.cc -lfftw3 -lm -o "$TMP/check"; then
         echo "   FAIL  does not compile"; fails=$((fails+1)); continue
     fi
     "$TMP/check" || fails=$((fails+1))

@@ -82,6 +82,29 @@ inline uint64_t hilbert(uint32_t const x, uint32_t const y, uint32_t const z)
     }
     return key;
 }
+// The table of a boundary's edges (from, to): a square of 'width' vertices ...
+template <class Width> struct Square
+{
+    int32_t *at;
+    Width width;
+    int32_t &operator()(uint32_t const from, uint32_t const to) const { return at[from * width + to]; }
+};
+// ... or their hash: 'key' is 0 where a place is free, and mask + 1 of them, a power of two, are more than the edges
+struct Hash
+{
+    int32_t *at;
+    uint64_t *key;
+    size_t mask;
+    int32_t &operator()(uint32_t const from, uint32_t const to) const
+    {
+        uint64_t const k = ( uint64_t( from ) << 32 | to ) + 1;
+        size_t i = size_t( k * 0x9e3779b97f4a7c15u >> 32 ) & mask;
+        while ( key[i] != 0 && key[i] != k ) i = ( i + 1 ) & mask;
+        key[i] = k;
+        return at[i];
+    }
+};
+
 } // namespace
 
 // The rounds (each point in the last one with a chance of 7 in 8, else in the one before, and so on: a random order keeps the
@@ -370,7 +393,9 @@ bool Tessellation::insert(int32_t const point)
     Cell *const cells = cell.get();
     size_t width = 32;
     while ( width < m / 2 + 2 ) width *= 2;
-    if ( table.size() < width * width ) table.resize( width * width );
+    bool const many = width > 2048;                   // (a point with very many neighbours: the square would take gigabytes)
+    if ( !many && table.size() < width * width ) table.resize( width * width );
+    if ( many ) { hashed.assign( 16 * width, 0 ); table.resize( std::max( table.size(), hashed.size() ) ); }
     if ( corner.size() < 3 * m + 4 )
     {
         corner.resize( std::max( 6 * m, size_t( 4096 ) ) );
@@ -379,10 +404,10 @@ bool Tessellation::insert(int32_t const point)
     }
     Face *const F = face.data();
     uint32_t nSlots = 0;
-    auto const link = [&](auto const width)
+    auto const link = [&](auto const T)
     {
         int32_t const *const edge = rim.data();
-        int32_t *const T = table.data(), *const which = corner.data();
+        int32_t *const which = corner.data();
         int32_t *const slot = slotOf.data(), slots = 0;
         for (size_t j = 0; j < m; ++j)
         {
@@ -405,14 +430,17 @@ bool Tessellation::insert(int32_t const point)
             }
             F[j].s[0] = s[0]; F[j].s[1] = s[1]; F[j].s[2] = s[2];
             C.n[0] = out;
-            T[s[1] * width + s[2]] = to | 1;
-            T[s[2] * width + s[0]] = to | 2;
-            T[s[0] * width + s[1]] = to | 3;
+            T( s[1], s[2] ) = to | 1;
+            T( s[2], s[0] ) = to | 2;
+            T( s[0], s[1] ) = to | 3;
         }
         nSlots = uint32_t( slots );
         for (int32_t k = 0; k < slots; ++k) slot[uint32_t( which[k] )] = -1;
     };
-    if ( width == 32 ) link( std::integral_constant<uint32_t, 32>() ); else link( uint32_t( width ) );
+    Square<std::integral_constant<uint32_t, 32>> const by32 = { table.data(), {} };
+    Square<uint32_t> const byWidth = { table.data(), uint32_t( width ) };
+    Hash const byHash = { table.data(), hashed.data(), hashed.size() - 1 };
+    if ( width == 32 ) link( by32 ); else if ( many ) link( byHash ); else link( byWidth );
     for (size_t j = 0; j < nCav; ++j) { int32_t const c = cavity[j] >> 2; cells[c].v[0] = -1; freeCells.push_back( c ); }
 
     // the boundary's vertices less p, and their distances from it
@@ -440,9 +468,8 @@ bool Tessellation::insert(int32_t const point)
        E = e + 2 F (X + |o|). For a point at distance d of it the error of d^2 - |o|^2 is at most 2 (d + |o|) E, and
        4 F (d^2 + |o|^2) of the sums and of the limit itself; at d near |o| that is 4 |o| E + 8 F |o|^2, and twice as much vouches for
        every other d as well while it is far below |o|^2 (else the sphere is never vouched for: out = infinity, in = - infinity). */
-    auto const spheres = [&](auto const width)
+    auto const spheres = [&](auto const T)
     {
-        int32_t const *const T = table.data();
         float const F1 = 5.9604645e-8f, huge = std::numeric_limits<float>::infinity();
         float const X = std::fabs( at[0] ) + std::fabs( at[1] ) + std::fabs( at[2] );
         F4 const cx = four( at[0] ), cy = four( at[1] ), cz = four( at[2] );
@@ -474,16 +501,16 @@ bool Tessellation::insert(int32_t const point)
             {
                 uint32_t const *const s = f[l].s;
                 Cell &C = cells[size_t( uint32_t( id[j + l] ) )];
-                C.n[1] = T[s[2] * width + s[1]];
-                C.n[2] = T[s[0] * width + s[2]];
-                C.n[3] = T[s[1] * width + s[0]];
+                C.n[1] = T( s[2], s[1] );
+                C.n[2] = T( s[0], s[2] );
+                C.n[3] = T( s[1], s[0] );
                 *reinterpret_cast<F4*>( C.c ) = sphere[l];
                 *reinterpret_cast<F4*>( &C.out ) = F4{ most[l], 0.f, 0.f, 0.f };       // (mark and spare: 0)
             }
         }
     };
     hint = id[m - 1];
-    if ( width == 32 ) spheres( std::integral_constant<uint32_t, 32>() ); else spheres( uint32_t( width ) );
+    if ( width == 32 ) spheres( by32 ); else if ( many ) spheres( byHash ); else spheres( byWidth );
     return true;
 }
 

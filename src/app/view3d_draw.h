@@ -15,13 +15,13 @@
 #include <string>
 #include <vector>
 
-#include "../analysis/view3d.h"
+#include "../analysis/explore/view3d.h"
 
 namespace lamina::app {
 
 namespace v3 = view3d;
 
-// a plane of the scene (planes3d's entry): its colours as a texture (columns along its first remaining axis, rows
+// a plane of the scene: its colours as a texture (columns along its first remaining axis, rows
 // along the second downward), the values under each texel, where it lies
 struct Plane3D {
     QImage img;
@@ -31,7 +31,7 @@ struct Plane3D {
     double pos = 0;
     int stride = 1;
     // the map's contour lines on it, in texture pixels: per level its polylines, opaque colour, width and dash (the
-    // map's styles: choices 8-9)
+    // map's styles)
     struct Level {
         QColor colour;
         double width = 1.0;

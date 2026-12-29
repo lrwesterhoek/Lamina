@@ -9,7 +9,8 @@
    only when the engine itself does.
      tessellation: 'flat Delaunay', 'CGAL Delaunay', 'cached Delaunay', 'lattice by layers', 'smooth sheet', 'none'
      deposit:      'shared faces', 'cell by cell', 'samples', 'cell centres', 'map', 'points', 'nearest particle',
-                   'pairs of streams', 'none' */
+                   'pairs of streams', 'none'
+   Beside them the split that the run took ('the whole box in one sweep', '4 x 4 x 4, 3 at a time'), in any words. */
 #ifndef DTFE_ENGINE_NOTE_H
 #define DTFE_ENGINE_NOTE_H
 
@@ -30,6 +31,7 @@ struct Notes
 {
     std::mutex m;
     std::set<std::string> tessellation, deposit;   // (sets: the same line whichever thread came first)
+    std::string split;
 };
 inline Notes &notes()
 {

@@ -167,6 +167,12 @@ def main():
     check("A2 the Delaunay tessellation: never below the mean density squared", (whole[0] > 0.95 * den ** 2).all(),
           f"least {(whole[0] / den ** 2).min():.4f}")
 
+    # (few particles on a fine grid: their tetrahedra are halved, and no half may be left out)
+    few = snapshot("few", "--n", 12, "--crossed-waves", "--jitter-frac", 0.05)
+    fine, coarse = (grids(few, f"a2_few{n}", "--grid", n, n, n, "--ps-annihilation-cap", 0, "--ps-annihilation-error", 0.01) for n in (48, 12))
+    off = [np.abs(x.reshape(12, 4, 12, 4, 12, 4).mean((1, 3, 5)).ravel() / y - 1).max() for x, y in zip(fine, coarse)]
+    check("A2 the average of 4^3 fine cells is a coarse one's", max(off) < 0.05, f"{off[0]:.1e}, {off[1]:.1e}")
+
     # A3
     for threads in (1, 3):
         g = grids(waves, f"a3_{threads}", "--grid", 24, 24, 24, "--ps-annihilation-cap", 0, "--ps-annihilation-error", 0.01, OMP_NUM_THREADS=str(threads))

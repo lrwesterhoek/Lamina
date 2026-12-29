@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""'lamina spectrum' (the density power spectrum) against the Python plot_pk_compare computed it with
-(tests/_spectrum_ref.py: dtfelib.spectra.power_spectrum and the script's chi2_interval), on synthetic snapshot folders:
+"""'lamina spectrum' (the density power spectrum) against the sum over every mode of numpy's transform (_plain_sums.spectrum) and
+the papers' formulas (_linear_theory.py), on synthetic snapshot folders:
   * a PS-DTFE output (float32, rho/rho_bar), 40 logarithmic bins: the bins' edges (to the few ulp numpy's SIMD log10
-    and power are off libm's on AVX512 Linux), Hermitian-weighted mode counts exactly, mean k to a few ulp of the exactly
-    summed one, P_raw to the float32 transform's rounding (FFTW against scipy.fft), P = the modes divided by the cell
-    window prod sinc^2(k_i h / 2) before the bin average, the 68% intervals and the 95% band of a Gaussian field to
-    scipy's chi2.ppf, linear theory at the bins, averaged over each bin's modes, on the figure's curve and on the wide
-    range to dtfelib.spectra's rounding, Halofit (Takahashi et al. 2012) the same ways against an independent numpy one (tests/_halofit_ref.py);
+    and power are off libm's on AVX512 Linux), mode counts exactly, mean k, P_raw to a float32 transform's rounding, P = the
+    modes divided by the cell window prod sinc^2(k_i h / 2) before the bin average, the 68% intervals and the 95% band of a
+    Gaussian field to scipy's chi2.ppf, linear theory at the bins, averaged over each bin's modes, on the figure's curve and on
+    the wide range, Halofit (Takahashi et al. 2012) the same ways;
   * the cell window: a field averaged over cells of a finer one gives back the fine field's P with the window divided
     out (P_raw falls short near k_Ny / 2); --no-window and point values (--raw) leave it in;
   * the cosmology from the snapshot header (Omega0, OmegaLambda, HubbleParam), Planck 2015 where it has none;
@@ -18,7 +17,6 @@
     snapshot's P.
 Usage:  python3 tests/py_lamina_spectrum_test.py      (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
-import math
 import os
 import subprocess
 import sys
@@ -27,6 +25,8 @@ from pathlib import Path
 import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
+from _linear_theory import Linear
+from _plain_sums import spectrum
 
 TMP = Path(setup("lamina_spectrum_", paths=("python", "python/plot", "tests"), mpl_agg=True))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
@@ -91,12 +91,10 @@ def table(snapdir, *extra, name="t.h5"):
     return lamina.read_table(out)
 
 
-def reference(snapdir, method, nbins):
-    from dtfelib import FieldSet
-    from _spectrum_ref import power_spectrum
-    fs = FieldSet(snapdir, method=method)
-    delta = fs.density(units="mean") - 1.0
-    return power_spectrum(delta, float(fs.meta.box_mpc), nbins=nbins or None), float(fs.meta.redshift)
+def bins(n, box, count):
+    """The edges of 'count' logarithmic bins from half the fundamental k_f to the Nyquist one, of bins of k_f without a count."""
+    k_f = 2 * np.pi / box
+    return np.geomspace(k_f / 2, k_f * n / 2, count + 1) if count else k_f * (np.arange(int(np.ceil(n / 2)) + 1) + 0.5)
 
 
 def same_k(a, b):
@@ -106,118 +104,62 @@ def same_k(a, b):
     return a.shape == b.shape and np.allclose(a, b, rtol=2e-15, atol=0, equal_nan=True)
 
 
-def mode_average(snapdir, method, edges, box, n, window, fns):
-    """Per bin of 'edges': the mode average of the windowed |delta_k|^2 (P with the cell window divided out when
-    'window'), of |k| (summed exactly) and of each theory function in 'fns' at the modes' |k|, Hermitian-weighted as
-    power_spectrum weights them (numpy, mode by mode: the reference for lamina's P, k and its P_*_modes)."""
+def compare(t, snapdir, method, count, z, label, linear=None):
     from dtfelib import FieldSet
-    from dtfelib._fft import rfftn
-    fs = FieldSet(snapdir, method=method)
-    delta = (fs.density(units="mean") - 1.0).astype(np.float32)
-    dk = rfftn(delta)
-    p3 = (dk.real.astype(np.float64) ** 2 + dk.imag.astype(np.float64) ** 2) * (box ** 3 / float(n) ** 6)
-    kx = 2.0 * np.pi * np.fft.fftfreq(n, d=box / n)
-    kz = 2.0 * np.pi * np.fft.rfftfreq(n, d=box / n)
-    kmag = np.sqrt(kx[:, None, None] ** 2 + kx[None, :, None] ** 2 + kz[None, None, :] ** 2)
-    if window:
-        h = box / n
-        sx, sz = np.sinc(kx * h / 2 / np.pi) ** 2, np.sinc(kz * h / 2 / np.pi) ** 2      # np.sinc(x) = sin(pi x) / pi x
-        p3 = p3 / (sx[:, None, None] * sx[None, :, None] * sz[None, None, :])
-    w = np.full(kz.shape, 2.0)
-    w[0] = 1.0
-    if n % 2 == 0:
-        w[-1] = 1.0
-    wt = np.broadcast_to(w[None, None, :], kmag.shape).copy()
-    wt[0, 0, 0] = 0.0
-    which = np.digitize(kmag.ravel(), edges) - 1
-    ok = (which >= 0) & (which < len(edges) - 1)
-    idx, wf, kf = which[ok], wt.ravel()[ok], kmag.ravel()[ok]
-    modes = np.bincount(idx, weights=wf, minlength=len(edges) - 1)
-    out = [np.bincount(idx, weights=wf * p3.ravel()[ok], minlength=len(edges) - 1) / modes,
-           np.array([math.fsum((wf * kf)[idx == b]) for b in range(len(edges) - 1)]) / modes]
-    uk, inv = np.unique(kf, return_inverse=True)
-    for f in fns:
-        out.append(np.bincount(idx, weights=wf * f(uk)[inv], minlength=len(edges) - 1) / modes)
-    return out
-
-
-def compare(t, ref, z, label, snapdir=None, method=None, cosmo=None):
-    from dtfelib import spectra
-    from _spectrum_ref import chi2_interval
-    import _halofit_ref as HF
     from scipy.stats import chi2
-    cosmo = cosmo or {}
-    om, ol, h = cosmo.get("Omega0", 0.3089), cosmo.get("OmegaLambda", 0.6911), cosmo.get("HubbleParam", 0.6774)
-    cd = HF._cosmo_dict(om, ol)
-    assert same_k(t["edges"], ref["edges"]), f"{label}: edges {np.max(np.abs(t['edges'] / ref['edges'] - 1))}"
-    assert np.array_equal(t["modes"], ref["modes"]), f"{label}: modes"
-    assert np.allclose(t["k"], ref["k"], rtol=5e-14, atol=0, equal_nan=True), f"{label}: k {np.nanmax(np.abs(t['k'] / ref['k'] - 1))}"
-    ok = ref["modes"] > 0
-    rel = np.max(np.abs(t["P_raw"][ok] / ref["P"][ok] - 1.0))
-    assert rel < 2e-5, f"{label}: P_raw differs by {rel:.2e} (relative)"
-    assert np.all(np.isnan(t["P"][~ok])) and np.all(np.isnan(t["P_raw"][~ok])), f"{label}: an empty bin's P"
-    for key in ("k_f", "k_nyquist"):
-        assert t[f"@{key}"] == ref[key], (key, t[f"@{key}"], ref[key])
-    plin = spectra.linear_pk(ref["k"][ok], z, cd, h)
-    assert np.allclose(t["P_linear"][ok], plin, rtol=1e-12, atol=0), f"{label}: linear P at the bins"
-    pnl = HF.halofit_pk(ref["k"][ok], z, om, ol, h)
-    assert np.allclose(t["P_halofit"][ok], pnl, rtol=1e-3, atol=0), \
-        f"{label}: Halofit at the bins {np.max(np.abs(t['P_halofit'][ok] / pnl - 1))}"
-    if snapdir is not None:
-        win = t["@window"] == "cell"
-        pw, km, lm, nm = mode_average(snapdir, method, t["edges"], float(t["@box_mpc"]), int(t["@n_grid"]), win,
-                                  (lambda k: spectra.linear_pk(k, z, cd, h), lambda k: HF.halofit_pk(k, z, om, ol, h)))
-        relw = np.max(np.abs(t["P"][ok] / pw[ok] - 1.0))
-        assert relw < 2e-5, f"{label}: P (window {t['@window']}) differs by {relw:.2e}"
-        assert np.allclose(t["k"][ok], km[ok], rtol=2e-15, atol=0), f"{label}: k {np.max(np.abs(t['k'][ok] / km[ok] - 1))}"
-        assert np.allclose(t["P_linear_modes"][ok], lm[ok], rtol=1e-12, atol=0), f"{label}: linear P over the modes"
-        assert np.allclose(t["P_halofit_modes"][ok], nm[ok], rtol=1e-3, atol=0), f"{label}: Halofit over the modes"
-        if win:
-            assert np.all(t["P"][ok] > t["P_raw"][ok]), f"{label}: the window divided out raises every bin"
-    th = HF.halofit_pk(np.asarray(t["curve_k"]), z, om, ol, h)
-    assert np.allclose(t["curve_P_halofit"], th, rtol=1e-3, atol=0), f"{label}: the curve's Halofit"
-    lo, hi = chi2_interval(t["P"][ok], ref["modes"][ok])
-    assert np.allclose(t["P_lo68"][ok], lo, rtol=1e-9) and np.allclose(t["P_hi68"][ok], hi, rtol=1e-9), \
-        f"{label}: 68% interval"
-    m = ref["modes"][ok]
-    assert np.allclose(t["band_lo95"][ok], chi2.ppf(0.025, m) / m, rtol=1e-9) \
-        and np.allclose(t["band_hi95"][ok], chi2.ppf(0.975, m) / m, rtol=1e-9), f"{label}: 95% band"
-    ck = np.geomspace(ref["k_f"] * 0.5, ref["k_nyquist"] * 1.5, 300)
-    assert same_k(t["curve_k"], ck), f"{label}: the curve's k"
-    assert np.allclose(t["curve_P"], spectra.linear_pk(ck, z, cd, h), rtol=1e-12, atol=0), f"{label}: the curve's P"
-    wk = np.geomspace(1e-3, 10.0, 400)
-    assert same_k(t["wide_k"], wk) and np.allclose(t["wide_P"], spectra.linear_pk(wk, z, cd, h), rtol=1e-12, atol=0)
-    assert np.allclose(t["wide_P_halofit"], HF.halofit_pk(wk, z, om, ol, h), rtol=1e-3, atol=0)
-    assert np.allclose([t["@omega_m"], t["@omega_lambda"], t["@hubble_h"]], [om, ol, h], rtol=0, atol=0)
-    g = float(spectra.growth_factor(z, cd))
-    assert abs(t["@growth"] / g - 1.0) < 1e-13, (t["@growth"], g)
-    return rel
+    linear = linear or Linear()
+    fs = FieldSet(snapdir, method=method)
+    delta, box = fs.density(units="mean").astype(float) - 1, float(fs.meta.box_mpc)
+    n = len(delta)
+    assert (t["@redshift"], t["@n_grid"], t["@box_mpc"], t["@k_f"]) == (z, n, box, 2 * np.pi / box) and t["@k_nyquist"] == np.pi * n / box
+    assert same_k(t["edges"], bins(n, box, count)), f"{label}: edges {t['edges']}"
+    window = t["@window"] == "cell"
+    power, halofit = lambda k: linear.power(k, z), lambda k: linear.halofit(k, z)
+    modes, k, raw = spectrum(delta, box, t["edges"])
+    _, _, p, power_modes, halofit_modes = spectrum(delta, box, t["edges"], window, (power, halofit))
+    ok = modes > 0
+    assert np.array_equal(t["modes"], modes), f"{label}: modes"
+
+    def near(name, got, want, rel):
+        got, want = (np.asarray(x, float) for x in (got, want))
+        assert np.allclose(got, want, rtol=rel, atol=0, equal_nan=True), f"{label}: {name} off by {np.nanmax(np.abs(got / want - 1)):.1e}"
+    near("k", t["k"], k, 1e-14)
+    near("P_raw", t["P_raw"], raw, 2e-5)
+    near(f"P (window {t['@window']})", t["P"], p, 2e-5)
+    assert not window or np.all(t["P"][ok] > t["P_raw"][ok]), f"{label}: the window divided out raises every bin"
+    near("linear P over the modes", t["P_linear_modes"], power_modes, 1e-12)
+    near("Halofit over the modes", t["P_halofit_modes"], halofit_modes, 1e-3)
+    near("linear P at the bins", t["P_linear"][ok], power(k[ok]), 1e-12)
+    near("Halofit at the bins", t["P_halofit"][ok], halofit(k[ok]), 1e-3)
+    m = modes[ok]
+    near("68% interval", [t["P_lo68"][ok], t["P_hi68"][ok]], [t["P"][ok] * m / chi2.ppf(q, m) for q in (0.84, 0.16)], 1e-9)
+    near("95% band", [t["band_lo95"][ok], t["band_hi95"][ok]], [chi2.ppf(q, m) / m for q in (0.025, 0.975)], 1e-9)
+    for name, want in (("curve", np.geomspace(np.pi / box, np.pi * n / box * 1.5, 300)), ("wide", np.geomspace(1e-3, 10.0, 400))):
+        assert same_k(t[f"{name}_k"], want), f"{label}: the {name}'s k"
+        near(f"the {name}'s P", t[f"{name}_P"], power(want), 1e-12)
+        near(f"the {name}'s Halofit", t[f"{name}_P_halofit"], halofit(want), 1e-3)
+    assert (t["@omega_m"], t["@omega_lambda"], t["@hubble_h"]) == (linear.om, linear.ol, linear.h)
+    near("growth", t["@growth"], linear.growth(z), 1e-13)
 
 
 def t_ps_log():
     need_lamina()
-    ref, z = reference(PS, "ps", 40)
     t = table(PS, "--estimator", "ps")
-    rel = compare(t, ref, z, "ps, 40 bins", PS, "ps")
+    compare(t, PS, "ps", 40, 0.5, "ps, 40 bins")
     assert t["@format"] == "lamina-spectrum-2" and t["@method"] == "ps" and t["@n_grid"] == 32 \
         and t["@grid_bytes"] == 4 and t["@n_bins"] == 40 and t["@redshift"] == 0.5 and t["@window"] == "cell" \
         and t["@cosmology"] == "header+planck2015", t      # HubbleParam is in every header
-    print(f"    P within {rel:.1e} of the Python's")
 
 
 def t_linear_bins():
     need_lamina()
-    ref, z = reference(PS, "ps", 0)
-    t = table(PS, "--estimator", "ps", "--n-bins", "0", name="lin.h5")
-    compare(t, ref, z, "ps, linear bins", PS, "ps")
-    assert len(t["edges"]) == int(np.ceil(ref["k_nyquist"] / ref["k_f"])) + 1
+    compare(table(PS, "--estimator", "ps", "--n-bins", "0", name="lin.h5"), PS, "ps", 0, 0.5, "ps, linear bins")
 
 
 def t_odd_double_physical():
     need_lamina()
-    ref, z = reference(DT, "dtfe", 25)
     t = table(DT, "--estimator", "dtfe", "--n-bins", "25", name="dt.h5")
-    compare(t, ref, z, "dtfe, 27^3 float64 physical", DT, "dtfe")
+    compare(t, DT, "dtfe", 25, 0.2, "dtfe, 27^3 float64 physical")
     assert t["@grid_bytes"] == 8 and t["@n_grid"] == 27
 
 
@@ -291,7 +233,6 @@ def t_window():
     and the little power aliased back near k_Ny), while P_raw falls short near k_Ny / 2 (sinc^2(pi/4) = 0.81 along
     an axis). --no-window keeps P = P_raw; the point values (--raw: the plain .den) have no window."""
     need_lamina()
-    from _spectrum_ref import power_spectrum
     n, m, box = 32, 8, 64.0
     nf = n * m
     rng = np.random.default_rng(11)
@@ -308,11 +249,11 @@ def t_window():
     write_output(d, "output", 1.0 + coarse, 0.0, dtype=np.float64, physical=True, box=box)
     write_output(d, "output", 1.0 + fine[::m, ::m, ::m], 0.0, dtype=np.float64, physical=True, box=box, suffix="den")
     t = table(d, "--estimator", "dtfe", name="win.h5")
-    ref = power_spectrum(fine, box, nbins=40, kmax=k_ny)
-    assert same_k(t["edges"], ref["edges"]), "edges"
+    assert same_k(t["edges"], bins(n, box, 40)), "edges"
+    p_fine = spectrum(fine, box, t["edges"])[2]
     ok = (t["modes"] > 0) & (t["k"] <= k_ny / 2)
-    corr = t["P"][ok] / ref["P"][ok]
-    raw = t["P_raw"][ok] / ref["P"][ok]
+    corr = t["P"][ok] / p_fine[ok]
+    raw = t["P_raw"][ok] / p_fine[ok]
     assert np.abs(corr - 1).max() < 0.02, corr
     assert raw[-1] < 0.9 and np.abs(corr[-1] - 1) < 0.25 * np.abs(raw[-1] - 1), (raw[-1], corr[-1])
     assert t["@window"] == "cell"
@@ -329,8 +270,6 @@ def t_cosmology():
     Halofit follow it; Omega0 alone gives a flat Omega_Lambda = 1 - Omega0 (Planck 2015's h); no header values:
     Planck 2015 (the 'cosmology' attribute says which). --no-mode-theory leaves the mode averages NaN."""
     need_lamina()
-    from dtfelib import FieldSet
-    from _spectrum_ref import power_spectrum
     cosmo = {"Omega0": 0.25, "OmegaLambda": 0.75, "HubbleParam": 0.72}
     d = TMP / "cosmo" / "snapdir_020"
     rng = np.random.default_rng(5)
@@ -340,9 +279,7 @@ def t_cosmology():
     write_output(d, "ps_output", rho / rho.mean(), 1.5, cosmo=cosmo)
     t = table(d, "--estimator", "ps", "--n-bins", "11", name="cosmo.h5")   # (an even count puts k_f sqrt 6 on an edge)
     assert t["@cosmology"] == "header", t["@cosmology"]
-    fs = FieldSet(d, method="ps")
-    ref = power_spectrum(fs.density(units="mean") - 1.0, float(fs.meta.box_mpc), nbins=11)
-    compare(t, ref, 1.5, "header cosmology", d, "ps", cosmo=cosmo)
+    compare(t, d, "ps", 11, 1.5, "header cosmology", Linear(om=0.25, ol=0.75, h=0.72))
     d2 = TMP / "cosmo_om" / "snapdir_020"
     write_output(d2, "ps_output", rho / rho.mean(), 1.5, cosmo={"Omega0": 0.28})
     t2 = table(d2, "--estimator", "ps", "--n-bins", "12", "--no-mode-theory", name="cosmo_om.h5")
@@ -382,26 +319,23 @@ def t_script():
     assert len(npz) == 1 and figs == ["growth", "ratio", "spectrum"], (p.stdout, list(out.iterdir()))
     a = np.load(npz[0])
     assert sorted(a["methods"].tolist()) == ["dtfe", "ps"], a["methods"]
-    from dtfelib import spectra
-    assert np.allclose(a["P_linear"], spectra.linear_pk(a["k_linear"], 0.5), rtol=1e-12)
+    assert np.allclose(a["P_linear"], Linear().power(a["k_linear"], 0.5), rtol=1e-12)
+    k = np.array([1e-5, 0.01, 0.02])                    # (Eisenstein's own code, TFnowiggles, gives these for this cosmology)
+    transfer = np.sqrt(Linear().power(k) / k ** Linear().ns)
+    assert np.allclose(transfer / transfer[0], [1, 0.6847, 0.44182], rtol=2e-3), transfer / transfer[0]
     for m in ("ps", "dtfe"):
-        ref, _ = reference(PS, m, 40)
-        assert same_k(a[f"{m}_edges"], ref["edges"]) and np.array_equal(a[f"{m}_modes"], ref["modes"])
-        ok = ref["modes"] > 0
-        assert np.max(np.abs(a[f"{m}_P_raw"][ok] / ref["P"][ok] - 1.0)) < 2e-5
-        assert np.all(a[f"{m}_P"][ok] > a[f"{m}_P_raw"][ok])          # the cell window divided out
-    ref0, _ = reference(PS0, "ps", 40)
-    ok = ref0["modes"] > 0
+        t = table(PS, "--estimator", m, name=f"script_{m}.h5")
+        for key in ("edges", "modes", "k", "P", "P_raw", "P_linear_modes", "P_halofit_modes"):
+            assert np.allclose(a[f"{m}_{key}"], t[key], rtol=1e-12, atol=0, equal_nan=True), (m, key)
     assert int(a["ps_ref_snapshot"]) == 0 and abs(float(a["ps_ref_redshift"]) - 3.0) < 1e-12
     t0 = table(PS0, "--estimator", "ps", name="script_ref0.h5")
-    assert np.allclose(a["ps_ref_P"][ok], t0["P"][ok], rtol=1e-12)       # the reference panel's P: window divided out
-    assert np.max(np.abs(t0["P_raw"][ok] / ref0["P"][ok] - 1.0)) < 2e-5
-    for key in ("P_halofit", "ps_P_raw", "ps_P_linear_modes", "ps_P_halofit_modes", "dtfe_P_raw"):
-        assert key in a.files, (key, a.files)
+    compare(t0, PS0, "ps", 40, 3.0, "the reference snapshot")
+    assert np.allclose(a["ps_ref_P"], t0["P"], rtol=1e-12, equal_nan=True)       # the reference panel's P: window divided out
+    assert "P_halofit" in a.files, a.files
     assert "k from" in p.stdout and "32^3 cells" in p.stdout, p.stdout
 
 
-check("ps: 40 logarithmic bins against the Python's P(k), the window, intervals, linear and Halofit theory", t_ps_log)
+check("ps: 40 logarithmic bins against the sum over the modes, the window, intervals, linear and Halofit theory", t_ps_log)
 check("ps: k_f-wide linear bins (--n-bins 0)", t_linear_bins)
 check("dtfe: an odd 27^3 float64 grid of the physical density", t_odd_double_physical)
 check("the table does not depend on the number of threads", t_threads)

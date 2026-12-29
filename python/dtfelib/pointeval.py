@@ -34,7 +34,7 @@ DERIVATIVE_FIELDS = {"velDiv", "velShear", "velVort", "denGradMag"}
 DERIVATIVE_SMOOTH = 10.0   # default Gaussian sigma in OUTPUT PIXELS for the smoothed variant
 
 _HERE = Path(__file__).resolve().parent
-_CODE = [_HERE / f for f in ("pointeval.py", "figures.py", "config.py", "names.py")] + [_HERE.parents[1] / "src" / "analysis" / "tool_pointmaps.cc"]
+_CODE = [_HERE / f for f in ("pointeval.py", "figures.py", "config.py", "names.py")] + [_HERE.parents[1] / "src" / "analysis" / "tools" / "tool_pointmaps.cc"]
 
 
 def colour_norm(kind, data, fixed_range=False):

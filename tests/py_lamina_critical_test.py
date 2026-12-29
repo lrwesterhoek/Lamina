@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lamina critical: the critical points of one field of an output (src/analysis/critical.{h,cc}, tool_critical.cc).
+"""lamina critical: the critical points of one field of an output (src/analysis/voids/critical.{h,cc}, tools/tool_critical.cc).
   * analytic: cos x + cos y + cos z (two periods a side, off the grid points) has exactly 8 minima, 24 1-saddles,
     24 2-saddles and 8 maxima where the cosines are +-1; the morse rule finds them all, typed right, the polished
     positions within 0.05 cells, the values and nu right, the Hessian's eigenvalues -+(2 pi / L)^2 per Mpc^2;
@@ -147,7 +147,7 @@ check("random field: Euler sum, persistence pairs, box extrema", t_random)
 
 
 def t_split():
-    """The grid's split points (Luuk, 17 Dec: 'multiple extrema on top of each other'): extrema within 1.5 cells of
+    """The grid's split points ('multiple extrema on top of each other'): extrema within 1.5 cells of
     their persistence partners cancelled, each quarter-cell stack resolved by its Euler sum, index-adjacent points
     within 1.5 cells cancelled in pairs; no strong extremum (0.1 in the cut's units) split; the rest has no two such points that close
     and about a Gaussian field's three saddles of each kind per extremum; the cosine field's 64 points are none."""

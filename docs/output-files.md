@@ -4,9 +4,10 @@ Each field goes to `<output root>.<suffix>`: the cell average under `a_<suffix>`
 (`.den`) standard DTFE's value at the cell centre. PS-DTFE's plain field is one sample a cell of its deposit, near the
 average; `--point-values` gives its values at the centres. A grid file is raw float32 (float64 from the `-double`
 programs), N^3 cells in C order, a vector field's components side by side in each cell, with no header
-(`--output-format` selects text or a binary format with a header instead). The density is rho/rho_bar. In a
-`--grid-window` run the text format with the grid index counts from the window's first cell, and the one with the
-position goes on past the box edge where the window does.
+(`--output-format` selects text, whose numbers have the digits that read back exactly, or a binary format with a header
+instead). The density is rho/rho_bar. In a `--grid-window` run the text format with the grid index counts from the
+window's first cell, and the one with the position goes on past the box edge where the window does; that of a redshift
+cone gives the cell's x and y (and z).
 
 | `--field` | file | components |
 |---|---|---|
@@ -49,7 +50,7 @@ deletes it.
 | --- | --- |
 | `.streams`, `.a_streams` | The stream count |
 | `.hidden_streams` | A bitmask of streams the count misses |
-| `.tetTouch` | With the exact deposit, in a `--grid-window` run or with `--ps-tet-touch`: the tetrahedra touching each cell |
+| `.tetTouch` | With `--ps-diagnostics` and the exact deposit: how many tetrahedra touch each cell |
 | `.a_velDivStreams`, ... | With the face gradient and `--ps-stream-twins`: the [stream average's](#mean-field-grids) derivatives |
 | `.a_massFluxDiv` | With the face gradient: the mass flux divergence |
 | `.a_velRho`, `.a_velDivRho`, `.a_velShearRho`, `.a_velVortRho` | With `--field velocityRho_a` ... on the CPU: the [density-weighted](#mean-field-grids) velocity and its divergence, shear and vorticity (3, 1, 5, 3 components) |
@@ -78,10 +79,10 @@ PS-DTFE outputs of one snapshot (such as Delaunay against curved cells), beside 
 
 `--ps-no-stream-average` and `--ps-no-mass-flux` leave the face gradient's extra grids out and lower the run's
 memory peak (in a periodic box the mean-flow grids stay the same to the byte). `--ps-no-diagnostics` leaves out
-`.hidden_streams`, `.tetTouch` and `.caustic` (4 B per cell less at the peak, 8 B in a window run, which writes
-`.tetTouch` too; the slice stacks' runs pass it); every other file stays the same to the byte. A whole-box run writes
-`.tetTouch` only with `--ps-tet-touch` (4 B per cell at the peak and on disk; ignored, with a
-warning, with `--ps-no-diagnostics` or `--sampled`).
+`.hidden_streams` and `.caustic` (4 B per cell less at the peak; the slice stacks' runs pass it); every other file stays
+the same to the byte. `--ps-diagnostics` adds `.tetTouch` (4 B per cell at the peak and on disk): it is counted cell by cell,
+so such a run takes neither the sweep nor the deposit by shared faces and is several times slower. It is ignored, with a warning,
+with `--ps-no-diagnostics` or `--sampled`.
 
 ## Mean-field grids
 
@@ -189,8 +190,8 @@ semi-axes, 2/√|eigenvalue|, are at least a cell long and within a factor of 10
 `--gate ellipsoid` also leaves out those with a semi-axis over 10 smoothing lengths or half the box, which are the
 largest voids (TNG300-3 at z = 0, 5.9 Mpc: 400 distinct voids, 573 without that limit). Its file is
 `<output root>.voids.h5`, and neither gate's file is read for the other. Explore draws both smoothings, and the figure
-scripts take their voids from it (the void statistics through the `lamina` tables, the shape and field scripts through
-`dtfelib.lamina.voids_of`).
+scripts take their voids from it, through the `lamina` tables. In Python, `dtfelib.lamina.read_catalogue(file)` gives its
+columns by name.
 
 `--sparse` is for a grid of halos, galaxies or other sparse samples (`_sparse` in the name). Two rules change; without it the
 list is as it was.

@@ -1,24 +1,25 @@
-"""lamina job data (src/analysis/jobs_data.cc) against the launcher's Python (tests/reference/gui/runspec_data.py), which the Qt
-app replaces: the same Data job (downloads and merges) worked out from the same saved settings over the same disk.
-  * random: a few hundred random Data jobs over a temp data root whose snapshots, group catalogues, merger trees and
+"""lamina job data (src/analysis/jobs/jobs_data.cc): what a Data job (downloads and merges) runs, worked out from its saved settings
+and what is on the disk, against stored answers (tests/golden/answers/py_lamina_data_job_test.json.xz, _answers.py).
+  * random: a few hundred Data jobs drawn at random over a temp data root whose snapshots, group catalogues, merger trees and
     initial conditions are raw chunks, merged, half merged (a stopped merge's '.partial') or missing, with and
     without an API key: whether it may start, the download and merge steps and their order, the byte estimates, what
     is on disk, the snapshot list;
-  * TNG's own fields, which the launcher does not have: which snapshots' columns are fetched, with what else the job does and
+  * TNG's own fields: which snapshots' columns are fetched, with what else the job does and
     what is on the disk; the script's lists of columns and of full snapshots are lamina's.
   * words: what the app says of these jobs, as in tests/golden/app/py_lamina_data_job_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_data_job_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import os
-import random
 import re
 import subprocess
 from pathlib import Path
 
+import _job_reports
+from _answers import COMMANDS, Answers
 from _app_golden import AppGolden, plain_env
 from _harness import REPO, Skip, check, hide_dtfe_runs, setup, summary
 
-TMP = Path(setup("lamina_djob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_djob_", paths=("python", "tests"), mpl_agg=True))
 hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 HOME = TMP / "home"
@@ -28,12 +29,7 @@ os.environ["USERPROFILE"] = str(HOME)     # (Windows: Path.home() reads this, no
 os.environ.pop("TNG_API_KEY", None)
 os.environ.pop("LAMINA_DATA_ROOT", None)
 
-import _job_reports  # noqa: E402
-import _reference_patches  # noqa: E402
-import runspec as rs  # noqa: E402
-import runspec_data as rd  # noqa: E402
-
-_reference_patches.apply_data()
+answers = Answers("py_lamina_data_job_test", TMP, packed=True)
 ROOT = TMP / "data root"
 
 
@@ -67,49 +63,19 @@ def make_root():
 def lamina_job(specs, env):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
-    pr = subprocess.run([str(LAMINA), "job", "data", "--python", rs.PYTHON], input=json.dumps(specs),
+    pr = subprocess.run([str(LAMINA), "job", "data", "--python", "/opt/python/bin/python3"], input=json.dumps(specs),
                         capture_output=True, text=True, timeout=120, env=env)
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
 
 
-def py_report(d):
-    s = rd.DataSpec.from_dict(dict(d))
-    todo = s._todo()
-    return {"dict": s.to_dict(), "problems": [list(p) for p in s.problems()], "steps": [_job_reports.step_json(st) for st in s.steps()],
-            "stale_partials": [str(p) for p in s.stale_partials()], "download_bytes": list(s.download_bytes()),
-            "summary": rs.job_summary("data", s), "data_snapshots": rd.data_snapshots(s.sim_path()),
-            "states": {str(n): st for n, st in todo["states"].items()}, "sim_state": rd.sim_state(s.sim_path())}
-
-
-def compare(specs):
-    _job_reports.compare("data", specs, lamina_job(specs, {**os.environ, "LAMINA_REPO": str(REPO)}), py_report)
-
-
-def random_spec(rng):
-    pick = lambda xs: xs[rng.randrange(len(xs))]      # noqa: E731
-    d = {}
-    if rng.random() < 0.95:
-        d["data_root"] = pick([str(ROOT)] * 6 + ["", str(TMP / "missing")])
-    if rng.random() < 0.95:
-        d["sim"] = pick(["TNG50-3-Dark"] * 4 + ["TNG100-3-Dark", "TNG300-1", "mysim", "", "bad name", "TNG50-3",
-                         "x/y"])
-    if rng.random() < 0.9:
-        d["snapshots"] = sorted(rng.sample([4, 33, 50, 67, 99, 200], rng.randrange(0, 5)))
-    for k in ("download_snapshots", "download_groupcats", "download_trees", "download_ics", "merge_snapshots",
-              "merge_groupcats", "merge_trees", "convert_ics", "delete_chunks"):
-        if rng.random() < 0.6:
-            d[k] = rng.random() < 0.5
-    return d
-
-
-def random_jobs(seed, n):
-    rng = random.Random(seed)
-    return [random_spec(rng) for _ in range(n)]
+def compare(key, specs):
+    got = lamina_job(specs, plain_env(TMP))
+    _job_reports.hold(answers, key, specs, got)
 
 
 def t_random():
-    compare(random_jobs(4242, 300))
+    compare("random", _job_reports.stored_jobs(answers, "random"))
 
 
 def t_missing_only():
@@ -137,7 +103,7 @@ def t_missing_only():
     jobs = [{**d, "snapshots": [8]}, {**d, "snapshots": [13]}, {**d, "snapshots": [17]}, {**d, "snapshots": [8, 13, 17]},
             {**d, "snapshots": [8], **both}, {**d, "snapshots": [8, 13], **both},
             {**d, "download_ics": True, "convert_ics": True}, {**d, "download_trees": True, "merge_trees": True}]
-    compare(jobs)
+    compare("missing only", jobs)
     got = lamina_job(jobs, plain_env(TMP))
     steps = [[" ".join(st["label"].split()) for st in r["steps"]] for r in got]
     assert steps[:4] == [["merge snapshots 8"], ["download snapshots 13", "merge snapshots 13"], ["download snapshots 17", "merge snapshots 17"],
@@ -283,42 +249,42 @@ def t_script_lists():
 
 
 def t_words():
-    _job_reports.say_jobs(words, "data", lamina_job(random_jobs(4242, 300), plain_env(TMP)))
+    jobs = _job_reports.stored_jobs(answers, "random")
+    _job_reports.say_jobs(words, "data", lamina_job(jobs, plain_env(TMP)))
     key = plain_env(TMP, TNG_API_KEY="k")
-    words.messages("data: checks, with an API key", (f"{level}: {text}" for r in lamina_job(random_jobs(4242, 300), key) for level, text in r["problems"]),
+    words.messages("data: checks, with an API key", (f"{level}: {text}" for r in lamina_job(jobs, key) for level, text in r["problems"]),
                    beside="data: checks")
     for what, r in zip([w for w, *_ in fields_jobs()], lamina_job([d for _, d, _ in fields_jobs(make=False)], key)):
         words.say(f"data, TNG's own fields: {what}", [r["summary"], *(f"{level}: {text}" for level, text in r["problems"]), *(st["label"] for st in r["steps"])])
 
 
 def t_api_key():
-    specs = random_jobs(99, 60)
+    specs = _job_reports.stored_jobs(answers, "no key")
     key = HOME / ".tng_api_key"
+
+    def said(**env):
+        return [_job_reports.reaches(r) for r in lamina_job(specs, plain_env(TMP, **env))]
+    compare("no key", specs)
+    none = said()
+    assert said(TNG_API_KEY="  ") == none, "a variable of blanks is no key"
     key.write_text("secret\n")
     try:
-        compare(specs)
+        compare("a key file", specs)
+        there = said()
         key.chmod(0)
-        if os.access(key, os.R_OK):        # (root reads every file: the unreadable case cannot be made here)
-            return
-        compare(specs)
+        assert os.access(key, os.R_OK) or said() == none, "a file that cannot be read is no key"       # (root reads every file)
     finally:
         key.chmod(0o600)
         key.unlink()
-    os.environ["TNG_API_KEY"] = "  "
-    try:
-        compare(specs)
-        os.environ["TNG_API_KEY"] = "k"
-        compare(specs)
-    finally:
-        os.environ.pop("TNG_API_KEY", None)
+    assert there != none and said(TNG_API_KEY="k") == there, "a key in the variable is one in the file"
 
 
 if __name__ == "__main__":
     make_root()
     words = AppGolden("py_lamina_data_job_test", TMP)
-    check("300 random Data jobs: whether they may start, download and merge steps, byte estimates, disk state", t_random)
-    check("the API key: none, a key file, an empty or set TNG_API_KEY", t_api_key)
-    check("only what is missing is downloaded, and only then a key is needed", t_missing_only)
+    answers.check("300 random Data jobs: whether they may start, download and merge steps, byte estimates, disk state", t_random, windows=COMMANDS)
+    answers.check("the API key: none, a key file, an empty or set TNG_API_KEY", t_api_key, windows=COMMANDS)
+    answers.check("only what is missing is downloaded, and only then a key is needed", t_missing_only, windows=COMMANDS)
     check("TNG's own fields: fetched where a snapshot lacks columns that it can have and that the job's chunks do not leave", t_tng_fields)
     check("the full snapshots and the columns of download_snapshots.sh are those of tng_columns.cc", t_script_lists)
     words.check("what the app says of the random jobs, with and without an API key, and of TNG's own fields", t_words)

@@ -10,12 +10,14 @@
 #include <map>
 #include <stdexcept>
 
-#include "../analysis/explore_data.h"
-#include "../analysis/explore_slice.h"
-#include "../analysis/explore_view.h"
-#include "../analysis/twin_match.h"
-#include "../analysis/util.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_slice.h"
+#include "../analysis/explore/explore_view.h"
+#include "../analysis/explore/grid_reads.h"
+#include "../analysis/explore/twin_match.h"
+#include "../analysis/base/util.h"
 #include "explore_grid_ui.h"
+#include "explore_outputs.h"
 #include "explore_rows.h"
 #include "explore_tab.h"
 #include "off_window.h"
@@ -52,7 +54,7 @@ std::optional<double> read_share(const ex::OutputSet& o, const std::string& fiel
 }  // namespace
 
 // Jobs that read files, one after the other away from the screen's thread, which gets each one's result ('done')
-struct ExploreControls::PageFinds {
+struct MapPresets::PageFinds {
     using Done = std::function<void()>;
     struct Job {
         std::string key;
@@ -71,9 +73,9 @@ struct ExploreControls::PageFinds {
     Worker<Job, Done> worker;
 };
 
-bool ExploreControls::preset_finding() const { return finds_ && finds_->worker.any(); }
+bool MapPresets::preset_finding() const { return finds_ && finds_->worker.any(); }
 
-std::string ExploreControls::void_share(const ex::OutputSet& o, const std::string& field) {
+std::string MapPresets::void_share(const ex::OutputSet& o, const std::string& field) {
     const auto* f = o.file(field);
     const auto id = f ? ex::file_identity(f->path) : std::nullopt;
     if (!id) return "";
@@ -83,19 +85,19 @@ std::string ExploreControls::void_share(const ex::OutputSet& o, const std::strin
         const auto share = read_share(*out, field, stop);
         return [this, id, share] {
             finds_->shares[id] = share;
-            if (grid_->shown()) grid_->refresh();
+            if (c_.grid_->shown()) c_.grid_->refresh();
         };
     }});
     return "";
 }
 
-const ex::GrowthTwin* ExploreControls::growth_twin() {
+const ex::GrowthTwin* MapPresets::growth_twin() {
     std::string listed;
     std::vector<std::shared_ptr<const ex::OutputSet>> all;
-    for (const auto& [_, o] : outputs_) all.push_back(o), listed += o->root + "|" + (o->redshift ? std::to_string(*o->redshift) : "") + "\n";
+    for (const auto& [_, o] : c_.outputs_->list()) all.push_back(o), listed += o->root + "|" + (o->redshift ? std::to_string(*o->redshift) : "") + "\n";
     if (std::exchange(finds_->listed, listed) != listed) finds_->twins.clear();
-    if (const auto at = finds_->twins.find(current_->root); at != finds_->twins.end()) return &at->second;
-    finds_->ask({"twins|" + current_->root + "\n" + listed, [this, out = current_, all, listed](const std::atomic<bool>& stop) -> PageFinds::Done {
+    if (const auto at = finds_->twins.find(c_.current_->root); at != finds_->twins.end()) return &at->second;
+    finds_->ask({"twins|" + c_.current_->root + "\n" + listed, [this, out = c_.current_, all, listed](const std::atomic<bool>& stop) -> PageFinds::Done {
         std::map<std::string, ex::GrowthTwin> found;
         try {
             found = ex::growth_twins(out, all, {"density", "streams"}, stop);
@@ -112,8 +114,8 @@ const ex::GrowthTwin* ExploreControls::growth_twin() {
     return nullptr;
 }
 
-void ExploreControls::add_page_presets(std::vector<ViewPreset>& to) {
-    finds_ = std::make_shared<PageFinds>(this);
+void MapPresets::add_page_presets(std::vector<ViewPreset>& to) {
+    finds_ = std::make_shared<PageFinds>(&c_);
     const auto row = [](int i, const ex::OutputSet& o, const std::string& field) {
         return json::object{{"row", i}, {"root", o.root}, {"field", field}, {"component", field == "caustic_class" ? "class" : "value"}};
     };
@@ -122,15 +124,15 @@ void ExploreControls::add_page_presets(std::vector<ViewPreset>& to) {
     const auto classes = [this] {
         std::vector<std::string> have;
         for (const char* f : {"caustic_class", "fold_class", "nexus_class"})
-            if (current_->has(f)) have.push_back(f);
+            if (c_.current_->has(f)) have.push_back(f);
         return have;
     };
     ViewPreset web;
     web.id = kWeb, web.name = "Cosmic web definitions", web.menu = "grid", web.view = Picture::grid;
     web.needs = {"density", "fold_class", "nexus_class"};
     web.why = [this, classes]() -> std::string {
-        if (current_->dim != 3) return "needs a 3D output";
-        if (!current_->has("density")) return "needs the density";
+        if (c_.current_->dim != 3) return "needs a 3D output";
+        if (!c_.current_->has("density")) return "needs the density";
         const auto have = classes();
         if (have.size() > 1) return "";
         return have.empty() ? "needs the fold and NEXUS+ classes" : have[0] == "caustic_class" ? "needs the fold or NEXUS+ class"
@@ -142,9 +144,9 @@ void ExploreControls::add_page_presets(std::vector<ViewPreset>& to) {
     };
     web.place = [this, classes, row]() -> ViewPreset::Placed {
         const auto have = classes();
-        json::array rows{row(0, *current_, "density")};
-        for (size_t k = 0; k < have.size(); k++) rows.push_back(row(int(k) + 1, *current_, have[k]));
-        grid_->dress = [this](GridRequest& q) {
+        json::array rows{row(0, *c_.current_, "density")};
+        for (size_t k = 0; k < have.size(); k++) rows.push_back(row(int(k) + 1, *c_.current_, have[k]));
+        c_.grid_->dress = [this](GridRequest& q) {
             if (q.zoom) return;
             const bool halos = std::any_of(q.panels.begin(), q.panels.end(), [](const auto& p) { return p && p->field == "fold_class"; });
             for (auto& p : q.panels) {
@@ -159,19 +161,19 @@ void ExploreControls::add_page_presets(std::vector<ViewPreset>& to) {
             }
         };
         preset_page(have.size() > 2 ? "2x2" : "1x3", rows);
-        grid_->refresh();                             // (dressed also when the panels were these already)
+        c_.grid_->refresh();                             // (dressed also when the panels were these already)
         return "";
     };
-    web.leave = [this] { grid_->undress(); };
+    web.leave = [this] { c_.grid_->undress(); };
     to.push_back(std::move(web));
 
     // ---- twins at equal growth: the output, its twin and the difference, in density and in the number of streams
     ViewPreset twins;
     twins.id = kTwins, twins.name = "Twins at equal growth", twins.menu = "grid", twins.view = Picture::grid;
     twins.why = [this]() -> std::string {
-        if (current_->dim != 3) return "needs a 3D output";
-        if (!current_->has("density")) return "needs the density";
-        if (!current_->has("streams")) return "needs PS-DTFE's streams";
+        if (c_.current_->dim != 3) return "needs a 3D output";
+        if (!c_.current_->has("density")) return "needs the density";
+        if (!c_.current_->has("streams")) return "needs PS-DTFE's streams";
         const auto* t = growth_twin();
         if (!t) return preset_on_ && preset_on_->id == kTwins ? "" : "looking for a twin";        // (place waits for it)
         return t->why;
@@ -183,10 +185,10 @@ void ExploreControls::add_page_presets(std::vector<ViewPreset>& to) {
     twins.place = [this, row]() -> ViewPreset::Placed {
         const auto* t = growth_twin();
         if (!t || !t->out) {
-            grid_->dress = {};
+            c_.grid_->dress = {};
             return {t ? t->why : "", !t};
         }
-        grid_->dress = [off = 100 * std::fabs(t->off)](GridRequest& q) {
+        c_.grid_->dress = [off = 100 * std::fabs(t->off)](GridRequest& q) {
             if (q.zoom || q.cols != 3 || q.panels.size() != 6) return;
             q.title = "Linear growth equal within " + fmt_g(std::max(0.1, off), 2) + "%" + (q.position_text.empty() ? "" : " · " + q.position_text);
             q.stem = "twins-at-equal-growth", q.after_first = true;
@@ -211,11 +213,11 @@ void ExploreControls::add_page_presets(std::vector<ViewPreset>& to) {
                 }
             }
         };
-        preset_page("2x3", {row(0, *current_, "density"), row(1, *t->out, "density"), row(3, *current_, "streams"), row(4, *t->out, "streams")});
-        grid_->refresh();
+        preset_page("2x3", {row(0, *c_.current_, "density"), row(1, *t->out, "density"), row(3, *c_.current_, "streams"), row(4, *t->out, "streams")});
+        c_.grid_->refresh();
         return "";
     };
-    twins.leave = [this] { grid_->undress(); };
+    twins.leave = [this] { c_.grid_->undress(); };
     to.push_back(std::move(twins));
 }
 

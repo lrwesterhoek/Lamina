@@ -1,4 +1,4 @@
-"""Lamina in a batch job (src/machine_limits.h, src/analysis/batch_job.h, lamina resources, lamina twin on Slurm),
+"""Lamina in a batch job (src/machine_limits.h, src/analysis/base/batch_job.h, lamina resources, lamina twin on Slurm),
 with faked cgroup trees, a faked Slurm environment and stand-in srun / squeue / Gadget-4 programs.
   * limits: a cgroup v2 job (memory.max, cpu.max), a cgroup v1 job (memory and cpu,cpuacct controllers), Slurm's
     SLURM_CPUS_ON_NODE / SLURM_MEM_PER_NODE / SLURM_MEM_PER_CPU: the CPUs and memory Lamina takes are the smallest;
@@ -432,8 +432,8 @@ if shutil.which("make") and LINUX:
     p = subprocess.run(["make", "-n", "-B", "o_lamina/util.o", "o_lamina/h5util.o", "lamina"], cwd=REPO, capture_output=True, text=True,
                        env=menv)
     lines = p.stdout.splitlines()
-    comp = next((l for l in lines if "-c src/analysis/util.cc" in l), "")
-    h5util = next((l for l in lines if "-c src/analysis/h5util.cc" in l), "")
+    comp = next((l for l in lines if "-c src/analysis/base/util.cc" in l), "")
+    h5util = next((l for l in lines if "-c src/analysis/base/h5util.cc" in l), "")
     link = next((l for l in lines if l.rstrip().endswith("-o lamina")), "")
     check("make with modules: every library's include folder from EBROOT<NAME>, none from /usr/include/hdf5/serial",
           all(f"-isystem {eb / n}/include" in comp for n in names if n not in ("OPENMPI", "BLOSC"))

@@ -1,5 +1,5 @@
 // open_gravity_gpu for tests: the kernels of metal/treepm.metal themselves, run on the CPU through tests/metal_shim, with
-// the calls a Metal host makes. In place of src/analysis/treepm_gpu.cc, so that the CPU's side of the GPU path and the
+// the calls a Metal host makes. In place of src/analysis/sim/treepm_gpu.cc, so that the CPU's side of the GPU path and the
 // kernels' logic are checked on any machine. LAMINA_TEST_GPU_FAIL=n: the n-th wait fails, as a GPU that gives up.
 #undef _FORTIFY_SOURCE   // its longjmp refuses to go to another stack, which is what the shim's threads do
 #include <chrono>
@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "../src/analysis/treepm_gpu.h"
+#include "../src/analysis/sim/treepm_gpu.h"
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic ignored "-Wattributes"

@@ -1,6 +1,6 @@
-"""lamina runs now (src/analysis/machine.cc) against the launcher's Python (tests/reference/gui/runspec.py), which the Qt app
-replaces: the same reading of this machine.
-  * parse: command lines as the Running-now panel reads them (parse_run_args: the program, its input and output root
+"""lamina runs now (src/analysis/runs/machine.cc): its reading of this machine, against stored answers
+(tests/golden/answers/py_lamina_machine_test.json, _answers.py) and what the system says itself.
+  * parse: command lines as the Running-now panel reads them (the program, its input and output root
     with spaces in the paths, the simulation and snapshot), ps's elapsed times, and what kind of DTFE process a line is
     (a run, a tessellation server, a memory check, the app's own exact zoom);
   * now: fake 'PS-DTFE' programs (a copy of bash under that name) running, serving and checking memory, progress
@@ -15,7 +15,7 @@ replaces: the same reading of this machine.
   * words: the tab's table, note and memory line, and lamina runs now's table, as in
     tests/golden/app/py_lamina_machine_test.json (_app_golden.py).
 Only this test's own processes and folders are compared: other DTFE runs on the machine (a stack going overnight)
-are left out of both sides.
+are left out.
 Usage:  python3 tests/py_lamina_machine_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import math
@@ -28,20 +28,18 @@ import sys
 import time
 from pathlib import Path
 
+from _answers import Answers
 from _app_golden import AppGolden, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_machine_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_machine_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
-os.environ["LAMINA_FREE_GB"] = "12.34"        # the free memory both sides report (it moves from one reading to the next)
+os.environ["LAMINA_FREE_GB"] = "12.34"        # (what is free moves from one reading to the next)
 
-import _reference_patches  # noqa: E402
-import results as R  # noqa: E402
-import runspec as rs  # noqa: E402
 
-_reference_patches.apply_names()
-GIB = 2 ** 30                 # (memory in the computer's own GB; the launcher counted 10^9)
+GIB = 2 ** 30                 # (memory in the computer's own GB)
+PROGRESS = ".runlog.progress"
 
 
 def need_lamina():
@@ -101,12 +99,7 @@ def t_parse():
     need_lamina()
     got = json.loads(lamina("parse", stdin="\n".join(LINES) + "\n"))
     assert len(got) == len(LINES), (len(got), len(LINES))
-    for line, g in zip(LINES, got):
-        want = rs.parse_run_args(line)
-        want.update(etime=rs._etime_seconds(line), own_kind=rs._kind(7, line, 7), other_kind=rs._kind(7, line, 8))
-        assert g == want, (line, g, want)
-
-
+    answers.hold("command lines", dict(zip(LINES, got)))
 # ------------------------------------------------------------------------------------------------ the machine now
 def fake_program(name):
     """A copy of bash under a DTFE program's name (pgrep finds it by that name); macOS signs the copy again."""
@@ -134,7 +127,7 @@ def build():
     live = procs[0].pid
     sidecar = {"pid": live, "phase": "deposit", "done": 3, "total": 8, "eta_s": 4000.4, "rss_gb": 1.5,
                "gpu_retries": 3, "gpu_retries_by_cause": {"timeout": 2, "oom": 1}, "elapsed_s": 75}
-    Path(str(run_out) + R.PROGRESS_SUFFIX).write_text(json.dumps(sidecar))
+    Path(str(run_out) + PROGRESS).write_text(json.dumps(sidecar))
     # died: a sidecar whose pid is gone, in the family layout and in a custom folder
     dead = subprocess.Popen(["true"])
     dead.wait()
@@ -170,7 +163,7 @@ def build():
     for d in (at50.parent, first, steps):
         d.mkdir(parents=True)
     (batch / "run").write_text(f"'{ps}' '{sleeper}' '{at50}' --grid 64 &\nsleep 300\n")
-    Path(str(at50) + R.PROGRESS_SUFFIX).write_text(json.dumps({"phase": "deposit", "done": 1, "total": 4}))
+    Path(str(at50) + PROGRESS).write_text(json.dumps({"phase": "deposit", "done": 1, "total": 4}))
     procs.append(at(batch, [str(lam), "run", "ps", "-s", "TNG300-3-Dark", "-g", "64", "50", "67"]))
     (first / "run").write_text("sleep 300\n")
     procs.append(at(first, [str(lam), "run", "dtfe", "--as", "run_dtfe.sh", "--", "-g", "64", "-s", "TNG100-3", "33", "50"]))
@@ -224,40 +217,44 @@ def ours(entries, roots):
     return [e for e in entries if any(str(e.get("output") or "").startswith(str(r)) for r in roots)]
 
 
+def rss_and_time(pid):
+    """What ps says of a process: its memory in GB and the seconds since its start."""
+    rss, clock = subprocess.run(["ps", "-o", "rss=,etime=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+    days, _, clock = clock.rpartition("-")
+    h, m, sec = [0, *map(int, clock.split(":"))][-3:]
+    return int(rss) * 1024 / GIB, int(days or 0) * 86400 + h * 3600 + m * 60 + sec
+
+
+def swap():
+    """The swap space there is and what is used of it, in GB, as the system says."""
+    if sys.platform == "darwin":
+        said = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True).stdout
+        return [float(re.search(rf"{k} = ([\d.]+)M", said)[1]) / 1024 for k in ("total", "used")]
+    mem = {ln.split(":")[0]: int(ln.split()[1]) * 1024 / GIB for ln in open("/proc/meminfo")}
+    return mem["SwapTotal"], mem["SwapTotal"] - mem["SwapFree"]
+
+
 def t_now():
     need_lamina()
     got = json.loads(lamina("now", "--root", str(ROOT), "--dir", str(CUSTOM), "--json"))
     pids = {p.pid for p in PROCS}
-    procs = rs.dtfe_processes(0.0)
-    want_files = [str(p) for p in rs.progress_files(str(ROOT), [str(CUSTOM)])]
-    for key in ("runs", "servers"):
-        g = [x for x in got["processes"][key] if x[0] in pids]
-        w = [x for x in procs[key] if x[0] in pids]
-        assert [(x[0], x[1]) for x in g] == [(x[0], x[1]) for x in w], (key, g, w)
-        for a, b in zip(g, w):
-            close(a[2], b[2] * 1e9 / GIB, 0.05, f"{key} rss")
-    assert [x[0] for x in got["processes"]["runs"] if x[0] in pids] == [PROCS[0].pid], got["processes"]
-    assert [x[0] for x in got["processes"]["servers"] if x[0] in pids] == [PROCS[1].pid], got["processes"]
-    want = ours(rs.running_now(want_files, procs), (ROOT, CUSTOM))
-    tools = [t[0] for t in got["processes"]["tools"]]      # (t_tools: the launcher knew none)
-    g_run = [e for e in ours(got["running"], (ROOT, CUSTOM)) if e["pid"] not in tools]
-    assert [e["state"] for e in g_run] == ["running", "died", "died"], [e["state"] for e in g_run]
-    assert len(g_run) == len(want), (g_run, want)
-    for a, b in zip(g_run, want):
-        assert sorted(a) == sorted(b), (sorted(a), sorted(b))
-        for k in a:
-            if k == "elapsed_s" and a["state"] == "running":
-                close(a[k], b[k], 3.0, k)
-            elif k == "gb":
-                close(a[k], b[k] and b[k] * 1e9 / GIB, 0.05, k)
-            else:
-                assert a[k] == b[k], (k, a[k], b[k])
+    for key, want in (("runs", PROCS[0]), ("servers", PROCS[1])):
+        (pid, _name, gb), = (x for x in got["processes"][key] if x[0] in pids)
+        assert pid == want.pid, (key, got["processes"])
+        close(gb / rss_and_time(pid)[0], 1, 0.01, f"{key} rss")
+    tools = [t[0] for t in got["processes"]["tools"]]      # (t_tools)
+    mine = [e for e in ours(got["running"], (ROOT, CUSTOM)) if e["pid"] not in tools]
+    assert [e["state"] for e in mine] == ["running", "died", "died"] and mine[0]["pid"] == PROCS[0].pid, mine
+    close(mine[0]["gb"] / rss_and_time(PROCS[0].pid)[0], 1, 0.01, "gb")
+    close(mine[0]["elapsed_s"], rss_and_time(PROCS[0].pid)[1], 3.0, "elapsed_s")
+    moving = ("pid", "gb", "elapsed_s")                    # (of a run that is going)
+    answers.hold("running", [{k: {n: v for n, v in x.items() if n != "pid"} if k == "progress" and x else x for k, x in e.items()
+                              if k != "pid" and (k not in moving or e["state"] == "died")} for e in mine])
     # the memory strip's reading
-    mem = rs.memory_status()
     g_mem = got["memory"]
     assert g_mem["free_gb"] == 12.34, g_mem
-    for k, tol in (("swap_total_gb", 1e-9), ("swap_used_gb", 0.25)):
-        close(g_mem[k], mem[k] and mem[k] * 1e9 / GIB, tol, k)
+    for k, want, tol in zip(("swap_total_gb", "swap_used_gb"), swap(), (1e-6, 0.25)):
+        close(g_mem[k], want, tol, k)
     for e in got["running"]:
         assert e["output"] or e["state"] == "running"
     # its text names one or two runs, and counts more
@@ -267,25 +264,16 @@ def t_now():
 
 
 def t_progress_files():
+    """The runs that died, by the sidecars they left: not one of a live run, nor one that is no JSON."""
     need_lamina()
     got = json.loads(lamina("now", "--root", str(ROOT), "--dir", str(CUSTOM), "--json"))
-    want_files = [str(p) for p in rs.progress_files(str(ROOT), [str(CUSTOM)])]
-    assert len(want_files) == 5, want_files
-    seen = [e["output"] + R.PROGRESS_SUFFIX for e in ours(got["running"], (ROOT, CUSTOM)) if e["state"] == "died"]
-    assert seen == [f for f in want_files if f in seen], (seen, want_files)
+    died = lambda got: [e["output"] for e in ours(got["running"], (ROOT, CUSTOM)) if e["state"] == "died"]  # noqa: E731
+    ps_a = str(ROOT / "IllustrisTNG" / "TNG100-3" / "snapdir_033" / "ps_a")
+    assert died(got) == [ps_a, str(CUSTOM / "mine")], died(got)
     # an empty root is none (not the working directory); a root given with '~' and a trailing '/'
-    blank = json.loads(lamina("now", "--root", " ", "--json"))["running"]
-    assert [e for e in ours(blank, (ROOT, CUSTOM)) if e["state"] == "died"] == [], blank
-    assert rs.progress_files(" ", []) == []
-    home = Path.home()
-    try:
-        rel = ROOT.relative_to(home)
-    except ValueError:
-        return
-    g2 = json.loads(lamina("now", "--root", f"~/{rel}/", "--json"))
-    w2 = [str(p) for p in rs.progress_files(f"~/{rel}/", [])]
-    assert [e["output"] + R.PROGRESS_SUFFIX for e in ours(g2["running"], (ROOT,)) if e["state"] == "died"] == \
-        [f for f in w2 if f.endswith("ps_a.runlog.progress")], (g2, w2)
+    assert died(json.loads(lamina("now", "--root", " ", "--json"))) == []
+    home = json.loads(lamina("now", "--root", f"~/{ROOT.name}/", "--json", env={**os.environ, "HOME": str(ROOT.parent)}))
+    assert died(home) == [ps_a], died(home)
 
 
 def t_memory():
@@ -357,16 +345,17 @@ def t_app_running_tab():
 
 try:
     ROOT, CUSTOM, PROCS = build()
+    answers = Answers("py_lamina_machine_test", TMP)
     words = AppGolden("py_lamina_machine_test", TMP, mask=[(r"pid \d+", "pid <n>"), (r" · swap [\d.]+( of [\d.]+)? GB", ""),
                                                              (r"(Memory pressure) (normal|high|critical)", r"\1 <level>")])
-    check("lamina runs parse == runspec.parse_run_args / _etime_seconds / _kind (command lines, ps times)", t_parse)
-    check("lamina runs now == runspec.running_now, dtfe_processes (fake runs, a server, a check)", t_now,
-          windows="the running processes are faked with a POSIX 'ps' listing, which the Windows build does not read")
+    answers.check("lamina runs parse: command lines, ps's times", t_parse)
+    answers.check("lamina runs now: fake runs, a server, a check, the runs that died, the swap space", t_now,
+                  windows="the running processes are faked with a POSIX 'ps' listing, which the Windows build does not read")
     check("lamina runs now: lamina's simulations and void searches, and Gadget-4", t_tools,
           windows="the running processes are faked with a POSIX 'ps' listing, which the Windows build does not read")
     check("one free-memory figure, GB of 2^30 bytes and the memory pressure (lamina, PS-DTFE, DTFE)", t_memory,
           windows="the memory comes from the Windows API there")
-    check("lamina runs now: the progress sidecars found (runspec.progress_files)", t_progress_files)
+    check("lamina runs now: the runs that died, by their progress sidecars", t_progress_files)
     words.check("lamina-app's Running now tab: the runs of lamina runs now, and what the tab and the table say of them",
                 t_app_running_tab)
 finally:

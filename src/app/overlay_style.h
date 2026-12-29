@@ -1,6 +1,6 @@
-// The look of what lies over a map, in one place for the window's canvas (explore_canvas.cc), the app's own figures
-// (figure_draw.cc) and, as figure.json's "style", python/plot/plot_explore_figure.py: colours, dashes, markers and their
-// sizes. (Lines have widths of their own on the screen, in pixels, and in a figure, in points.)
+// The look of what lies over a map, in one place for the window's canvas (explore_canvas_paint.cc) and the saved figures
+// (figure_overlays.cc): colours, dashes, markers and their sizes. (Lines have widths of their own on the screen, in pixels,
+// and in a figure, in points.)
 #pragma once
 #include <QColor>
 #include <QList>

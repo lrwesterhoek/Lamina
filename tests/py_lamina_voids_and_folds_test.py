@@ -1,5 +1,5 @@
 """The tables that Explore's presets read, made ahead (the Grids tab's "Voids and folds"; EXPLORE_TABLES of lamina run; lamina
-explore tables; src/analysis/preset_needs.cc), on a small Zel'dovich universe at three redshifts, run with the real ./PS-DTFE.
+explore tables; src/analysis/jobs/preset_needs.cc), on a small Zel'dovich universe at three redshifts, run with the real ./PS-DTFE.
   * the file names are those Explore reads: worked out here again from the files' sizes and dates; the numbers are those of
     void-tree, basins, fold-class, nexus and skeleton-mesh asked for by hand, and of a count over the particles here;
   * a second run makes nothing again; one table gone, or one older than its grid, is made again; a run over one snapshot keeps the others';
@@ -120,7 +120,7 @@ def name(kind, first, files, sigma, m):
 
 
 def version():
-    text = (REPO / "src/analysis/void_tables.cc").read_text()
+    text = (REPO / "src/analysis/voids/void_tables.cc").read_text()
     return int(text.split("constexpr int kVersion = ")[1].split(";")[0])
 
 

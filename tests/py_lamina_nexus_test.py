@@ -1,4 +1,4 @@
-"""lamina nexus (src/analysis/tool_nexus.cc, nexus.cc, nexus_scales.cc): the NEXUS+ map of nodes, filaments, walls and
+"""lamina nexus (src/analysis/tools/tool_nexus.cc, nexus.cc, nexus_scales.cc): the NEXUS+ map of nodes, filaments, walls and
 voids, on a synthetic simulation (tests/_halo_sim.py) with NumPy and scipy as the reference.
   * the map with thresholds given == the signatures by full FFTs and numpy's eigenvalues, over all scales.
   * shapes, along the grid's axes and oblique: a ball is a node, a rod a filament, a sheet a wall, the space around a void.

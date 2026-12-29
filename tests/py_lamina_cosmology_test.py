@@ -1,4 +1,4 @@
-"""One cosmology for every reader of a snapshot (src/analysis/h5util.cc snapshot_value, theory.cc find_cosmology): mock runs whose
+"""One cosmology for every reader of a snapshot (src/analysis/base/h5util.cc snapshot_value, theory.cc find_cosmology): mock runs whose
 codes keep it in different places (Gadget-4 in /Parameters, SWIFT in /Cosmology as arrays of one, with a w0 of its own, TNG and
 the built-in solvers in the Header, a file without it beside a twin.json), a cluster's grids and initial conditions beside each.
   * lamina veldiv and Explore take the same numbers from the same place: Omega_m, Omega_Lambda and h, H(z) of the flow lines, the
@@ -26,6 +26,7 @@ try:
     import numpy as np
     from scipy.integrate import solve_ivp
 
+    import _quijote_sim
     from dtfelib.io import FieldSet
 except ImportError as e:
     print(f"SKIP: needs h5py, numpy and scipy ({e})")
@@ -149,9 +150,9 @@ def skeleton(root):
     return json.loads(out)["growth"] if rc == 0 else err[-300:]
 
 
-def table(root):
-    out = TMP / "veldiv.h5"
-    rc, _, err = lamina("veldiv", root.parent, "-o", out)
+def table(root, tool="veldiv"):
+    out = TMP / f"{tool}.h5"
+    rc, _, err = lamina(tool, root.parent, *(("--estimator", "dtfe", "--raw") if tool == "spectrum" else ()), "-o", out)
     with h5py.File(out if rc == 0 else TMP / "none.h5", "r" if rc == 0 else "w") as f:
         at = {k: v.decode() if isinstance(v, bytes) else v for k, v in f.attrs.items()}
     out.unlink(missing_ok=True)
@@ -211,5 +212,42 @@ for tool in ("spectrum", "veldiv"):
 meta = {name: FieldSet(TMP / name / "snapdir_050").meta for name in ("gadget4", "nothing")}
 check("  dtfelib's FieldSet of the merged snapshots: each its own h", abs(meta["gadget4"].hubble_h - OPEN["h"]) < 1e-12
       and abs(meta["nothing"].hubble_h - 0.6) < 1e-12 and abs(meta["gadget4"].box_mpc * 1000 - BOX) < 1e-6, meta)
+
+# ---- a binary Gadget snapshot: its redshift, its box and its scale factor from its own header ----
+RAW, A_BINARY = 200.0, 0.25                                  # the velocity in the file (over sqrt(a)), the same everywhere; z = 3
+if not (REPO / "DTFE").exists():
+    print("   SKIP  binary Gadget snapshots: DTFE is not built")
+for fmt, order in ((1, "<"), (2, ">")) if (REPO / "DTFE").exists() else ():
+    d = TMP / f"binary {fmt}"
+    d.mkdir()
+    snap, root = d / "snap", d / "output"
+    q = _quijote_sim.lattice(12, 1, BOX * 1000) + 500.0
+    q[:, 0] += 900 * np.sin(2 * np.pi * q[:, 0] / BOX / 1000)
+    v = np.tile(np.float32([RAW, 0, 0]), (len(q), 1))
+    head = _quijote_sim.header(len(q), len(q), 1, BOX * 1000, A_BINARY, 1.0, 0.3, 0.7)
+    _quijote_sim.write_binary(snap, head, q, v, np.arange(1, len(q) + 1), fmt, order)
+    p = subprocess.run([str(REPO / "DTFE"), str(snap), str(root), "--grid", "16", "--field", "density", "velocity", "--periodic",
+                        "--input-format", "101", "--mpc-unit", "1000"], capture_output=True, text=True)
+    check(f"DTFE on a binary Gadget snapshot, format {fmt} {'little' if order == '<' else 'big'}-endian", p.returncode == 0, (p.stdout + p.stderr)[-600:])
+    side = {"estimator": "dtfe", "dim": 3, "periodic": True, "mpc_unit": 1000, "input_type": 101, "input_file": str(snap)}
+    for what, more in (("settings written before it was read, with a null", {"redshift": None}), ("settings without a redshift", {})):
+        Path(f"{root}.gui.json").write_text(json.dumps({**side, **more}))
+        r = explored("slice", root, [{"name": "velocity", "comp": 0, "axis": 2, "index": 8}])
+        got = np.array(r.get("values", [np.nan]), float)
+        check(f"  {what}: Explore's velocity map is the file's times sqrt(a)", np.allclose(got, RAW * A_BINARY ** 0.5, rtol=1e-5), str(r)[:300])
+    rc, out, err = lamina("explore", "server", "--root", TMP, "--dir", d, stdin=json.dumps([
+        {"op": "points", "output": str(root), "repo": str(REPO), "cache_dir": str(d / "cache"), "points": [[4.0, 5.0, 6.0]]}]))
+    r = json.loads(out)[0] if rc == 0 else {"error": err[-300:]}
+    check("  the value at a point too, from a = 0.25", r.get("scale_factor") == A_BINARY and np.allclose(r["velocity"], [RAW * A_BINARY ** 0.5, 0, 0], atol=1e-3), str(r)[:400])
+    rc, _, err = lamina("fieldstats", root, "-o", d / "stats.h5")
+    check("  a table tool takes its box from there", rc == 0, err[-300:])
+    Path(f"{root}.gui.json").write_text(json.dumps({**side, "box_mpc": [0, BOX] * 3}))
+    for source, said, om, ol, h in (("header", "", 0.3, 0.7, 0.7), ("planck2015", ", but for a header left empty", *(PLANCK[k] for k in ("om", "ol", "h")))):
+        if said:
+            _quijote_sim.write_binary(snap, {**head, "Omega0": 0.0, "OmegaLambda": 0.0, "HubbleParam": 0.0}, q, v, np.arange(1, len(q) + 1), fmt, order)
+        (at, note), g = table(root, "spectrum"), flow(root)
+        check(f"  Omega_m, Omega_Lambda and h of the tables and of Explore are the header's{said}", at.get("cosmology") == source == g.get("cosmo_from")
+              and [at.get(k) for k in ("omega_m", "omega_lambda", "hubble_h")] == [om, ol, h] and np.allclose(g["cosmo"], [100 * h, om, ol], rtol=1e-12)
+              and ("Planck" in note) == bool(said), str(at) + note[-200:] + str(g)[:300])
 
 sys.exit(summary())

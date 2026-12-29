@@ -5,7 +5,6 @@
 #include <QHelpEvent>
 #include <QMenu>
 #include <QPainter>
-#include <QPainterPath>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QTextBlock>
@@ -16,6 +15,7 @@
 
 #include <algorithm>
 
+#include "app_style.h"
 #include "explore_rows.h"
 #include "widgets.h"
 
@@ -85,57 +85,40 @@ private:
 };
 }  // namespace
 
-// A button of the line, drawn alike on every platform: alone, or joined to the ones beside it
+// A button of the line: alone, or joined to the ones beside it
 class LineButton : public QPushButton {
 public:
     LineButton(const QString& text, QWidget* parent) : QPushButton(text, parent) {
         setFocusPolicy(Qt::TabFocus);                      // (a click leaves the arrow keys to the slices)
         setAttribute(Qt::WA_Hover);
     }
-    bool first = true, last = true;
+    const LineButton *before = nullptr, *after = nullptr;  // joined to these
     bool here = false;                                     // the step shown: bold, no button
     bool pale = false;
     QSize sizeHint() const override {
         QFont f = font();
         f.setBold(f.bold() || here);
         const QFontMetrics fm(f);
-        return {fm.horizontalAdvance(text()) + (here ? 2 : 20), fm.height() + 10};
+        return {fm.horizontalAdvance(text()) + 2 * (here ? 1 : before || after ? sizes::kJoined : sizes::kText), AppStyle::control_height(fontMetrics())};
     }
     QSize minimumSizeHint() const override { return sizeHint(); }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing);
-        const QPalette& pal = palette();
-        QColor ink = pal.color(QPalette::ButtonText);
         if (here) {
             QFont f = font();
             f.setBold(true);
             p.setFont(f);
-            p.setPen(pal.color(QPalette::Active, QPalette::WindowText));
+            p.setPen(palette().color(QPalette::Active, QPalette::WindowText));
             p.drawText(rect(), Qt::AlignCenter, text());
             return;
         }
-        const QColor edge = faded(pal.color(QPalette::Active, QPalette::WindowText), pale ? 0.2 : 0.4);
-        QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-        if (!first) r.setLeft(-12);                        // (drawn beyond the edge that joins the next one)
-        if (!last) r.setRight(width() + 12);
-        QPainterPath path;
-        path.addRoundedRect(r, 5, 5);
-        QColor fill = isChecked() ? pal.color(QPalette::Highlight) : pal.color(QPalette::Active, QPalette::Button);
-        if (!isChecked() && isEnabled() && isDown()) fill = fill.darker(125);
-        else if (!isChecked() && isEnabled() && underMouse()) fill = fill.lighter(fill.lightness() > 128 ? 104 : 125);
-        p.fillPath(path, fill);
-        p.setPen(QPen(edge, 1));
-        p.drawPath(path);
-        if (!first) p.drawLine(QPointF(0.5, 1), QPointF(0.5, height() - 1));
-        if (hasFocus()) {
-            p.setPen(QPen(isChecked() ? pal.color(QPalette::HighlightedText) : pal.color(QPalette::Highlight), 1.5));
-            p.drawRoundedRect(QRectF(rect()).adjusted(3, 3, -3, -3), 3, 3);
-        }
-        if (isChecked()) ink = pal.color(QPalette::HighlightedText);
-        p.setPen(pale ? faded(ink, 0.55) : ink);
+        Face f;
+        f.on = isChecked(), f.down = isDown(), f.hover = underMouse(), f.off = !isEnabled(), f.focus = hasFocus(), f.pale = pale;
+        f.joined_left = before, f.joined_right = after, f.after_on = before && before->isChecked();
+        AppStyle::paint_button(&p, rect(), palette(), f);
+        p.setPen(AppStyle::button_text(palette(), f));
         p.drawText(rect(), Qt::AlignCenter, text());
     }
 };
@@ -147,7 +130,7 @@ ViewLine::ViewLine(QWidget* parent) : QWidget(parent) {
     for (size_t k = 0; k < views_.size(); k++) {
         auto* b = views_[k] = new LineButton(kPictureNames[k], this);
         b->setCheckable(true);
-        b->first = k == 0, b->last = k + 1 == views_.size();
+        if (k) b->before = views_[k - 1], views_[k - 1]->after = b;
         connect(b, &QPushButton::clicked, this, [this, b, k] {
             b->setChecked(!b->isChecked());                // (set_shown says which one is down)
             if (on_view) on_view(Picture(k));
@@ -162,7 +145,6 @@ ViewLine::ViewLine(QWidget* parent) : QWidget(parent) {
     more_->hide();
     bar_ = new QProgressBar(this);
     bar_->setTextVisible(false);
-    bar_->setMaximumHeight(10);
     text_ = new ElidedLabel;
     text_->setParent(this);
     cancel_ = new QPushButton("Cancel", this);
@@ -174,7 +156,7 @@ ViewLine::ViewLine(QWidget* parent) : QWidget(parent) {
 }
 
 void ViewLine::set_shown(Picture p) {
-    for (size_t k = 0; k < views_.size(); k++) views_[k]->setChecked(k == size_t(p));
+    for (size_t k = 0; k < views_.size(); k++) views_[k]->setChecked(k == size_t(p)), views_[k]->update();
 }
 
 void ViewLine::set_why(Picture p, const std::string& why) { set_use(views_[size_t(p)], true, why); }
@@ -254,7 +236,8 @@ int ViewLine::buttons_width() const {
     return w;
 }
 
-int ViewLine::button_height() const { return std::max(views_[0]->sizeHint().height(), cancel_->sizeHint().height()); }
+// (a title of two lines fits beside the buttons)
+int ViewLine::first_height(const QFontMetrics& fm) { return std::max(AppStyle::control_height(fm), 2 * fm.lineSpacing()); }
 
 int ViewLine::least_steps() const {
     QFont f = font();
@@ -274,7 +257,7 @@ bool ViewLine::one_row(int w) const {
 
 int ViewLine::heightForWidth(int w) const {
     const int text = fontMetrics().lineSpacing();
-    return one_row(w) ? std::max(button_height(), 2 * text) : button_height() + 4 + text;
+    return one_row(w) ? row_height() : row_height() + 4 + text;
 }
 
 void ViewLine::resizeEvent(QResizeEvent*) { arrange(); }
@@ -287,7 +270,7 @@ void ViewLine::changeEvent(QEvent* e) {
 void ViewLine::arrange() {
     if (!cancel_) return;
     const bool one = one_row(width());
-    const int h = one ? height() : button_height(), left = buttons_width() + kBeside;
+    const int h = row_height(), left = buttons_width() + kBeside;
     int x = 0;
     for (auto* b : views_) {
         const QSize s = b->sizeHint();
@@ -305,7 +288,7 @@ void ViewLine::arrange() {
         const QSize c = cancel_->sizeHint();
         const int from = width() - taken, bar = std::clamp((taken - c.width()) / 4, 24, 90);
         cancel_->setGeometry(width() - c.width(), (h - c.height()) / 2, c.width(), c.height());
-        bar_->setGeometry(from, (h - 10) / 2, bar, 10);
+        bar_->setGeometry(from, (h - c.height()) / 2, bar, c.height());
         text_->setGeometry(from + bar + 8, 0, std::max(0, taken - bar - c.width() - 16), h);
     } else {
         place_steps(QRect(width() - most, 0, most, h));
@@ -386,7 +369,7 @@ void ViewLine::paintEvent(QPaintEvent*) {
     if (arrows_.empty()) return;
     QPainter p(this);
     p.setPen(faded(palette().color(QPalette::WindowText), 0.6));
-    const int h = one_row(width()) ? height() : button_height();
+    const int h = row_height();
     for (const QPoint& a : arrows_) p.drawText(QRect(a, QSize(kArrow, h)), Qt::AlignCenter, QString::fromUtf8("›"));
 }
 

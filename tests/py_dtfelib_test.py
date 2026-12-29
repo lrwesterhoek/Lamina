@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for the Python merger-tree / void-tracking stack (dtfelib).
+"""Tests for dtfelib, the Python beside the programs (settings, caches, readers), and for the figure scripts.
 Usage:  python3 tests/py_dtfelib_test.py            (exit 0 = pass)"""
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -13,7 +14,8 @@ import numpy as np
 from _harness import Skip, check as _check, same_floats, setup, summary
 
 # the figure root is inherited by the scripts run in fresh interpreters
-setup("dtfelib_figs_", paths=("python",), mpl_agg=False)
+TMP = Path(setup("dtfelib_figs_", paths=("python",), mpl_agg=False))
+PY = Path(__file__).resolve().parents[1] / "python"
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
 DATA_BACKED = False     # main() sets it before the tier that needs LAMINA_DATA_ROOT's data: only THERE is a missing file a skip
 
@@ -29,308 +31,169 @@ def check(name, fn):
     _check(name, fn, missing=(FileNotFoundError, KeyError), data_backed=DATA_BACKED)
 
 
-# ---------------------------------------------------------------- synthetic: sampling
-def t_sample_grid():
-    from dtfelib.environment import sample_grid
-    n = 8
-    g = np.zeros((n, n, n)); g[2, 3, 4] = 1.0
-    ngp = sample_grid(g, np.array([[2.5/n, 3.5/n, 4.5/n], [2.01/n, 3.99/n, 4.5/n], [0.99, 0.01, 0.5]]), "ngp")
-    assert ngp.tolist() == [1.0, 1.0, 0.0], f"NGP containment: {ngp}"
-    tri = sample_grid(g, np.array([[2.5/n, 3.5/n, 4.5/n], [3.0/n, 3.5/n, 4.5/n]]), "trilinear")
-    assert abs(tri[0] - 1.0) < 1e-12 and abs(tri[1] - 0.5) < 1e-12, f"cell-centre trilinear: {tri}"
-    g2 = np.zeros((n, n, n)); g2[0, 0, 0] = 1.0
-    tri2 = sample_grid(g2, np.array([[(n-0.25)/n, 0.5/n, 0.5/n]]), "trilinear")
-    assert abs(tri2[0] - 0.25) < 1e-12, f"periodic wrap: {tri2}"
-    gv = np.zeros((n, n, n, 3)); gv[2, 3, 4] = (1., 2., 3.)
-    assert np.allclose(sample_grid(gv, np.array([[2.5/n, 3.5/n, 4.5/n]]), "trilinear")[0], [1, 2, 3])
-    rng = np.random.default_rng(1)
-    assert np.allclose(sample_grid(np.full((n, n, n), 7.0), rng.random((100, 3)), "trilinear"), 7.0)
+def _config_in_child(env_extra, expr):
+    env = {k: v for k, v in os.environ.items() if k not in ("LAMINA_ANALYSIS_CACHE", "LAMINA_VOID_GATE")}
+    env["XDG_CONFIG_HOME"] = str(TMP / "no_setting")        # never this machine's own ~/.config/dtfe/cache_dir: the default tested
+    env.update(env_extra)
+    return subprocess.run([sys.executable, "-c", f"from dtfelib import config; print({expr})"], cwd=str(PY), env=env,
+                          capture_output=True, text=True, timeout=120)
 
 
-# ---------------------------------------------------------------- synthetic: tracking
-def t_periodic_helpers():
-    from dtfelib.voids import min_image, periodic_median_shift, wrap_frac
-    assert abs(min_image(np.array(0.9)) - (-0.1)) < 1e-12
-    # displacement crossing the wrap: 0.98 -> 0.02 is +0.04, not -0.96
-    d = periodic_median_shift(np.array([[0.98, 0.5, 0.5]]), np.array([[0.02, 0.5, 0.5]]))
-    assert abs(d[0] - 0.04) < 1e-12, d
-    assert 0 <= wrap_frac(np.array(-0.1)) < 1
+def t_env_overrides():
+    """LAMINA_ANALYSIS_CACHE / LAMINA_VOID_GATE are read by config at import: a fresh interpreter each."""
+    r = _config_in_child({}, "config.CACHE_DIR")
+    assert r.returncode == 0 and Path(r.stdout.strip()) == PY / "cache", (r.stdout, r.stderr[-300:])
+    tmp = tempfile.mkdtemp(prefix="dtfe_cdir_")
+    try:
+        r = _config_in_child({"LAMINA_ANALYSIS_CACHE": tmp}, "config.CACHE_DIR")
+        assert r.returncode == 0 and Path(r.stdout.strip()) == Path(tmp), (r.stdout, r.stderr[-300:])
+        r = _config_in_child({"LAMINA_ANALYSIS_CACHE": "~/dtfe_x"}, "config.CACHE_DIR")
+        assert r.returncode == 0 and Path(r.stdout.strip()) == Path.home() / "dtfe_x", r.stdout
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    r = _config_in_child({}, "config.VOID_GATE")
+    assert r.returncode == 0 and r.stdout.strip() == "none", r.stdout
+    r = _config_in_child({"LAMINA_VOID_GATE": " Ellipsoid "}, "config.VOID_GATE")
+    assert r.returncode == 0 and r.stdout.strip() == "ellipsoid", (r.stdout, r.stderr[-300:])
+    r = _config_in_child({"LAMINA_VOID_GATE": "bogus"}, "config.VOID_GATE")
+    assert r.returncode != 0 and "LAMINA_VOID_GATE" in r.stderr, (r.returncode, r.stderr[-300:])
 
 
-def t_track_center_wrap():
-    from dtfelib.voids import track_center
-    # three tracers orbiting a centre that drifts ACROSS the box edge, snap 99 -> 90
-    rng = np.random.default_rng(2)
-    offsets = rng.uniform(-0.03, 0.03, size=(3, 3))
-    branches = {}
-    for i in range(3):
-        b = {}
-        for j, s in enumerate(range(99, 89, -1)):
-            centre = np.array([0.97 + 0.01 * j, 0.5, 0.5])     # crosses 1.0 at j=3
-            b[s] = np.mod(centre + offsets[i], 1.0)
-        branches[i] = b
-    centers = track_center(branches, 99, np.array([0.97, 0.5, 0.5]), min_tracers=3)
-    assert len(centers) == 10, f"tracked {len(centers)} snapshots"
-    # at snap 90 (j=9) the true centre is 0.97+0.09 = 1.06 -> 0.06 wrapped
-    assert abs(centers[90][0] - 0.06) < 1e-9, f"wrap drift: {centers[90]}"
-
-
-def t_match_catalog_void():
-    from dtfelib.voids import match_catalog_void
-    cat = {"coords": np.array([[10, 10, 10], [100, 100, 100], [255, 4, 4]])}
-    j, d = match_catalog_void(cat, np.array([0.999, 0.018, 0.018]), 256, 0.05)   # wraps to void 2
-    assert j == 2, (j, d)
-    j, _ = match_catalog_void(cat, np.array([0.5, 0.5, 0.5]), 256, 0.01)         # nothing near
-    assert j is None
-
-
-def t_threaded_filters():
-    """smooth_field and find_local_minima run their separable 1-D passes slab-threaded on a big field: the
-    SAME bits as scipy's serial gaussian_filter / minimum_filter (float32 and float64, wrap and reflect, sigma below
-    and above a cell, the cross-box sigma, a 2-D plane, a NaN), and the threaded path is the one taken."""
-    from scipy import ndimage
-    from dtfelib import gridtools as fields
-    rng = np.random.default_rng(4)
-    cases = [(np.float32, (132, 128, 128)), (np.float64, (128, 136, 130)), (np.float32, (1536, 1400))]
-    serial_g, serial_m = fields.gaussian_filter, fields.minimum_filter
-    def refused(*a, **k):
-        raise AssertionError("the serial scipy filter ran on a field above _THREAD_MIN")
-    for dt, shape in cases:
-        f = rng.standard_normal(shape).astype(dt)
-        f.flat[777] = np.nan
-        assert f.size >= getattr(fields, "_THREAD_MIN", 1 << 21)
-        want = {(sig, mode): ndimage.gaussian_filter(f, sigma=sig, mode=mode)
-                for sig in (0.7, 5.0, 21.4291) for mode in ("wrap", "reflect")}
-        want_min = {fp: f == ndimage.minimum_filter(f, size=fp, mode="wrap") for fp in (3, 11)}
-        fields.gaussian_filter = fields.minimum_filter = refused
-        try:
-            for (sig, mode), w in want.items():
-                got = fields.smooth_field(f, sig, mode=mode)
-                assert got.dtype == w.dtype and np.array_equal(got, w, equal_nan=True), (dt, shape, sig, mode)
-            for fp, w in want_min.items():
-                mask, coords = fields.find_local_minima(f, footprint_size=fp)
-                assert np.array_equal(mask, w) and np.array_equal(coords, np.argwhere(w)), (dt, shape, fp)
-        finally:
-            fields.gaussian_filter, fields.minimum_filter = serial_g, serial_m
-    small = rng.standard_normal((20, 20, 20)).astype(np.float32)          # below _THREAD_MIN: scipy's own call
-    assert np.array_equal(fields.smooth_field(small, 2.0), ndimage.gaussian_filter(small, 2.0, mode="wrap"))
-
-
-def t_threaded_critical_points():
-    """pipeline.find_critical_points runs its three box filters (the minima, the maxima, the gradient minima) slab-
-    threaded through fields.box_filter: on a synthetic 256^3 field with plateaus (ties between neighbours decide
-    the masks) every output is array_equal to the same function on scipy."""
-    from scipy import ndimage
-    from dtfelib import gridtools as fields, pipeline
+def t_crossbox_constant():
+    """config.CROSSBOX_SMOOTHING_MPC = 2.1625 is the ONE cross-box smoothing: plot_void_crossbox's
+    default and analyze.py's cache inventory (dtfelib/cache.py, re-exported by analyze) import it (an assignment that
+    names it, not an equal literal)."""
+    import re
     from dtfelib import config
-    rng = np.random.default_rng(11)
-    f = fields.smooth_field(rng.standard_normal((256, 256, 256)).astype(np.float32), 2.0)
-    f = (np.round(f * 40) / 40).astype(np.float32)          # plateaus: equal neighbours decide the masks
-    g = (np.abs(np.roll(f, 1, 0) - f) + np.abs(np.roll(f, 1, 2) - f)).astype(np.float32)   # a |grad| stand-in
-    hess = {"hxx": f, "hyy": g, "hzz": -f, "hxy": g, "hxz": f, "hyz": -g}
-    fp = config.FOOTPRINT_SIZE
-    assert np.array_equal(fields.box_filter(f, fp, maximum=True), ndimage.maximum_filter(f, size=fp, mode="wrap"))
-    real = fields.box_filter
-    def serial(field, size, mode="wrap", maximum=False):    # the reference: scipy's serial filters
-        return (ndimage.maximum_filter if maximum else ndimage.minimum_filter)(field, size=size, mode=mode)
-    fields.box_filter = serial
+    assert config.CROSSBOX_SMOOTHING_MPC == 2.1625, config.CROSSBOX_SMOOTHING_MPC
+    sys.path.insert(0, str(PY / "plot"))
     try:
-        want = pipeline.find_critical_points(f, hess, g)
+        import plot_void_crossbox
+        import analyze
     finally:
-        fields.box_filter = real
-    def refused(*a, **k):
-        raise AssertionError("a serial scipy box filter ran on a field above _THREAD_MIN")
-    saved = {(m, n): getattr(m, n) for m in (fields, pipeline) for n in ("minimum_filter", "maximum_filter")
-             if hasattr(m, n)}
-    for (m, n) in saved:
-        setattr(m, n, refused)
+        sys.path.remove(str(PY / "plot"))
+    assert plot_void_crossbox.DEFAULT_SIGMA_MPC == config.CROSSBOX_SMOOTHING_MPC, plot_void_crossbox.DEFAULT_SIGMA_MPC
+    assert analyze.CACHE_SMOOTHING_MPC == (config.CROSSBOX_SMOOTHING_MPC,), analyze.CACHE_SMOOTHING_MPC
+    for f, name in (("plot/plot_void_crossbox.py", "DEFAULT_SIGMA_MPC"), ("dtfelib/cache.py", "CACHE_SMOOTHING_MPC")):
+        src = (PY / f).read_text()
+        assert re.search(rf"^{name} = .*config\.CROSSBOX_SMOOTHING_MPC", src, re.M), f"{f}: {name} not from config"
+
+
+def _synthetic_cache(root):
+    """A cache of two namespaces and a loose file, each with distinct bytes; returns {relative path: bytes}."""
+    files = {"r512_s10_f11_trace_g0.1_v2/099_voids.npz": os.urandom(70_000),
+             "r512_s10_f11_trace_g0.1_v2/050_voids.npz": os.urandom(5_000),
+             "r512_s21.4291_f23_trace_g0.1_v2/TNG50-3-Dark_099_voids.npz": os.urandom(12_000),
+             ".DS_Store": b"x"}
+    for rel, data in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(data)
+    return files
+
+
+def t_cache_move():
+    """'analyze.py cache --move DIR' on a synthetic cache: a dry run by default (nothing moved, no setting); refused
+    while a cache user runs, into a folder holding a namespace of the same name, or when a copy does not verify
+    (the old cache untouched, no partial copy left)"""
+    import io
+    import types
+    from contextlib import redirect_stdout
+    from dtfelib import config
+    import analyze
+    root = Path(tempfile.mkdtemp(prefix="dtfe_move_"))
+    src, dest, xdg = root / "repo" / "cache", root / "local caches" / "DTFE", root / "xdg"
+    setting = xdg / "dtfe" / "cache_dir"
+    saved = (config.CACHE_DIR, config.CACHE_DIR_SOURCE)
     try:
-        got = pipeline.find_critical_points(f, hess, g)
-    finally:
-        for (m, n), v in saved.items():
-            setattr(m, n, v)
-    assert sum(len(want[k]["coords"]) for k in ("minima", "maxima", "saddle1", "saddle2")) > 0
-    for k in ("minima", "maxima", "saddle1", "saddle2"):
-        for part in ("coords", "values", "eigenvalues"):
-            assert np.array_equal(got[k][part], want[k][part]), (k, part)
-    assert got["field_mean"] == want["field_mean"] and got["field_std"] == want["field_std"]
+        files = _synthetic_cache(src)
 
+        def run(**kw):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = analyze.move_cache(dest, src=src, setting_file=setting, **kw)
+            return code, buf.getvalue()
 
-def t_shape_estimators():
-    """Vectorized BBKS/ellipsoid-fit estimators must reproduce the original per-void
-    loops bit-for-bit: NaN rows (trace/lambda1 thresholds, sanity gate), the ellipsoid cuts
-    gating, the |lambda| argsort tie order, and the exact float32 roundings."""
-    from dtfelib import gridtools as fields, pipeline
-
-    def ref_shapes(eigenvalues):        # the pre-vectorization loop, verbatim
-        n = len(eigenvalues)
-        axis_ratios = np.zeros((n, 2))
-        bbks = np.zeros((n, 2))
-        for i, evals in enumerate(eigenvalues):
-            l1, l2, l3 = np.sort(evals)
-            tr = l1 + l2 + l3
-            bbks[i] = [(l3 - l1) / (2 * tr), (l1 - 2 * l2 + l3) / (2 * tr)] \
-                if tr > 1e-12 else [np.nan, np.nan]
-            if l1 <= 1e-12:
-                axis_ratios[i] = [np.nan, np.nan]
-                continue
-            a, b, c = 1.0 / np.sqrt(l1), 1.0 / np.sqrt(l2), 1.0 / np.sqrt(l3)
-            b_a, c_a = b / a, c / a
-            axis_ratios[i] = [b_a, c_a] if (0 <= c_a <= b_a <= 1.0) else [np.nan, np.nan]
-        return axis_ratios, bbks
-
-    def ref_fits(coords, evals, evecs):  # the pre-vectorization loop around ellipsoid_fit_one
-        cell, cuts = pipeline.config.CELL_SIZE, pipeline.ellipsoid_cuts_mpc()
-        n = len(coords)
-        out = {"well_resolved": np.zeros(n, bool),
-               "semi_axes": np.zeros((n, 3), np.float32),
-               "orientations": np.zeros((n, 3, 3), np.float32),
-               "fit_ellipticity": np.zeros(n, np.float32),
-               "fit_prolateness": np.zeros(n, np.float32),
-               "positions_mpc": coords.astype(np.float32) * cell}
-        for i in range(n):
-            fit = pipeline.ellipsoid_fit_one(evals[i], evecs[i], cell)
-            if fit is None:
-                continue
-            axes = fit["semi_axes"]
-            if axes.min() < cuts["min_axis_mpc"] or axes.max() > cuts["max_axis_mpc"]:
-                continue
-            if axes[0] / axes[2] > cuts["max_axis_ratio"]:
-                continue
-            out["well_resolved"][i] = True
-            out["semi_axes"][i] = axes
-            out["orientations"][i] = fit["orientation"]
-            out["fit_ellipticity"][i] = fit["ell"]
-            out["fit_prolateness"][i] = fit["prol"]
-        return out
-
-    cell = pipeline.config.CELL_SIZE
-    rng = np.random.default_rng(5)
-    crafted = np.array([
-        [0.0, 0.0, 0.0],            # zero trace -> NaN bbks
-        [-1.0, -2.0, -3.0],         # negative trace -> NaN bbks
-        [1e-13, 0.5, 1.0],          # lambda1 <= 1e-12: bbks valid, ratios NaN
-        [2.0, -2.0, 3.0],           # |lambda| tie -> argsort tie order must match
-        [5e-11, 1.0, 2.0],          # |ev| < 1e-10 -> ellipsoid fit degenerate
-        [1.0, 1.0, 1.0],            # sphere
-        [1e-6, 1e-6, 1e6],          # extreme ratio
-    ])
-    guaranteed_pass = (2.0 * cell / np.array([[1.0, 2.0, 3.0], [2.0, 2.5, 3.0]])) ** 2
-    ev64 = np.vstack([rng.normal(0.0, 1.0, (200, 3)), crafted, guaranteed_pass])
-    # The reference loop's scalar arithmetic ('1.0 / np.sqrt(float32 scalar)', '2 * tr') stays float32 under numpy 2's
-    # promotion rules (NEP 50), as the vectorized code's arrays do; numpy 1.x (CI's Ubuntu 1.26) promotes it to
-    # float64, and the BBKS ratios divide by a trace that can nearly cancel, so no tolerance fits. numpy 1.24-1.26 can
-    # opt into NEP 50 (np._set_promotion_state('weak'), the transition switch): the reference runs under it, and the
-    # comparison stays bit-for-bit on both.
-    def nep50(fn, *args):
-        get = getattr(np, "_get_promotion_state", None)
-        if get is None or get() == "weak":
-            return fn(*args)
-        old = get()
-        np._set_promotion_state("weak")
+        def untouched():
+            return all((src / k).read_bytes() == v for k, v in files.items()) and not setting.exists()
+        code, said = run(users=[])
+        assert code == 0 and "DRY RUN" in said and untouched() and not dest.exists(), said
+        code, said = run(yes=True, users=[(4242, "python3 plot/plot_void_fate.py")])
+        assert code == 1 and "in use" in said and "4242" in said and untouched() and not dest.exists(), said
+        (dest / "r512_s10_f11_trace_g0.1_v2").mkdir(parents=True)
+        code, said = run(yes=True, users=[])
+        assert code == 1 and "already holds r512_s10_f11_trace_g0.1_v2" in said and untouched(), said
+        (dest / "r512_s10_f11_trace_g0.1_v2").rmdir()
+        stub = src / "r512_s10_f11_trace_g0.1_v2" / ".099_voids_b.npz.icloud"   # an evicted iCloud file's placeholder
+        stub.write_bytes(b"bplist")
+        code, said = run(yes=True, users=[])
+        assert code == 1 and "evicted to iCloud" in said and not list(dest.iterdir()), said
+        stub.unlink()
+        # current macOS evicts in place: the real name, SF_DATALESS in st_flags (no stub at all),
+        # and the download it forces lands on the source's disk: its bytes count in the room needed there
+        dataless = src / "r512_s10_f11_trace_g0.1_v2" / "099_voids.npz"
+        assert dataless.is_file()
+        from dtfelib import cache as dcache                           # move_cache's test hooks live beside it
+        flags, disk_usage = dcache._st_flags, shutil.disk_usage
+        total = sum(dcache._dir_size(p)[0] if p.is_dir() else p.stat().st_size for p in src.iterdir())
+        dcache._st_flags = lambda q: 0x40000000 if q == dataless else 0
+        shutil.disk_usage = lambda p: types.SimpleNamespace(free=int(total * 1.05 + 100e6) + 1)
         try:
-            return fn(*args)
+            code, said = run(yes=True, users=[])
         finally:
-            np._set_promotion_state(old)
-    for ev in (ev64, ev64.astype(np.float32)):
-        got = fields.calculate_shape_parameters(list(ev))
-        ref_ar, ref_bbks = nep50(ref_shapes, list(ev))
-        assert np.array_equal(got["axis_ratios"], ref_ar, equal_nan=True), "axis_ratios drifted"
-        assert np.array_equal(got["bbks_params"], ref_bbks, equal_nan=True), "bbks_params drifted"
-
-        n = len(ev)
-        coords = rng.integers(0, 64, (n, 3))
-        evecs = rng.normal(0.0, 1.0, (n, 3, 3)).astype(ev.dtype)
-        got_f = pipeline._ellipsoid_fits(coords, ev, evecs)
-        ref_f = nep50(ref_fits, coords, ev, evecs)
-        for k in ref_f:
-            assert np.array_equal(got_f[k], ref_f[k]), f"_ellipsoid_fits[{k}] drifted"
-        assert got_f["well_resolved"].any() and not got_f["well_resolved"].all()
-
-    empty = fields.calculate_shape_parameters([])
-    assert empty["axis_ratios"].shape == (0, 2) and empty["bbks_params"].shape == (0, 2)
-
-
-# ---------------------------------------------------------------- data-backed: trees
-SIM = "TNG50-3-Dark"
-
-
-def t_main_branch_invariants():
-    from dtfelib.trees import TreeSet
-    ts = TreeSet(SIM)
-    br = ts.main_branch(99, 0, ["SubhaloMass", "SubhaloPos"])
-    sn = br["SnapNum"].astype(int)
-    assert sn[0] == 99 and int(br["SubfindID"][0]) == 0, "branch must start at the query"
-    assert (np.diff(sn) < 0).all(), "SnapNum must be strictly decreasing along the branch"
-    assert br["SubhaloMass"].shape[0] == sn.size and br["SubhaloPos"].shape == (sn.size, 3)
-
-
-def t_descendant_inverse():
-    from dtfelib.trees import TreeSet
-    ts = TreeSet(SIM)
-    br = ts.main_branch(99, 0, [])
-    s_early, sid_early = int(br["SnapNum"][-1]), int(br["SubfindID"][-1])
-    fwd = ts.descendant_branch(s_early, sid_early, [])
-    assert int(fwd["SnapNum"][-1]) == 99, "forward walk must reach the tree root epoch"
-    assert int(fwd["SubfindID"][-1]) == 0, "forward walk must land on the original subhalo"
-
-
-def t_merger_row_arithmetic():
-    """Verify on real data that secondary-progenitor rows resolved
-    with r-relative arithmetic hold the right IDs and merge into the right descendant."""
-    from dtfelib.trees import TreeSet
-    ts = TreeSet(SIM)
-    chunk, row = ts.find(99, 0)
-    sid = ts._col(chunk, "SubhaloID"); fprog = ts._col(chunk, "FirstProgenitorID")
-    nprog = ts._col(chunk, "NextProgenitorID"); desc = ts._col(chunk, "DescendantID")
-    checked = 0
-    r = row
-    while checked < 2000:
-        p = fprog[r]
-        if p == -1:
-            break
-        pr = r + int(p - sid[r])
-        s = nprog[pr]
-        while s != -1 and checked < 2000:
-            srow = r + int(s - sid[r])
-            assert sid[srow] == s, "row arithmetic must resolve the secondary's own ID"
-            assert desc[srow] == sid[r], "secondary must merge into the tracked node"
-            checked += 1
-            s = nprog[srow]
-        r = pr
-    assert checked > 100, f"only {checked} mergers exercised"
-
-
-def t_mergers_api():
-    from dtfelib.trees import TreeSet
-    ts = TreeSet(SIM)
-    ev = ts.mergers_along_branch(99, 0, min_ratio=0.1)
-    assert ev["snap"].size > 0, "the most massive halo must have >=1:10 mergers"
-    assert (ev["ratio"] >= 0.1).all() and np.isfinite(ev["ratio"]).all()
-    assert (ev["snap"] <= 99).all() and (ev["sec_mass"] > 0).all()
-
-
-def t_groupcat_membership():
-    from dtfelib import groupcat as gc
-    cat = gc.load(SIM, 99, subhalo_fields=("SubhaloGrNr",),
-                  group_fields=("GroupFirstSub", "GroupNsubs", "GroupLenType"))
-    grnr = cat["SubhaloGrNr"].astype(np.int64)
-    first = cat["GroupFirstSub"].astype(np.int64); nsub = cat["GroupNsubs"].astype(np.int64)
-    ids = np.arange(grnr.size)
-    ok = (ids >= first[grnr]) & (ids < first[grnr] + nsub[grnr])
-    assert ok.all(), f"group-membership contiguity violated for {int((~ok).sum())} subhalos"
-    # particle ranges: monotone offsets, inside the total DM particle count
-    total_dm = int(cat["GroupLenType"][:, gc.DM].sum())
-    rng = np.random.default_rng(3)
-    for sid in rng.choice(grnr.size, 50, replace=False):
-        off, ln = gc.subhalo_particle_range(SIM, 99, int(sid))
-        assert 0 <= off and off + ln <= total_dm, f"range [{off},{off+ln}) outside {total_dm}"
-
-
-def t_environment_box():
-    from dtfelib.environment import box_ckpc_h
-    box = box_ckpc_h(SIM, 99)
-    assert abs(box - 35000.0) < 1.0, f"TNG50 raw box must be 35000 ckpc/h, got {box}"
+            dcache._st_flags, shutil.disk_usage = flags, disk_usage
+        assert code == 1 and "evicted to iCloud (099_voids.npz" in said and not list(dest.iterdir()), said
+        assert "downloaded onto the same disk first" in said, said
+        assert untouched()
+        same = dcache._same_tree
+        dcache._same_tree = lambda a, b: False                        # a copy that does not verify
+        try:
+            code, said = run(yes=True, users=[])
+        finally:
+            dcache._same_tree = same
+        assert code == 1 and "copy failed" in said and untouched() and list(dest.iterdir()) == [], said
+        code, said = run(yes=True, users=[])
+        assert code == 0 and "Moved" in said, said
+        assert all((dest / k).read_bytes() == v for k, v in files.items()), "a moved file differs"
+        assert not src.exists() and not list(dest.glob(".*.partial")), list(dest.iterdir())
+        assert config.read_cache_setting(setting) == dest.resolve() and config.CACHE_DIR == dest.resolve()
+        env = {k: v for k, v in os.environ.items() if k != "LAMINA_ANALYSIS_CACHE"}
+        env["XDG_CONFIG_HOME"] = str(xdg)
+        r = subprocess.run([sys.executable, "-c", "from dtfelib import config; print(config.CACHE_DIR); print(config.CACHE_DIR_SOURCE)"],
+                           cwd=str(PY), env=env, capture_output=True, text=True, timeout=120)
+        out = r.stdout.strip().splitlines()
+        assert r.returncode == 0 and Path(out[0]) == dest.resolve() and str(setting) in out[1], (r.stdout, r.stderr[-300:])
+        r = subprocess.run([sys.executable, "-c", "from dtfelib import config; print(config.CACHE_DIR)"], cwd=str(PY),
+                           env=dict(env, LAMINA_ANALYSIS_CACHE=str(root / "env")), capture_output=True, text=True, timeout=120)
+        assert Path(r.stdout.strip()) == root / "env", r.stdout                    # the variable still wins
+        # the command line: a dry run by default; --yes only with --prune or --move
+        r = subprocess.run([sys.executable, "analyze.py", "cache", "--move", str(root / "elsewhere")], cwd=str(PY),
+                           env=env, capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0 and "DRY RUN" in r.stdout and not (root / "elsewhere").exists(), (r.stdout, r.stderr[-300:])
+        r = subprocess.run([sys.executable, "analyze.py", "cache", "--yes"], cwd=str(PY), env=env,
+                           capture_output=True, text=True, timeout=120)
+        assert r.returncode != 0 and "--move" in r.stderr, r.stderr[-300:]
+        # who counts as a user of the cache
+        table = {1: (0, "/sbin/launchd"), 50: (1, "-zsh"), 60: (50, "/opt/py/bin/python3 analyze.py cache --move X"),
+                 70: (1, "/usr/bin/python3 /repo/python/plot/plot_void_fate.py --sim TNG100-3-Dark"),
+                 71: (1, "vim analyze.py"), 72: (1, "/x/Python /repo/python/gui/app.py"),
+                 73: (1, "python3 -m pytest tests/py_analyze_helpers.py"),
+                 # the launcher as scripts/gui.sh starts it on macOS (the host bundle: Lamina, or DTFE Launcher from
+                 # an older install_gui_app.sh), and a job run by its interpreter (missing either would let --move
+                 # go ahead with the launcher open)
+                 74: (1, "/Users/x/.venvs/dtfe-gui/Lamina.app/Contents/MacOS/Lamina "
+                         "/Users/x/Mobile Documents/DTFE/python/gui/app.py"),
+                 75: (74, "/Users/x/.venvs/dtfe-gui/DTFE Launcher.app/Contents/MacOS/DTFE Launcher "
+                          "/repo/python/void_cache.py --sim TNG100-3-Dark"),
+                 76: (1, "/usr/bin/python3 tests/py_lamina_tabs_test.py")}
+        got = [pid for pid, _ in analyze.cache_users(table, {80: "PS-DTFE", 50: "DTFE", 81: "lamina-app", 82: "lamina"},
+                                                     me=60)]
+        assert got == [70, 72, 74, 75, 80, 81, 82], got
+        import re
+        from dtfelib import cache as cache_mod
+        assert re.match(cache_mod._DTFE_BINARY, "lamina-app") and not re.match(cache_mod._DTFE_BINARY, "laminator")
+    finally:
+        config.CACHE_DIR, config.CACHE_DIR_SOURCE = saved
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def t_velocity_single_stream():
@@ -922,36 +785,35 @@ def t_alternate_prefix():
 def t_limits_store():
     """analyze.py compute's cross-epoch limits survive a run on a subset or on nothing."""
     import json, shutil, tempfile
-    from dtfelib import config
-    from dtfelib import pipeline
+    from dtfelib import config, settings
     old, old_fl = config.CACHE_DIR, config.FIELD_LIMITS
     config.CACHE_DIR = Path(tempfile.mkdtemp(prefix="dtfe_limits_"))     # never the real cache
     config.FIELD_LIMITS = {k: v for k, v in old_fl.items() if k != "delta"}   # a pinned 'delta' would bypass the store
     try:
         canon = ["050", "099"]
-        lim, cov, miss = pipeline.record_limits({"50": {"delta": 2.0, "potential": 5.0}, 99: {"delta": 3.0, "potential": 1.0}}, canon)
+        lim, cov, miss = settings.record_limits({"50": {"delta": 2.0, "potential": 5.0}, 99: {"delta": 3.0, "potential": 1.0}}, canon)
         assert lim == {"delta": 3.0, "potential": 5.0} and cov == canon and miss == [], (lim, cov, miss)
-        assert pipeline.load_global_limits() == lim
-        lim2, cov2, _ = pipeline.record_limits({"099": {"delta": 0.5, "potential": 0.5}}, canon)
+        assert settings.load_global_limits() == lim
+        lim2, cov2, _ = settings.record_limits({"099": {"delta": 0.5, "potential": 0.5}}, canon)
         assert lim2 == {"delta": 2.0, "potential": 5.0}, lim2          # 050's maxima survive a lower 099 rerun
-        assert pipeline.load_snapshot_limits()["099"] == {"delta": 0.5, "potential": 0.5}
-        lim3, cov3, miss3 = pipeline.record_limits({}, canon + ["004"])
-        assert lim3 is None and pipeline.load_global_limits() == lim2 and miss3 == ["004"], (lim3, miss3)
-        lim4, _, _ = pipeline.record_limits({"004": {"delta": float("nan"), "potential": 9.0}}, canon + ["004"])
+        assert settings.load_snapshot_limits()["099"] == {"delta": 0.5, "potential": 0.5}
+        lim3, cov3, miss3 = settings.record_limits({}, canon + ["004"])
+        assert lim3 is None and settings.load_global_limits() == lim2 and miss3 == ["004"], (lim3, miss3)
+        lim4, _, _ = settings.record_limits({"004": {"delta": float("nan"), "potential": 9.0}}, canon + ["004"])
         assert lim4 == {"delta": 2.0, "potential": 9.0}, lim4          # NaN amplitudes are not stored
-        sp = config.CACHE_DIR / pipeline._param_hash() / f"snapshot_limits_{pipeline.require_sim()}.json"
+        sp = config.CACHE_DIR / settings._param_hash() / f"snapshot_limits_{settings.require_sim()}.json"
         assert sp.is_file(), f"no per-simulation store {sp.name}"          # (a FileNotFoundError would SKIP, not fail)
         assert set(json.loads(sp.read_text())) == {"050", "099", "004"}
-        assert pipeline.canonical_snapshot_id(99) == "099" and pipeline.canonical_snapshot_id("abc") == "abc"
+        assert settings.canonical_snapshot_id(99) == "099" and settings.canonical_snapshot_id("abc") == "abc"
         # one store per simulation: a second simulation's run neither reads nor rewrites the first's
-        limb, covb, missb = pipeline.record_limits({"099": {"delta": 0.25, "potential": 0.5}}, canon, sim="SimB")
+        limb, covb, missb = settings.record_limits({"099": {"delta": 0.25, "potential": 0.5}}, canon, sim="SimB")
         assert limb == {"delta": 0.25, "potential": 0.5} and covb == ["099"] and missb == ["050"], (limb, covb, missb)
-        assert pipeline.load_global_limits() == lim4 and pipeline.load_global_limits("SimB") == limb
-        assert pipeline.series_vmax("delta", sim="SimB") == 0.25 and pipeline.series_vmax("delta") == 2.0
-        assert (config.CACHE_DIR / pipeline._param_hash() / "global_limits_SimB.json").is_file()
+        assert settings.load_global_limits() == lim4 and settings.load_global_limits("SimB") == limb
+        assert settings.series_vmax("delta", sim="SimB") == 0.25 and settings.series_vmax("delta") == 2.0
+        assert (config.CACHE_DIR / settings._param_hash() / "global_limits_SimB.json").is_file()
         from dtfelib import figures as style
         arr = np.array([1.0, 2.0, 7.0])                                     # nothing recorded for that simulation: the data's own
-        assert pipeline.series_vmax("delta", arr, sim="NoSuchSim") == style.robust_vmax(arr) > 2.0
+        assert settings.series_vmax("delta", arr, sim="NoSuchSim") == style.robust_vmax(arr) > 2.0
     finally:
         shutil.rmtree(config.CACHE_DIR, ignore_errors=True)
         config.CACHE_DIR, config.FIELD_LIMITS = old, old_fl
@@ -979,436 +841,6 @@ def t_map_limits():
     assert vmin == 2.0 and vmax > vmin
 
 
-def t_void_catalog_export():
-    """The Python catalogue's export (tests/_export_ref.py, as dtfelib.catalog wrote it before 'lamina export') as
-    CSV + HDF5 with units and provenance, from a catalogue the real pipeline built on a synthetic field: every column
-    against its source in the dict, the eigenvalues in the Mpc^-2 they are labelled with, the units read back from both
-    files, every provenance value, a stdlib csv parse, the frame guard."""
-    import shutil, tempfile, types
-    from dtfelib import config
-    from dtfelib import pipeline, catalog
-    from dtfelib import gridtools as dtfe
-    d = Path(tempfile.mkdtemp(prefix="dtfe_cat_"))
-    old_cuts, old_cache, old_deep = config.ELLIPSOID_CUT_RULES, config.CACHE_DIR, config.DEEP_VOID_THRESHOLD
-    # cuts no other provenance entry shares (by default min_axis = the gradient threshold = 0.1 and max_axis =
-    # max_ratio = 10), a deep threshold off its default (a constant -0.1 would pass at the default): a swapped or
-    # hard-coded provenance value cannot pass by coincidence. Set before the build: cuts_mpc / deep_threshold agree
-    # (rules: 1.1 cells, 9.5 sigma, L/2, 7.25 -- about 0.11 / 9.5 Mpc)
-    config.ELLIPSOID_CUT_RULES = {"min_axis_cells": 1.1, "max_axis_sigma": 9.5, "max_axis_box_frac": 0.5, "max_axis_ratio": 7.25}
-    config.DEEP_VOID_THRESHOLD = -0.12
-    config.CACHE_DIR = d / "cache"                      # a real SnapshotProducts below: never python/cache
-    try:
-        n = 32
-        rng = np.random.default_rng(7)
-        delta = 0.02 * rng.normal(size=(n, n, n)).astype(np.float32)
-        idx = np.indices((n, n, n))
-        for c, w, dd in (((8, 8, 8), 2.0, 0.9), ((20, 10, 24), 3.5, 0.8), ((6, 24, 14), 5.0, 0.7)):   # three dips
-            r2 = sum((((idx[k] - c[k] + n // 2) % n) - n // 2) ** 2 for k in range(3))
-            delta -= (dd * np.exp(-0.5 * r2 / w ** 2)).astype(np.float32)
-        delta_s = dtfe.smooth_field(delta, sigma=1.0)
-        cat = pipeline.build_void_catalog(delta_s, pipeline.hessian_from_field(delta_s))
-        n_voids = len(cat["coords"])
-        assert n_voids >= 3, n_voids
-        cat["well_resolved"] = cat["well_resolved"].copy()
-        cat["well_resolved"][0] = False                     # at least one unresolved void whatever the field gives
-        assert cat["well_resolved"].any(), "no resolved void in the synthetic field"
-        cat["delta_values"] = cat["delta_values"].copy()
-        cat["delta_values"][1] = np.float32(-0.05)          # one void above the deep threshold: 'deep' takes both values
-        cat["deep"] = cat["delta_values"] < config.DEEP_VOID_THRESHOLD
-
-        class _FS:
-            method, prefix = "dtfe", "output."
-            def __init__(self, box, grid_n):
-                self.grid_n = grid_n
-                # a header always (no header = a real FieldSet raising), with its own redshift float: the provenance's
-                # is the products' (config's, the one analyze passes, in the cache key and -- via prov -- the file name)
-                self.meta = types.SimpleNamespace(box_mpc=box, redshift=0.4997)
-
-        class _Prod:
-            sim, snapshot, prefix, redshift = "SYN", "050", None, 0.5
-            def __init__(self, box, grid_n=n):
-                self.fs = _FS(box, grid_n)
-            def voids(self):
-                return cat
-
-        _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, config)
-    finally:
-        config.ELLIPSOID_CUT_RULES, config.CACHE_DIR, config.DEEP_VOID_THRESHOLD = old_cuts, old_cache, old_deep
-        shutil.rmtree(d, ignore_errors=True)
-
-
-def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, config):
-    import csv, re
-    import _export_ref as R
-    from datetime import datetime, timezone
-    import h5py
-    paths = R.export_voids(_Prod(config.CELL_SIZE * n), d)
-    assert [q.name for q in paths] == ["voids_SYN_dtfe_050_z0.50.csv", "voids_SYN_dtfe_050_z0.50.h5"], [q.name for q in paths]
-    names = [c[0] for c in R.COLUMNS]
-    unit = {c[0]: c[1] for c in R.COLUMNS}
-    # the labels the per-Mpc^2 pin below holds the values to: eigenvalues per Mpc^2, lengths in Mpc
-    assert unit["lambda1"] == unit["lambda2"] == unit["lambda3"] == "Mpc^-2" and unit["a_mpc"] == unit["x_mpc"] == "Mpc", unit
-    # the units and descriptions as the files carry them: every voids/<name> attribute and every '# name [unit]: desc'
-    # line of the CSV (the last len(COLUMNS) comment lines; a description may hold ':' itself)
-    with h5py.File(paths[1], "r") as f:
-        assert sorted(f["voids"].keys()) == sorted(names), sorted(f["voids"].keys())
-        got = [(nm, str(f["voids"][nm].attrs["unit"]), str(f["voids"][nm].attrs["description"])) for nm in names]
-    assert got == list(R.COLUMNS), [g for g, c in zip(got, R.COLUMNS) if g != c][:2]
-    lines = paths[0].read_text().splitlines()
-    comments = [ln for ln in lines if ln.startswith("#")]
-    pat = re.compile(r"# (\S+)(?: \[([^\]]*)\])?: (.*)")
-    described = [pat.fullmatch(ln) for ln in comments[-len(names):]]
-    assert all(described), [ln for ln, m in zip(comments[-len(names):], described) if not m][:2]
-    described = [(m.group(1), m.group(2) or "", m.group(3)) for m in described]
-    assert described == list(R.COLUMNS), [g for g, c in zip(described, R.COLUMNS) if g != c][:2]
-    # a plain stdlib csv parse BEFORE the module's own reader (which a ragged row or a bad header crashes first):
-    # the header is COLUMNS' names, unique, one row per void, every row as wide; no '#' in a data line (pandas'
-    # comment='#' cuts a line at ANY '#'), every field a number
-    data = [ln for ln in lines if not ln.startswith("#")]
-    rows = list(csv.reader(data))
-    assert rows[0] == names and len(set(rows[0])) == len(rows[0]), rows[0]
-    assert len(rows) - 1 == n_voids and all(len(r) == len(names) for r in rows[1:]), (len(rows), [len(r) for r in rows[1:]])
-    assert not any("#" in ln for ln in data), [ln for ln in data if "#" in ln][:1]
-    for x in (x for r in rows[1:] for x in r):
-        try:
-            float(x)                                                 # 'nan' included: pandas' default NaN token
-        except ValueError:
-            raise AssertionError(f"non-numeric csv field {x!r}")
-    try:
-        import pandas as pd
-        df = pd.read_csv(paths[0], comment="#")
-        assert list(df.columns) == names and len(df) == n_voids
-    except ImportError:
-        print("    (pandas is not installed here: the pandas read_csv(comment='#') check skipped; the stdlib csv parse ran)")
-    th, ph = R.read_hdf5(paths[1])
-    tc, pc = R.read_csv(paths[0])
-    assert list(ph["columns"]) == names and th["well_resolved"].dtype == bool
-    # every column against its SOURCE in the catalogue dict, one map (so a swapped pair, a row taken for a column
-    # or a constant flag cannot pass): the fit columns NaN where unresolved, the eigenvalues the cache's cell^-2
-    # over cell^2, R_eff the float32 (a b c)^(1/3) of the population script
-    res = np.asarray(cat["well_resolved"]).astype(bool)
-    nanfit = np.where(res, 1.0, np.nan)
-    f64 = lambda a: np.asarray(a, dtype=np.float64)
-    ev = f64(cat["eigenvalues"]) / config.CELL_SIZE ** 2
-    # the cell CENTRES: the cached positions_mpc are the corners, half a cell off what R_v, the profiles
-    # and the outlines centre a void on; float64 throughout (the hdf5 compare is exact)
-    pos = (f64(cat["coords"]) + 0.5) * config.CELL_SIZE
-    assert np.allclose(pos - 0.5 * config.CELL_SIZE, f64(cat["positions_mpc"]), rtol=1e-6), "positions_mpc are the corners"
-    axes, orient = f64(cat["semi_axes"]), f64(cat["orientations"])
-    bbks, ratios = f64(cat["bbks_params"]), f64(cat["axis_ratios"])
-    src = {"id": np.arange(n_voids), "ix": cat["coords"][:, 0], "iy": cat["coords"][:, 1], "iz": cat["coords"][:, 2],
-           "x_mpc": pos[:, 0], "y_mpc": pos[:, 1], "z_mpc": pos[:, 2], "delta_c": f64(cat["delta_values"]),
-           "lambda1": ev[:, 0], "lambda2": ev[:, 1], "lambda3": ev[:, 2],
-           "e_bbks": bbks[:, 0], "p_bbks": bbks[:, 1], "b_over_a": ratios[:, 0], "c_over_a": ratios[:, 1],
-           "well_resolved": res, "deep": np.asarray(cat["deep"]).astype(bool),
-           "a_mpc": axes[:, 0] * nanfit, "b_mpc": axes[:, 1] * nanfit, "c_mpc": axes[:, 2] * nanfit,
-           "r_eff_mpc": f64(np.where(res, np.prod(cat["semi_axes"], axis=1) ** (1.0 / 3.0), np.nan)),
-           "r_v_mpc": f64(cat["r_v_cells"]) * config.CELL_SIZE,
-           "r_v_delta08_mpc": f64(cat["r_v_delta08_cells"]) * config.CELL_SIZE,
-           "r_v_ridge_mpc": f64(cat["r_v_ridge_cells"]) * config.CELL_SIZE,
-           "distinct": catalog.distinct_mask(cat, res & np.isfinite(f64(cat["r_v_cells"])), config.FIELD_RESOLUTION),
-           "ellipticity_fit": f64(cat["fit_ellipticity"]) * nanfit, "prolateness_fit": f64(cat["fit_prolateness"]) * nanfit,
-           "major_x": orient[:, 0, 0] * nanfit, "major_y": orient[:, 1, 0] * nanfit, "major_z": orient[:, 2, 0] * nanfit,
-           "minor_x": orient[:, 0, 2] * nanfit, "minor_y": orient[:, 1, 2] * nanfit, "minor_z": orient[:, 2, 2] * nanfit}
-    assert list(src) == names, "the source map covers every column, in COLUMNS order"
-    for name in names:
-        for tag, t, rtol in (("hdf5", th, 0.0), ("csv", tc, 1e-8)):         # hdf5 exact, csv 9 digits
-            if name in R._BOOL or name in R._INT:
-                assert np.array_equal(t[name], np.asarray(src[name]).astype(t[name].dtype)), (tag, name, t[name], src[name])
-            else:
-                assert np.allclose(t[name], src[name], rtol=rtol, atol=0.0, equal_nan=True), (tag, name, t[name][:3], src[name][:3])
-    assert th["deep"].any() and not th["deep"].all(), th["deep"]
-    assert np.array_equal(th["deep"], th["delta_c"] < config.DEEP_VOID_THRESHOLD)
-    # per Mpc^2 as labelled. The semi-axes are 2 cell / sqrt(|lambda_cell|) = 2 / sqrt(|lambda|) in these units, so
-    # axis^2 |lambda| = 4 for each axis with its eigenvalue (a <-> the smallest |lambda|), in BOTH files; a factor cell^2
-    # off reads 4 cell^2 -- which only differs from 4 when the cell is not ~1 Mpc
-    assert abs(np.log(config.CELL_SIZE)) > 0.2, f"cell {config.CELL_SIZE} Mpc: the unit pin cannot tell Mpc from cells"
-    for tag, t in (("hdf5", th), ("csv", tc)):
-        lam = np.sort(np.abs(np.stack([t["lambda1"], t["lambda2"], t["lambda3"]], 1)), axis=1)[res]
-        ax = np.stack([t["a_mpc"], t["b_mpc"], t["c_mpc"]], 1)[res]
-        assert np.allclose(ax ** 2 * lam, 4.0, rtol=1e-5), (tag, ax[:2] ** 2 * lam[:2])
-    assert (th["lambda1"] <= th["lambda2"]).all() and (th["lambda2"] <= th["lambda3"]).all()        # eigh order
-    # void_table takes the frame from the dict, not from config: a catalogue in another cell (positions and semi-axes
-    # x 0.47, its 'cell_mpc' saying so) still gives axis^2 |lambda| = 4; an empty one without a record is 0 rows
-    other = dict(cat, cell_mpc=np.float64(0.47 * config.CELL_SIZE), positions_mpc=cat["positions_mpc"] * np.float32(0.47),
-                 semi_axes=cat["semi_axes"] * np.float32(0.47))
-    to = R.void_table(other)
-    lam = np.sort(np.abs(np.stack([to["lambda1"], to["lambda2"], to["lambda3"]], 1)), axis=1)[res]
-    ax = np.stack([to["a_mpc"], to["b_mpc"], to["c_mpc"]], 1)[res]
-    assert np.allclose(ax ** 2 * lam, 4.0, rtol=1e-5), ("void_table in the dict's own cell", ax[:2] ** 2 * lam[:2])
-    per_void = ("coords", "eigenvalues", "eigenvectors", "axis_ratios", "bbks_params", "delta_values", "deep", "well_resolved",
-                "semi_axes", "orientations", "fit_ellipticity", "fit_prolateness", "positions_mpc", "r_v_cells",
-                "r_v_delta08_cells", "r_v_ridge_cells")
-    empty = {k: (np.asarray(v)[:0] if k in per_void else v) for k, v in cat.items() if k != "cell_mpc"}
-    assert all(len(v) == 0 for v in R.void_table(empty).values())
-    # the major axis IS the eigenvector of the smallest |lambda| (the longest semi-axis), the minor that of the largest
-    vecs, ev_abs = f64(cat["eigenvectors"])[res], np.abs(f64(cat["eigenvalues"]))[res]
-    for k, pick in (("major", np.argmin), ("minor", np.argmax)):
-        axis = np.stack([th[f"{k}_x"], th[f"{k}_y"], th[f"{k}_z"]], 1)[res]
-        want = vecs[np.arange(len(vecs)), :, pick(ev_abs, axis=1)]
-        assert np.allclose(np.abs(np.einsum("ij,ij->i", axis, want)), 1.0, atol=1e-5), (k, np.einsum("ij,ij->i", axis, want))
-    # every provenance value, in both files; the key SET equal (nothing dropped or added; hdf5 also lists 'columns')
-    cuts = pipeline.gate_cuts_mpc()
-    expected = {"catalogue": None, "sim": "SYN", "snapshot": "050", "redshift": 0.5, "method": "dtfe", "prefix": "output",
-                "box_mpc": config.CELL_SIZE * n, "box_source": "header", "grid_n": n, "cell_mpc": config.CELL_SIZE,
-                "sigma_cells": config.SMOOTHING_SIGMA_CELLS, "sigma_mpc": config.SMOOTHING_SIGMA_CELLS * config.CELL_SIZE,
-                "footprint_cells": config.FOOTPRINT_SIZE, "criterion": config.VOID_EIGENVALUE_CRITERION,
-                "gradient_threshold": config.GRADIENT_THRESHOLD, "deep_void_threshold": config.DEEP_VOID_THRESHOLD,
-                "cut_min_axis_mpc": cuts["min_axis_mpc"], "cut_max_axis_mpc": cuts["max_axis_mpc"],
-                "cut_max_axis_ratio": cuts["max_axis_ratio"], "cut_min_axis_cells": config.ELLIPSOID_CUT_RULES["min_axis_cells"],
-                "cut_max_axis_sigma": config.ELLIPSOID_CUT_RULES["max_axis_sigma"],
-                "cut_max_axis_box_frac": config.ELLIPSOID_CUT_RULES["max_axis_box_frac"],
-                "void_gate": "none", "r_v_step_sigma": pipeline.R_V_STEP_SIGMA, "r_v_max_sigma": pipeline.R_V_MAX_SIGMA,
-                "r_v_dirs": pipeline.R_V_DIRS, "r_v_algorithm": pipeline.R_V_ALGORITHM, "r_v_delta08": pipeline.R_V_DELTA08,
-                "param_hash": pipeline._param_hash(), "n_voids": n_voids,
-                "created": None}
-    assert set(pc) == set(expected), sorted(set(pc) ^ set(expected))
-    assert set(ph) == set(expected) | {"columns"}, sorted(set(ph) ^ (set(expected) | {"columns"}))
-    for prov in (ph, pc):
-        for k, v in expected.items():
-            got = prov[k]
-            if k == "created":                                      # an aware UTC time stamp of this run
-                t = datetime.fromisoformat(str(got))
-                assert t.tzinfo is not None and abs((datetime.now(timezone.utc) - t).total_seconds()) < 600, got
-            elif k == "catalogue":
-                assert "build_void_catalog" in str(got), got
-            elif isinstance(v, str):
-                assert str(got) == v, (k, got, v)
-            else:
-                assert float(got) == float(v) or abs(float(got) - float(v)) <= 1e-9 * max(1.0, abs(float(v))), (k, got, v)
-    # the frame guard: the header's box over the grid must be config's cell. Header rounding (BoxSize in kpc) is no
-    # mismatch; a box 1.3 x off refuses naming LAMINA_SIM, plus the grid when the grid is not config's; the right box
-    # on another grid refuses naming FIELD_RESOLUTION ('LAMINA_SIM=' alone cannot be acted on there)
-    fr = catalog.frame_of(_Prod(config.BOX_SIZE, config.FIELD_RESOLUTION))
-    assert fr[2:] == (config.FIELD_RESOLUTION, "header") and abs(fr[0] - config.CELL_SIZE) <= 1e-12 * config.CELL_SIZE, fr
-    assert catalog.frame_of(_Prod(config.CELL_SIZE * n * (1 + 1e-8)))[2:] == (n, "header")
-    for box, grid, must, mustnot in (
-            (config.CELL_SIZE * n * 1.3, n, ("run with LAMINA_SIM=SYN", f"config.FIELD_RESOLUTION = {n}"), ()),
-            (config.BOX_SIZE * 1.3, config.FIELD_RESOLUTION, ("run with LAMINA_SIM=SYN",), ("FIELD_RESOLUTION",)),
-            (config.BOX_SIZE, 2 * config.FIELD_RESOLUTION, ("FIELD_RESOLUTION", f"config.FIELD_RESOLUTION = {2 * config.FIELD_RESOLUTION}"), ())):
-        try:
-            catalog.frame_of(_Prod(box, grid))
-            raise AssertionError(f"box {box:g} / {grid} must refuse")
-        except ValueError as e:
-            assert all(s in str(e) for s in must) and not any(s in str(e) for s in mustnot), (box, grid, str(e))
-    # with LAMINA_SIM already the snapshot's simulation, 'run with LAMINA_SIM=<that same sim>' is no advice: the hint
-    # is picked by cause -- the grid, else the header's box against config's
-    for box, grid, must in ((config.BOX_SIZE, 2 * config.FIELD_RESOLUTION, "set config.FIELD_RESOLUTION"),
-                            (config.BOX_SIZE * 1.3, config.FIELD_RESOLUTION, "is not config.BOX_SIZE")):
-        q = _Prod(box, grid)
-        q.sim = config.SIMULATION
-        try:
-            catalog.frame_of(q)
-            raise AssertionError(f"box {box:g} / {grid} under the right sim must refuse")
-        except ValueError as e:
-            assert must in str(e) and "run with LAMINA_SIM=" not in str(e), str(e)
-    try:
-        R.export_voids(_Prod(config.BOX_SIZE, 2 * config.FIELD_RESOLUTION), d / "grid", formats=("csv",))
-        raise AssertionError("the export of a grid not config's must refuse")
-    except ValueError:
-        pass
-    assert not (d / "grid").exists()
-    # no snapshot header: a REAL SnapshotProducts on a folder with a grid and no combined_*.hdf5 -- FieldSet needs the
-    # header for its units, so the frame and the export raise (no fallback to config's box)
-    nohdr = _synthetic_snapdir(d / "data", "SYN", 50, 0.5, grids=("den",))
-    next(nohdr.glob("combined_*.hdf5")).unlink()
-    for what, fn in (("frame_of", catalog.frame_of), ("export_voids", lambda p: R.export_voids(p, d / "nohdr"))):
-        try:
-            fn(pipeline.SnapshotProducts(50, sim="SYN", data_root=d / "data"))
-            raise AssertionError(f"{what} without a header must raise")
-        except FileNotFoundError as e:
-            assert "combined_" in str(e), (what, str(e))
-    assert not (d / "nohdr").exists() and not list(Path(config.CACHE_DIR).rglob("*.npz"))
-    # with a header the real path has a frame: BoxSize (kpc) / 1000 over the file's grid
-    hdr = _synthetic_snapdir(d / "data", "SYN", 51, 0.5, grids=("den",))
-    with h5py.File(next(hdr.glob("combined_*.hdf5")), "a") as f:
-        f["Header"].attrs["BoxSize"] = config.CELL_SIZE * 8 * 1000.0
-    fr = catalog.frame_of(pipeline.SnapshotProducts(51, sim="SYN", data_root=d / "data"))
-    assert fr[2:] == (8, "header") and abs(fr[0] - config.CELL_SIZE) <= 1e-9 * config.CELL_SIZE, fr
-    # a catalogue built under ANOTHER frame (e.g. TNG100 caches under TNG50's cell): its cell is recovered from
-    # positions / indices when it carries no 'cell_mpc', the export refuses it, a fresh build carries the key
-    assert abs(pipeline.catalog_cell_mpc(cat) - config.CELL_SIZE) < 1e-12 and pipeline.catalog_frame_ok(cat) and "cell_mpc" in cat
-    # the record wins over the recovery (positions still say CELL_SIZE here): the cell the build was told, not a float32 quotient
-    assert pipeline.catalog_cell_mpc(dict(cat, cell_mpc=np.float64(0.3))) == 0.3
-    stale = {k: (v * 0.47 if k == "positions_mpc" else v) for k, v in cat.items() if k != "cell_mpc"}
-    assert abs(pipeline.catalog_cell_mpc(stale) - 0.47 * config.CELL_SIZE) < 1e-9 and not pipeline.catalog_frame_ok(stale)
-    assert pipeline.catalog_frame_ok(stale, 0.47 * config.CELL_SIZE) and pipeline.catalog_cell_mpc({"coords": np.zeros((0, 3)), "positions_mpc": np.zeros((0, 3))}) is None
-
-    class _Stale(_Prod):
-        def voids(self):
-            return stale
-    try:
-        R.export_voids(_Stale(config.CELL_SIZE * n), d, formats=("csv",), stem="stale")
-        raise AssertionError("a stale-frame catalogue must refuse")
-    except ValueError as e:
-        assert "another LAMINA_SIM" in str(e), str(e)
-    assert not (d / "stale.csv").exists()
-    # a second redshift is a second file (the suffix is appended, never with_suffix), unknown formats refuse
-    p2 = R.export_voids(_Prod(config.CELL_SIZE * n), d, formats=("csv",), stem="voids_z0.00")
-    assert p2[0].name == "voids_z0.00.csv" and (d / "voids_SYN_dtfe_050_z0.50.csv").is_file()
-    try:
-        R.export_voids(_Prod(config.CELL_SIZE * n), d, formats=("xlsx",))
-        raise AssertionError("an unknown format must refuse")
-    except ValueError:
-        pass
-    # the abundance: n(> R) and dn/dlnR per Mpc^3 with Poisson errors, NaN radii left out
-    r = np.array([1.0, 2.0, 2.0, 3.5, np.nan, 8.0])
-    nn, err, cnt = catalog.void_abundance(r, 10.0, [0.5, 2.0, 5.0, 10.0])
-    assert list(cnt) == [5, 2, 1, 0] and np.allclose(nn, np.array([5, 2, 1, 0]) / 1000.0) and np.allclose(err, np.sqrt([5, 2, 1, 0]) / 1000.0)
-    dn, derr, dcnt = catalog.void_dn_dlnr(r, 10.0, [1.0, 2.0, 4.0, 8.0])          # numpy's last bin is closed: 8.0 counts
-    assert list(dcnt) == [1, 3, 1] and np.allclose(dn, np.array([1, 3, 1]) / (1000.0 * np.log(2.0))) and np.isclose(derr[1], np.sqrt(3) / (1000.0 * np.log(2.0)))
-    nn2, _e, c2 = catalog.void_abundance(th["r_eff_mpc"], 100.0, [0.0])
-    assert c2[0] == int(np.isfinite(th["r_eff_mpc"]).sum()) and nn2[0] == c2[0] / 1e6
-
-
-def t_void_cache_frame():
-    """pipeline.SnapshotProducts.voids(): the snapshot header."""
-    import io as _io, shutil, tempfile, types
-    from contextlib import redirect_stdout
-    from dtfelib import config
-    from dtfelib import pipeline
-    import _export_ref as R              # the Python catalogue's export (catalog's before lamina export)
-    from dtfelib import gridtools as dtfe
-    n = 16
-    rng = np.random.default_rng(2)
-    delta = 0.05 * rng.normal(size=(n, n, n)).astype(np.float32)
-    idx = np.indices((n, n, n))
-    for c, w, dd in (((8, 8, 8), 2.0, 0.8), ((1, 1, 1), 1.5, 0.35)):   # a deep void and a shallow one
-        r2 = sum((((idx[k] - c[k] + n // 2) % n) - n // 2) ** 2 for k in range(3))
-        delta -= (dd * np.exp(-0.5 * r2 / w ** 2)).astype(np.float32)
-    delta_s = dtfe.smooth_field(delta, sigma=1.0)
-    hess = pipeline.hessian_from_field(delta_s)
-
-    class _P(pipeline.SnapshotProducts):
-        box_factor = 1.0                                             # the header's box relative to config's frame
-        delta_smoothed = property(lambda self: delta_s)
-        hessian = property(lambda self: hess)
-        @property
-        def fs(self):
-            return types.SimpleNamespace(method="dtfe", grid_n=n,
-                                         meta=types.SimpleNamespace(box_mpc=config.CELL_SIZE * n * self.box_factor, redshift=1.0))
-    root = Path(tempfile.mkdtemp(prefix="dtfe_vcache_"))
-    old, old_save, old_gate = config.CACHE_DIR, pipeline._save_npz, config.VOID_GATE
-    saves = []
-    p = _P("050", 1.0, sim="SYN")
-
-    def load(writes):
-        buf, mark = _io.StringIO(), len(saves)
-        with redirect_stdout(buf):
-            got = p.voids()
-        assert saves[mark:] == [vname] * writes, (f"{writes} cache write(s) expected", saves[mark:], buf.getvalue())
-        return got, buf.getvalue()
-
-    def refused(why):
-        mark = len(saves)
-        try:
-            p.voids()
-            raise AssertionError(why)
-        except ValueError as e:
-            assert saves[mark:] == [], ("a refused load wrote the cache", saves[mark:])
-            return str(e)
-    try:
-        config.CACHE_DIR, config.VOID_GATE = root / "cache", "ellipsoid"      # the cache as it is: no gate_view
-        # every cache write, by name: bytes cannot tell a re-save from none (np.savez stamps whole seconds), a spy can.
-        # voids() looks _save_npz up in the module at call time
-        pipeline._save_npz = lambda path, **a: (saves.append(Path(path).name), old_save(path, **a))[1]
-        vname = p._cpath("voids").name
-        cat, said = load(1)                                          # built and cached in this frame: one write
-        path = p._cpath("voids")
-        assert len(cat["coords"]) == 2 and cat["deep"].all(), (cat["coords"], cat["delta_values"])   # the fixture
-        assert path.is_file() and "cell_mpc" in cat and abs(float(cat["cell_mpc"]) - config.CELL_SIZE) < 1e-12
-        assert np.allclose(cat["cuts_mpc"], [pipeline.ellipsoid_cuts_mpc()[k] for k in ("min_axis_mpc", "max_axis_mpc", "max_axis_ratio")])
-        assert float(cat["deep_threshold"]) == config.DEEP_VOID_THRESHOLD
-        same, said = load(0)
-        assert said == "", said                                      # the build's records: read as it is, no refit or re-save every load
-        assert np.array_equal(same["positions_mpc"], cat["positions_mpc"]) and "cell_mpc" in same
-        # a legacy cache: another frame, no record of the cell, the cuts or the threshold -> the fits re-derived, not
-        # the field
-        stale = {k: (v * 0.47 if k in ("positions_mpc", "semi_axes") else v) for k, v in cat.items()
-                 if k not in ("cell_mpc", "cuts_mpc", "deep_threshold")}
-        stale["well_resolved"] = ~stale["well_resolved"]
-        np.savez_compressed(path, **stale)
-        calls = []
-        p.__class__.delta_smoothed = property(lambda self: calls.append("field") or delta_s)   # must NOT be read
-        fresh, said = load(1)
-        assert "re-deriving" in said and not calls and abs(float(fresh["cell_mpc"]) - config.CELL_SIZE) < 1e-12, (said, calls)
-        assert "no record of its ellipsoid cuts" in said, said
-        for k in ("positions_mpc", "semi_axes", "well_resolved", "fit_ellipticity", "orientations", "deep"):
-            assert np.array_equal(fresh[k], cat[k]), k
-        with np.load(path) as z:
-            assert "cell_mpc" in z.files and "cuts_mpc" in z.files and np.array_equal(z["well_resolved"], cat["well_resolved"])   # overwritten
-        _, said = load(0)
-        assert said == "", said                                      # the refit wrote its records: re-derived ONCE
-        # the FRAME alone (the record says another cell, the cuts and threshold are current): re-derived, the cuts not
-        # mentioned, the cell named the cache's (from its record) against this frame's
-        stale2 = {k: (v * 0.47 if k in ("positions_mpc", "semi_axes") else v) for k, v in cat.items()}
-        stale2["cell_mpc"] = np.float64(0.47 * config.CELL_SIZE)
-        stale2["well_resolved"] = ~cat["well_resolved"]
-        np.savez_compressed(path, **stale2)
-        fresh2, said = load(1)
-        assert "built with cell" in said and "cuts" not in said and not calls, said
-        assert f"built with cell {0.47 * config.CELL_SIZE:.5g} Mpc, not this frame's {config.CELL_SIZE:.5g}" in said, said
-        for k in ("positions_mpc", "semi_axes", "well_resolved", "fit_ellipticity", "orientations"):
-            assert np.array_equal(fresh2[k], cat[k]), k
-        # THE HEADER DECIDES, before the cache is touched: a header 1.3 x config's frame over a STALE cache is refused
-        # with the file's bytes unchanged (refused, not re-derived-and-rewritten-then-complained) ...
-        np.savez_compressed(path, **stale2)
-        before = path.read_bytes()
-        p.box_factor = 1.3
-        e = refused("a header that disagrees with config.CELL_SIZE must refuse")
-        assert "run with LAMINA_SIM=SYN" in e and f"config.FIELD_RESOLUTION = {n}" in e, e
-        assert path.read_bytes() == before, "the refused load rewrote the cache"
-        # ... over a FRESH one (this frame, current records: a cache hit) too -- once rewritten into config's frame a
-        # cache is fresh on every later load, and the voids() consumers without a frame check of their own rely on this
-        # one ...
-        np.savez_compressed(path, **cat)
-        before = path.read_bytes()
-        refused("a fresh cache must not be served under a header that disagrees with config.CELL_SIZE")
-        assert path.read_bytes() == before and not calls, "the refused load touched the cache or read the field"
-        # ... and with no cache at all nothing is built: the field is not read, no file appears
-        path.unlink()
-        refused("a header that disagrees with config.CELL_SIZE must refuse")
-        assert not path.exists() and not calls, calls
-        p.box_factor = 1.0
-        np.savez_compressed(path, **cat)
-        # the deep threshold retuned between the two voids: 'deep' follows (delta_values are cached), the record says so,
-        # once; the export's column is that flag and its deep_void_threshold the threshold it was taken at (the column
-        # and the attribute agree)
-        old_deep = config.DEEP_VOID_THRESHOLD
-        thr = float(np.mean(cat["delta_values"]))
-        config.DEEP_VOID_THRESHOLD = thr
-        try:
-            redeep, said = load(1)
-            assert "deep threshold" in said and not calls, said
-            assert np.array_equal(redeep["deep"], np.asarray(cat["delta_values"]) < thr) and redeep["deep"].any() and not redeep["deep"].all(), redeep["deep"]
-            assert float(redeep["deep_threshold"]) == thr and np.array_equal(redeep["well_resolved"], cat["well_resolved"])
-            _, said = load(0)
-            assert said == "", said
-            mark = len(saves)
-            out = R.export_voids(p, root / "out")
-            assert saves[mark:] == [], ("the export of a fresh catalogue rewrote the cache", saves[mark:])
-            for t, prov in (R.read_hdf5(out[1]), R.read_csv(out[0])):
-                assert float(prov["deep_void_threshold"]) == thr, prov["deep_void_threshold"]
-                assert np.array_equal(t["deep"], t["delta_c"] < float(prov["deep_void_threshold"])) and t["deep"].any() and not t["deep"].all(), t["deep"]
-        finally:
-            config.DEEP_VOID_THRESHOLD = old_deep
-        back, said = load(1)                                         # back to the default threshold: the flag returns
-        assert "deep threshold" in said and np.array_equal(back["deep"], cat["deep"]) and float(back["deep_threshold"]) == old_deep, said
-        # the cuts retuned: the flag follows without a rebuild
-        old_cuts = config.ELLIPSOID_CUT_RULES
-        config.ELLIPSOID_CUT_RULES = dict(old_cuts, max_axis_sigma=1e-6)
-        try:
-            tight, said = load(1)
-            assert "ellipsoid cuts" in said and not tight["well_resolved"].any() and not calls, said
-        finally:
-            config.ELLIPSOID_CUT_RULES = old_cuts
-        back, said = load(1)
-        assert "ellipsoid cuts" in said and np.array_equal(back["well_resolved"], cat["well_resolved"]), said
-    finally:
-        config.CACHE_DIR, pipeline._save_npz, config.VOID_GATE = old, old_save, old_gate
-        shutil.rmtree(root, ignore_errors=True)
-
-
 def t_export_driver():
     """analyze.py export over synthetic snapshot folders (a data root of its own, simulation SYN) (its numbers: 'lamina export',
     tests/py_lamina_export_test.py): an id given as '0' is config's '000', each exit clause alone, the summary line,
@@ -1417,7 +849,7 @@ def t_export_driver():
     from contextlib import redirect_stdout
     import h5py
     from dtfelib import config
-    from dtfelib import catalog, cli
+    from dtfelib import cli
     from dtfelib import lamina as _lam
     try:
         _lam.binary()
@@ -1481,14 +913,14 @@ def t_export_driver():
         both = [stem(k0) + ".csv", stem(k0) + ".h5"]
         code, text, files = run([str(int(k0)), "999", k1, k2], root / "a")
         assert code == 1 and files == both, (code, files, text[-600:])
-        th, ph = catalog.read_hdf5(root / "a" / both[1])
-        nv = len(th["id"])
-        assert nv >= 2 and int(ph["n_voids"]) == nv and str(ph["snapshot"]) == k0 and str(ph["sim"]) == "SYN", (nv, ph)
+        t = _lam.read_table(root / "a" / both[1])
+        nv = len(t["voids"]["id"])
+        assert nv >= 2 and t["@n_voids"] == nv and t["@snapshot"] == k0 and t["@sim"] == "SYN", (nv, t)
         said_k0 = f"snapshot {k0} (z={config.get_redshift(k0):.2f}): {nv} voids -> {both[0]}, {both[1]}"   # the summary line
         assert said_k0 in text and "Unknown snapshot ids: 999" in text and f"Failed snapshots: {k1}, {k2}" in text, text[-800:]
         assert f"snapshot {k1}: FAILED: lamina export:" in text and f"snapshot {k2}: data missing" in text, text[-800:]
         # the catalogue lamina builds next to the grids (and reuses), under its default rules; the table names it
-        assert Path(ph["catalogue_file"]).parent == data / "SYN" / f"snapdir_{k0}" and str(ph["rules"]) == "default", ph
+        assert Path(t["@catalogue_file"]).parent == data / "SYN" / f"snapdir_{k0}" and t["@rules"] == "default", t
         # each exit clause on its own (the good snapshot written every time): unknown id, lamina's refusal, missing
         # data, nothing written (formats=() is the only way to write nothing without another clause firing)
         for i, (snaps, formats, say) in enumerate((([k0, "999"], ("csv", "hdf5"), "Unknown snapshot ids: 999"),
@@ -1504,8 +936,9 @@ def t_export_driver():
         # a snapshot whose catalogue holds no void is exported (0 rows), not counted failed
         code, text, files = run([k3], root / "none")
         assert code == 0 and files == [stem(k3) + ".csv", stem(k3) + ".h5"] and f"snapshot {k3}" in text and ": 0 voids" in text, (code, files, text[-400:])
-        tc, pc = catalog.read_csv(root / "none" / files[0])
-        assert len(tc["id"]) == 0 and int(pc["n_voids"]) == 0 and len(catalog.read_hdf5(root / "none" / files[1])[0]["a_mpc"]) == 0
+        said = [ln for ln in (root / "none" / files[0]).read_text().splitlines() if not ln.startswith("#")]
+        t = _lam.read_table(root / "none" / files[1])
+        assert len(said) == 1 and said[0].startswith("id,") and t["@n_voids"] == len(t["voids"]["a_mpc"]) == 0, said
         # --format through the CLI: csv / hdf5 / both
         for fmt, want in (("csv", [both[0]]), ("hdf5", [both[1]]), ("both", both)):
             code, text, files = run(None, root / f"fmt_{fmt}", argv=["--snaps", k0, "--out", str(root / f"fmt_{fmt}"), "--format", fmt])
@@ -1524,210 +957,14 @@ def t_export_driver():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def t_void_profiles():
-    """Shell profiles of a synthetic void with a known step profile and a linear outflow -- exact where every
-    trilinear neighbour sits on one plateau -- the same void across the periodic boundary, a bulk velocity
-    cancelling, the single-stream fraction by NEAREST cell."""
-    import io as _io, shutil, tempfile, types
-    from contextlib import redirect_stdout
-    from dtfelib import config
-    from dtfelib import profiles, catalog, pipeline
-    from dtfelib.io import single_stream_mask
-    n, R = 64, 8.0
-    idx = np.indices((n, n, n)).astype(np.float64)
-
-    def make(c):                                            # a void at the cell centre c (cells)
-        d = [((idx[k] + 0.5 - c[k] + n / 2) % n) - n / 2 for k in range(3)]
-        r = np.sqrt(d[0] ** 2 + d[1] ** 2 + d[2] ** 2)
-        den = np.ones((n, n, n), np.float32)
-        den[r < R] = 0.2
-        den[(r >= R) & (r < 1.5 * R)] = 1.6                 # a 4-cell ridge: wider than 2 sqrt(3), so a shell in it is exact
-        vel = np.zeros((n, n, n, 3), np.float32)
-        for k in range(3):
-            vel[..., k] = np.where(r < R, 50.0 * d[k] / R, 0.0)   # v = 50 (r / R) n -> v_r = 50 r / R, linear: exact
-        streams = np.where(r < 1.2 * R, 1.0, 3.0).astype(np.float32)
-        return {"density": den, "velocity": vel, "single": single_stream_mask(streams, None), "r": r}
-
-    g0, g1 = make((32.5, 32.5, 32.5)), make((2.5, 61.5, 5.5))        # the second void straddles three box faces
-    bins = (0.5, 1.25, 2.0, 3.0)
-    p0 = profiles.profile_grids(g0, [(32.5 / n,) * 3], [R], bins=bins, m=400)
-    p1 = profiles.profile_grids(g1, [(2.5 / n, 61.5 / n, 5.5 / n)], [R], bins=bins, m=400)
-    for k in ("density", "v_r", "single"):
-        assert np.allclose(p0[k], p1[k], rtol=1e-5, atol=1e-5), (k, p0[k], p1[k])      # the wrap changes nothing
-    assert p0["dropped"] == 0 and list(p0["index"]) == [0]
-    assert abs(p0["density"][0, 0] - 0.2) < 1e-6 and abs(p0["density"][0, 1] - 1.6) < 1e-6 and abs(p0["density"][0, 2] - 1.0) < 1e-6, p0["density"]
-    assert abs(p0["v_r"][0, 0] - 25.0) < 1e-4 and abs(p0["v_r"][0, 2]) < 1e-6, p0["v_r"]
-    assert p0["single"][0, 0] == 1.0 and p0["single"][0, 2] == 0.0, p0["single"]
-    bulk = dict(g0, velocity=g0["velocity"] + np.array([30.0, -20.0, 10.0], np.float32))
-    pb = profiles.profile_grids(bulk, [(32.5 / n,) * 3], [R], bins=bins, m=400)
-    assert np.abs(pb["v_r"] - p0["v_r"]).max() < 0.2, (pb["v_r"], p0["v_r"])             # a bulk motion is a dipole: cancels
-    assert abs(profiles.fibonacci_sphere(400).mean(axis=0)).max() < 5e-3
-    # the mask by NEAREST cell: a shell (r = 1.2 R = 9.6 cells) that lands mid-cell on the streams step gives the
-    # fraction of its points whose cell (floor) is single-stream -- 0.545 here; trilinear would blend it to 0.516
-    pm = profiles.profile_grids(g0, [(32.5 / n,) * 3], [R], bins=(1.2,), m=400)
-    pts = np.full(3, 32.5 / n) + 1.2 * R * profiles.fibonacci_sphere(400) / n
-    cell = np.floor(np.mod(pts, 1.0) * n).astype(np.int64) % n
-    ngp = g0["single"][cell[:, 0], cell[:, 1], cell[:, 2]].mean()
-    assert 0.0 < ngp < 1.0 and abs(pm["single"][0, 0] - ngp) < 1e-6, (pm["single"], ngp)
-    # the wrap rule: a void whose 3 R_eff shell reaches past half the box is dropped and counted
-    pw = profiles.profile_grids(g0, [(32.5 / n,) * 3, (0.5, 0.5, 0.5)], [R, 11.0], bins=bins, m=50)
-    assert pw["dropped"] == 1 and list(pw["index"]) == [0] and pw["density"].shape == (1, 4)
-    # the stack: two identical voids -> the mean is the profile, a zero-width band; an empty bin stays NaN
-    prof = {"bins": np.asarray(bins), "r_eff_mpc": np.array([R * 0.1, R * 0.1]), "density": np.vstack([p0["density"], p1["density"]]),
-            "v_r": np.vstack([p0["v_r"], p1["v_r"]]), "single": np.vstack([p0["single"], p1["single"]])}
-    st = profiles.stack(prof, edges_mpc=(0.0, 0.5, 1.0, 2.0), n_boot=50, min_count=2)
-    assert list(st["count"]) == [0, 2, 0] and np.isnan(st["density"]["mean"][0]).all() and np.isnan(st["density"]["mean"][2]).all()
-    assert np.allclose(st["density"]["mean"][1], p0["density"][0], atol=1e-5) and np.allclose(st["density"]["lo"][1], st["density"]["hi"][1], atol=1e-5)
-    st1 = profiles.stack(dict(prof, r_eff_mpc=np.array([0.8, 1.5])), edges_mpc=(0.0, 1.0, 2.0), min_count=1)
-    assert list(st1["count"]) == [1, 1] and np.isnan(st1["v_r"]["lo"]).all() and np.isfinite(st1["v_r"]["mean"]).all()   # one void: no band
-    # the default min_count 5: a bin of 4 voids is left NaN with its count kept, a bin of exactly 5 is stacked
-    # (identical rows: without the rule the 4-void bin would get a finite mean AND a finite band)
-    pr5 = {"bins": np.asarray(bins), "r_eff_mpc": np.array([0.5] * 4 + [1.5] * 5), "density": np.vstack([p0["density"]] * 9),
-           "v_r": np.vstack([p0["v_r"]] * 9), "single": None}
-    st5 = profiles.stack(pr5, edges_mpc=(0.0, 1.0, 2.0), n_boot=20)
-    assert st5["min_count"] == 5 and list(st5["count"]) == [4, 5], (st5["min_count"], st5["count"])
-    for k in ("density", "v_r"):
-        assert all(np.isnan(st5[k][q][0]).all() for q in ("mean", "lo", "hi")), k
-        assert np.isfinite(st5[k]["mean"][1]).all() and np.isfinite(st5[k]["lo"][1]).all() and np.isfinite(st5[k]["hi"][1]).all(), k
-    # the band on DISTINCT voids: the 16th and 84th percentiles of the bootstrap means, redrawn by hand with the same
-    # seed (one populated bin, so stack's one rng serves density first, then v_r); strictly around the mean
-    sc = np.linspace(0.8, 1.5, 8)[:, None]
-    pr8 = {"bins": np.asarray(bins), "r_eff_mpc": np.ones(8), "density": p0["density"] * sc, "v_r": p0["v_r"] * sc, "single": None}
-    st8 = profiles.stack(pr8, edges_mpc=(0.0, 2.0), n_boot=400, min_count=2, seed=0)
-    rng = np.random.default_rng(0)
-    for k in ("density", "v_r"):
-        means = np.nanmean(pr8[k][rng.integers(0, 8, size=(400, 8))], axis=1)
-        lo, hi = np.nanpercentile(means, 16, axis=0), np.nanpercentile(means, 84, axis=0)
-        assert np.allclose(st8[k]["lo"][0], lo, rtol=1e-12, atol=1e-12) and np.allclose(st8[k]["hi"][0], hi, rtol=1e-12, atol=1e-12), (k, st8[k]["lo"][0], lo)
-        assert st8[k]["lo"][0, 0] < st8[k]["mean"][0, 0] < st8[k]["hi"][0, 0] and (st8[k]["lo"] <= st8[k]["hi"]).all(), (k, st8[k])
-    assert "single" not in st8
-    pr4 = {"bins": np.array([0.5]), "r_eff_mpc": np.ones(4), "density": np.array([[0.1], [0.2], [0.3], [0.6]]), "v_r": None, "single": None}
-    st4 = profiles.stack(pr4, edges_mpc=(0.0, 2.0), n_boot=200, min_count=2)
-    d4 = st4["density"]
-    assert np.isclose(d4["mean"][0, 0], 0.3) and np.isclose(d4["lo"][0, 0], 0.2) and np.isclose(d4["hi"][0, 0], 0.4), d4   # 5/95 gives 0.174/0.45
-    # linear theory: a flat rho/rho_bar = 0.2 (Delta = -0.8) gives v_r = (0.8 / 3) f H a r > 0 (outflow); at z=1 against
-    # numbers taken from spectra.COSMOLOGY, not from get_cosmology_params: f = dlnD / dlna = 0.87375 (Omega_m(1)^0.55 is
-    # 0.8732), H(1) = 120.46 km/s/Mpc, a = 0.5 -- a dropped a is 2x off, 1/a 4x
-    from dtfelib import spectra
-    x = np.linspace(0.1, 3.0, 30)
-    v = profiles.linear_v_r(x, np.full(30, 0.2), 5.0, 0.0)
-    c = spectra.get_cosmology_params(0.0)
-    assert np.allclose(v, (0.8 / 3.0) * c["f_growth"] * c["H_z"] * c["a"] * x * 5.0, rtol=0.02) and (v > 0).all(), v[:3]
-    om, ol, h0 = spectra.COSMOLOGY["Omega_m"], spectra.COSMOLOGY["Omega_Lambda"], spectra.COSMOLOGY["H0"]
-    e2 = om * 8.0 + ol
-    f1, h1 = 0.873754, h0 * np.sqrt(e2)
-    assert abs((om * 8.0 / e2) ** 0.55 - 0.8732) < 1e-4 and abs(h1 - 120.46) < 1e-2, h1
-    v1 = profiles.linear_v_r(x, np.full(30, 0.2), 5.0, 1.0)
-    assert np.allclose(v1, (0.8 / 3.0) * f1 * h1 * 0.5 * x * 5.0, rtol=1e-4), (v1[:3], ((0.8 / 3.0) * f1 * h1 * 0.5 * x * 5.0)[:3])
-    # the FieldSet wrapper. The catalogue's rows are NOT the sample's: row 0 is unresolved, row 2 resolved but dropped
-    # by the wrap rule (R_eff 11 cells), so the kept voids are rows 1 and 3, with distinct delta and R_eff
-    cs = config.CELL_SIZE
-    cat = {"coords": np.array([[10, 10, 10], [32, 32, 32], [40, 20, 50], [2, 61, 5]]),
-           "well_resolved": np.array([False, True, True, True]), "deep": np.array([True, True, True, False]),
-           "delta_values": np.array([-0.1, -0.8, -0.7, -0.6], np.float32),
-           "semi_axes": np.array([[0.0] * 3, [R * cs] * 3, [11.0 * cs] * 3, [6.0 * cs] * 3], np.float32),
-           "cell_mpc": cs}                                  # the frame a built catalogue carries
-    streams0 = np.where(g0["single"], 1.0, 3.0).astype(np.float32)
-    hid = np.zeros((n, n, n), np.float32)
-    hid[g0["r"] < 0.75 * R] = 1.0                           # bit 1 (multi-stream the count misses) inside 6 cells of void 1
-    hid[(g0["r"] >= 6.5) & (g0["r"] < 9.5)] = 2.0           # bit 2 alone (a quadrature note) must NOT mask
-
-    class _FS:
-        grid_n, method, den, hidden = n, "ps", g0["density"], hid
-        meta = types.SimpleNamespace(box_mpc=cs * n, redshift=0.0)
-        def has(self, name):
-            return name in ("density", "velocity", "streams") or (name == "hidden_streams" and self.hidden is not None)
-        def load(self, name, mode="auto"):
-            return {"velocity": g0["velocity"], "streams": streams0, "hidden_streams": self.hidden}[name]
-        def density(self, units="mean"):
-            return self.den
-
-    class _Prod:
-        sim, snapshot, prefix, redshift = "SYN", "050", None, 0.0
-        def __init__(self, fs=None):
-            self.fs = fs or _FS()
-        def voids(self):
-            return cat
-
-    wb = (0.1, 0.5, 1.0, 2.0, 3.0)
-    pf = profiles.void_profiles(_Prod(), bins=wb, m=200, radius="r_eff", distinct=False)
-    assert list(pf["index"]) == [1, 3] and pf["dropped"] == 1 and pf["method"] == "ps", (pf["index"], pf["dropped"])
-    assert np.array_equal(pf["delta_c"], np.array([-0.8, -0.6], np.float32).astype(np.float64)), pf["delta_c"]
-    assert np.allclose(pf["r_eff_mpc"], np.array([8.0, 6.0]) * cs, rtol=1e-6, atol=0.0), pf["r_eff_mpc"]
-    # row 1 sits on the step void (0.2 inside, 1 beyond the ridge), row 3 far from it (1 everywhere)
-    assert abs(pf["density"][0, 0] - 0.2) < 1e-6 and abs(pf["density"][0, 1] - 0.2) < 1e-6 and np.abs(pf["density"][0, 3:] - 1.0).max() < 1e-6, pf["density"]
-    assert np.abs(pf["density"][1] - 1.0).max() < 1e-6 and abs(pf["v_r"][0, 0] - 5.0) < 1e-4 and abs(pf["v_r"][0, 1] - 25.0) < 1e-4, (pf["density"], pf["v_r"])
-    # the hidden bit: streams read 1 inside 1.2 R, but bit 1 marks r < 6 cells multi-stream -> 0 on the shells at 0.8
-    # and 4 cells, 1 on the shell at 8 cells (streams 1, only bit 2 there), 0 beyond 1.2 R (streams 3)
-    assert pf["single"] is not None and list(pf["single"][0]) == [0.0, 0.0, 1.0, 0.0, 0.0], pf["single"]
-    # the deep sample: rows 1 and 2 are deep, 2 is wrap-dropped
-    pd_ = profiles.void_profiles(_Prod(), bins=wb, m=50, sample="deep", radius="r_eff", distinct=False)
-    assert list(pd_["index"]) == [1] and pd_["dropped"] == 1, (list(pd_["index"]), pd_["dropped"])
-    # the centre convention, axis by axis: a density linear along axis k has the cell CENTRE value on every shell that
-    # does not wrap, 1 + 0.01 (c_k + 0.5): 1.325 for row 1 (cell 32), 1.025 / 1.615 / 1.055 on row 3's first shell
-    # (cell 2, 61, 5); a corner on any one axis is 0.005 off. Axis 1's Fibonacci column is exactly antisymmetric
-    # (1e-6); axes 0 and 2 carry the lattice's small mean (< 6e-5 at 24 cells), hence 2e-4 there
-    for k, c3, tol in ((0, 1.025, 2e-4), (1, 1.615, 1e-6), (2, 1.055, 2e-4)):
-        fr = _FS()
-        fr.den = 1.0 + 0.01 * (idx[k] + 0.5)
-        pr = profiles.void_profiles(_Prod(fr), bins=wb, m=200, radius="r_eff", distinct=False)
-        assert np.abs(pr["density"][0] - 1.325).max() < tol and abs(pr["density"][1, 0] - c3) < tol, (k, pr["density"])
-    # the method gate: a standard-DTFE set has no single-stream fraction, even from a fake that claims a streams grid
-    fd = _FS()
-    fd.method = "dtfe"
-    assert profiles.void_profiles(_Prod(fd), bins=wb, m=50, radius="r_eff", distinct=False)["single"] is None
-    try:
-        profiles.void_profiles(_Prod(), sample="all")
-        raise AssertionError("an unknown sample must refuse")
-    except ValueError:
-        pass
-    # 'deep' follows a RETUNED DEEP_VOID_THRESHOLD through the real SnapshotProducts.voids(): a cache whose deep flag
-    # was taken at -0.5 (rows 1, 2, 3 deep) is re-derived at -0.75 (row 1 only), and back
-    ev = np.array([[1e-4] * 3, [4.0 / R ** 2] * 3, [4.0 / 11.0 ** 2] * 3, [4.0 / 6.0 ** 2] * 3])   # a = 2 cell / sqrt(lambda)
-
-    class _P(pipeline.SnapshotProducts):
-        @property
-        def fs(self):
-            return _FS()
-    old_cache, old_deep, old_cuts = config.CACHE_DIR, config.DEEP_VOID_THRESHOLD, config.ELLIPSOID_CUT_RULES
-    config.CACHE_DIR = Path(tempfile.mkdtemp(prefix="dtfe_vprof_"))
-    try:
-        # the cuts in CELLS (a fresh dict, never the live one mutated): rows 1-3 (6-11 cells) resolved, row 0 (200
-        # cells) not, whatever LAMINA_SIM or a retune of the Mpc cuts says
-        config.ELLIPSOID_CUT_RULES = {"min_axis_cells": 0.5, "max_axis_sigma": 20.0 / config.SMOOTHING_SIGMA_CELLS,
-                                      "max_axis_box_frac": 0.5, "max_axis_ratio": 10.0}
-        config.DEEP_VOID_THRESHOLD = -0.5
-        built = pipeline.refit_catalog({"coords": cat["coords"], "eigenvalues": ev, "eigenvectors": np.tile(np.eye(3), (4, 1, 1)),
-                                        "delta_values": cat["delta_values"], "deep": cat["delta_values"] < -0.5})
-        assert list(built["well_resolved"]) == [False, True, True, True] and list(built["deep"]) == [False, True, True, True], (built["well_resolved"], built["deep"])
-        assert np.allclose(catalog.r_eff_mpc(built)[1:], np.array([8.0, 11.0, 6.0]) * cs, rtol=1e-6)
-        p = _P("050", 0.0, sim="SYN")
-        np.savez_compressed(p._cpath("voids"), **built)
-        buf = _io.StringIO()
-        with redirect_stdout(buf):
-            assert list(profiles.void_profiles(p, bins=wb, m=50, sample="deep", radius="r_eff", distinct=False)["index"]) == [1, 3]      # the cache as it is
-            config.DEEP_VOID_THRESHOLD = -0.75
-            got = profiles.void_profiles(p, bins=wb, m=50, sample="deep", radius="r_eff", distinct=False)
-            config.DEEP_VOID_THRESHOLD = -0.5
-            back = profiles.void_profiles(p, bins=wb, m=50, sample="deep", radius="r_eff", distinct=False)
-        assert list(got["index"]) == [1] and list(back["index"]) == [1, 3], (list(got["index"]), list(back["index"]), buf.getvalue())
-    finally:
-        shutil.rmtree(config.CACHE_DIR, ignore_errors=True)
-        config.CACHE_DIR, config.DEEP_VOID_THRESHOLD, config.ELLIPSOID_CUT_RULES = old_cache, old_deep, old_cuts
-
-
 def _void_pin_config(root, saved, n=64, box=64.0):
-    """The void-script tests' config: the frame of the synthetic ladder (config's cell = the headers' box / n, else
-    frame_of refuses everything), caches + figures under 'root."""
+    """The void-script tests' config: the frame of the synthetic ladder (config's cell = the headers' box / n), caches and
+    figures under 'root'."""
     from dtfelib import config
     pins = {"CACHE_DIR": Path(root) / "cache", "LOCAL_FIGURES_ROOT": str(Path(root) / "figures"),
             "CELL_SIZE": box / n, "BOX_SIZE": box, "FIELD_RESOLUTION": n, "SMOOTHING_SIGMA_CELLS": 1.5,
             "PRODUCTION_SMOOTHING": (1.5, 11),                    # the fixture's sigma IS its production: untagged names
-            # 0.1 / 10 Mpc in this 1 Mpc cell with sigma = 1.5 cells: 0.1 cells, 10/1.5 sigma (L/2 = 32 Mpc does not bind)
-            "ELLIPSOID_CUT_RULES": {"min_axis_cells": 0.1, "max_axis_sigma": 10.0 / 1.5, "max_axis_box_frac": 0.5,
-                                    "max_axis_ratio": 10.0},
-            "FOOTPRINT_SIZE": 11, "GRADIENT_THRESHOLD": 0.1, "VOID_EIGENVALUE_CRITERION": "trace",
-            "DEEP_VOID_THRESHOLD": -0.1, "PANEL_SNAPSHOTS": ["000", "017", "050", "099"]}
+            "FOOTPRINT_SIZE": 11, "PANEL_SNAPSHOTS": ["000", "017", "050", "099"]}
     saved.update({k: getattr(config, k) for k in pins})
     for k, v in pins.items():
         setattr(config, k, v)
@@ -1735,7 +972,7 @@ def _void_pin_config(root, saved, n=64, box=64.0):
 
 def _void_ladder_snapdir(data, snap, z, seed, prefixes, n=64, box=64.0):
     """One snapshot folder of the void-script tests under data/SYN: a combined header (box, redshift z) and an n^3
-    density of six Gaussian dips on 2% noise (six well-resolved voids at --smooth 1.5 under the pinned cuts), zero
+    density of six Gaussian dips on 2% noise (six well-resolved voids at --smooth 1.5), zero
     velocity, single-stream."""
     import h5py
     d = Path(data) / "SYN" / f"snapdir_{snap:03d}"
@@ -1768,8 +1005,7 @@ def t_void_scripts():
     import h5py
     import matplotlib
     from dtfelib import config
-    from dtfelib import catalog, cli
-    from dtfelib import groupcat as gc
+    from dtfelib import cli
     n, box = 64, 64.0
     plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
     _sys.path.insert(0, plot_dir)
@@ -1797,7 +1033,6 @@ def t_void_scripts():
         return d
 
     def run(mod, args):
-        gc.redshift_table.cache_clear()                     # lru-cached on the sim's NAME alone: another run's 'SYN' would leak in
         buf = _io.StringIO()
         _sys.argv = [f"{mod.__name__}.py", "--sim", "SYN", "--data-root", str(data), "--smooth", "1.5"] + args
         with redirect_stdout(buf):
@@ -1920,26 +1155,22 @@ def t_void_scripts():
         assert list(st["snaps"]) == [50, 99] and np.array_equal(st["box_mpc"], [box, box]), (st["snaps"], st["box_mpc"])
         assert float(st["size_function_smooth_cells"]) == 5.0 and "size_function_99_ratio_at_median" in st, sorted(st)
 
-        def lamcat(snap, prefix="ps_output", tag="_s1.5Mpc_gatenone"):
-            with h5py.File(data / "SYN" / f"snapdir_{snap:03d}" / f"{prefix}.voids{tag}.h5", "r") as h:
-                c = {k: h["voids"][k][()] for k in h["voids"]}
-            c["cell_mpc"] = 1.0
-            return c
-
-        def counted(c):
-            rv_ = catalog.r_v_mpc(c)
-            return rv_[catalog.distinct_mask(c, c["well_resolved"].astype(bool) & np.isfinite(rv_), 64)]
+        def lamcat(snap, prefix="ps_output"):
+            return _lam.read_catalogue(data / "SYN" / f"snapdir_{snap:03d}" / f"{prefix}.voids_s1.5Mpc_gatenone.h5")
         cat99 = lamcat(99)
         assert list(st["n_resolved"]) == [int(lamcat(50)["well_resolved"].sum()), int(cat99["well_resolved"].sum())]
         assert int(cat99["well_resolved"].sum()) >= 6, cat99["well_resolved"].sum()
         # the abundance from each estimator's own catalogue and the header's box: counted in R_v, the distinct ones
-        for tag, rr in (("", counted(cat99)), ("_other", counted(lamcat(99, "output")))):
+        for tag, c in (("", cat99), ("_other", lamcat(99, "output"))):
+            rr = c["r_v_cells"][c["distinct"] & c["well_resolved"]]                      # (cells of 1 Mpc)
             assert rr.size, tag
-            want = catalog.void_abundance(rr, box, st["abundance_radii_mpc"])[:2] + catalog.void_dn_dlnr(rr, box, st["abundance_edges_mpc"])[:2]
-            for part, w in zip(parts, want):
+            above = np.array([(rr > r).sum() for r in st["abundance_radii_mpc"]])
+            within, edges = np.histogram(rr, st["abundance_edges_mpc"])
+            per_ln = box ** 3 * np.log(edges[1:] / edges[:-1])
+            for part, w in zip(parts, (above / box ** 3, np.sqrt(above) / box ** 3, within / per_ln, np.sqrt(within) / per_ln)):
                 # same_floats: equal, or within a few ULP on Windows (lamina's C runtime log vs numpy's)
                 got = st[f"abundance_99{tag}_{part}"]
-                assert same_floats(got, w), (tag, part, got.dtype, np.asarray(w).dtype, got[np.flatnonzero(got != w)[:4]], np.asarray(w)[np.flatnonzero(got != w)[:4]])
+                assert same_floats(got, w), (tag, part, got[np.flatnonzero(got != w)[:4]], w[np.flatnonzero(got != w)[:4]])
         # the names: the run above read PS-DTFE's default grids, so its files are untagged and its npz
         # says which grids per snapshot; --keep-overlaps and another estimator write their own, the untagged untouched
         assert list(st["method"]) == ["ps", "ps"] and list(st["prefix"]) == ["ps_output.", "ps_output."], (st["method"], st["prefix"])
@@ -1964,69 +1195,53 @@ def t_void_scripts():
         cli.use_data_root(old_root)
         pvp.OUTPUT_DIR, pop.FIGURE_ROOT = old_out, old_fig
         dict.update(matplotlib.rcParams, old_rc)
-        gc.redshift_table.cache_clear()
         shutil.rmtree(root, ignore_errors=True)
 
 
-def t_void_crossbox_outlines():
-    """plot_void_crossbox.py's per-box worker and figure, tools/void_outlines.py (the launcher's void outlines) and
-    pipeline.adopt_snapshot_grid, in process on the synthetic 64^3 ladder (_void_pin_config)"""
-    import io as _io, json, os, sys as _sys, shutil, tempfile
+def t_void_crossbox():
+    """plot_void_crossbox.py's per-box worker and figure, in process on the synthetic 64^3 ladder (_void_pin_config)"""
+    import io as _io, sys as _sys, shutil, tempfile
+    from argparse import Namespace
     from contextlib import redirect_stdout
     import matplotlib
     from dtfelib import config
-    from dtfelib import pipeline, catalog, cli
-    from dtfelib import groupcat as gc
+    from dtfelib import cli, lamina, settings
     n, box = 64, 64.0
     here = Path(__file__).resolve().parent.parent / "python"
-    dirs = [str(here / "plot"), str(Path(__file__).resolve().parent / "oracle" / "tools")]
-    _sys.path[:0] = dirs
+    _sys.path.insert(0, str(here / "plot"))
     try:
         import plot_void_crossbox as xb
-        import void_outlines as vo
     finally:
-        for d in dirs:
-            _sys.path.remove(d)
+        _sys.path.remove(str(here / "plot"))
     root = Path(tempfile.mkdtemp(prefix="dtfe_crossbox_"))
     saved = {}
     old_root, old_rc = cli._data_root_override, dict(matplotlib.rcParams.copy())
     data, out = root / "data", root / "out"
     try:
         _void_pin_config(root, saved, n, box)
-        saved["SMOOTHING_SIGMA_MPC"] = config.SMOOTHING_SIGMA_MPC       # adopt_snapshot_grid below moves it
+        saved["SMOOTHING_SIGMA_MPC"] = config.SMOOTHING_SIGMA_MPC
         config.SMOOTHING_SIGMA_MPC = config.SMOOTHING_SIGMA_CELLS * config.CELL_SIZE
         _void_ladder_snapdir(data, 50, 0.5, 1, ("ps_output",))
         _void_ladder_snapdir(data, 99, 0.0, 2, ("ps_output",))
-        gc.redshift_table.cache_clear()
-        sig = pipeline.smoothing_length_mpc()
+        sig = settings.smoothing_length_mpc()
         with redirect_stdout(_io.StringIO()):
             res = xb.measure("SYN", "ps", None, data, zs=(0.0, 0.5, 3.0), rv_range_sigma=(0.0, 100.0), points=60,
                              n_boot=20)
         assert list(res["snaps"]) == [50, 99] and np.allclose(res["redshift"], [0.5, 0.0]), (res["snaps"], res["redshift"])
-        # the counts and radii: lamina's catalogue beside the grids under the reference's rules
-        # (tests/_population_ref.py, the old Python snapshot_stats)
-        import h5py
-        import _population_ref as R
+        # the counts and radii of the catalogue that lamina left beside the grids
         for j, s in enumerate((50, 99)):
             found = sorted((data / "SYN" / f"snapdir_{s:03d}").glob("ps_output.voids*.h5"))
             assert len(found) == 1, found
-            with h5py.File(found[0], "r") as h:
-                c = {k: h["voids"][k][()] for k in h["voids"]}
-            c["cell_mpc"] = box / n
-            st = R.snapshot_stats(c, n)
-            for k in ("n_total", "n_resolved", "n_counted", "n_no_rv", "n_overlapping"):
-                assert res[k][j] == st[k], (s, k, res[k][j], st[k])
-            assert np.array_equal(xb.r_v_at(res, s), st["_r_v"]), s
+            c = lamina.read_catalogue(found[0])
+            res_, rv, counted = c["well_resolved"], c["r_v_cells"], c["distinct"] & c["well_resolved"]           # (cells of 1 Mpc)
+            want = {"n_total": len(rv), "n_resolved": res_.sum(), "n_counted": counted.sum(), "n_no_rv": (res_ & np.isnan(rv)).sum(),
+                    "n_overlapping": (res_ & np.isfinite(rv) & ~counted).sum()}
+            assert {k: res[k][j] for k in want} == want, (s, want)
+            assert np.array_equal(xb.r_v_at(res, s), rv[counted]), s
         assert list(res["pz_snap"]) == [99, 50, -1] and res["pz_count"][0] > 0, (res["pz_snap"], res["pz_count"])
         assert list(res["pz_count"][:2]) == list(res["pz_profiled"][:2]), "every profiled void lies in a 0-150 Mpc range"
         assert np.isnan(res["pz_density_mean"][2]).all(), "no snapshot near z = 3: its stack stays empty"
         assert np.isfinite(res["pz_density_mean"][0]).all() and np.isfinite(res["pz_v_r_lo"][0]).all()
-        # the launcher's void outlines below read the Python pipeline's cached catalogue (tools/void_outlines.py is
-        # not on lamina yet): built here, as the worker did before
-        for s in (50, 99):
-            pr_ = pipeline.products(s, sim="SYN", method="ps", data_root=data)
-            pr_.voids()
-            pr_.release()
         # ---- the figure from the saved .npz files: two 'boxes', a third one missing
         out.mkdir()
         np.savez_compressed(xb.worker_path(out, "SYN", "ps", sig), **res)
@@ -2048,58 +1263,25 @@ def t_void_crossbox_outlines():
         assert xb.worker_path(out, "SYN", "ps", sig, "ps_mw").name == f"crossbox_SYN_ps_mw_{tag}.npz", "another prefix has files of its own"
         table = (out / f"crossbox_SYN+SYN2_ps_{tag}.txt").read_text()
         assert table.count("SYN (ps): box 64 Mpc") == 1 and "SYN2 (ps)" in table, table[:300]
-        # ---- the launcher's void outlines: config already in the grid's frame (adopt: nothing changes); the
-        # production set (no prefix) reads the catalogue the analysis cached above, so even ~no free memory is
-        # enough, while a prefix of its own needs a build, which the memory guard refuses then. Under the ellipsoid gate,
-        # which leaves the six dips (the noise's own shallow minima are wide)
-        saved["VOID_GATE"], config.VOID_GATE = config.VOID_GATE, "ellipsoid"
-        old_free = os.environ.get("LAMINA_FREE_GB")
-        os.environ["LAMINA_FREE_GB"] = "0.001"
+        assert "GRF e" in table and "Gaussian field, all minima" in table, table[:600]
+        # a file without the shapes draws all but them; one without the densities is refused by name
+        plain, old = {k: v for k, v in res.items() if k != "e_med"}, out / "old"
+        old.mkdir()
+        with redirect_stdout(_io.StringIO()):
+            drawn = {Path(f).stem for f in xb.draw([plain, dict(plain, sim="SYN2")], 0.0, Namespace(smooth_mpc=sig, method="ps", prefix=None), old)}
+        assert f"crossbox_SYN+SYN2_ps_{tag}_z0.00_sizes" in drawn and not [f for f in drawn if "ellipticity" in f], drawn
+        assert not any("GRF e" in line for line in xb.summary_lines([plain]))
+        np.savez(old / "stale.npz", **{k: v for k, v in res.items() if k not in ("dn_dlnr", "counted_per_mpc3")})
         try:
-            with redirect_stdout(_io.StringIO()):
-                o = vo.outlines("SYN", 99, None, data, "ps")
-                try:
-                    vo.outlines("SYN", 99, "ps_output", data, "ps")
-                    refused = ""
-                except MemoryError as e:
-                    refused = str(e)
-        finally:
-            if old_free is None:
-                os.environ.pop("LAMINA_FREE_GB", None)
-            else:
-                os.environ["LAMINA_FREE_GB"] = old_free
-        assert "not cached" in refused and "64^3" in refused, refused
-        json.dumps(o, allow_nan=False)                      # strict JSON: NaN radii are null
-        cat = pipeline.products(99, sim="SYN", method="ps", data_root=data)
-        c99 = cat.voids()
-        cat.release()
-        assert o["n_grid"] == n and o["box_mpc"] == box and len(o["centres_mpc"]) == len(c99["coords"]), o["n_grid"]
-        res_rows = np.nonzero(o["resolved"])[0]
-        dips = np.array([(16, 16, 16), (44, 20, 40), (20, 48, 30), (50, 50, 10), (8, 36, 54), (36, 6, 26)]) + 0.5
-        cen = np.asarray(o["centres_mpc"])[res_rows]
-        dist = np.abs(((cen[:, None, :] - dips[None]) + box / 2) % box - box / 2).max(axis=2).min(axis=1)
-        assert res_rows.size == 6 and dist.max() <= 1.5, (res_rows.size, dist)
-        rv = catalog.r_v_mpc(c99)
-        assert o["distinct"] == catalog.distinct_mask(c99, c99["well_resolved"].astype(bool) & np.isfinite(rv), n).tolist()
-        # ---- adopt_snapshot_grid: a 512 frame meets the 64^3 grid: the grid's frame, sigma kept in Mpc
-        config.FIELD_RESOLUTION, config.CELL_SIZE = 512, box / 512
-        before = config.SMOOTHING_SIGMA_CELLS * config.CELL_SIZE        # 0.1875 Mpc: under one cell of the 64^3 grid
-        pr = pipeline.products(99, sim="SYN", method="ps", data_root=data)
-        try:
-            got = pipeline.adopt_snapshot_grid(pr)
-            assert got == (1.0, box, n) and config.FIELD_RESOLUTION == n and config.CELL_SIZE == 1.0, got
-            assert np.isclose(config.SMOOTHING_SIGMA_CELLS * config.CELL_SIZE, before) and np.isclose(config.SMOOTHING_SIGMA_MPC, before)
-            assert config.FOOTPRINT_SIZE == config.footprint_for(config.SMOOTHING_SIGMA_CELLS)
-            sig_cells = config.SMOOTHING_SIGMA_CELLS
-            assert pipeline.adopt_snapshot_grid(pr) == got and config.SMOOTHING_SIGMA_CELLS == sig_cells
-        finally:
-            pr.release()
+            xb.load(old / "stale.npz")
+            raise AssertionError("an old .npz was loaded")
+        except ValueError as e:
+            assert "older version" in str(e) and "measure" in str(e), e
     finally:
         for k, v in saved.items():
             setattr(config, k, v)
         cli.use_data_root(old_root)
         dict.update(matplotlib.rcParams, old_rc)
-        gc.redshift_table.cache_clear()
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -2111,7 +1293,6 @@ def t_void_population_unreadable():
     import matplotlib
     from dtfelib import config
     from dtfelib import cli
-    from dtfelib import groupcat as gc
     matplotlib.use("Agg")                                   # headless, as the plot scripts' test imports leave it
     plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
     _sys.path.insert(0, plot_dir)
@@ -2131,7 +1312,6 @@ def t_void_population_unreadable():
         d98.mkdir(parents=True)
         np.ones(8, np.float32).tofile(str(d98 / "ps_output.a_den"))       # a grid: the snapshot FILE is what fails
         (d98 / "combined_098.hdf5").write_bytes(b"garbage" * 20)
-        gc.redshift_table.cache_clear()                     # lru-cached on the sim's NAME alone: a cached 'SYN' table hides it
         _sys.argv = ["plot_void_population.py", "--sim", "SYN", "--data-root", str(data), "--smooth", "1.5"]
         buf, code = _io.StringIO(), 0
         with redirect_stdout(buf):
@@ -2157,41 +1337,7 @@ def t_void_population_unreadable():
         cli.use_data_root(old_root)
         pop.FIGURE_ROOT = old_fig
         dict.update(matplotlib.rcParams, old_rc)
-        gc.redshift_table.cache_clear()
         shutil.rmtree(root, ignore_errors=True)
-
-
-def t_linear_theory():
-    """The linear P(k): sigma_8, D(z), f, k_eq, T(k) pinned against Eisenstein's own code, the D^2 scaling, the
-    primordial slope (the grid's P(k) estimator: 'lamina spectrum', tests/py_lamina_spectrum_test.py)."""
-    from dtfelib import spectra
-    # linear theory
-    h = spectra.HUBBLE_H
-    assert abs(spectra.sigma_r(lambda k: spectra.linear_pk(k, 0.0), 8.0 / h) - spectra.COSMOLOGY["sigma8"]) < 1e-4 * spectra.COSMOLOGY["sigma8"]
-    assert abs(spectra.transfer_eh98(1e-5) - 1.0) < 1e-3 and spectra.transfer_eh98(1.0) < 0.05
-    assert abs(spectra.growth_factor(0.0) - 1.0) < 1e-12 and spectra.growth_factor(1.0) < spectra.growth_factor(0.5) < 1.0
-    d99, d199 = spectra.growth_factor(99.0) * 100.0, spectra.growth_factor(199.0) * 200.0     # D ~ a early on
-    assert abs(d99 / d199 - 1.0) < 0.01, (d99, d199)
-    om = spectra.COSMOLOGY["Omega_m"]
-    for z in (0.0, 1.0, 3.0):
-        om_z = om * (1 + z) ** 3 / (om * (1 + z) ** 3 + spectra.COSMOLOGY["Omega_Lambda"])
-        assert abs(spectra.growth_rate(z) / om_z ** 0.55 - 1.0) < 0.01, (z, spectra.growth_rate(z), om_z ** 0.55)
-    k = np.geomspace(1e-4, 10.0, 4000)
-    plin = spectra.linear_pk(k, 0.0)
-    k_eq = 0.0746 * om * h * h * (spectra.T_CMB / 2.7) ** -2          # EH98 eq 3: already in 1/Mpc (0.01038 here)
-    k_peak = k[np.argmax(plin)]
-    assert k_eq <= k_peak <= 1.5 * k_eq, (k_peak, k_eq)               # 0.0110 /Mpc with eq 30 on k in 1/Mpc; 0.0096 with k in h/Mpc fails
-    # T(k) itself, against Eisenstein's TFnowiggles evaluated for spectra.COSMOLOGY (a sound-horizon term taking k in
-    # h/Mpc, 1/h too far in k, is 5% off at k = 0.02 /Mpc after the sigma_8 renormalisation)
-    assert abs(spectra.transfer_eh98(0.02) / 0.44182 - 1.0) < 1e-3 and abs(spectra.transfer_eh98(0.01) / 0.6847 - 1.0) < 2e-3, (spectra.transfer_eh98(0.02), spectra.transfer_eh98(0.01))
-    from scipy.integrate import quad
-    r8 = 8.0 / h
-    def w2(x):
-        return (3.0 * (np.sin(x) - x * np.cos(x)) / x ** 3) ** 2
-    s8_quad = np.sqrt(quad(lambda lk: spectra.linear_pk(np.exp(lk), 0.0) * w2(np.exp(lk) * r8) * np.exp(lk) ** 3 / (2 * np.pi ** 2), np.log(1e-5), np.log(1e2), limit=400)[0])
-    assert abs(s8_quad - spectra.COSMOLOGY["sigma8"]) < 2e-3 * spectra.COSMOLOGY["sigma8"], s8_quad   # an integral of its own, not sigma_r's
-    assert np.allclose(spectra.linear_pk(k, 1.0) / plin, spectra.growth_factor(1.0) ** 2)        # D^2 scaling
-    assert abs(plin[0] / plin[1] - (k[0] / k[1]) ** spectra.COSMOLOGY["n_s"]) < 5e-3 * (k[0] / k[1]) ** spectra.COSMOLOGY["n_s"]
 
 
 def t_pk_script():
@@ -2202,7 +1348,7 @@ def t_pk_script():
     'lamina spectrum''s tables (the numbers: tests/py_lamina_spectrum_test.py)."""
     import io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
-    from dtfelib import spectra
+    from _linear_theory import Linear
     from dtfelib import lamina as _lam
     try:
         _lam.binary()
@@ -2315,13 +1461,13 @@ def t_pk_script():
                 assert max(held["spectrum"].lines[0].get_xdata()) >= 1.49 * finest      # the linear curve reaches the larger k_Ny
             assert len(held["ratio"].collections) >= 1                   # the 95% Gaussian band where Delta^2_lin < 1
             # the same realisation: an early spectrum grown linearly divides out (exactly 1 here)
-            g = (float(spectra.growth_factor(0.0)) / float(spectra.growth_factor(20.0))) ** 2
-            early = dict(p32, P=p32["P"] / g, growth=float(spectra.growth_factor(20.0)))
+            growth = float(Linear().growth(20.0))
+            early = dict(p32, P=p32["P"] * growth ** 2, growth=growth)
             assert draw({"ps": p32}, "ref", ref={"ps": (early, 20.0, 0)}) == {"spectrum", "ratio", "growth"}
             y = next(ln.get_ydata() for ln in held["growth"].lines if len(ln.get_ydata()) > 2)
             assert np.allclose(y[np.isfinite(y)], 1.0), y
             assert draw({"ps": p32}, "noref", ref={"ps": (p32, 0.0, 99)}) == {"spectrum", "ratio"}      # the same redshift
-            p16 = dict(noise_spectrum(16, 3, nbins=0), growth=float(spectra.growth_factor(20.0)))   # other bins: no crash
+            p16 = dict(noise_spectrum(16, 3, nbins=0), growth=growth)   # other bins: no crash
             assert draw({"ps": noise_spectrum(32, 4, nbins=0)}, "otherbins", ref={"ps": (p16, 20.0, 0)}) == {"spectrum", "ratio"}
             assert not ppk.same_edges(p16["edges"], p32["edges"])
         finally:
@@ -2329,146 +1475,6 @@ def t_pk_script():
     finally:
         _sys.argv = old_argv
         shutil.rmtree(root, ignore_errors=True)
-
-
-def t_caustic_skeleton():
-    """The classes and their fractions on a synthetic caustic_class grid, the periodic merge of a wall split by the
-    box face and of two cells across one face, an edge or a corner (6 / 18 / 26), the tilted sheet under 26 vs 6,
-    component sizes and mass, the cusp and swallowtail bits told apart and 'not computed' told from 0%."""
-    import json
-    from scipy import ndimage
-    from dtfelib import skeleton as sk
-    from dtfelib.io import (CAUSTIC_PARITY_POS, CAUSTIC_PARITY_NEG, CAUSTIC_COLLAPSE, CAUSTIC_DEGENERATE, CAUSTIC_CUSP,
-                            CAUSTIC_SWALLOWTAIL)
-    n = 32
-    X, Y, Z = np.indices((n, n, n))
-    fold = CAUSTIC_PARITY_POS | CAUSTIC_PARITY_NEG
-    cc = np.full((n, n, n), CAUSTIC_COLLAPSE[0], dtype=np.int32)      # everything deposited, uncollapsed
-    zplanes = (Z == 0) | (Z == n - 1)                                 # a wall of two planes meeting through the wrap
-    tilted = (((X + Y) % n) == 10) & (Z >= 4) & (Z <= 27)              # a sheet tilted 45 degrees, away from the planes
-    line = (Y == 5) & (Z == 5)                                        # a filament along x, crossing the tilted sheet once
-    cc[zplanes | tilted] |= CAUSTIC_COLLAPSE[1] | fold
-    cc[line] |= CAUSTIC_COLLAPSE[2]
-    cc[3, 5, 5] |= CAUSTIC_COLLAPSE[3]                                # a node on the line
-    cc[20, 20, 20] = 0                                                # never deposited into: no parity bit, no refusal
-    cc[1, 1, 1] |= CAUSTIC_DEGENERATE
-    m = sk.class_masks(cc)
-    assert m["exclusive"]["none"].sum() == 1 and m["exclusive"]["k=3"].sum() == 1 and m["exclusive"]["k=2"].sum() == n - 1
-    assert m["exclusive"]["k=1"].sum() == ((zplanes | tilted) & ~line).sum() and m["cumulative"]["sheet"].sum() == (zplanes | tilted | line).sum()
-    assert m["indicator"]["umbilic"].sum() == 1 and m["indicator"]["fold"].sum() == (zplanes | tilted).sum()
-    den = np.ones((n, n, n), np.float32)
-    den[zplanes] = 2.0
-    fr = sk.fractions(cc, den)
-    assert abs(sum(v["volume"] for v in fr["exclusive"].values()) - 1.0) < 1e-12 and abs(sum(v["mass"] for v in fr["exclusive"].values()) - 1.0) < 1e-12
-    assert abs(fr["exclusive"]["none"]["volume"] - 1 / n ** 3) < 1e-15 and fr["cumulative"]["sheet"]["mass"] > fr["cumulative"]["sheet"]["volume"]
-    # a parity bit WITH a collapse bit is an ordinary deposit. A lone det<0 bit is legitimate (the geometric overlap,
-    # in a cell a folded tetrahedron overlaps but no sample reached): read, as class 'none' and not a fold
-    one_neg = cc.copy()
-    one_neg[20, 20, 20] = CAUSTIC_PARITY_NEG
-    mn = sk.class_masks(one_neg)
-    assert mn["exclusive"]["none"][20, 20, 20] and not mn["indicator"]["fold"][20, 20, 20] and mn["exclusive"]["none"].sum() == 1
-    assert sk.class_masks(np.full((4, 4, 4), fold | CAUSTIC_COLLAPSE[0], np.int32))["exclusive"]["k=0"].all()
-    # fold= replaces the mask's own fold bits (FieldSet.fold_mask(): the exact flag of an older grid), and only
-    # them; fractions and skeleton_summary pass it on; a wrong shape is refused
-    exact = m["indicator"]["fold"].copy()
-    exact[0:3, 0:3, 8] = True                                         # folds the samples missed: k = 0 cells
-    mf = sk.class_masks(cc, fold=exact)
-    assert np.array_equal(mf["indicator"]["fold"], exact) and all(np.array_equal(mf["exclusive"][k], m["exclusive"][k]) for k in sk.CLASSES)
-    assert abs(sk.fractions(cc, fold=exact)["indicator"]["fold"]["volume"] - exact.mean()) < 1e-15
-    assert abs(sk.skeleton_summary(cc, fold=exact)["fractions"]["indicator"]["fold"]["volume"] - exact.mean()) < 1e-15
-    try:
-        sk.class_masks(cc, fold=exact[:-1])
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("a fold mask of another shape was accepted")
-    # the periodic merge: without the wrap the two planes are two components, with it one
-    assert ndimage.label(zplanes)[1] == 2 and sk.label_periodic(zplanes, 26)[1] == 1 and sk.label_periodic(zplanes, 6)[1] == 1
-    # two cells across ONE box face each: one component under every connectivity (the planes and the tilted loop
-    # stay connected when one axis' wrap is dropped); across a box edge 18 and 26 join them, across a
-    # corner 26 only
-    k = 8
-
-    def pair(a, b):
-        mk = np.zeros((k, k, k), bool)
-        mk[a] = mk[b] = True
-        return mk
-    for a, b in (((0, 3, 4), (k - 1, 3, 4)), ((2, 0, 4), (2, k - 1, 4)), ((2, 3, 0), (2, 3, k - 1))):
-        assert ndimage.label(pair(a, b))[1] == 2, (a, b)
-        for conn in (6, 18, 26):
-            assert sk.label_periodic(pair(a, b), conn)[1] == 1, (a, b, conn)
-    edge, corner = pair((0, 0, 4), (k - 1, k - 1, 4)), pair((0, 0, 0), (k - 1, k - 1, k - 1))
-    assert [sk.label_periodic(edge, c)[1] for c in (6, 18, 26)] == [2, 1, 1], [sk.label_periodic(edge, c)[1] for c in (6, 18, 26)]
-    assert [sk.label_periodic(corner, c)[1] for c in (6, 18, 26)] == [2, 2, 1], [sk.label_periodic(corner, c)[1] for c in (6, 18, 26)]
-    sheet = m["cumulative"]["sheet"]
-    assert sk.label_periodic(sheet, 26)[1] == 2, sk.label_periodic(sheet, 26)[1]       # the planes; the tilted sheet with its line
-    # 6-connected: the tilted sheet shreds into 32 columns, the line's face neighbours (y = 4, 5, 6) join three of them
-    assert sk.label_periodic(sheet, 6)[1] == 31, sk.label_periodic(sheet, 6)[1]
-    comp = sk.components(sheet, den, cell_mpc=0.5, connectivity=26)
-    assert comp["n"] == 2 and comp["cells"][0] == zplanes.sum() and comp["cells"][1] == (tilted | line).sum()
-    assert abs(comp["volume_mpc3"][0] - zplanes.sum() * 0.125) < 1e-9 and abs(comp["mass_fraction"][0] - 2.0 * zplanes.sum() / den.sum()) < 1e-12
-    assert abs(comp["largest_fraction"] - zplanes.sum() / sheet.sum()) < 1e-12 and (comp["labels"] > 0).sum() == sheet.sum()
-    lab26, _ = sk.label_periodic(sheet, 26)
-    assert len(np.unique(lab26[zplanes])) == 1 and len(np.unique(lab26[tilted])) == 1 and lab26[3, 5, 5] == lab26[5, 5, 5]
-    summ = sk.skeleton_summary(cc, den, cell_mpc=0.5)
-    json.dumps(summ)
-    assert summ["components"]["sheet"]["n"] == 2 and summ["components"]["line"]["n"] == 1 and summ["components"]["node"]["n"] == 1
-    assert summ["components"]["sheet"]["top_cells"][0] == int(zplanes.sum()) and summ["fractions"]["indicator"]["cusp"]["volume"] == 0.0
-    # no bit 7 or 8 anywhere: cusp/swallowtail were NOT COMPUTED (no --ps-caustic-cusps), not 0%;
-    # one cusp and two swallowtail cells are told apart, and either bit alone sets the flag
-    assert summ["cusp_bits_present"] is False, summ["cusp_bits_present"]
-    cc2 = cc.copy()
-    cc2[7, 20, 12] |= CAUSTIC_CUSP
-    cc2[8, 20, 12] |= CAUSTIC_SWALLOWTAIL
-    cc2[9, 20, 12] |= CAUSTIC_SWALLOWTAIL
-    m2 = sk.class_masks(cc2)
-    assert m2["indicator"]["cusp"].sum() == 1 and m2["indicator"]["cusp"][7, 20, 12] and m2["indicator"]["swallowtail"].sum() == 2
-    s2 = sk.skeleton_summary(cc2, den)
-    assert s2["cusp_bits_present"] is True and abs(s2["fractions"]["indicator"]["cusp"]["volume"] - 1 / n ** 3) < 1e-15
-    assert abs(s2["fractions"]["indicator"]["swallowtail"]["volume"] - 2 / n ** 3) < 1e-15
-    for bit in (CAUSTIC_CUSP, CAUSTIC_SWALLOWTAIL):
-        cc3 = cc.copy()
-        cc3[8, 20, 12] |= bit
-        assert sk.skeleton_summary(cc3)["cusp_bits_present"] is True, bit
-    # json_safe: NaN / inf -> None (bare NaN is not JSON), also inside a float array; numpy scalars and arrays -> Python
-    js = sk.json_safe({"a": np.float32("nan"), "b": [np.inf, 1.5], "c": np.arange(2), "d": np.bool_(True), "e": np.int64(3),
-                       "f": (float("nan"), None), "g": np.array([[np.nan, 2.5], [-np.inf, 0.0]], np.float32)})
-    assert js == {"a": None, "b": [None, 1.5], "c": [0, 1], "d": True, "e": 3, "f": [None, None], "g": [[None, 2.5], [None, 0.0]]}, js
-    assert type(js["e"]) is int and type(js["d"]) is bool and json.dumps(js, allow_nan=False)
-    # per void: a void far from every sheet (the tilted sheet's two branches x + y = 10 and 42 are 11.3 cells from
-    # cell (13, 13), the z planes 15.5), one whose outer shells cross the z planes (the filament is ~20 cells off: a
-    # 'line' mask reads 0 there), and a small one centred ON the filament, 5.5 cells from the planes and 10.6 from the
-    # tilted sheet: sheet without fold (a fold<->sheet mix-up reads the same at the other two)
-    sh = sk.void_shell_fractions(cc, [(13.5 / n, 13.5 / n, 16.5 / n), (13.5 / n, 13.5 / n, 24.5 / n), (21.5 / n, 5.5 / n, 5.5 / n)],
-                                 [8.0, 8.0, 3.0], m=300)
-    assert sh["fold"][0] == 0.0 and sh["sheet"][0] == 0.0 and 0.0 < sh["fold"][1] < 0.5 and sh["per_shell"]["fold"].shape == (3, 4), sh["fold"]
-    assert sh["sheet"][1] > 0.0 and sh["fold"][2] == 0.0 and sh["sheet"][2] > 0.0, (sh["fold"], sh["sheet"])
-    # the per-void value is the MEAN over the 1.0-1.3 R_eff shells (they differ here), each shell Archimedes' hat-box:
-    # the planes' cells z = 31, 32 (= 0) are the band dz in [6.5, 8.5] above z = 24.5 -> (min(8.5, r) - 6.5) / 2r
-    assert list(sh["shells"]) == [1.0, 1.1, 1.2, 1.3] and (sh["per_shell"]["fold"][1].max() - sh["per_shell"]["fold"][1].min()) > 0.005, sh["per_shell"]["fold"][1]
-    for name in ("fold", "sheet"):
-        assert np.allclose(sh[name], sh["per_shell"][name].mean(axis=1), rtol=0, atol=1e-12), (name, sh[name], sh["per_shell"][name])
-    hat = [(min(8.5, 8.0 * x) - 6.5) / (16.0 * x) for x in (1.0, 1.1, 1.2, 1.3)]
-    assert np.abs(sh["per_shell"]["fold"][1] - hat).max() < 0.015, (sh["per_shell"]["fold"][1], hat)
-    d, bounded = sk.nearest_wall_distance(sheet, [(13, 13, 16), (13, 13, 31)], cutout_cells=32)
-    assert abs(d[0] - np.sqrt(128.0)) < 1e-9 and not bounded[0] and d[1] == 0.0 and not bounded[1], (d, bounded)   # cell (5, 5, 16)
-    # beyond the bound: the nearest sheet cell, (5, 5, 16), lies at sqrt(128) = 11.3 > 8 -- within 8 along every axis,
-    # so the old cut-out search saw it and refused it: NaN, the bound a lower bound
-    d8, b8 = sk.nearest_wall_distance(sheet, [(13, 13, 16)], cutout_cells=8)
-    assert np.isnan(d8[0]) and b8[0], (d8, b8)
-    # no sheet cell in reach: the sheet's z < 10 part has no cell within 4 of (13, 13, 24) (the mask is not empty:
-    # (5, 5, 6) of it is found at 0) -> NaN and bounded
-    de, be = sk.nearest_wall_distance(sheet & (Z < 10), [(13, 13, 24), (5, 5, 6)], cutout_cells=4)
-    assert np.isnan(de[0]) and be[0] and de[1] == 0.0 and not be[1], (de, be)
-    # the search WRAPS the box (a clipped one sees nothing across the face): the z = 31 plane is 2 cells below z = 1;
-    # from z = 27 it lies at the bound, d = 4 exactly (found, not censored); from z = 26 it is beyond. A single cell
-    # (0, 0, 0) across the corner from (31, 31, 31) and across the y face only from (1, 30, 1): every axis wraps
-    dw, bw = sk.nearest_wall_distance(sheet & (Z == n - 1), [(13, 13, 1), (13, 13, 27), (13, 13, 26)], cutout_cells=4)
-    assert list(dw[:2]) == [2.0, 4.0] and np.isnan(dw[2]) and list(bw) == [False, False, True], (dw, bw)
-    pt = np.zeros((n, n, n), bool)
-    pt[0, 0, 0] = True
-    dw, bw = sk.nearest_wall_distance(pt, [(n - 1, n - 1, n - 1), (1, n - 2, 1)], cutout_cells=4)
-    assert np.allclose(dw, [np.sqrt(3.0), np.sqrt(6.0)], rtol=0, atol=1e-12) and not bw.any(), (dw, bw)
 
 
 def t_caustic_fold_exact():
@@ -2566,9 +1572,7 @@ def t_caustic_fold_exact():
 
 def t_caustic_crossed_waves():
     """The crossed-waves runs tests/ps_caustic_class_check.sh leaves under the suites."""
-    import json, os
-    from dtfelib import skeleton as sk
-    from dtfelib.io import CAUSTIC_CUSP, CAUSTIC_SWALLOWTAIL
+    from dtfelib.io import caustic_collapse_max, caustic_is_cusp, caustic_is_fold, caustic_is_swallowtail
     roots = [Path(os.environ["LAMINA_TEST_TMP"])] if os.environ.get("LAMINA_TEST_TMP") else []
     roots += [Path(os.environ.get("TMPDIR") or "/tmp") / "dtfe-tests"]
 
@@ -2588,63 +1592,46 @@ def t_caustic_crossed_waves():
     if fx is None:
         raise FileNotFoundError(f"no crossed-waves run pcc_out.{{causticClass,den,streams}} under {', '.join(map(str, roots))} "
                                 f"(tests/ps_caustic_class_check.sh writes it)")
-    try:                                    # a missing summary key is a defect here, not missing data (KeyError would SKIP)
-        rcc = np.rint(grid(fx, ".causticClass")).astype(np.int32)
-        rden, rstr, rhid = grid(fx, ".den"), grid(fx, ".streams"), grid(fx, ".hidden_streams")
-        rm = sk.class_masks(rcc)
-        assert (rm["cumulative"]["node"] <= rm["cumulative"]["line"]).all() and (rm["cumulative"]["line"] <= rm["cumulative"]["sheet"]).all()
-        # a fold needs a collapsed axis -- but the collapse bits are per SAMPLE and the fold is geometric:
-        # a fold cell with no k >= 1 bit is one whose samples all missed the folded tetrahedra, i.e. a hidden-bit cell
-        missed = rm["indicator"]["fold"] & ~rm["cumulative"]["sheet"]
-        assert (missed <= ((np.rint(rhid).astype(np.int32) & 1) != 0)).all(), int(missed.sum())
-        # the binary's '.caustic' IS dtfelib's fold, from the class mask alone or from the stream grids
-        from dtfelib.io import caustic_is_fold
-        rfold = grid(fx, ".caustic") == 1
-        assert np.array_equal(caustic_is_fold(rcc), rfold) and np.array_equal(caustic_is_fold(streams=rstr, hidden=rhid), rfold)
-        thin = find("pcj_crw_s", (".causticClass", ".streams", ".hidden_streams"))
-        if thin is not None:                # the young crossed waves of check (J): thin folds, k = 0 fold cells exist
-            tcc = np.rint(grid(thin, ".causticClass")).astype(np.int32)
-            tm, thid = sk.class_masks(tcc), (np.rint(grid(thin, ".hidden_streams")).astype(np.int32) & 1) != 0
-            tmiss = tm["indicator"]["fold"] & ~tm["cumulative"]["sheet"]
-            assert tmiss.sum() > 0 and (tmiss <= thid).all(), (int(tmiss.sum()), int((tmiss & ~thid).sum()))
-            assert np.array_equal(caustic_is_fold(streams=grid(thin, ".streams"), hidden=grid(thin, ".hidden_streams")),
-                                  tm["indicator"]["fold"])
-        else:
-            print("    (no pcj_crw_s run: the thin-fold part skipped)")
-        rfr = sk.fractions(rcc, rden)
-        assert abs(sum(v["volume"] for v in rfr["exclusive"].values()) - 1.0) < 1e-12 and rfr["cumulative"]["sheet"]["volume"] > 0
-        means = [rstr[rm["exclusive"][c]].mean() for c in ("k=0", "k=1", "k=2") if rm["exclusive"][c].any()]
-        assert len(means) >= 2 and all(a < b for a, b in zip(means, means[1:])), means  # more streams with every collapsed axis
-        rs = sk.skeleton_summary(rcc, rden, cell_mpc=100.0 / rcc.shape[0])
-        assert rs["components"]["sheet"]["n"] >= 1 and json.dumps(rs)
-        assert rs["cusp_bits_present"] is False and rfr["indicator"]["cusp"]["volume"] == 0.0   # a CPU run without --ps-caustic-cusps
-        a4 = find("pcc_a4", (".causticClass",))
-        if a4 is not None:                  # --ps-caustic-cusps: each indicator is ITS bit (a swap keeps both > 0 and different)
-            acc = np.rint(grid(a4, ".causticClass")).astype(np.int32)
-            afr = sk.fractions(acc)["indicator"]
-            cusp, swt = ((acc & CAUSTIC_CUSP) != 0).mean(), ((acc & CAUSTIC_SWALLOWTAIL) != 0).mean()
-            assert afr["cusp"]["volume"] > 0 and afr["swallowtail"]["volume"] > 0 and afr["cusp"]["volume"] != afr["swallowtail"]["volume"], afr
-            assert abs(afr["cusp"]["volume"] - cusp) < 1e-15 and abs(afr["swallowtail"]["volume"] - swt) < 1e-15, (afr, cusp, swt)
-            assert sk.skeleton_summary(acc)["cusp_bits_present"] is True
-        else:
-            print("    (no pcc_a4 run: the cusp / swallowtail part skipped)")
-        nc = find("pcc_nocusp", (".causticClass",))
-        if nc is not None:
-            assert sk.skeleton_summary(np.rint(grid(nc, ".causticClass")).astype(np.int32))["cusp_bits_present"] is False
-        else:
-            print("    (no pcc_nocusp run: its 'not computed' check skipped)")
-    except KeyError as e:
-        raise AssertionError(f"KeyError {e}")
+    rcc = np.rint(grid(fx, ".causticClass")).astype(np.int32)
+    rstr, rhid = grid(fx, ".streams"), grid(fx, ".hidden_streams")
+    k, fold = caustic_collapse_max(rcc), caustic_is_fold(rcc)
+    # a fold needs a collapsed axis -- but the collapse bits are per SAMPLE and the fold is geometric:
+    # a fold cell with no k >= 1 bit is one whose samples all missed the folded tetrahedra, i.e. a hidden-bit cell
+    missed = fold & (k < 1)
+    assert (missed <= ((np.rint(rhid).astype(np.int32) & 1) != 0)).all(), int(missed.sum())
+    # the binary's '.caustic' IS dtfelib's fold, from the class mask alone or from the stream grids
+    rfold = grid(fx, ".caustic") == 1
+    assert np.array_equal(fold, rfold) and np.array_equal(caustic_is_fold(streams=rstr, hidden=rhid), rfold)
+    thin = find("pcj_crw_s", (".causticClass", ".streams", ".hidden_streams"))
+    if thin is not None:                # the young crossed waves of check (J): thin folds, k = 0 fold cells exist
+        tcc = np.rint(grid(thin, ".causticClass")).astype(np.int32)
+        thid = (np.rint(grid(thin, ".hidden_streams")).astype(np.int32) & 1) != 0
+        tmiss = caustic_is_fold(tcc) & (caustic_collapse_max(tcc) < 1)
+        assert tmiss.sum() > 0 and (tmiss <= thid).all(), (int(tmiss.sum()), int((tmiss & ~thid).sum()))
+        assert np.array_equal(caustic_is_fold(streams=grid(thin, ".streams"), hidden=grid(thin, ".hidden_streams")), caustic_is_fold(tcc))
+    else:
+        print("    (no pcj_crw_s run: the thin-fold part skipped)")
+    means = [rstr[k == c].mean() for c in (0, 1, 2) if (k == c).any()]
+    assert len(means) >= 2 and all(a < b for a, b in zip(means, means[1:])), means  # more streams with every collapsed axis
+    cusps = {}
+    for name in ("pcc_out", "pcc_nocusp", "pcc_a4"):           # only the last with --ps-caustic-cusps
+        run = find(name, (".causticClass",))
+        if run is None:
+            print(f"    (no {name} run: its cusp bits not looked at)")
+            continue
+        cc = np.rint(grid(run, ".causticClass")).astype(np.int32)
+        cusps[name] = [int(is_it(cc).sum()) for is_it in (caustic_is_cusp, caustic_is_swallowtail)]
+    a4 = cusps.pop("pcc_a4", [1, 2])
+    assert min(a4) > 0 and a4[0] != a4[1] and not any(sum(v) for v in cusps.values()), (a4, cusps)
 
 
 def t_caustic_skeleton_script():
-    """plot_caustic_skeleton.py: summary_text prints '--' and why for the cusp / swallowtail rows of a grid without
+    """plot_caustic_skeleton.py: its text says '--' and why for the cusp / swallowtail rows of a grid without
     bit 7/8 (only those rows), percentages when it has them, mass apart from volume."""
     import io as _io, json, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
     import matplotlib
     from dtfelib import config
-    from dtfelib import skeleton as sk
     from dtfelib.io import CAUSTIC_PARITY_POS, CAUSTIC_PARITY_NEG, CAUSTIC_COLLAPSE, CAUSTIC_CUSP, CAUSTIC_DEGENERATE
     root = Path(tempfile.mkdtemp(prefix="dtfe_skelrun_"))
     plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
@@ -2665,22 +1652,6 @@ def t_caustic_skeleton_script():
             cc = np.full((n, n, n), CAUSTIC_COLLAPSE[0] | CAUSTIC_PARITY_POS, np.int32)
             cc[X == 2] |= CAUSTIC_COLLAPSE[1] | fold                                  # a wall at x = 2 ...
             cc[(X == 2) & (Y == 4)] |= CAUSTIC_COLLAPSE[2]                            # ... with a filament in it
-            # summary_text: no bit 7/8 -> '--' cusp / swallowtail rows and the caveat, not 0.000%, the umbilic
-            # row still a number; with a cusp bit, percentages. The wall at density 2 (576 in all) parts mass from volume
-            ccu = cc.copy()
-            ccu[2, 1, 1] |= CAUSTIC_DEGENERATE                                       # one umbilic cell, in the wall
-            den2 = np.where(X == 2, 2.0, 1.0)
-            txt = pcs.summary_text(sk.skeleton_summary(ccu, den2, cell_mpc=12.5), "t")
-            rows = {ln.split()[0]: ln.split()[1:] for ln in txt.splitlines() if ln.strip()}
-            assert rows["cusp"] == ["--", "--"] and rows["swallowtail"] == ["--", "--"] and "no bit 7/8 in this grid" in txt, txt
-            assert rows["umbilic"] == ["0.195%", "0.347%"], txt                      # 1 / 512, 2 / 576
-            assert rows["fold"] == ["12.500%", "22.222%"] and rows["k=1"] == ["10.938%", "19.444%"], txt   # 64 / 512, 128 / 576; 56, 112
-            cc2 = ccu.copy()
-            cc2[5, 5, 5] |= CAUSTIC_CUSP
-            txt2 = pcs.summary_text(sk.skeleton_summary(cc2, den2, cell_mpc=12.5), "t")
-            rows2 = {ln.split()[0]: ln.split()[1:] for ln in txt2.splitlines() if ln.strip()}
-            assert rows2["cusp"] == ["0.195%", "0.174%"] and rows2["swallowtail"] == ["0.000%", "0.000%"] and "no bit 7/8" not in txt2, txt2
-            assert rows2["umbilic"] == ["0.195%", "0.347%"], txt2
             # main(), in process: a snapshot with the grid (z = 0.5), one with no caustic_class (99), none at all (97)
             data = root / "data"
             d50 = _synthetic_snapdir(data, "SYN", 50, 0.5, n=n, grids=("den",))
@@ -2721,6 +1692,25 @@ def t_caustic_skeleton_script():
             t = (root / "out" / "caustic_skeleton_z0.50.txt").read_text()
             assert "no bit 7/8 in this grid" in t and any(ln.split()[:3] == ["cusp", "--", "--"] for ln in t.splitlines()), t
             assert not (root / "default_out").exists()                                         # --out: its folder only
+            # no bit 7/8 -> '--' cusp / swallowtail rows and the caveat, not 0.000%, the umbilic row still a number; with a
+            # cusp bit, percentages. The wall at density 2 (576 in all) parts mass from volume
+            ccu = cc.copy()
+            ccu[2, 1, 1] |= CAUSTIC_DEGENERATE                                       # one umbilic cell, in the wall
+            cc2 = ccu.copy()
+            cc2[5, 5, 5] |= CAUSTIC_CUSP
+            rows = []
+            for snap, z, bits in ((67, 0.4, ccu), (84, 0.2, cc2)):
+                d = _synthetic_snapdir(data, "SYN", snap, z, n=n, grids=())
+                bits.astype(np.float32).tofile(str(d / "ps_output.causticClass"))
+                np.where(X == 2, 2.0, 1.0).astype(np.float32).tofile(str(d / "ps_output.a_den"))
+                code, text, names = run(["--snaps", str(snap)])
+                t = (root / "out" / f"caustic_skeleton_z{z:.2f}.txt").read_text()
+                assert code == 0 and ("no bit 7/8 in this grid" in t) == (snap == 67), (code, t)
+                rows.append({ln.split()[0]: ln.split()[1:3] for ln in t.splitlines() if ln.strip()})
+            assert rows[0]["cusp"] == rows[0]["swallowtail"] == ["--", "--"], rows[0]
+            assert rows[1]["cusp"] == ["0.195%", "0.174%"] and rows[1]["swallowtail"] == ["0.000%", "0.000%"], rows[1]
+            for r in rows:                                                          # 1 / 512, 2 / 576; 64 / 512, 128 / 576; 56, 112
+                assert (r["umbilic"], r["fold"], r["k=1"]) == (["0.195%", "0.347%"], ["12.500%", "22.222%"], ["10.938%", "19.444%"]), r
             code, text, names = run(["--snaps", "50", "--connectivity", "6"])                   # reaches the components
             assert names == files("_c6"), names                                                 # its own files: '_c6'
             j = strict(root / "out" / "caustic_skeleton_z0.50_c6.json")
@@ -3305,178 +2295,49 @@ print("RESULT " + json.dumps(seen))
         shutil.rmtree(root, ignore_errors=True)
 
 
-def t_science_fixes():
+def t_figure_folder():
     """save_figure makes the figure's folder under a figure root with a space and no 'figures' in its path (any
-    LAMINA_FIGURES_ROOT); the ellipsoid cuts are rules turned into Mpc at CALL time (10 sigma, L/2, 1 cell); a cache
-    older than its density grid is rebuilt; the profile bins are in smoothing lengths, closed at the wrap cap L/6."""
-    import os as _os, tempfile as _tf
+    LAMINA_FIGURES_ROOT), and writes nowhere else."""
     from matplotlib.figure import Figure
-    from dtfelib import config
-    from dtfelib import figures as F, pipeline, profiles as prof
-    tmp = Path(_tf.mkdtemp(prefix="dtfe_sci_"))
-    old = (config.LOCAL_FIGURES_ROOT, config.SMOOTHING_SIGMA_CELLS, config.CACHE_DIR)
+    from dtfelib import config, figures
+    tmp, old = Path(tempfile.mkdtemp(prefix="dtfe_fig_")), config.LOCAL_FIGURES_ROOT
     try:
-        # the figure lands where it is saved, its folders made first, and nowhere else
         root = tmp / "DTFE figures"
         config.LOCAL_FIGURES_ROOT = str(root)
-        F.save_figure(Figure(figsize=(1, 1)), root / "void_profiles" / "SIM" / "e.png", dpi=20)
+        figures.save_figure(Figure(figsize=(1, 1)), root / "void_profiles" / "SIM" / "e.png", dpi=20)
         assert sorted(str(q.relative_to(tmp)) for q in tmp.rglob("*.p*")) == [f"DTFE figures/void_profiles/SIM/e.{e}" for e in ("pdf", "png")]
-        # the cuts at call time: 10 sigma with sigma as set NOW (a --smooth override), L/2 when that binds
-        cell, box = float(config.CELL_SIZE), float(config.BOX_SIZE)
-        for sig, want in ((10.0, 100.0 * cell), (5.0, 50.0 * cell), (30.0, 0.5 * box)):
-            config.SMOOTHING_SIGMA_CELLS = sig
-            c = pipeline.ellipsoid_cuts_mpc()
-            assert abs(c["max_axis_mpc"] - want) < 1e-9 * want and abs(c["min_axis_mpc"] - cell) < 1e-12 \
-                and c["max_axis_ratio"] == 10.0, (sig, c, want)
-            assert np.allclose(pipeline._cuts_array(), [cell, want, 10.0])
-        config.SMOOTHING_SIGMA_CELLS = old[1]
-        # a cache older than the density grid it came from is rebuilt; a newer one is used
-        config.CACHE_DIR = tmp / "cache"
-        grid = tmp / "ps_output.a_den"
-        grid.write_bytes(b"0")
-
-        class _FS:
-            method = "ps"
-
-            def _field_path(self, name):
-                return grid
-        sp = pipeline.SnapshotProducts(50, sim="SYN")
-        sp._fs = _FS()
-        cp = sp._cpath("voids")
-        np.savez_compressed(cp, a=np.arange(3))
-        t = cp.stat().st_mtime
-        _os.utime(grid, (t - 100, t - 100))
-        assert sp._cached("voids") == cp
-        _os.utime(grid, (t + 100, t + 100))
-        sp._stamp = None                                          # the stamp is taken once per products object
-        import io as _io
-        from contextlib import redirect_stdout
-        buf = _io.StringIO()
-        with redirect_stdout(buf):
-            assert sp._cached("voids") is None
-        assert "older than ps_output.a_den" in buf.getvalue(), buf.getvalue()
-        assert sp._cached("critical") is None                     # no cache at all
-        # a cache WITH the grid's stamp: equality decides, not the clock (a copy with a new mtime, a future grid)
-        sp = pipeline.SnapshotProducts(50, sim="SYN")
-        sp._fs = _FS()
-        sp._save(cp, {"a": np.arange(3)})
-        assert np.array_equal(np.load(cp)["grid_stamp"], [grid.stat().st_size, grid.stat().st_mtime_ns])
-        _os.utime(cp, (t - 1000, t - 1000))                      # the cache now OLDER than the grid: the stamp still matches
-        assert sp._cached("voids") == cp
-        grid.write_bytes(b"01")                                   # another grid (size and time): the stamp no longer does
-        _os.utime(cp, (t + 1000, t + 1000))
-        sp2 = pipeline.SnapshotProducts(50, sim="SYN")
-        sp2._fs = _FS()
-        buf = _io.StringIO()
-        with redirect_stdout(buf):
-            assert sp2._cached("voids") is None
-        assert "another version of the grid" in buf.getvalue(), buf.getvalue()
-
-        class _NoPaths:                                           # a cache-only double: no grid to judge by
-            method = "ps"
-        sp3 = pipeline.SnapshotProducts(50, sim="SYN")
-        sp3._fs = _NoPaths()
-        assert sp3._cached("voids") == cp
-        # sigma = 0 (no smoothing) counts as one cell: no zero-size cut, bins or radii
-        config.SMOOTHING_SIGMA_CELLS = 0.0
-        assert abs(pipeline.smoothing_length_mpc() - cell) < 1e-12 and abs(pipeline.ellipsoid_cuts_mpc()["max_axis_mpc"] - 10 * cell) < 1e-9
-        config.SMOOTHING_SIGMA_CELLS = old[1]
-        try:
-            prof.default_edges_mpc(0.0, 60.0)
-            raise AssertionError("a zero smoothing length gave bins")
-        except ValueError:
-            pass
-        # the wall search (a k-d tree of the mask's boundary cells) equals a brute-force periodic search over every
-        # mask cell, to the bit, with the same WallIndex reused; one wall cell: near, far and unreachable voids
-        from dtfelib import skeleton as _sk
-        m = np.zeros((48, 48, 48), dtype=bool)
-        m[0, 0, 0] = True
-        cen = np.array([[3, 0, 0], [10, 5, 0], [15, 0, 0], [47, 47, 47], [24, 24, 24]])
-        d1, b1 = _sk.nearest_wall_distance(m, cen, 20)
-        assert np.allclose(d1[:4], [3.0, np.sqrt(125.0), 15.0, np.sqrt(3.0)]) and list(b1) == [False] * 4 + [True], (d1, b1)
-        rng = np.random.default_rng(4)
-        m = np.zeros((24, 24, 24), dtype=bool)
-        m[rng.integers(0, 24, 60), rng.integers(0, 24, 60), rng.integers(0, 24, 60)] = True
-        m[3:9, 4:12, 10:13] = True                                 # a slab with an interior (not in the tree)
-        cen = rng.integers(-24, 48, size=(200, 3))
-        wall = _sk.WallIndex(m)
-        cells = np.argwhere(m)
-        for cut in (1, 4, 11, 30):
-            d, b = _sk.nearest_wall_distance(wall, cen, cut)
-            off = np.abs(cells[None, :, :] - np.mod(cen, 24)[:, None, :])
-            off = np.minimum(off, 24 - off)
-            ref = np.sqrt((off * off).sum(axis=2).min(axis=1).astype(np.float64))
-            ref[ref > cut] = np.nan
-            assert np.array_equal(d, ref, equal_nan=True) and np.array_equal(b, np.isnan(ref)), (cut, d, ref)
-        assert len(wall.cells) < int(m.sum()), "the slab's interior cells are in the tree"
-        # profile bins in sigma, closed at the wrap cap
-        e = prof.default_edges_mpc(2.1625, 110.717449, "r_eff")
-        assert np.allclose(e, (0.0, 10.8125, 12.975, 15.1375, 110.717449 / 6)), e
-        e = prof.default_edges_mpc(2.1625, 110.717449)                # R_v (the default): 0, 2.5, 3.5, 5 sigma
-        assert np.allclose(e, (0.0, 5.40625, 7.56875, 10.8125, 110.717449 / 6)), e
-        assert prof.default_edges_mpc(5.0, 60.0) == (0.0, 10.0), prof.default_edges_mpc(5.0, 60.0)
     finally:
-        config.LOCAL_FIGURES_ROOT, config.SMOOTHING_SIGMA_CELLS, config.CACHE_DIR = old
-        import shutil as _sh
-        _sh.rmtree(tmp, ignore_errors=True)
+        config.LOCAL_FIGURES_ROOT = old
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
-def t_void_radius_and_physical_smoothing():
-    """The measured void radius R_v (where the spherically averaged smoothed delta around the minimum first rises to
-    0) on an analytic field, an overdense minimum and the periodic wrap; distinct voids deepest first (and across
-    the box edge); the smoothing in Mpc -- set_smoothing and LAMINA_SMOOTH_MPC."""
+def t_physical_smoothing():
+    """The smoothing in Mpc -- set_smoothing and LAMINA_SMOOTH_MPC -- with its footprint and the names' tag."""
     import os as _os, subprocess as _sp, sys as _sys
-    from dtfelib import config
-    from dtfelib import pipeline
-    n = 64
-    idx = np.indices((n, n, n)).astype(np.float64)
-
-    def bowl(c, r0):                                             # delta = ((r / r0)^2 - 1) / 2: 0 exactly at r = r0
-        r2 = sum((((idx[k] + 0.5) - (c[k] + 0.5) + n / 2) % n - n / 2) ** 2 for k in range(3))
-        return 0.5 * (r2 / r0 ** 2 - 1.0)
-    rv = pipeline.void_radius_cells(bowl((20, 30, 40), 6.0), np.array([[20, 30, 40]]), 1.0)
-    assert abs(rv[0] - 6.0) < 0.05, rv                            # linear interpolation over 0.2-cell steps of a parabola
-    rv = pipeline.void_radius_cells(bowl((1, 62, 0), 6.0), np.array([[1, 62, 0]]), 1.0)
-    assert abs(rv[0] - 6.0) < 0.05, rv                            # the same across the periodic edges
-    assert np.isnan(pipeline.void_radius_cells(bowl((20, 30, 40), 6.0) + 1.0, np.array([[20, 30, 40]]), 1.0)[0])
-    assert pipeline.void_radius_cells(bowl((20, 30, 40), 6.0), np.zeros((0, 3), int), 1.0).shape == (0,)
-    # distinct, deepest first: B lies inside A's R_v, D inside A's across the edge; C and E stand alone
-    coords = np.array([[2, 10, 10], [5, 10, 10], [40, 10, 10], [62, 10, 10], [40, 40, 40]])   # D: 4 cells from A via the edge
-    delta = np.array([-0.9, -0.5, -0.6, -0.4, -0.3])
-    r_v = np.array([5.0, 4.0, 3.0, 2.0, np.nan])
-    keep = pipeline.distinct_voids(coords, delta, r_v, n)
-    assert list(keep) == [True, False, True, False, False], keep  # E: no R_v, not distinct
-    assert list(pipeline.distinct_voids(coords[[1, 2]], delta[[1, 2]], r_v[[1, 2]], n)) == [True, True]   # per sample
-    # each void claims min(R_v, R_eff): A's R_v of 20 is capped at its R_eff of 5 (B at 8 cells survives); a void
-    # without R_v takes part with its R_eff
-    c2 = np.array([[10, 10, 10], [18, 10, 10], [10, 40, 10], [10, 43, 10]])
-    d2, rv2, re2 = np.array([-0.9, -0.5, -0.8, -0.3]), np.array([20.0, 3.0, np.nan, 2.0]), np.array([5.0, 4.0, 6.0, 3.0])
-    assert list(pipeline.distinct_voids(c2, d2, rv2, n)) == [True, False, False, True]            # R_v alone: A swallows B
-    assert list(pipeline.distinct_voids(c2, d2, rv2, n, re2)) == [True, True, True, False]        # capped; C claims R_eff
-    # the smoothing in Mpc
+    from dtfelib import config, settings
     old = (config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC)
     try:
-        hash10 = pipeline._param_hash()
-        assert pipeline.set_smoothing(mpc=10.0 * config.CELL_SIZE) == 10.0 and config.FOOTPRINT_SIZE == 11
-        assert pipeline._param_hash() == hash10, (pipeline._param_hash(), hash10)            # the anchor: the current caches
-        s = pipeline.set_smoothing(mpc=2.1625)
+        hash10 = settings._param_hash()
+        assert settings.set_smoothing(mpc=10.0 * config.CELL_SIZE) == 10.0 and config.FOOTPRINT_SIZE == 11
+        assert settings._param_hash() == hash10, (settings._param_hash(), hash10)            # the anchor: the current caches
+        s = settings.set_smoothing(mpc=2.1625)
         assert abs(s - 2.1625 / config.CELL_SIZE) < 1e-8 and config.FOOTPRINT_SIZE == config.footprint_for(s) \
             and config.FOOTPRINT_SIZE % 2 == 1 and abs(config.SMOOTHING_SIGMA_MPC - 2.1625) < 1e-8, (s, config.FOOTPRINT_SIZE)
         fp = config.FOOTPRINT_SIZE
-        assert fp != 11 and pipeline.set_smoothing(cells=5.0) == 5.0 and config.FOOTPRINT_SIZE == 11   # cells: production fp
+        assert fp != 11 and settings.set_smoothing(cells=5.0) == 5.0 and config.FOOTPRINT_SIZE == 11   # cells: production fp
         assert [config.footprint_for(x) for x in (10.0, 3.655, 21.43, 0.5)] == [11, 5, 23, 3]
         try:
-            pipeline.set_smoothing(cells=5.0, mpc=1.0)
+            settings.set_smoothing(cells=5.0, mpc=1.0)
             raise AssertionError("both units accepted")
         except ValueError:
             pass
-        pipeline.set_smoothing(mpc=2.1625)
-        assert pipeline.smoothing_tag() == f"s2.1625Mpc_f{config.FOOTPRINT_SIZE}", pipeline.smoothing_tag()   # 6 digits:
-        pipeline.set_smoothing(mpc=2.16)                                                      # 2.16 is its own tag
-        assert pipeline.smoothing_tag() == f"s2.16Mpc_f{config.FOOTPRINT_SIZE}", pipeline.smoothing_tag()
-        assert pipeline.set_smoothing(cells=10.0) == 10.0 and config.FOOTPRINT_SIZE == 11 and pipeline.smoothing_tag() == ""
-        pipeline.set_smoothing(mpc=10.0 * config.CELL_SIZE)
-        assert pipeline.smoothing_tag() == ""                     # the production smoothing: the default names
+        settings.set_smoothing(mpc=2.1625)
+        assert settings.smoothing_tag() == f"s2.1625Mpc_f{config.FOOTPRINT_SIZE}", settings.smoothing_tag()   # 6 digits:
+        settings.set_smoothing(mpc=2.16)                                                      # 2.16 is its own tag
+        assert settings.smoothing_tag() == f"s2.16Mpc_f{config.FOOTPRINT_SIZE}", settings.smoothing_tag()
+        assert settings.set_smoothing(cells=10.0) == 10.0 and config.FOOTPRINT_SIZE == 11 and settings.smoothing_tag() == ""
+        settings.set_smoothing(mpc=10.0 * config.CELL_SIZE)
+        assert settings.smoothing_tag() == ""                     # the production smoothing: the default names
     finally:
         config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC = old
     # LAMINA_SMOOTH_MPC at import (the module-level copies and analyze.py follow), in a fresh interpreter per box
@@ -3491,235 +2352,6 @@ def t_void_radius_and_physical_smoothing():
     env = dict(_os.environ, LAMINA_SIM="TNG100-3-Dark", LAMINA_SMOOTH_MPC="5.0")
     r = _sp.run([_sys.executable, "analyze.py", "plot"], cwd=py, env=env, capture_output=True, text=True)
     assert r.returncode != 0 and "refused" in (r.stderr + r.stdout), (r.returncode, r.stderr[-300:])
-
-
-def t_distinct_claims():
-    """catalog.distinct_mask takes its claims from EVERY well-resolved void, each the sphere of min(R_v, R_eff) (its
-    R_eff when it has no R_v), then narrows to the caller's sample."""
-    import types
-    from dtfelib import config
-    from dtfelib import catalog, pipeline, profiles
-    import _population_ref as R                 # the old snapshot_stats, the reference lamina population matches
-    n, cs = 64, config.CELL_SIZE
-
-    def cat_of(rows):                   # rows of (cell, delta, R_v cells, R_eff cells, resolved, deep)
-        reff = np.array([r[3] for r in rows], np.float64)
-        return {"coords": np.array([r[0] for r in rows]), "delta_values": np.array([r[1] for r in rows], np.float32),
-                "r_v_cells": np.array([r[2] for r in rows], np.float64),
-                "semi_axes": np.repeat((reff * cs)[:, None], 3, axis=1).astype(np.float32),   # R_eff = (a b c)^(1/3)
-                "well_resolved": np.array([r[4] for r in rows]), "deep": np.array([r[5] for r in rows]),
-                "bbks_params": np.tile([0.2, 0.1], (len(rows), 1)), "cell_mpc": cs,
-                "positions_mpc": np.array([r[0] for r in rows], np.float64) * cs}
-    # A, deep without R_v (R_eff 5 cells), holds B 2 cells away (R_v 3): the R_v sample's own claims would keep B ([F,
-    # T])
-    two = cat_of([((10, 10, 10), -0.9, np.nan, 5.0, True, True), ((12, 10, 10), -0.5, 3.0, 4.0, True, True)])
-    res, rv = two["well_resolved"], catalog.r_v_mpc(two)
-    assert catalog.distinct_mask(two, res & np.isfinite(rv), n).tolist() == [False, False], catalog.distinct_mask(two, res & np.isfinite(rv), n)
-    assert catalog.distinct_mask(two, res, n).tolist() == [True, False], catalog.distinct_mask(two, res, n)
-    # + C apart, D an UNRESOLVED deeper void 1 cell from E: D claims nothing (E stays distinct) and is never distinct itself
-    five = cat_of([((10, 10, 10), -0.9, np.nan, 5.0, True, True), ((12, 10, 10), -0.5, 3.0, 4.0, True, True),
-                   ((40, 40, 40), -0.6, 4.0, 4.0, True, True), ((30, 10, 10), -0.95, 6.0, 5.0, False, True),
-                   ((31, 10, 10), -0.4, 2.0, 3.0, True, False)])
-    assert catalog.distinct_mask(five, np.ones(5, bool), n).tolist() == [True, False, True, False, True]
-    # snapshot_stats: A no R_v, B overlapping (inside A's R_eff), C and E counted -- 1 + 1 + 2 = the 4 resolved
-    st = R.snapshot_stats(five, n)
-    assert (st["n_resolved"], st["n_no_rv"], st["n_overlapping"], st["n_counted"]) == (4, 1, 1, 2), st
-    assert st["n_no_rv"] + st["n_overlapping"] + st["n_counted"] == st["n_resolved"]
-    assert np.allclose(st["_r_v"], [4.0 * cs, 2.0 * cs]) and not np.isclose(st["_r_v"], 3.0 * cs).any(), st["_r_v"]   # not B's
-    # void_profiles: 'deep' (A, C, B -- a depth prefix) == the de-duplication within the deep voids; B blocked by A
-    # counts as overlapping; 'resolved' also loses E (2 cells from C, inside its 4)
-    prof_cat = cat_of([((10, 10, 10), -0.9, np.nan, 5.0, True, True), ((12, 10, 10), -0.7, 3.0, 4.0, True, True),
-                       ((40, 40, 40), -0.8, 4.0, 4.0, True, True), ((42, 40, 40), -0.3, 3.0, 3.0, True, False),
-                       ((20, 50, 20), -0.2, 3.0, 3.0, True, False)])
-
-    class _FS:
-        grid_n, method = n, "dtfe"
-        meta = types.SimpleNamespace(box_mpc=cs * n, redshift=0.0)
-        def has(self, name):
-            return False
-        def density(self, units="mean"):
-            return np.ones((n, n, n), np.float32)
-
-    class _Prod:
-        sim, fs = config.SIMULATION, _FS()
-        def voids(self):
-            return prof_cat
-    deep = prof_cat["well_resolved"] & prof_cat["deep"]
-    rows = np.nonzero(deep)[0]
-    within = pipeline.distinct_voids(prof_cat["coords"][rows], prof_cat["delta_values"][rows], prof_cat["r_v_cells"][rows], n,
-                                     catalog.r_eff_mpc(prof_cat)[rows] / cs)
-    want = [int(r) for r in rows[within & np.isfinite(prof_cat["r_v_cells"][rows])]]
-    pd_ = profiles.void_profiles(_Prod(), bins=(0.5, 1.0), m=20, sample="deep")
-    assert list(pd_["index"]) == want == [2] and pd_["n_no_radius"] == 1 and pd_["n_overlapping"] == 1, (list(pd_["index"]), want, pd_["n_overlapping"])
-    pr = profiles.void_profiles(_Prod(), bins=(0.5, 1.0), m=20, sample="resolved")
-    assert list(pr["index"]) == [2, 4] and pr["n_overlapping"] == 2 and pr["dropped"] == 0, (list(pr["index"]), pr["n_overlapping"])
-
-
-def t_cache_atomic():
-    """A cache is written whole or not at all (pipeline._save_npz: a sibling temp file, then os.replace). A normal
-    save leaves one file; a save interrupted midway (KeyboardInterrupt from an array) the previous file byte-
-    identical and no temp sibling."""
-    import io as _io, shutil, sys as _sys, tempfile, types, zipfile
-    from contextlib import redirect_stdout
-    from dtfelib import config
-    from dtfelib import pipeline
-    from dtfelib import gridtools as dtfe
-    tmp = Path(tempfile.mkdtemp(prefix="dtfe_atomic_"))
-    old_cache, old_save = config.CACHE_DIR, pipeline._save_npz
-    vo = old_outlines = None
-    old_sim = config.SIMULATION
-    try:
-        config.CACHE_DIR = tmp / "cache"
-        d = tmp / "npz"
-        d.mkdir()
-        p = d / "x.npz"
-        pipeline._save_npz(p, a=np.arange(5))
-        assert sorted(q.name for q in d.iterdir()) == ["x.npz"], sorted(q.name for q in d.iterdir())
-        with np.load(p) as z:
-            assert list(z["a"]) == [0, 1, 2, 3, 4]
-        before = p.read_bytes()
-
-        class _Interrupt:                                        # numpy 2 passes dtype/copy, 1.26 dtype only
-            def __array__(self, *a, **k):
-                raise KeyboardInterrupt
-        try:
-            pipeline._save_npz(p, a=np.arange(7), b=_Interrupt())  # 'a' is in the zip when 'b' interrupts it
-            raise AssertionError("the interrupted save returned")
-        except KeyboardInterrupt:
-            pass
-        assert p.read_bytes() == before and sorted(q.name for q in d.iterdir()) == ["x.npz"], sorted(q.name for q in d.iterdir())
-        # _cached: a damaged cache with the grid there is unreadable, said, None (not BadZipFile / EOFError / ValueError)
-        grid = tmp / "ps_output.a_den"
-        grid.write_bytes(b"0")
-
-        class _FS:
-            method = "ps"
-            def _field_path(self, name):
-                return grid
-        sp = pipeline.SnapshotProducts(50, sim="SYN")
-        sp._fs = _FS()
-        cp = sp._cpath("voids")
-        sp._save(cp, {"a": np.arange(2000)})
-        assert sp._cached("voids") == cp
-        whole = cp.read_bytes()
-        for what, data in (("cut", whole[: len(whole) // 2]), ("empty", b""), ("not a zip", b"not a zip file " * 8)):
-            cp.write_bytes(data)
-            buf = _io.StringIO()
-            with redirect_stdout(buf):
-                got = sp._cached("voids")
-            assert got is None and f"cached {cp.name} is unreadable" in buf.getvalue(), (what, got, buf.getvalue())
-        # voids() over a cut catalogue cache, the grid present: rebuilt from the field and written once, then read
-        n = 16
-        rng = np.random.default_rng(2)
-        delta = 0.05 * rng.normal(size=(n, n, n)).astype(np.float32)
-        idx = np.indices((n, n, n))
-        r2 = sum((((idx[k] - 8 + n // 2) % n) - n // 2) ** 2 for k in range(3))
-        delta -= (0.8 * np.exp(-0.5 * r2 / 4.0)).astype(np.float32)
-        delta_s = dtfe.smooth_field(delta, sigma=1.0)
-        hess = pipeline.hessian_from_field(delta_s)
-
-        class _P(pipeline.SnapshotProducts):
-            delta_smoothed = property(lambda self: delta_s)
-            hessian = property(lambda self: hess)
-            @property
-            def fs(self):
-                return types.SimpleNamespace(method="dtfe", grid_n=n, _field_path=lambda name: grid,
-                                             meta=types.SimpleNamespace(box_mpc=config.CELL_SIZE * n, redshift=1.0))
-        pv = _P("050", 1.0, sim="SYN")
-        vp = pv._cpath("voids")
-        vp.write_bytes(whole[: len(whole) // 2])
-        saves = []
-        pipeline._save_npz = lambda path, **a: (saves.append(Path(path).name), old_save(path, **a))[1]
-        buf = _io.StringIO()
-        with redirect_stdout(buf):
-            cat = pv.voids()
-        assert saves == [vp.name] and "is unreadable" in buf.getvalue() and len(cat["coords"]) >= 1, (saves, buf.getvalue())
-        with np.load(vp) as z:
-            assert "coords" in z.files and "grid_stamp" in z.files, z.files
-        buf = _io.StringIO()
-        with redirect_stdout(buf):
-            again = pv.voids()
-        assert saves == [vp.name] and buf.getvalue() == "" and np.array_equal(again["coords"], cat["coords"]), (saves, buf.getvalue())
-        assert not list(Path(config.CACHE_DIR).rglob("*.tmp.npz"))
-        # tools/void_outlines.py: a damaged member (BadZipFile, which _cached cannot see) is the clean exit, not a traceback
-        tools = str(Path(__file__).resolve().parent / "oracle" / "tools")
-        _sys.path.insert(0, tools)
-        try:
-            import void_outlines as vo
-        finally:
-            _sys.path.remove(tools)
-        old_outlines = vo.outlines
-
-        def damaged(*a, **k):
-            raise zipfile.BadZipFile("Bad CRC-32 for file 'coords.npy'")
-        vo.outlines = damaged
-        # config is imported already here, for another simulation or for none: --sim's is taken
-        for first in ("TNG50-4-Dark", None):
-            config.SIMULATION = first
-            try:
-                vo.main(["--sim", "SYN", "--snap", "99"])
-                raise AssertionError("void_outlines.main returned on a damaged cache")
-            except SystemExit as e:
-                assert str(e.code).startswith("no void catalogue for SYN snapshot 99: Bad CRC-32"), e.code
-            assert config.SIMULATION == "SYN", config.SIMULATION
-    finally:
-        config.CACHE_DIR, pipeline._save_npz, config.SIMULATION = old_cache, old_save, old_sim
-        if vo is not None and old_outlines is not None:
-            vo.outlines = old_outlines
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-# a fresh interpreter running tools/void_outlines.py's main(), its catalogue step replaced by a probe that reports
-# the simulation and box config was imported with ('first' = import config for $FIRST_SIM before main(): a caller
-# that has config already)
-_VOID_OUTLINES_SIM_DRIVER = r'''
-import os, sys
-py = sys.argv[1]
-sys.path[:0] = [py, os.path.join(os.path.dirname(py), "tests", "oracle", "tools")]
-if os.environ.get("FIRST_SIM"):
-    os.environ["LAMINA_SIM"] = os.environ["FIRST_SIM"]
-    from dtfelib import config
-import void_outlines as vo
-def probe(*a, **k):
-    from dtfelib import config
-    raise OSError(f"probe {config.SIMULATION} {config.BOX_SIZE:.4f}")
-vo.outlines = probe
-vo.main(sys.argv[2:])
-'''
-
-
-def t_void_outlines_sim():
-    """tools/void_outlines.py: --sim names the simulation config reads the box for, with LAMINA_SIM unset or naming
-    another one, and in a process that imported config for another simulation first (the run then fails on the missing
-    grids, not on the environment)."""
-    import subprocess, sys as _sys
-    py = Path(__file__).resolve().parent.parent / "python"
-    root = Path(tempfile.mkdtemp(prefix="dtfe_vo_sim_"))
-    try:
-        base = {k: v for k, v in os.environ.items() if k not in ("LAMINA_SIM", "FIRST_SIM")}
-        base["LAMINA_DATA_ROOT"] = str(root)
-        argv = ["--sim", "TNG100-3-Dark", "--snap", "99"]
-
-        def run(cmd, **env):
-            r = subprocess.run(cmd, capture_output=True, text=True, env=dict(base, **env), timeout=300)
-            return r.returncode, r.stderr
-
-        box = f"{110.71744906997343:.4f}"
-        for env in ({}, {"LAMINA_SIM": "TNG50-4-Dark"}, {"FIRST_SIM": "TNG50-4-Dark"}):
-            code, err = run([_sys.executable, "-c", _VOID_OUTLINES_SIM_DRIVER, str(py)] + argv, **env)
-            assert code == 1 and f"no void catalogue for TNG100-3-Dark snapshot 99: probe TNG100-3-Dark {box}" in err \
-                and "run with LAMINA_SIM" not in err, (env, code, err[-600:])
-        # the script itself, as the launcher runs it but without LAMINA_SIM: the grids are missing, said cleanly
-        tool = py.parent / "tests" / "oracle" / "tools" / "void_outlines.py"
-        code, err = run([_sys.executable, str(tool)] + argv)
-        assert code == 1 and err.strip().startswith("no void catalogue for TNG100-3-Dark snapshot 99: ") \
-            and str(root / "TNG100-3-Dark") in err and "Traceback" not in err, (code, err[-600:])
-        # a simulation there is nothing of (not in config's table, no folder): the same one-line exit, not a traceback
-        code, err = run([_sys.executable, str(tool), "--sim", "TYPO", "--snap", "99"])
-        assert code == 1 and len(err.strip().splitlines()) == 1 \
-            and err.startswith("no void catalogue for TYPO snapshot 99: ") and str(root / "TYPO") in err, (code, err[-600:])
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
 
 
 def t_void_tracking_script():
@@ -3851,10 +2483,10 @@ def t_analyze_ladder_on_disk():
     import io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
     from dtfelib import config
-    from dtfelib import cli, pipeline
+    from dtfelib import cli
     import analyze
     root = Path(tempfile.mkdtemp(prefix="dtfe_ladder_"))
-    old = (config.SIMULATION, cli._data_root_override, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT, pipeline.products,
+    old = (config.SIMULATION, cli._data_root_override, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT,
            list(_sys.argv))
     sim = "SYNLADDER"
 
@@ -3904,9 +2536,9 @@ def t_analyze_ladder_on_disk():
         assert code == 1 and asked == ["050", "099"] and f"Phase 1 compute: 2 snapshot(s); not on disk, left out: {absent}" in text, (code, asked, text[-600:])
         del asked[:]
 
-        def no_export(out, *a, **kw):                          # export's lamina run, stubbed the same way
-            asked.append(out.snapshot)
-            raise FileNotFoundError(f"stub: no grids read for {out.snapshot}")
+        def no_export(sim, snap, *a, **kw):                     # export's lamina run, stubbed the same way
+            asked.append(snap)
+            raise FileNotFoundError(f"stub: no grids read for {snap}")
         real_export = _lamina.export_of
         _lamina.export_of = no_export
         try:
@@ -3915,7 +2547,7 @@ def t_analyze_ladder_on_disk():
             _lamina.export_of = real_export
         assert code == 1 and asked == ["050", "099"] and f"Not on disk, left out: {absent}" in text, (code, asked, text[-600:])
     finally:
-        config.SIMULATION, old_root, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT, pipeline.products, _sys.argv = old
+        config.SIMULATION, old_root, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT, _sys.argv = old
         cli.use_data_root(old_root)
         shutil.rmtree(root, ignore_errors=True)
 
@@ -4078,7 +2710,7 @@ def t_cache_prune():
     from contextlib import redirect_stdout
     from dtfelib import config
     import analyze
-    from dtfelib import lagrangian
+    from dtfelib.names import LINK_VERSION
     root = Path(tempfile.mkdtemp(prefix="dtfe_cacheprune_"))
     keys = ("SMOOTHING_SIGMA_CELLS", "FOOTPRINT_SIZE", "FIELD_RESOLUTION", "VOID_EIGENVALUE_CRITERION",
             "GRADIENT_THRESHOLD", "SMOOTHING_SIGMA_MPC")
@@ -4095,7 +2727,7 @@ def t_cache_prune():
                 np.savez(d / f, x=np.zeros(64))
             return d
         prod = ns("r512_s10_f11_trace_g0.1_v2", "TNG50-3-Dark_ps_099_voids.npz", "TNG50-3-Dark_ps_fate_067_099.npz")
-        np.savez(prod / "TNG50-3-Dark_ps_fate_050_067.npz", link_version=lagrangian.LINK_VERSION)
+        np.savez(prod / "TNG50-3-Dark_ps_fate_050_067.npz", link_version=LINK_VERSION)
         dead = subprocess.Popen([_sys.executable, "-c", "pass"])
         dead.wait()                                   # a pid that is gone
         (prod / f"TNG50-3-Dark_ps_050_voids.npz.{dead.pid}.tmp.npz").write_bytes(b"cut")
@@ -4139,30 +2771,27 @@ def t_cache_prune():
 
 def main():
     print("=" * 60)
-    print(" dtfelib merger-tree / void-tracking tests")
+    print(" dtfelib and the figure scripts")
     print("=" * 60)
     print("synthetic:")
+    check("LAMINA_ANALYSIS_CACHE (default kept, ~ expanded) and LAMINA_VOID_GATE at config import (an unknown value refused)", t_env_overrides)
+    check("config.CROSSBOX_SMOOTHING_MPC = 2.1625 imported by plot_void_crossbox and analyze", t_crossbox_constant)
+    _check("analyze.py cache --move: dry run by default; refused while in use, on a clash or a failed verify (nothing touched); moved byte "
+           "for byte, the setting read by a new interpreter", t_cache_move,
+           windows="moving the caches out of iCloud Drive is a macOS case; its refusals fake macOS file flags")
     check("figures_path under the figure root at call time, save_figure there only; analyze.py plot: the caller's environment, a closing line naming the figure root (synthetic)", t_figures_path_and_analyze_plot)
-    check("the measured void radius R_v (analytic, periodic, overdense), distinct voids deepest first, the smoothing in Mpc (set_smoothing, LAMINA_SMOOTH_MPC, footprint) and its 10-cell anchor (synthetic)", t_void_radius_and_physical_smoothing)
-    check("distinct_mask's claims from every resolved void (a no-R_v void blocks, an unresolved one never), snapshot_stats' counts add up, void_profiles 'deep' = the de-duplication within it (synthetic)", t_distinct_claims)
-    check("save_figure under a root without 'figures' in its path; the cuts are 10 sigma / L/2 / 1 cell at CALL time; a cache older than its grid is rebuilt; profile bins in sigma (synthetic)", t_science_fixes)
-    check("_save_npz whole or not at all (an interrupted save leaves the old file, no temp); a cut / empty / non-zip cache is rebuilt with one write; void_outlines' clean exit on a damaged member (synthetic)", t_cache_atomic)
-    check("tools/void_outlines.py: --sim names config's simulation (LAMINA_SIM unset or another, config imported for another one), an unknown one a one-line exit (fresh interpreters)", t_void_outlines_sim)
+    check("the smoothing in Mpc (set_smoothing, LAMINA_SMOOTH_MPC, footprint) and its 10-cell anchor (synthetic)", t_physical_smoothing)
+    check("save_figure under a root without 'figures' in its path (synthetic)", t_figure_folder)
     check("cross-epoch limits store: a subset run keeps the series' maxima (synthetic)", t_limits_store)
     check("map ranges: symmetric about 0, log range of an empty slice (synthetic)", t_map_limits)
-    check("the Python catalogue's export (tests/_export_ref.py, the reference lamina export is held to): every column against its source, units read back, CSV parse, provenance key by key, the frame guard's hint by cause, no header = FileNotFoundError (synthetic)", t_void_catalog_export)
-    check("void cache frame: a header not config's refused before the cache is touched; frame-only, cuts-only and record-less caches re-derived without the field; 'deep' follows its threshold (synthetic)", t_void_cache_frame)
     check("analyze.py export through lamina export: each exit clause alone, the summary, --format, a void-less catalogue, the default folder (synthetic)", t_export_driver)
-    check("void profiles: exact step + outflow, periodic wrap, bulk cancels, the catalogue rows, the hidden bit, the cell-centre convention, the 16/84 band, min_count, linear v_r at z = 0 and 1 (synthetic)", t_void_profiles)
     check("plot_void_profiles.py + plot_void_population.py end to end: npz keys + the --prefix tag, an unreadable snapshot counted failed and the next still done, abundance from each estimator's own catalogue, the one R_eff, 'deep' at the live threshold, --other-estimator at the panel only, the population's _overlaps / _dtfe names, the profiles' _edges tag, a 1.3x header measured in its own box (synthetic)", t_void_scripts)
     check("plot_void_population.py: an unreadable snapshot file is left out and the rest analysed (synthetic)", t_void_population_unreadable)
     check("plot_void_tracking.py: main() refuses a reference snapshot without grids, the set's name tag, only this set's stale void<K> files removed (synthetic)", t_void_tracking_script)
-    check("plot_void_crossbox.py worker + --replot figure, tools/void_outlines.py, pipeline.adopt_snapshot_grid (synthetic)", t_void_crossbox_outlines)
-    check("linear P(k): sigma_8, D(z), f, k_eq, T(k) pinned (synthetic)", t_linear_theory)
+    check("plot_void_crossbox.py worker + --replot figure (synthetic)", t_void_crossbox)
     check("plot_pk_compare.py end to end (lamina spectrum's tables): names by estimator/prefix, the _nb<N> / _ref<S> / _noref tags of non-default options, a lone estimator's note, the Nyquist pairs (synthetic)", t_pk_script)
     check("analyze.py voids registers plot_void_convergence.py after the fate census, run with --sim (synthetic)", t_void_scripts_convergence)
     check("analyze.py cache --prune lists the '_v1' and unreachable-smoothing namespaces, old fate links and dead temp files (dry run by default), --yes deletes exactly those, --keep-mpc (synthetic)", t_cache_prune)
-    check("caustic skeleton: classes, periodic merge across a face/edge/corner, 6/18/26-connectivity, components, cusp vs swallowtail bits and 'not computed', the parity-only refusal, json_safe, per-void shells + the wall distance (synthetic)", t_caustic_skeleton)
     check("the geometric fold flag: caustic_is_fold with streams/hidden, its slabs and checks, FieldSet.fold_mask on a sample-flagged grid and its fallbacks (synthetic)", t_caustic_fold_exact)
     check("plot_caustic_skeleton.py end to end (lamina skeleton's tables): files per redshift, strict JSON, '--' cusp rows, --connectivity, nothing in the default folder under --out, no grid / no snapshot exit 1, --per-void with no void, the option name tags, the stale _voids.npz removed, the 'distinct' title (synthetic)", t_caustic_skeleton_script)
     check("analyze.py compute: a missing snapdir and an unreadable snapshot file are counted failed, each with its own reason (synthetic)", t_compute_missing_data)
@@ -4176,15 +2805,6 @@ def main():
     check("plot_pointeval_panels.py reads a K > 1 plane (KxK blocks: density averaged, streams the largest); plot_pointeval.py renders a standard-DTFE slice beside PS-DTFE grids (--estimator dtfe, and auto following the slice) (synthetic)", t_pointeval_supersample_and_estimator)
     check("plot_halo_tracking.py: --data-root reaches the trees (synthetic; the numbers: py_lamina_halos_test)", t_halo_tracking_grid_set)
     check("plot_velDiv_den.py / plot_PDF_CDF.py evolution summaries from this run's snapshots only, each summary naming its simulation and estimator (synthetic)", t_evolution_summaries_this_run)
-    check("sample_grid conventions", t_sample_grid)
-    check("periodic helpers", t_periodic_helpers)
-    check("track_center across box wrap", t_track_center_wrap)
-    check("match_catalog_void (periodic)", t_match_catalog_void)
-    check("shape estimators: vectorized == loop reference", t_shape_estimators)
-    check("smooth_field / find_local_minima slab-threaded == scipy's serial filters bit for bit (synthetic)",
-          t_threaded_filters)
-    check("find_critical_points' minimum/maximum box filters slab-threaded == scipy's serial filters bit "
-          "for bit at 256^3 (synthetic)", t_threaded_critical_points)
     check("FieldSet caustic loader (synthetic)", t_caustic_field_loader)
     check("Estimator: a phase-space server's command with the defaults (synthetic)", t_estimator_command)
     check("Estimator: env reaches the binary over this environment (OMP_NUM_THREADS), none "
@@ -4205,13 +2825,7 @@ def main():
     check("FieldSet alternate OUTPUT_PREFIX set (synthetic)", t_alternate_prefix)
     global DATA_BACKED
     DATA_BACKED = True
-    print(f"data-backed ({SIM}):")
-    check("main_branch invariants", t_main_branch_invariants)
-    check("descendant_branch inverse walk", t_descendant_inverse)
-    check("merger row arithmetic on real trees", t_merger_row_arithmetic)
-    check("mergers_along_branch API", t_mergers_api)
-    check("groupcat membership + particle ranges", t_groupcat_membership)
-    check("environment box frame", t_environment_box)
+    print("data-backed:")
     check("FieldSet velocity_single_stream (TNG50-4-Dark)", t_velocity_single_stream)
     check("caustic skeleton on the crossed-waves runs (tests/ps_caustic_class_check.sh's output): nested masks, fold in sheet, streams rise with k; pcc_a4 cusp bits, pcc_nocusp 'not computed'", t_caustic_crossed_waves)
     print("-" * 60)

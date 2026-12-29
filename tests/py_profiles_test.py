@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for the void-profile evolution and the universal-profile fits: dtfelib/profiles.py.
+"""Tests for the void-profile figures (plot_void_profile_evolution.py, plot_void_profiles.py) over lamina, and for lamina
+profiles --reuse. The numbers themselves: tests/py_lamina_analysis_test.py.
 Usage:  python3 tests/py_profiles_test.py            (exit 0 = pass)"""
 
 import io as _io
@@ -15,131 +16,21 @@ from pathlib import Path
 
 import numpy as np
 
+from _plain_sums import within
 from _harness import FAIL, PASS, REPO, SKIP, Skip, check, data_root, setup
 
 _FIGS_TMP = setup("profiles_figs_", paths=("python",))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
 
 
-# ---------------------------------------------------------------- synthetic: the pieces
-def t_interior_fraction():
-    """interior_single_fraction against a brute-force count over the whole periodic box, a void across the wrap."""
-    from dtfelib import profiles
-    n = 24
-    rng = np.random.default_rng(3)
-    mask = rng.random((n, n, n)) < 0.7
-    coords = np.array([[1, 22, 5], [12, 12, 12]])
-    radii = np.array([6.3, 4.0])
-    got = profiles.interior_single_fraction(mask, coords, radii, x=(0.5, 1.0))
-    ii = np.indices((n, n, n))
-    for i, (c, r) in enumerate(zip(coords, radii)):
-        d2 = sum(((((ii[k] - c[k]) + n // 2) % n) - n // 2) ** 2 for k in range(3))
-        for j, xv in enumerate((0.5, 1.0)):
-            want = mask[d2 <= (xv * r) ** 2 * (1 + 1e-12)].mean()
-            assert abs(got[i, j] - want) < 1e-12, (i, xv, got[i, j], want)
-    # a void whose sphere is all single stream gives exactly 1, a radius of NaN gives NaN, a cell on the sphere counts
-    ones = np.ones((n, n, n), bool)
-    ones[0, 0, 0] = False
-    f = profiles.interior_single_fraction(ones, np.array([[12, 12, 12], [0, 0, 3], [5, 5, 5]]), np.array([5.0, 3.0, np.nan]))
-    assert f[0, 1] == 1.0 and np.isnan(f[2]).all(), f
-    assert abs(f[1, 1] - (1 - 1 / 123.0)) < 1e-12, f[1, 1]       # 123 cell centres within 3 cells; (0,0,0) on the sphere
-
-
-def t_single_converted_once():
-    """profile_grids converts the single-stream mask to float32 ONCE, not per radial bin (a 512 MB copy
-    of a 512^3 mask per bin), and its 'single' profile is the per-bin conversion's, bit for bit."""
-    from dtfelib import profiles
-    n = 32
-    rng = np.random.default_rng(8)
-    grids = {"density": rng.random((n, n, n)).astype(np.float32) + 0.1, "velocity": None,
-             "single": rng.random((n, n, n)) < 0.6}
-    centers, r_eff = rng.random((7, 3)), rng.uniform(1.5, 5.0, 7)
-    seen, real = [], profiles.shell_means
-    def spy(grid, *a, **k):
-        if k.get("mode") == "ngp":
-            seen.append(grid)
-        return real(grid, *a, **k)
-    profiles.shell_means = spy
-    try:
-        got = profiles.profile_grids(grids, centers, r_eff)
-    finally:
-        profiles.shell_means = real
-    nb = len(profiles.DEFAULT_BINS)
-    assert len(seen) == nb and all(g is seen[0] for g in seen) and seen[0].dtype == np.float32, \
-        f"{len({id(g) for g in seen})} single-stream copies for {nb} bins"
-    dirs = profiles.fibonacci_sphere(got["m"])
-    c, r = centers[got["index"]], r_eff[got["index"]]
-    want = np.stack([real(grids["single"].astype(np.float32), c, x * r, dirs, mode="ngp")
-                     for x in profiles.DEFAULT_BINS], axis=1)
-    assert np.array_equal(got["single"], want, equal_nan=True)
-
-
-def t_hsw_fit():
-    """A known HSW profile with noise recovered within 4 sigma; too few shells is ok=False, never an exception."""
-    from dtfelib import profiles
-    x = np.asarray(profiles.DEFAULT_BINS)
-    true = {"delta_c": -0.82, "r_s": 0.93, "alpha": 2.4, "beta": 8.5}
-    rng = np.random.default_rng(7)
-    e = np.full(x.size, 0.01)
-    y = 1.0 + profiles.hsw_delta(x, *true.values()) + rng.normal(0, 0.01, x.size)
-    f = profiles.fit_hsw(x, y, e)
-    assert f["ok"] and f["constrained"] and not f["at_bound"], f
-    for k, v in true.items():
-        assert abs(f["params"][k] - v) < 4 * f["errors"][k] + 1e-3, (k, f["params"][k], f["errors"][k], v)
-    assert 0.3 < f["chi2_dof"] < 2.5, f["chi2_dof"]
-    bad = profiles.fit_hsw(x[:4], y[:4], e[:4])
-    assert not bad["ok"] and np.isnan(bad["params"]["alpha"]), bad
-    # stack_scatter + fit_stack: two bins, the second below min_count
-    n_v = 40
-    dens = np.tile(y, (n_v + 3, 1)) + rng.normal(0, 0.05, (n_v + 3, x.size))
-    prof = {"bins": x, "density": dens, "r_mpc": np.r_[np.full(n_v, 5.0), np.full(3, 15.0)]}
-    mean, err = profiles.stack_scatter(prof, (0, 10, 20))
-    want_err = dens[:n_v].std(axis=0, ddof=1) / np.sqrt(n_v)
-    assert np.allclose(err[0], want_err) and np.isnan(mean[1]).all(), (err[0][:3], want_err[:3])
-    fits = profiles.fit_stack(prof, (0, 10, 20))
-    assert fits[0]["ok"] and fits[0]["count"] == n_v and fits[0]["mean_r_mpc"] == 5.0, fits[0]
-    assert not fits[1]["ok"] and fits[1]["count"] == 3 and fits[1]["edges"] == [10.0, 20.0], fits[1]
-
-
-def t_linear_normalised():
-    """The panel-(b) units: linear_v_r(R = 1) / (a H) = -(1/3) f x Delta(<x), whatever z (a flat profile here)."""
-    from dtfelib import profiles, spectra
-    x = np.asarray(profiles.DEFAULT_BINS)
-    for z in (0.0, 1.0, 5.0):
-        c = spectra.get_cosmology_params(z)
-        v = profiles.linear_v_r(x, np.full(x.size, 0.3), 1.0, z) / (c["a"] * c["H_z"])
-        assert np.allclose(v, -(1 / 3) * c["f_growth"] * x * (-0.7), rtol=1e-4), (z, v[:3], (-(1 / 3) * c["f_growth"] * x * (-0.7))[:3])
-
-
-def t_definition_fallback():
-    """r_v_by_definition: 'crossing' is r_v_mpc; a definition the catalogue lacks falls back to it, said once."""
-    from dtfelib import profiles, catalog
-    cat = {"coords": np.zeros((3, 3), int), "r_v_cells": np.array([2.0, np.nan, 4.0]), "cell_mpc": 0.5}
-    r, used = profiles.r_v_by_definition(cat, "crossing")
-    assert used == "crossing" and np.allclose(r, [1.0, np.nan, 2.0], equal_nan=True), r
-    said = []
-    r2, used2 = profiles.r_v_by_definition(cat, "ridge", say=said.append)
-    assert used2 == "crossing" and np.allclose(r2, r, equal_nan=True) and len(said) == 1 and "--" not in said[0], said
-    if "ridge" in getattr(catalog, "R_V_DEFINITIONS", ()):          # the definition exists: the key is read
-        cat["r_v_ridge_cells"] = np.array([3.0, 3.0, np.nan])
-        r3, used3 = profiles.r_v_by_definition(cat, "ridge", say=said.append)
-        assert used3 == "ridge" and np.allclose(r3, [1.5, 1.5, np.nan], equal_nan=True), r3
-        cat["r_v_delta08_cells"] = np.full(3, np.nan)                # undefined everywhere (high z): no fallback
-        r4, used4 = profiles.r_v_by_definition(cat, "delta08", say=said.append)
-        assert used4 == "delta08" and np.isnan(r4).all() and len(said) == 1, (used4, r4, said)
-
-
 # ---------------------------------------------------------------- synthetic: the script end to end
 def _pin_config(root, saved, n=64, box=64.0):
-    """tests/py_dtfelib_test.py's _void_pin_config: the synthetic ladder's frame and the current catalogue knobs."""
+    """The synthetic ladder's frame and smoothing."""
     from dtfelib import config
     pins = {"CACHE_DIR": Path(root) / "cache", "LOCAL_FIGURES_ROOT": str(Path(root) / "figures"),
             "SIMULATION": "SYN", "CELL_SIZE": box / n, "BOX_SIZE": box, "FIELD_RESOLUTION": n, "SMOOTHING_SIGMA_CELLS": 1.5,
             "PRODUCTION_SMOOTHING": (1.5, 11),
-            "ELLIPSOID_CUT_RULES": {"min_axis_cells": 0.1, "max_axis_sigma": 10.0 / 1.5, "max_axis_box_frac": 0.5,
-                                    "max_axis_ratio": 10.0},
-            "FOOTPRINT_SIZE": 11, "GRADIENT_THRESHOLD": 0.1, "VOID_EIGENVALUE_CRITERION": "trace",
-            "DEEP_VOID_THRESHOLD": -0.1}
+            "FOOTPRINT_SIZE": 11}
     saved.update({k: getattr(config, k) for k in pins})
     for k, v in pins.items():
         setattr(config, k, v)
@@ -175,8 +66,9 @@ def _snapdir(data, snap, z, seed, n=64, box=64.0, multi_r=3.0):
 
 
 def t_script_synthetic():
-    from dtfelib import config
-    from dtfelib import cli, profiles
+    import h5py
+    from dtfelib import cli, config
+    from dtfelib.names import HSW_PARAMS
     plot_dir = str(REPO / "python" / "plot")
     sys.path.insert(0, plot_dir)
     try:
@@ -227,23 +119,18 @@ def t_script_synthetic():
         want_box = 1.0 - ((rr[0] <= 3.0) | ((rr[1] > 1.5) & (rr[1] <= 2.5))).mean()
         assert abs(float(c["single_box"]) - want_box) < 1e-9, (float(c["single_box"]), want_box)
         # the first dip's void (its catalogue cell at the dip centre) is multi-stream inside: f(<0.5 R_v) < 1
-        cat_coords = None
-        from dtfelib import pipeline
-        p = pipeline.products(99, sim="SYN", data_root=data)
-        try:
-            cat_coords = np.asarray(p.voids()["coords"])[c["index"]]
-        finally:
-            p.release()
+        with h5py.File(str(c["@catalogue"])) as f:
+            cat_coords = f["voids/coords"][()][c["index"]]
         first = np.nonzero(np.all(cat_coords == np.array([16, 16, 16]), axis=1))[0]
         assert first.size == 1, cat_coords
         mask = np.ones((n, n, n), bool)
         mask[(rr[0] <= 3.0) | ((rr[1] > 1.5) & (rr[1] <= 2.5))] = False
-        want = profiles.interior_single_fraction(mask, cat_coords, c["r_mpc"] / config.CELL_SIZE)
+        want = [[within(mask, x, q * r).mean() for q in (0.5, 1.0)] for x, r in zip(cat_coords, c["r_mpc"] / config.CELL_SIZE)]
         assert np.allclose(c["single_interior"], want), (c["single_interior"][:3], want[:3])
         assert c["single_interior"][first[0], 0] < 1.0, c["single_interior"][first[0]]
         doc = json.loads((out / "profile_fits.json").read_text())        # strict JSON (allow_nan=False wrote it)
         assert doc["sim"] == "SYN" and doc["snaps"] == [50, 99] and len(doc["fits"]) == 4, (doc["snaps"], len(doc["fits"]))
-        assert all(set(r["params"]) == set(profiles.HSW_PARAMS) for r in doc["fits"])
+        assert all(set(r["params"]) == set(HSW_PARAMS) for r in doc["fits"])
         assert [o["snap"] for o in doc["overlay"]] == [50, 99] and "f_ss_lt_0.5Rv" in doc["overlay"][1], doc["overlay"][1]
         txt = (out / "profile_fits.txt").read_text()
         assert "f_ss(<0.5Rv)" in txt and txt.count("\n") > 8, txt[:400]
@@ -270,7 +157,7 @@ def t_script_synthetic():
         f = _lam.read_table(root / "pvp" / "void_profiles_ps_resolved_edges0-4-30_z0.00.h5")     # --edges: tagged
         assert f["hsw_params"].shape == (2, 4) and f["hsw_errors"].shape == (2, 4), f["hsw_params"].shape
         assert len(f["hsw_ok"]) == 2 and len(f["hsw_constrained"]) == 2 and len(f["hsw_chi2_dof"]) == 2
-        assert list(f["hsw_param_names"]) == list(profiles.HSW_PARAMS), f["hsw_param_names"]
+        assert list(f["hsw_param_names"]) == list(HSW_PARAMS), f["hsw_param_names"]
         # a bin is fitted exactly when it holds min_count voids (here the six voids sit in one of the two bins)
         assert [bool(o) for o in f["hsw_ok"]] == [int(c) >= int(f["@min_count"]) for c in f["count"]] \
             and f["hsw_ok"].any(), (f["hsw_ok"], f["count"])
@@ -453,11 +340,6 @@ def main():
     print(" void-profile evolution + HSW fits tests")
     print("=" * 60)
     print("synthetic:")
-    check("interior_single_fraction: exact periodic count at 0.5 and 1 R, all-single = 1, NaN radius, a cell on the sphere", t_interior_fraction)
-    check("profile_grids converts the single-stream mask once, not per bin; same profile bit for bit", t_single_converted_once)
-    check("fit_hsw recovers a known HSW 2014 profile within 4 sigma; too few shells ok=False; stack_scatter = std/sqrt(n); fit_stack's min_count", t_hsw_fit)
-    check("panel (b) units: linear_v_r(R = 1) / (a H) = -(1/3) f x Delta(<x) at z = 0, 1, 5", t_linear_normalised)
-    check("r_v_by_definition: crossing, the fallback said once, the C3 key read when catalog has it", t_definition_fallback)
     check("plot_void_profile_evolution.py on two synthetic snapshots: files, per-snapshot caches, single-stream box and interior fractions exact, strict JSON, --replot without grids gives the same tables, the _deep tag", t_script_synthetic)
     check("lamina profiles --reuse and the script's second run: an earlier table only where it was made from these files with these settings", t_reuse)
     check("plot_void_profile_evolution.py --help: no ' -- ' in the shown text", t_help_text)

@@ -1,4 +1,4 @@
-"""The 3D view's presets (src/analysis/presets3d.cc, caustic_skeleton.cc, scene3d.cc; src/app/scene_rhi.cc and the 3D tab's
+"""The 3D view's presets (src/analysis/explore/presets3d.cc, caustic_skeleton.cc, scene3d.cc; src/app/scene_rhi.cc and the 3D tab's
 Preset menu), on a small box made here:
   * lamina skeleton-mesh on two crossed plane waves, whose caustic skeleton is known: a flat wall at each crest, the
     second one ending where the first wave's folding is the stronger, on two straight umbilic lines; with a third, oblique
@@ -802,7 +802,5 @@ def t_greyed():
 if __name__ == "__main__":
     for t in (t_waves, t_corner, t_swallowtail, t_threads_and_missing, t_refused, t_wide_smoothing, t_voids, t_halos, t_flow, t_folds_and_classes, t_one_row,
               t_nothing_there, t_command, t_why_not, t_gpu, t_menu, t_own_look_and_state, t_follows, t_beside_the_map, t_ics_chosen, t_beside_a_run, t_saved, t_greyed):
-        if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
-            continue
         check(t.__name__, t)
     raise SystemExit(summary())

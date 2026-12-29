@@ -1,4 +1,4 @@
-// The Explore tab's flow lines (tests/reference/gui/explore_flow.py, reviewed with Luuk on 15 Dec): the Overlays page's 'Flow
+// The Explore tab's flow lines: the Overlays page's 'Flow
 // lines' rows -- evenly spaced streamlines of this snapshot, or path lines and streaklines across the redshifts of its
 // simulation (explore_flow in the analysis library) -- the worker thread that makes them (only the latest request is
 // served; one in flight for another map stops) and the canvas layer: the lines white or coloured by what each kind can
@@ -17,8 +17,8 @@
 
 #include <boost/json.hpp>
 
-#include "../analysis/explore_flow.h"
-#include "explore_canvas.h"
+#include "../analysis/explore/explore_flow.h"
+#include "explore_layers.h"
 #include "explore_voids_ui.h"
 #include "worker.h"
 

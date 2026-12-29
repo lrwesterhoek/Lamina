@@ -1,6 +1,6 @@
-"""The figure grid's pages (src/app/explore_preset_pages.cc, the difference panels of explore_grid_ui.cc, src/analysis/
-twin_match.cc) and the names of the cosmic web's classes, on small runs made here:
-  * a map of the fold or the NEXUS+ class: four named colours, the class under the mouse by its name, in both drawers;
+"""The figure grid's pages (src/app/explore_preset_pages.cc, the difference panels of explore_grid_planes.cc, src/analysis/
+explore/twin_match.cc) and the names of the cosmic web's classes, on small runs made here:
+  * a map of the fold or the NEXUS+ class: four named colours, the class under the mouse by its name, in a saved figure;
   * Cosmic web definitions: the density and the classes there are, on the map's slice; each title's void share is numpy's;
     one key; 'none' puts the panels back; another field ends it; remembered; why an output cannot have it;
   * a page that was on is on in a new session;
@@ -15,17 +15,18 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
 
-from _app_golden import plain_env
-from _harness import REPO, Skip, app_layout, check, setup, summary
+from _answers import Answers
+from _app_golden import draw_figure, plain_env
+from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_pages_", paths=("python", "tests"), mpl_agg=True))
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
+answers = Answers("py_lamina_explore_pages_test", TMP)
 N, NP, SIDE, H = 24, 12, 27.096, 0.6774         # cells, particles a side, box in Mpc/h, h
 BOX = SIDE / H
 OM, OL = 0.3089, 0.6911
@@ -137,35 +138,20 @@ def dumps(x):
     return [e for e in x if "outputs" in e]
 
 
-def draw(folder, name):
-    """A saved figure by both of its drawers, as arrays."""
+def drawn(folder, name):
+    """The saved figure drawn: the picture, with every class's colour in it (maps and key)."""
     from PIL import Image
-    a, b = folder / f"{name}_app.png", folder / f"{name}_py.png"
-    for args in ([str(APP), "--draw-figure"], [sys.executable, str(REPO / "python/plot/plot_explore_figure.py")]):
-        p = subprocess.run([*args, str(folder), str(a if len(args) == 2 and args[1] == "--draw-figure" else b)], capture_output=True, text=True,
-                           env={**plain_env(TMP), "QT_QPA_PLATFORM": "offscreen"})
-        assert p.returncode == 0, p.stderr[-1500:]
-    return [np.asarray(Image.open(p).convert("RGB")).astype(int) for p in (a, b)]
-
-
-def saved(out):
-    """Two saves: the figure as it is, and its panels alone (as many pixels of both drawers)."""
-    (out / "bare").mkdir(parents=True)
-    return ({"save_bundle": {"dir": str(out)}}, {"save_bundle": {"dir": str(out / "bare"), "options": {"margins": "none", "width": 480, "width_unit": "px"}}})
-
-
-def alike(out, name):
-    """Both drawers' pictures: the panels' in blocks of 8 pixels; of the whole figure, as much of every class's colour (maps and key)."""
-    a, b = draw(out / "bare", name)
-    h, w = (m // 8 * 8 for m in a.shape[:2])
-    x, y = (p[:h, :w].reshape(h // 8, 8, w // 8, 8, 3).mean((1, 3)) for p in (a, b))
-    assert a.shape == b.shape and np.abs(x - y).mean() < (6 if app_layout() else 12), (name, a.shape, b.shape, np.abs(x - y).mean())
-    a, b = draw(out, name)
-    assert max(abs(p - q) for p, q in zip(a.shape, b.shape)) <= 0.02 * max(a.shape), (name, a.shape, b.shape)
-    for p in json.loads((out / "figure.json").read_text())["panels"]:
+    draw_figure(TMP, folder, folder / f"{name}.png")
+    answers.picture(name, folder / f"{name}.png")
+    a = np.asarray(Image.open(folder / f"{name}.png").convert("RGB")).astype(int)
+    for p in bundle(folder)[0]["panels"]:
         for word, colour in (p or {}).get("classes") or []:
-            one, other = ((np.abs(q - np.array(colour)).max(2) <= 2).sum() for q in (a, b))
-            assert one > 100 and abs(one / other - 1) < 0.05, (name, word, colour, one, other)
+            assert (np.abs(a - np.array(colour)).max(2) <= 2).sum() > 100, (name, word, colour)
+
+
+def to(folder):
+    folder.mkdir()
+    return {"save_bundle": {"dir": str(folder)}}
 
 
 def bundle(folder):
@@ -184,7 +170,7 @@ def t_names():
     out = TMP / "names"
     fold, nexus = G[R["now"]]["fold_class"], G[R["now"]]["nexus_class"]
     x = steps({"select": R["now"]}, {"set": {"field": "caustic_class", "axis": 2, "index": 4}, "dump": True}, {"set": {"field": "fold_class"}, "dump": True},
-              *saved(out), {"hover": [5, 7], "dump": True}, {"set": {"field": "nexus_class"}, "dump": True}, {"hover": [5, 7], "dump": True})
+              to(out), {"hover": [5, 7], "dump": True}, {"set": {"field": "nexus_class"}, "dump": True}, {"hover": [5, 7], "dump": True})
     caustic, a, at, b, bt = dumps(x)
     colours = {}
     for e, grid in ((caustic, collapsed(G[R["now"]]["caustic_class"])), (a, fold), (b, nexus)):
@@ -203,7 +189,7 @@ def t_names():
     f = json.loads((out / "figure.json").read_text())["panels"][0]
     assert [n for n, _ in f["classes"]] == words[0] and [tuple(c) for _, c in f["classes"]] == [next(iter(colours[k])) for k in range(4)], f["classes"]
     assert not {tuple(c) for _, c in f["classes"]} & set(WEB), f["classes"]                   # (those are the page's below)
-    alike(out, "fold")
+    drawn(out, "fold")
     return ", ".join(f"{n} {next(iter(colours[k]))}" for k, n in enumerate(words[1]))
 
 
@@ -217,7 +203,7 @@ def t_web():
     out, png = TMP / "web", TMP / "web.png"
     g = G[R["now"]]
     x = steps({"select": R["now"]}, {"set": {"field": "streams", "axis": 1, "index": 9, "grid_layout": "1x2"}},
-              {"set": {"grid_toggle": True}, "dump": True}, {"set": {"grid_preset": "web_definitions"}, "dump": True}, {"grab": str(png)}, *saved(out),
+              {"set": {"grid_toggle": True}, "dump": True}, {"set": {"grid_preset": "web_definitions"}, "dump": True}, {"grab": str(png)}, to(out),
               {"save_info": True}, {"hover": [300, 40]}, {"dump": True}, {"set": {"index": 13}, "dump": True}, {"state": 1},
               {"select": R["curved"]}, {"dump": True}, {"set": {"grid_preset": ""}, "dump": True})
     before, on, at, moved, three, after = dumps(x)
@@ -241,7 +227,7 @@ def t_web():
     part = np.array([sum((a == c).sum() for a in v[1:]) for c in range(4)])
     assert (seen > 1000).all() and np.abs(seen / seen.sum() - part / part.sum()).max() < 0.1, (seen, part)           # on the window
     assert f["title"].startswith("Pair-Dark · z = 0.00"), f["title"]
-    alike(out, "web")
+    drawn(out, "web")
     stem = next(e["stem"] for e in x if "stem" in e)
     assert "cosmic-web-definitions" in stem and "Pair-Dark" in stem, stem
     # the caustic class's panel under the mouse
@@ -322,7 +308,7 @@ def t_twins():
     """Twins at equal growth: which output it finds, and the two difference panels."""
     from scipy.ndimage import gaussian_filter
     out = TMP / "twins"
-    x = steps({"select": R["now"]}, {"set": {"axis": 0, "index": 5, "grid_preset": "equal_growth"}, "dump": True}, *saved(out),
+    x = steps({"select": R["now"]}, {"set": {"axis": 0, "index": 5, "grid_preset": "equal_growth"}, "dump": True}, to(out),
               {"save_info": True}, {"hover": [2 * 264 + 100, 60], "dump": True}, {"hover": [2 * 264 + 100, 264 + 60], "dump": True})
     on, ratio_at, fold_at = dumps(x)
     assert on["presets"]["on"] == "equal_growth", on["presets"]["grid"]
@@ -344,7 +330,7 @@ def t_twins():
     assert (p[0]["lo"], p[0]["hi"]) == (p[1]["lo"], p[1]["hi"]) and (p[3]["lo"], p[3]["hi"]) == (p[4]["lo"], p[4]["hi"]) == (0, 12), p[:2]
     bars = [(q["quantity"], q["bar_label_merged"]) for q in f["panels"]]
     assert bars[2][1] == "log₁₀ density ρ/ρ̄\nPair-NoDE / Pair-Dark" and len({q for q, _ in bars}) == 4 and f["title"].startswith("Linear growth equal within 0.1% · x = "), (bars, f["title"])
-    alike(out, "twins")
+    drawn(out, "twins")
     stem = next(e["stem"] for e in x if "stem" in e)
     assert "twins-at-equal-growth" in stem and "Pair-Dark" in stem, stem
     # under the mouse
@@ -418,5 +404,5 @@ def t_sizes():
 
 if __name__ == "__main__":
     for t in (t_names, t_web, t_web_state, t_new_session, t_again, t_stream_bars, t_twins, t_no_twin, t_twin_comes, t_sizes):
-        check(t.__name__, t)
+        (answers.check if t in (t_names, t_web, t_twins) else check)(t.__name__, t)
     raise SystemExit(summary())

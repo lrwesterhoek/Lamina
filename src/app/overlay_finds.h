@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "../analysis/free_later.h"
+#include "../analysis/base/free_later.h"
 
 namespace lamina::app {
 

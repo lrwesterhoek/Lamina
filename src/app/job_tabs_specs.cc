@@ -14,10 +14,10 @@
 #include <QSpinBox>
 #include <QTableWidget>
 
-#include "../analysis/jobs_detail.h"
-#include "../analysis/launcher_text.h"
-#include "../analysis/tng_columns.h"
-#include "../analysis/util.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/jobs/launcher_text.h"
+#include "../analysis/grids/tng_columns.h"
+#include "../analysis/base/util.h"
 #include "folders.h"
 #include "job_tabs.h"
 #include "new_methods_ui.h"

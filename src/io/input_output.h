@@ -247,10 +247,7 @@ void openInputBinaryFile(std::fstream & inputFile,
     inputFile.open( temp, std::ios::in | std::ios::binary );
     
     if ( not inputFile.is_open() )
-    {
-        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for reading! The program ended unsuccessfully!\n";
-        exit( EXIT_FAILURE );
-    }
+        throwError( "The file '", fileName, "' could not be opened for reading!" );
 }
 // Opens a binary file for output, exiting on failure; returns the path that it is written under.
 std::string openOutputBinaryFile(std::fstream & outputFile,
@@ -266,10 +263,7 @@ std::string openOutputBinaryFile(std::fstream & outputFile,
     }
     
     if ( not outputFile.is_open() )
-    {
-        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for writing! The program ended unsuccessfully!\n";
-        exit( EXIT_FAILURE );
-    }
+        throwError( "The file '", fileName, "' could not be opened for writing!" );
     return path;
 }
 // Opens a text file for input, exiting on failure.
@@ -280,14 +274,11 @@ void openInputTextFile(std::fstream & inputFile,
     inputFile.open( temp, std::ios::in );
     
     if ( not inputFile.is_open() )
-    {
-        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for reading! The program ended unsuccessfully!\n";
-        exit( EXIT_FAILURE );
-    }
+        throwError( "The file '", fileName, "' could not be opened for reading!" );
 }
 // Opens a text file for output, exiting on failure; returns the path that it is written under.
 std::string openOutputTextFile(std::fstream & outputFile,
-                               std::string & fileName)
+                               std::string const & fileName)
 {
     // the write phase stages every output as '<file>.part.<pid>' (or in the rescue folder): output_staging.h
     std::string path = outputStagePath( fileName );
@@ -299,10 +290,7 @@ std::string openOutputTextFile(std::fstream & outputFile,
     }
     
     if ( not outputFile.is_open() )
-    {
-        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for writing! The program ended unsuccessfully!\n";
-        exit( EXIT_FAILURE );
-    }
+        throwError( "The file '", fileName, "' could not be opened for writing!" );
     return path;
 }
 

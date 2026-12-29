@@ -29,13 +29,11 @@
 #define GRID_DEPOSIT_ENGINE_H
 
 /* Shared regular-grid mass-assignment engine for the CIC / TSC / PCS methods. Each method supplies a kernel policy:
-   STENCIL (cells per dimension), PAD_CELLS (kernel reach, sets the outer selection box), CELL_OFFSET, name(),
-   interiorWeights() and boundaryCells(). Every boundaryCells() is the interior stencil clipped to the grid
-   (clipStencil): hand-written edge cases give negative weights or overflow a grid one cell thick.
+   STENCIL (cells per dimension), PAD_CELLS (kernel reach, sets the outer selection box), CELL_OFFSET, name() and
+   interiorWeights(). At the grid's edge the same stencil is clipped to it.
    The loop nesting and accumulation order are part of the contract: they decide the outputs' last bits. */
 
 #include <vector>
-#include <list>
 #include <string>
 #include <cmath>
 
@@ -48,27 +46,6 @@
 #include "elapsed_time.h"
 
 
-// A boundary particle's stencil clipped to the grid: the cells tempInt-1 .. tempInt+S-2 that lie in
-// [0, nGridJ), with their interior weights, in stencil order (the interior path's accumulation order).
-template <typename Kernel>
-inline void clipStencil( int tempInt, Real temp, size_t nGridJ, int cell[], Real weight[], int &cellCount )
-{
-    Real allWeights[Kernel::STENCIL];
-    Kernel::interiorWeights( temp, allWeights );
-    cellCount = 0;
-    for (int k=0; k<Kernel::STENCIL; ++k)
-    {
-        int const c = tempInt - 1 + k;
-        if ( c >= 0 and c < int(nGridJ) )
-        {
-            cell[cellCount] = c;
-            weight[cellCount] = allWeights[k];
-            ++cellCount;
-        }
-    }
-}
-
-
 // Scatters each particle's mass and momentum via the kernel, then divides momentum by cell
 // mass for velocity and normalizes density to the background mean.
 template <typename Kernel>
@@ -76,7 +53,6 @@ void gridDeposit_regular_grid(std::vector<Particle_data> &particles,
                               User_options &userOptions,
                               Quantities *q)
 {
-    typedef std::vector<Particle_data>::iterator vecIt;
     int const S = Kernel::STENCIL;
 
     size_t const *nGrid = &(userOptions.gridSize[0]);
@@ -90,7 +66,7 @@ void gridDeposit_regular_grid(std::vector<Particle_data> &particles,
     size_t reserveSize = 1;
     for (int d=0; d<NO_DIM; ++d) reserveSize *= nGrid[d];
     q->density.assign( reserveSize, Real(0.) );
-    q->velocity.assign( reserveSize, Pvector<Real,noVelComp>::zero() );
+    if ( userOptions.aField.velocity ) q->velocity.assign( reserveSize, Pvector<Real,noVelComp>::zero() );
 
 
     // grid spacing, plus inner/outer boxes selecting particles that contribute to the region
@@ -110,84 +86,40 @@ void gridDeposit_regular_grid(std::vector<Particle_data> &particles,
     innerBox.addPadding( innerPadding );  // the contribution of particles in this box is limited to the region of interest
 
 
-    // inner particles contribute only inside the region; outer ones also outside, so cell validity is checked
-    std::list< vecIt > innerParticles, outerParticles;
-    for (vecIt it=particles.begin(); it!=particles.end(); ++it)
-        if ( innerBox.isParticleInBox(*it) )
-            innerParticles.push_back( it );
-        else if ( outerBox.isParticleInBox(*it) )
-            outerParticles.push_back( it );
-
-
-
-    for (typename std::list< vecIt >::iterator it=innerParticles.begin(); it!=innerParticles.end(); ++it)
+    auto const scatter = [&](Particle_data &p)
     {
-        int cell[NO_DIM][Kernel::STENCIL];    // grid coords of the cells the particle contributes to
-        Real weight[NO_DIM][Kernel::STENCIL]; // weight per contributing cell
+        int cell[NO_DIM][S], count[NO_DIM];     // the cells of the grid that the particle reaches along each axis ...
+        Real weight[NO_DIM][S];                 // ... and their weights
         for (int j=0; j<NO_DIM; ++j)
         {
-            Real temp = ( (*it)->position(j) - box[2*j] ) / dx[j] - Real(Kernel::CELL_OFFSET);
-            cell[j][0] = int(std::floor( temp )) - 1;
-            for (int k=1; k<S; ++k)
-                cell[j][k] = cell[j][k-1] + 1;
-
-            temp -= cell[j][1] + 0.5; // distance of particle from the center of its host cell
-
-            Kernel::interiorWeights( temp, weight[j] );
+            Real temp = ( p.position(j) - box[2*j] ) / dx[j] - Real(Kernel::CELL_OFFSET);
+            int const host = int(std::floor( temp ));
+            temp -= host + 0.5;                 // distance of particle from the center of its host cell
+            Real all[S];
+            Kernel::interiorWeights( temp, all );
+            count[j] = 0;
+            for (int k=0; k<S; ++k)
+                if ( int const c = host - 1 + k; c >= 0 and c < int(nGrid[j]) )
+                {
+                    cell[j][count[j]] = c;
+                    weight[j][count[j]++] = all[k];
+                }
+            if ( count[j] == 0 ) return;
         }
-
-        // scatter the particle's contribution to its neighboring cells
+        for (int ni[NO_DIM] = {}; ni[0] < count[0]; )
         {
-            size_t noNeighbors = 1;
-            for (int d=0; d<NO_DIM; ++d) noNeighbors *= S;
-            for (size_t n=0; n<noNeighbors; ++n)
-            {
-                int ni[NO_DIM]; size_t rem = n;
-                for (int d=NO_DIM-1; d>=0; --d) { ni[d] = rem % S; rem /= S; }
-                // size_t: an int32 flat index overflows above ~1290^3 cells (2^31)
-                size_t index = 0;
-                Real result = (*it)->weight();
-                for (int d=0; d<NO_DIM; ++d) { index = index * size_t(nGrid[d]) + size_t(cell[d][ni[d]]); result *= weight[d][ni[d]]; }
-                q->density[index] += result;
-                q->velocity[index] += (*it)->velocity() * result;
-            }
+            size_t index = 0;
+            Real result = p.weight();
+            for (int d=0; d<NO_DIM; ++d) { index = index * nGrid[d] + size_t(cell[d][ni[d]]); result *= weight[d][ni[d]]; }
+            q->density[index] += result;
+            if ( userOptions.aField.velocity ) q->velocity[index] += p.velocity() * result;
+            int d = NO_DIM-1;
+            for (++ni[d]; d > 0 and ni[d] == count[d]; ++ni[--d]) ni[d] = 0;
         }
-    }
-
-
-    // boundary particles: only valid (in-grid) cells get a contribution
-    for (typename std::list< vecIt >::iterator it=outerParticles.begin(); it!=outerParticles.end(); ++it)
-    {
-        int cell[NO_DIM][Kernel::STENCIL];    // grid coords of the cells the particle contributes to
-        int cellCount[NO_DIM];  // number of valid cells per dimension
-        for (int i=0; i<NO_DIM; ++i) cellCount[i] = 0;
-        Real weight[NO_DIM][Kernel::STENCIL]; // weight per contributing cell
-        for (int j=0; j<NO_DIM; ++j)
-        {
-            Real temp = ( (*it)->position(j) - box[2*j] ) / dx[j] - Real(Kernel::CELL_OFFSET);
-            int tempInt = int(std::floor( temp ));
-            temp -= tempInt + 0.5; // distance of particle from the center of its host cell
-
-            Kernel::boundaryCells( tempInt, temp, nGrid[j], j, cell[j], weight[j], cellCount[j] );
-        }
-
-        // scatter the particle's contribution to its valid neighboring cells
-        {
-            int totalCount = 1;
-            for (int d=0; d<NO_DIM; ++d) totalCount *= cellCount[d];
-            for (int n=0; n<totalCount; ++n)
-            {
-                int ni[NO_DIM]; int rem = n;
-                for (int d=NO_DIM-1; d>=0; --d) { ni[d] = rem % cellCount[d]; rem /= cellCount[d]; }
-                // size_t: an int32 flat index overflows above ~1290^3 cells (2^31)
-                size_t index = 0;
-                Real result = (*it)->weight();
-                for (int d=0; d<NO_DIM; ++d) { index = index * size_t(nGrid[d]) + size_t(cell[d][ni[d]]); result *= weight[d][ni[d]]; }
-                q->density[index] += result;
-                q->velocity[index] += (*it)->velocity() * result;
-            }
-        }
-    }
+    };
+    // first the particles whose whole stencil lies in the grid, then those at its edges: the order decides the last digits
+    for (Particle_data &p : particles) if ( innerBox.isParticleInBox( p ) ) scatter( p );
+    for (Particle_data &p : particles) if ( not innerBox.isParticleInBox( p ) and outerBox.isParticleInBox( p ) ) scatter( p );
 
 
     // convert accumulated momentum to velocity by dividing by cell mass
@@ -199,8 +131,6 @@ void gridDeposit_regular_grid(std::vector<Particle_data> &particles,
             else
                 q->velocity[i] = Pvector<Real,noVelComp>::zero();
     }
-    else
-        q->velocity.clear();
 
     // normalize the density to the average background density
     if ( userOptions.aField.density )

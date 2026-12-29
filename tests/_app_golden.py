@@ -1,9 +1,8 @@
 """What the app says: its windows, menus and messages as golden files, tests/golden/app/<suite>.json, one text a line.
 
-The app's texts and layout are its own: they are compared with these files, never with the frozen Python launcher (what
-reaches a run is, with that: tests/_reference_patches.py). A suite with such texts makes one AppGolden and checks them in
-functions of their own (words.check): keys say where a text is ('Grids tab, fresh'), the lines stand in the order of the
-screen, and a second state of a screen holds only the lines in which it differs from the first ('beside').
+A suite with such texts makes one AppGolden and checks them in functions of their own (words.check): keys say where a text is
+('Grids tab, fresh'), the lines stand in the order of the screen, and a second state of a screen holds only the lines in which
+it differs from the first ('beside'). What reaches a run (commands, settings, numbers) stands in _answers.py's files.
 
     python3 tests/<suite>.py --write        writes the suite's file again (and runs nothing else of the suite)
     tests/write_app_golden.sh [suite ...]   ... for all of them
@@ -19,6 +18,7 @@ import os
 import re
 import shutil
 import site
+import subprocess
 import sys
 from pathlib import Path
 
@@ -37,11 +37,11 @@ LOGS = ((r" \(limited: this job's [^()]*\)", ""),)
 
 
 class AppGolden:
-    def __init__(self, suite, tmp, subs=(), mask=(), alike=()):
+    def __init__(self, suite, tmp, subs=(), mask=(), alike=(), folder=FOLDER, ending=".json"):
         """subs: more (literal, token) to write; mask: (pattern, token); alike: names that make no other kind of message."""
-        self.path = FOLDER / f"{suite}.json"
+        self.path = folder / (suite + ending)
         self.suite, self.write, self.tmp = suite, _harness.WRITE, Path(tmp)
-        self.want = json.loads(self.path.read_text("utf-8")) if self.path.is_file() else {}
+        self.want = self.read()
         self.got, self.full, self.skipped, self.alike = {}, {}, False, list(alike)
         lits = [(tmp, "<TMP>"), (os.path.realpath(tmp), "<TMP>"), (REPO, "<REPO>"), (os.path.realpath(REPO), "<REPO>"),
                 (sys.executable, "<PYTHON>"), (Path.home(), "~"), (Path(tmp) / HOME, "~"), *subs]
@@ -49,6 +49,12 @@ class AppGolden:
         self.subs = [(re.compile(r"(?<![\w>.-])" + re.escape(a) + r"(?![\w-])"), t) for a, t in lits]
         self.mask = [(re.compile(a), b) for a, b in ((r"<TMP>(?:/[\w ]+)*/plain bin/python3", "<PYTHON>"), *LOGS, *mask)]
         _harness.AT_END.append(self.finish)
+
+    def read(self):
+        return json.loads(self.path.read_text("utf-8")) if self.path.is_file() else {}
+
+    def dump(self, out):
+        self.path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", "utf-8")
 
     def check(self, name, fn, windows=WINDOWS, **kw):
         """A check of this file's texts (the only ones that run under --write). windows=None: one that holds more than texts,
@@ -101,11 +107,11 @@ class AppGolden:
     def finish(self):
         """At the end of the suite: the file written (--write), or a text in it that nothing says any more reported."""
         left = [k for k in self.want if k not in self.got]
-        whole = not self.skipped and not _harness.FAIL
+        whole = not self.skipped and not _harness.FAIL and not _harness.ONLY
         if self.write:
             out = {**({} if whole else self.want), **self.got}
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", "utf-8")
+            self.dump(out)
             print(f"        written: {self.path.relative_to(REPO)}, {len(self.got)} texts and screens")
         elif left and whole and self.got:
             _harness.check_ok(f"no text in {self.path.name} that no check says", False, f"{left[:5]}; {self.how()}")
@@ -120,7 +126,7 @@ def kind_of(text, alike=()):
 
 
 def plain_home(tmp):
-    """An empty home folder for the suite itself, for the references that it runs and for the app alike: before anything asks
+    """An empty home folder for the suite itself, for the Python that it runs and for the app alike: before anything asks
     for Path.home()."""
     if sys.platform == "win32":
         return
@@ -162,6 +168,16 @@ def plain_env(tmp, pids=(), **more):
     return {**env, **{k: str(v) for k, v in more.items()}}
 
 
+def draw_figure(tmp, folder, out, **env):
+    """A saved figure's folder drawn by the app into 'out': what it says of it."""
+    app = os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app"
+    p = subprocess.run([str(app), "--draw-figure", str(folder), str(out)], capture_output=True, text=True, timeout=300, env=plain_env(tmp, **env))
+    assert p.stdout, p.stderr[-2000:]
+    said = json.loads(p.stdout)
+    assert said["status"] == "written", said
+    return said
+
+
 def only_programs(tmp, pids):
     """The PATH on which pgrep finds these of DTFE's programs only."""
     if sys.platform == "win32":
@@ -182,9 +198,9 @@ def _plain_bin(tmp, pids):
     return d
 
 
-def plain_repo(tmp):
-    """This repository: links to all of it but the object folders, every program there."""
-    repo = REPO if sys.platform == "win32" else Path(tmp) / "plain repo"
+def plain_repo(tmp, tbb=False):
+    """This repository: links to all of it but the object folders, every program there; tbb: built with it."""
+    repo = REPO if sys.platform == "win32" else Path(tmp) / ("tbb repo" if tbb else "plain repo")
     if repo.is_dir():
         return repo
     repo.mkdir(parents=True)
@@ -199,6 +215,8 @@ def plain_repo(tmp):
             else:
                 (repo / (name + tail)).touch()
             Path(str(obj) + sub).mkdir()
+            if tbb:
+                Path(str(obj) + sub, ".tbb_1").touch()
     return repo
 
 

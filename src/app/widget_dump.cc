@@ -1,6 +1,7 @@
 // A widget tree as JSON (widget_dump.h).
 #include "widget_dump.h"
 
+#include "sign_text.h"
 #include "widgets.h"
 
 #include <algorithm>
@@ -140,7 +141,7 @@ json::object dump_widget(const QWidget* w) {
         o["kind"] = "label";
         // (a label that cuts its text to its width: the whole text, which is its tooltip only where it is cut)
         const auto* cut = dynamic_cast<const ElidedLabel*>(lab);
-        o["text"] = str(cut ? cut->full_text() : lab->text());
+        o["text"] = str(cut ? cut->full_text() : said(lab));
         if (cut && cut->toolTip() == cut->full_text()) o["tip"] = "";
         o["wrap"] = lab->wordWrap();
         return o;

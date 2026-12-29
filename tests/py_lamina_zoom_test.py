@@ -1,4 +1,4 @@
-"""lamina zoom (src/analysis/{tool_zoom,zoom_ics,halo_so,treepm_run}.cc) on a small twin made here in numpy: 32^3
+"""lamina zoom (src/analysis/{tools/tool_zoom,sim/zoom_ics,halos/halo_so,sim/treepm_run}.cc) on a small twin made here in numpy: 32^3
 particles whose displacements are a sum of plane waves, evolved by 'lamina twin --code tree'.
   * the cluster list: the mass and radius of its first entries against a count of the particles around their centres.
   * the initial conditions: every fine lattice site in exactly one particle, the mass whole, each particle as large as

@@ -21,10 +21,6 @@ AGAINST = (("formation", {"z_form": None}, "median formation redshift", None),
 
 # ---------------------------------------------------------------------------------------------------------- labels
 
-def _names(t, key):
-    return [x.decode() if isinstance(x, bytes) else str(x) for x in t[key]]
-
-
 def _x_centres(t):
     e = np.asarray(t["x_edges"], float)
     last = e[-1] + (e[-1] - e[-2] if len(e) > 1 else 1.0)
@@ -40,7 +36,7 @@ def _xlabel(t) -> str:
 def plot_against(t, where, path, which):
     """'<path>_<formation|accretion|mergers|fixed_mass_ranks|fixed_mass_mergers>.png': per mass row against r / R_v
     (which 'x') or the web class; at fixed mass over all halos."""
-    names = _names(t, "stat_names")
+    names = lamina.names(t, "stat_names")
     key = "stat_x" if which == "x" else "stat_web"
     if key not in t:
         return False
@@ -67,7 +63,7 @@ def plot_against(t, where, path, which):
             style.level(ax, x=1)
             ax.set_xlabel(_xlabel(t))
         else:
-            ax.set_xticks(xs, _names(t, "web_names"))
+            ax.set_xticks(xs, lamina.names(t, "web_names"))
             ax.set(xlabel="environment", xlim=(-0.5, 3.5))
         ax.set_ylabel(ylabel)
         style.finish(fig, ax, style.part(path, name), "halo assembly", *where)
@@ -83,7 +79,7 @@ def plot_histories(t, where, path):
     sets = [("rv", t["mah_x"][-1], [f"{a:g} – {b:g} $R_v$" if np.isfinite(b) else f"beyond {a:g} $R_v$" for a, b in zip(e, hi)],
              "distance to a void")]
     if "mah_web" in t:
-        sets.append(("web", t["mah_web"][-1], _names(t, "web_names"), None))
+        sets.append(("web", t["mah_web"][-1], lamina.names(t, "web_names"), None))
     for name, histories, labels, legend_title in sets:
         fig, ax = style.line_figure()
         for h, label, color in zip(histories, labels, style.shades(len(labels))):
@@ -133,7 +129,7 @@ def plot_halos(t, where, path):
 
 
 def summary(t) -> str:
-    names = _names(t, "stat_names")
+    names = lamina.names(t, "stat_names")
     st = t["stat_x"][-1]
     xs, hi = _x_centres(t)
     e = np.asarray(t["x_edges"], float)

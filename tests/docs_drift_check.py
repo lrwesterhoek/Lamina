@@ -12,7 +12,7 @@ drivers read must be documented somewhere a user looks.
      getenv read or macro test (env_reads); a comment, an 'unset', a pop, an assignment or a string that only
      names the variable is no read;
   C) the drivers' knob table (KNOB_DOC, docs/tng.md): each knob it names is read by the code (B's reads), and
-     where the table gives a plain value as the default it equals lamina run's (src/analysis/tool_run.cc, the
+     where the table gives a plain value as the default it equals lamina run's (src/analysis/tools/tool_run.cc, the
      drivers the scripts hand over to: its 'envd("VAR", "default")' reads, run ps's before run dtfe's);
   D) the other way round: every knob lamina run reads (its env / envd / getenv names, the system's own aside), and
      every LAMINA_* variable that scripts/config.sh or python/dtfelib/config.py reads, is named in one of the
@@ -29,6 +29,9 @@ drivers read must be documented somewhere a user looks.
   H) the cache folders' limits that docs/output-files.md gives are the code's (CAPS);
   I) every LAMINA_* variable the programs read from the environment (src/) is named in a document or a test: a switch that
      neither knows is dead or untested (UNTOLD: those left, each with its reason).
+  J) the programs' own variables (LAMINA_*, DTFE_*) are read through src/env_knobs.h's helpers only, so that one rule holds
+     for each: an empty value is an unset one, and 0, false, no and off are off;
+  K) the Python files (name.py) and their own functions (name._function) that the comments of src/ name are in the tree.
 The synthetic half (S) feeds the same functions a made-up document with known drift, so a checker that stopped
 finding anything fails too. Standard library only (runs under any python3 >= 3.10, no numpy).
 
@@ -42,9 +45,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ("README.md",) + tuple(sorted(str(p.relative_to(ROOT)) for p in (ROOT / "docs").glob("*.md")))
 KNOB_DOC = "docs/tng.md"                            # the document that holds the drivers' knob table (rule C)
-RUN_TOOL = "src/analysis/tool_run.cc"              # lamina run: the drivers' knobs and defaults (rules C and D)
+RUN_TOOL = "src/analysis/tools/tool_run.cc"              # lamina run: the drivers' knobs and defaults (rules C and D)
 NOT_KNOBS = {"HOME", "PWD", "TMPDIR"}                # the system's variables lamina run reads: no driver knob
 UNTOLD = {"LAMINA_MESH_THIN"}                       # (rule I) a cut of the sheet's flat tetrahedra, still to be decided on
+FOREIGN_PYTHON = {"markers", "_get_layout", "_get_wrapped_text", "_h_arrows", "splashback"}   # (rule K) matplotlib's, Colossus's
 SKIP_PARTS = {"tmp", "cache", "__pycache__", "figures", "reference"}
 CODE = ("src/**/*.cc", "src/**/*.cpp", "src/**/*.h", "src/**/*.hpp", "src/**/*.metal", "scripts/**/*.sh",
         "scripts/**/*.sbatch", "python/**/*.py", "Makefile", "metal/**/*.cpp")
@@ -55,14 +59,10 @@ TESTS = ("tests/**/*.py", "tests/**/*.sh")
 FLAG_RE = re.compile(r"(?<![\w-])--[A-Za-z][A-Za-z0-9_-]*[A-Za-z0-9]")
 LAMINA_RE = re.compile(r"\bLAMINA_[A-Z0-9_]*[A-Z0-9]\b")
 
-# flags of other programs the docs quote (xcode-select's, python -m venv's), and the one binary option kept in camelCase
-# on purpose: its 'redshiftSpace=' line is in every tessellation cache and globals record, whose text a later run
-# compares verbatim
-# other programs' options the docs name: pip's, the AppImage runtime's, Apple's notarytool
+# other programs' options the docs name: xcode-select's, python -m venv's, pip's, the AppImage runtime's, Apple's notarytool
 FOREIGN = {"--install", "--system-site-packages", "--appimage-extract-and-run", "--wait",
            "--ntasks", "--cpus-per-task", "--mpi"}   # (the last three: Slurm's sbatch and srun, in docs/cluster.md)
-KEPT_CAMEL = {"redshiftSpace"}
-CAPS = {"tables": "src/analysis/void_tables.cc", "skeleton": "src/analysis/caustic_skeleton.cc"}     # (their kDiskCap)
+CAPS = {"tables": "src/analysis/voids/void_tables.cc", "skeleton": "src/analysis/explore/caustic_skeleton.cc"}     # (their kDiskCap)
 CPP = (".cc", ".cpp", ".h", ".hpp", ".metal")
 
 passed = failed = skipped = 0
@@ -130,9 +130,9 @@ def shell_arms(code):
 
 def declared_flags(texts):
     """Every option name the code DECLARES: an entry of the binaries' option table (src/user_options.cc and
-    ./lamina's: src/analysis/lamina_main.cc, void_source.cc (what the commands with a void catalogue share) and its
+    ./lamina's: src/analysis/tools/lamina_main.cc, void_source.cc (what the commands with a void catalogue share) and its
     tool_*.cc, a line '("grid,g", ...)': the names have no dashes there), a test of an argument in those parsers
-    ('first == "--version"' in lamina's, 'argv[1]) == "--options-json"' of every command in src/analysis/cli.h,
+    ('first == "--version"' in lamina's, 'argv[1]) == "--options-json"' of every command in src/analysis/base/cli.h,
     'strcmp(argv[i], "--version")' in the binaries' src/main.cpp), lamina-app's (src/app/app_main.cc:
     'a == "--setup"'), a script's case arm (shell_arms), a python parser's names
     (the literal names before the first keyword of an add_argument / add_list_arg / add_*_arg call, make_parser's
@@ -142,10 +142,10 @@ def declared_flags(texts):
     flags = set()
     for name, text in texts:
         code = code_lines(name, text)
-        if name.endswith(("user_options.cc", "analysis/lamina_main.cc", "analysis/void_source.cc")) or re.search(r"analysis/tool_\w+\.cc$", name):
+        if name.endswith(("user_options.cc", "analysis/tools/lamina_main.cc", "analysis/voids/void_source.cc")) or re.search(r"analysis/\w+/tool_\w+\.cc$", name):
             flags.update("--" + m for m in re.findall(r'^\s*\(\s*"([A-Za-z][\w-]*)(?:,\w)?"\s*,', code, re.M))
             flags.update(re.findall(r'\b(?:first|a\[i\])\s*==\s*"(--[A-Za-z][\w-]*)"', code))
-        elif name.endswith("analysis/cli.h"):
+        elif name.endswith("analysis/base/cli.h"):
             flags.update(re.findall(r'\bargv\[1\]\)\s*==\s*"(--[A-Za-z][\w-]*)"', code))
         elif name == "src/main.cpp":                    # the binaries' early '--version' / '--help' tests
             flags.update(re.findall(r'\bstrcmp\(\s*argv\[\w+\]\s*,\s*"(--[A-Za-z][\w-]*)"\s*\)\s*==\s*0', code))
@@ -183,7 +183,7 @@ def env_reads(texts):
             via_const.update(re.findall(r"\b(?:environ|env)(?:\.get\(|\[)\s*([A-Z][A-Z0-9_]*)\b(?!\s*\]\s*=(?!=))",
                                         code))
         elif name.endswith(CPP):
-            names.update(re.findall(r"""\b(?:Env::\w+|getenv)\(\s*\{?\s*"([A-Za-z_]\w*)\"""", code))
+            names.update(re.findall(r"""\b(?:Env::\w+|q?getenv|qEnvironmentVariable\w*)\(\s*\{?\s*"([A-Za-z_]\w*)\"""", code))
             names.update(re.findall(r"^\s*#\s*ifn?def\s+(\w+)", code, re.M))
             names.update(re.findall(r"\bdefined\s*\(\s*(\w+)\s*\)", code))
             consts.update(re.findall(r"""\b(\w+)\s*=\s*"([A-Za-z_]\w*)"\s*;""", code))
@@ -204,6 +204,25 @@ def env_reads(texts):
                 wrappers.add(fn)
                 grown = True
     return names | {consts[c] for c in via_const if c in consts} | {v for f, v in calls if f in wrappers}
+
+
+def bare_reads(texts):
+    """["file: name"] of the programs' own variables (LAMINA_*, DTFE_*) that C++ reads by getenv itself or Qt's
+    functions, not by Env::."""
+    return [f"{name}: {v}" for name, text in texts if name.endswith(CPP)
+            for v in re.findall(r"""\b(?:q?getenv|qEnvironmentVariable\w*)\(\s*"((?:LAMINA|DTFE)_\w+)\"""", code_lines(name, text))]
+
+
+def gone_python(texts, there):
+    """["file: name"] of the Python files (name.py) and of their own functions (name._function) that comments of C++ name
+    and that are none of 'there', the names of the files and functions in the tree."""
+    out = []
+    for name, text in texts:
+        if name.endswith(CPP):
+            said = "\n".join(re.findall(r"//.*|^\s*(?:/\*|\*).*$", text, re.M))
+            out += [f"{name}: {m[0]}" for m in re.finditer(r"\b([A-Za-z_]\w*)\.(?:py\b|(_[a-z]\w*))", said)
+                    if (m[2] or m[1]) not in there]
+    return out
 
 
 def assigned_knobs(text):
@@ -239,7 +258,7 @@ def help_names(text):
 def help_style(full, short, standard):
     """[problem] of one binary's help: a visible name with a capital or a '_'; a 'ps-' name in standard DTFE's help
     (standard=True); a '-h' name the '--full-help' lacks."""
-    out = [f"--{n}: a capital or '_'" for n in sorted(full | short) if re.search(r"[A-Z_]", n) and n not in KEPT_CAMEL]
+    out = [f"--{n}: a capital or '_'" for n in sorted(full | short) if re.search(r"[A-Z_]", n)]
     if standard:
         out += [f"--{n}: 'ps-' in standard DTFE" for n in sorted(full | short) if n.startswith("ps-")]
     out += [f"--{n}: in -h, not in --full-help" for n in sorted(short - full)]
@@ -418,6 +437,14 @@ def main():
     check(len(read_there) > 100 and miss == UNTOLD, f"{len(read_there)} LAMINA_* variables of src/, each in a document or a test"
           + (f" -- in none: {' '.join(sorted(miss - UNTOLD))}" if miss - UNTOLD else "")
           + (f" -- told after all, or gone: {' '.join(sorted(UNTOLD - miss))}" if UNTOLD - miss else ""))
+    print("(J) one rule for every variable of the programs")
+    direct = bare_reads(texts)
+    check(not direct, "each is read through env_knobs.h" + (f" -- by getenv itself: {'; '.join(direct)}" if direct else ""))
+    print("(K) comments name what is there")
+    python = [p for folder in ("python", "scripts", "tests") for p in (ROOT / folder).rglob("*.py")]
+    there = {p.stem for p in python} | {f for p in python for f in re.findall(r"\bdef (_\w+)", p.read_text(errors="replace"))} | FOREIGN_PYTHON
+    gone = gone_python(texts, there)
+    check(not gone, "every Python file and function that a comment of src/ names is in the tree" + (f" -- gone: {'; '.join(gone)}" if gone else ""))
     print("(S) the checker itself finds planted drift (synthetic)")
     fake = ("x\n| knob (environment) | meaning | default |\n|---|---|---|\n"
             "| `GRID_SIZE` (or `-g`) | cells | 512 (`config.sh`) |\n"
@@ -485,6 +512,13 @@ def main():
           f"and make tests; a comment, an 'unset', a pop, an assignment or a string is none, so a document or the "
           f"knob table naming a variable nothing reads fails, and a document's own shell variable is left out "
           f"({sorted(want - reads)} {unread(assigned_knobs(doc), reads)} {gone_knobs})")
+    bare = bare_reads([("src/a.cc", 'if (std::getenv("LAMINA_BARE")) return;  // off\n// getenv("LAMINA_TOLD")\nEnv::flag("LAMINA_RULE");\n'),
+                       ("src/app/c.cc", 'const bool on = qEnvironmentVariableIsSet("LAMINA_QT");\n'),
+                       ("python/b.py", 'os.getenv("LAMINA_PYTHON")\n')])
+    check(bare == ["src/a.cc: LAMINA_BARE", "src/app/c.cc: LAMINA_QT"],
+          f"(J) a bare getenv or Qt read of a program's own variable is found, a comment's is not ({bare})")
+    gone = gone_python([("src/a.cc", 'int a;   // as old.py does (old._rule), io.py too (io._rows)\nauto s = "old.py";\n/* gone.py */\n')], {"io", "_rows"})
+    check(gone == ["src/a.cc: old.py", "src/a.cc: old._rule", "src/a.cc: gone.py"], f"(K) a comment's Python file that is not there is found ({gone})")
     hs = help_style({"grid", "ps-x", "BoxSize"}, {"grid", "max_grid"}, True)
     check(len(hs) == 4 and help_names("  -g [ --grid ] arg   x\n  --box arg   y\n        --not-an-entry\n") == {"grid", "box"},
           f"the help rules catch a capital, a '_', a 'ps-' name in standard DTFE and a '-h' name missing from --full-help ({hs})")

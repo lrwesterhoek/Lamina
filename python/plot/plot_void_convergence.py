@@ -26,8 +26,7 @@ PER_VOLUME = 1.0e6                   # densities per (100 Mpc)^3
 
 def set_name(method, prefix) -> str:
     """The grid set a run reads: the method for its own default grids ('ps_output.' / 'output.'), else
-    the prefix -- lagrangian.link_tag's and plot_void_population's name_tag rule. The output names carry it, so a
-    --prefix run never replaces the default set's figure, txt and npz."""
+    the prefix. The output names carry it, so a --prefix run never replaces the default set's figure, txt and npz."""
     default_prefix = {"ps": "ps_output.", "dtfe": "output."}
     if not prefix or str(prefix).rstrip(".") + "." == default_prefix.get(method):
         return method
@@ -41,7 +40,7 @@ def snap_near(ladder, ztab, z):
 
 
 def _match_of(t, pre) -> dict:
-    """convergence.match's dict from a 'lamina convergence' table's arrays under 'pre'."""
+    """The match void by void of a 'lamina convergence' table, its arrays under 'pre'."""
     m = {k: np.asarray(t[f"{pre}{k}"]) for k in ("ref", "test", "test_rows", "dist_mpc", "r_v_ref", "r_v_test",
                                                   "delta_ref", "delta_test")}
     m["mutual"] = np.asarray(t[f"{pre}mutual"]).astype(bool)
@@ -52,7 +51,7 @@ def _match_of(t, pre) -> dict:
 
 
 def _summary_of(t, pre) -> dict:
-    """convergence.match_summary's dict from the table."""
+    """The counts, shares and medians of that match."""
     s = {k: int(t[f"@{pre}{k}"]) for k in ("n_ref", "n_test", "n_matched", "n_mutual")}
     s.update({k: float(t[f"@{pre}{k}"]) for k in ("frac_ref_unmatched", "frac_test_unmatched", "offset_med_mpc",
                                                   "offset_med_sigma", "delta_diff_med")})

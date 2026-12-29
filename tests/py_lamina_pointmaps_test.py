@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina pointmaps (src/analysis/tool_pointmaps.cc) against dtfelib.io.PointPlane and
+"""Tests for ./lamina pointmaps (src/analysis/tools/tool_pointmaps.cc) against dtfelib.io.PointPlane and
 dtfelib.pointstack.PointStack (the Python readers the point-evaluated map scripts used before they only drew; kept as
 the reference), on synthetic '--sample-points' planes and slice stacks:
   * plane: every stored and derived field (|v|, sigma_3D, |sigma^2_ij|, divergence, shear, vorticity, |grad rho|) in

@@ -133,6 +133,7 @@ try
 
     // the progress sidecar, and the partial outputs a killed earlier run of this output name left behind
     runProgressInit( userOptions );
+    MESSAGE::atErrorEnd = [] { runProgressFinish(); gridCopies::place( false ); };      // (the copies that wait for the grids go too)
     if ( not userOptions.psServe and not userOptions.autoTuneReport and not userOptions.outputFilename.empty() )
     {
         outputStageCleanStale( userOptions.outputFilename );
@@ -377,11 +378,7 @@ try
             dropExtent( userOptions );
             runProgressFinish();
         }
-        else
-        {
-            runProgressPhase( "rescued" );
-            runProgressDisarm();   // returning from main runs the exit handler too, which would take this sidecar
-        }
+        else runProgressPhase( "rescued" );      // (its sidecar stays)
     }
     else runProgressFinish();
 
@@ -397,6 +394,8 @@ try
         std::cout << MESSAGE::cYellowD() << "   engine            : " << MESSAGE::cReset() << engineNote::engine() << "\n"
                   << MESSAGE::cYellowD() << "   machine           : " << MESSAGE::cReset()
                   << engineNote::machine( dtfeHardwareThreads(), autoTunePhysicalRAM() ) << "\n" << std::flush;
+        if ( std::string const &split = engineNote::notes().split; not split.empty() )       // (the short log has it at the top)
+            whole << MESSAGE::cYellowD() << "   partitions        : " << MESSAGE::cReset() << split << "\n" << MESSAGE::Flush;
 
         // ru_maxrss units differ by platform (bytes on macOS, kilobytes on Linux); convert to GB accordingly
         struct rusage ru;

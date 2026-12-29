@@ -14,9 +14,9 @@
 #include <QProcessEnvironment>
 #include <QPushButton>
 
-#include "../analysis/jobs_detail.h"
-#include "../analysis/machine.h"
-#include "../analysis/util.h"
+#include "../analysis/jobs/jobs_detail.h"
+#include "../analysis/runs/machine.h"
+#include "../analysis/base/util.h"
 #include "job_tabs.h"
 #include "run_panel.h"
 #include "widgets.h"
@@ -177,7 +177,7 @@ void JobTabs::check_pass_done(QProcess* proc, int code) {
     mc->proc = nullptr;
     const MemCheck::Pass pass = mc->current;
     std::map<int64_t, json::object> reports;
-    for (auto& [n, r] : jobs::parse_reports(mc->buf)) reports[n] = r;    // (a later report of a snapshot wins)
+    for (auto& [n, r] : runlog::parse_reports(mc->buf)) reports[n] = r;    // (a later report of a snapshot wins)
     json::object& results = mem_results[mc->key].as_object();
     std::vector<int64_t> over;
     bool any = false;
@@ -195,7 +195,7 @@ void JobTabs::check_pass_done(QProcess* proc, int code) {
         // its output into the log, which the status line points to; the last 200 lines are enough
         std::vector<std::string> lines;
         {
-            const std::string clean = jobs::strip_ansi(mc->buf);
+            const std::string clean = runlog::strip_ansi(mc->buf);
             size_t a = 0;
             while (a < clean.size()) {
                 size_t b = clean.find('\n', a);

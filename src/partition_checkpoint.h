@@ -341,7 +341,7 @@ struct Checkpointer
 
 inline Checkpointer &state()
 {
-    static Checkpointer &c = *new Checkpointer;   // (never freed: a partition may write one while another's error ends the run)
+    static Checkpointer c;
     return c;
 }
 

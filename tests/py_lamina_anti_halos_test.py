@@ -1,4 +1,4 @@
-"""lamina anti-halos (src/analysis/tool_antihalos.cc, fof.cc): a lattice twin against its mirror universe, on a mock
+"""lamina anti-halos (src/analysis/tools/tool_antihalos.cc, fof.cc): a lattice twin against its mirror universe, on a mock
 pair (one displacement field added to and taken from a 32^3 lattice) with NumPy and scipy's k-d tree as the reference.
   * halos: the friends-of-friends groups of the mirror (sizes, members through centres and masses) == the connected
     pairs of a periodic k-d tree, with a group across the box edge; particle order in the file does not matter.

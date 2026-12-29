@@ -1,69 +1,24 @@
-"""The jobs of the app (lamina job ..., the jobs its tabs read back) beside the frozen launcher's (tests/reference/gui).
-
-What reaches a run is held against the reference: settings, commands, environment, files, numbers, whether a job may start.
-What is only read (labels, checks, queue lines, tips) is the app's own: say_jobs keeps it in the suite's golden file.
-
-A setting that moves: the app may keep it in another tab, under another name or with another value than the reference.
-MOVED, VALUES and APP_ONLY below are the one place that says so; every suite that compares saved settings reads them. The
-suites go on handing both sides settings as the launcher saved them, which the app must be able to read for good."""
+"""The jobs of the app (lamina job ..., the jobs its tabs read back): what of a report reaches a run (settings, commands,
+environment, files, numbers, whether a job may start) is held against stored answers; what is only read (labels, checks, queue
+lines, tips) is kept in the suite's golden file (say_jobs). The jobs that stand beside the answers are settings as an earlier
+version saved them, which the app must be able to read for good."""
 import json
-import math
 import re
-from pathlib import Path
 
 from _app_golden import kind_of
 
-# (job, key) of the reference: the (job, key) of the app, or None for a setting that the app has no more
-MOVED = {(job, "favor"): None for job in ("grids", "pipeline", "custom")}
-# (job, key) of the reference: {its value there: the app's value}
-VALUES = {}
-# (job, key) that the app alone saves
-APP_ONLY = {("pipeline", "plan_nu"), ("plots", "smooth_mpc"), ("plots", "smooth_maps_mpc"), ("plots", "n_boot"), ("plots", "min_count"), ("plots", "seed"), ("plots", "redraw"),
-            ("grids", "tess_folder"), ("pipeline", "tess_folder"), ("grids", "keep_tess"), ("pipeline", "keep_tess"),
-            ("custom", "after_steps"), ("custom", "stream_twins"),
-            ("custom", "tess_folder"), ("custom", "keep_tess"), ("pipeline", "slice"), ("pipeline", "snapshots"), ("pipeline", "maps"),
-            ("data", "tng_fields")}
-# The figure sets' options (plots.options) are held one by one: those without a row in the app ("old" in its table) go with
-# the tab's own rows; a list of what is on disk starts with what is there, so a default is not compared.
-FIGURES = {s["key"]: s for s in json.loads((Path(__file__).resolve().parents[1] / "src/analysis/figure_sets.json").read_text("utf-8"))["sets"]}
-FROM_DISK = ("sims", "snapshot")
-APP_ENV = re.compile(r"\b(TESSELLATION_FOLDER|SNAPS)=('[^']*'|\S+) ")          # in a run's command
 # the Advanced settings that no row of the tabs offers any more: a saved job, a queued one and the command line keep them
 NO_ROW = ("face_gradient", "parallel_triangulation", "ordered_merge")
-# a key inside a setting is written 'advanced.precision'
-NESTED = ("advanced",)
-# the names of the jobs in the tabs' saved settings: the job kinds
-TABS = {"spec": "grids"}
-
 SAID = ("summary", "script", "advanced_text", "advanced_rows", "stack_estimate")
 CHECKS = ("problems", "stack_problems", "advanced_problems")
-STEPS = ("steps", "check_step")
-
-
-def same(a, b, path="", tol=1e-9):
-    """Equal JSON values: numbers within tol (relative), the rest exactly; the path of the first difference."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        assert a is b or a == b, (path, a, b)
-    elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        assert math.isclose(a, b, rel_tol=tol, abs_tol=tol), (path, a, b)
-    elif isinstance(a, dict) and isinstance(b, dict):
-        assert list(a) == list(b), (path, "keys", list(a), list(b))
-        for k in a:
-            same(a[k], b[k], f"{path}.{k}", tol)
-    elif isinstance(a, list) and isinstance(b, list):
-        assert len(a) == len(b), (path, "length", a, b)
-        for i, (x, y) in enumerate(zip(a, b)):
-            same(x, y, f"{path}[{i}]", tol)
-    else:
-        assert a == b, (path, a, b)
 
 
 # ------------------------------------------------------------------------------------------------------------ settings
 def as_the_tabs(jobs):
-    """Saved jobs {job: settings} as the app's tabs hold them, for the reference's window, and the folders of Settings that go
-    with them: one simulation for Grids, Plots and Data, the reference's one list of snapshots for the first two; one scratch
-    folder for all (the first job's that has one), no tessellation folder of a grid run's own; what Data gets is merged too;
-    no Advanced setting without a row (the samples of a cell: Sampled's); no dry run (the Run menu's, for one job)."""
+    """Saved jobs {job: settings} as the app's tabs hold them, and the folders of Settings that go with them: one simulation for
+    Grids, Plots and Data, one list of snapshots for the first two; one scratch folder for all (the first job's that has one), no
+    tessellation folder of a grid run's own; what Data gets is merged too; no Advanced setting without a row (the samples of a
+    cell: Sampled's); no dry run (the Run menu's, for one job)."""
     jobs = json.loads(json.dumps(jobs))
     runs = [jobs[k] for k in ("spec", "pipeline", "custom") if k in jobs]
     folders = {"scratch": next((d["scratch_dir"] for d in runs if d.get("scratch_dir")), "")}
@@ -88,7 +43,7 @@ SHARED = ("data_root", "grid", "fields", "quality", "run_mode", "caustics", "cau
 
 
 def as_the_grids_tab(jobs, snapshots):
-    """The reference's Pipeline job as the app's Grids tab has it: these settings and snapshots on the page, a new hi-res slice."""
+    """A saved Pipeline job as the Grids tab has it: these settings and snapshots on the page, a new hi-res slice."""
     jobs = json.loads(json.dumps(jobs))
     pipe = jobs["pipeline"]
     pipe["slice"] = True
@@ -98,59 +53,7 @@ def as_the_grids_tab(jobs, snapshots):
     return jobs
 
 
-def _flat(job, settings):
-    out = {}
-    for k, v in settings.items():
-        if k in NESTED and isinstance(v, dict):
-            out.update({(job, f"{k}.{kk}"): vv for kk, vv in v.items()})
-        else:
-            out[(job, k)] = v
-    return out
-
-
-def _same_options(have, want):
-    for key, opts in want.items():
-        known = {o["key"]: o for o in FIGURES.get(key, {"opts": []})["opts"]}
-        for k, v in opts.items():
-            o = known.get(k)
-            if o is None or (k not in have.get(key, {}) and (o.get("old") or FIGURES[key].get("old"))) or \
-                    (o["kind"] in FROM_DISK and str(v) == str(o["default"])):
-                continue
-            assert k in have.get(key, {}), (key, k, "missing")
-            same(have[key][k], int(v) if o["kind"] == "snapshot" else v, f"{key}.{k}")
-
-
-def settings_differ(app, reference):
-    """Where the app's saved settings are not the reference's, both {job: settings}: [(setting, the app's, the reference's)]."""
-    app = {TABS.get(j, j): d for j, d in app.items()}
-    have = {k: v for j, d in app.items() for k, v in _flat(j, d).items()}
-    out, read = [], set()
-    for job, d in reference.items():
-        job = TABS.get(job, job)
-        for at, want in _flat(job, d).items():
-            to = MOVED.get(at, at)
-            if to is None or to[0] not in app:
-                continue
-            read.add(to)
-            if at in VALUES and isinstance(want, str):
-                want = VALUES[at].get(want, want)
-            try:
-                assert to in have, "missing"
-                if at == ("plots", "options") and isinstance(want, dict) and isinstance(have[to], dict):
-                    _same_options(have[to], want)
-                else:
-                    same(have[to], want)
-            except AssertionError as e:
-                out.append((".".join(to), str(e) if at == ("plots", "options") else have.get(to, "<missing>"), want))
-    return out + [(".".join(k), v, "<unknown to the reference: APP_ONLY>") for k, v in have.items() if k not in read and k not in APP_ONLY]
-
-
 # ------------------------------------------------------------------------------------------------------------- reports
-def step_json(st):
-    """A step of the reference as lamina job writes one."""
-    return {"label": st.label, "argv": st.argv, "env": st.env, "tee": st.tee, "after": st.after, "line": st.line()}
-
-
 def blocked(problems):
     """Whether a job with these checks cannot start."""
     return any(level in ("error", "later", "hint") for level, _ in problems)
@@ -169,13 +72,8 @@ def _step(st, labels):
     return st
 
 
-def memory_key(key):
-    """A memory check's key without what the reference does not have (settings_differ's APP_ONLY)."""
-    return json.dumps({k: v for k, v in json.loads(key).items() if ("custom", k) not in APP_ONLY})
-
-
 def reaches(report):
-    """What of a job's report reaches a run: without its settings (settings_differ) and what is only said."""
+    """What of a job's report reaches a run: without its settings and what is only said."""
     out = {}
     for k, v in report.items():
         if k in CHECKS:
@@ -189,8 +87,6 @@ def reaches(report):
             out[k] = {kk: vv for kk, vv in v.items() if kk != "label"}
         elif k == "advanced_refused":
             out[k] = [key for key, _ in v]
-        elif k == "memory_key":
-            out[k] = memory_key(v)
         elif k == "sims" and isinstance(v, dict):
             out[k] = {sim: reaches(r) for sim, r in v.items()}
         elif k not in SAID + ("dict", "sidecar"):
@@ -198,22 +94,19 @@ def reaches(report):
     return out
 
 
-def compare(job, specs, got, wanted):
-    """The app's reports of the jobs 'specs' against the reference's (wanted(spec) makes one)."""
-    assert len(got) == len(specs)
-    for d, g in zip(specs, got):
-        want = wanted(d)
-        try:
-            for k in ("dict", "sidecar"):
-                if want.get(k) is not None or g.get(k) is not None:
-                    diff = settings_differ({job: g[k]}, {job: want[k]})
-                    assert not diff, (k, diff[:4])
-            a, b = reaches(g), reaches(want)
-            assert not set(b) - set(a), ("not in the report", set(b) - set(a))
-            for k in b:
-                same(a[k], b[k], k)
-        except AssertionError as e:
-            raise AssertionError(f"spec {json.dumps(d)}: {e}") from None
+def stored_jobs(answers, key):
+    """The jobs that stand beside the answers 'key'."""
+    return [answers.real(x["job"]) for x in answers.want[key]]
+
+
+def hold(answers, key, specs, reports):
+    """Hold what reaches a run of the jobs 'specs', and their settings as lamina keeps them, against the stored answers."""
+    got = [{"job": d, **{k: r[k] for k in ("dict", "sidecar") if k in r}, **reaches(r)} for d, r in zip(specs, reports, strict=True)]
+    try:
+        answers.hold(key, got)
+    except AssertionError as e:
+        at = re.search(r"^    \[(\d+)\]", str(e), re.M)
+        raise AssertionError(f"{e}" + (f"\n    job {at[1]}: {json.dumps(specs[int(at[1])])}" if at else "")) from None
 
 
 def say_jobs(words, job, reports):

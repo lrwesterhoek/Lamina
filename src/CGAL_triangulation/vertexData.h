@@ -68,12 +68,8 @@ struct vertexData : public Data_structure
     {
         weight() = other.weight();
         density() = other.density();
-#ifdef VELOCITY
         velocity() = other.velocity();
-#endif
-#ifdef SCALAR
         scalar() = other.scalar();
-#endif
 #ifdef PHASE_SPACE
         _eulerianPos = other.position();
         _particleID = other.particleID();

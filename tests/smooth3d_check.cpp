@@ -1,4 +1,4 @@
-/* The grid operations of the void and critical-point tools (src/analysis/{smooth3d,spectrum3d}.cc, local_extrema.h)
+/* The grid operations of the void and critical-point tools (src/analysis/{grids/smooth3d,grids/spectrum3d}.cc, grids/local_extrema.h)
  * against the plain ways they stand for; compiled and run by tests/smooth3d_check.sh.
  *   smoothing: gaussian_smooth gives gaussian_filter's own bits (periodic and with edges, narrow and wide kernels, a grid
  *              with peaks of 10^5, a NaN, both ways the direct sums are compiled)
@@ -17,10 +17,10 @@
 
 #include <omp.h>
 
-#include "local_extrema.h"
-#include "smooth3d.h"
-#include "spectral.h"
-#include "spectrum3d.h"
+#include "../src/analysis/grids/local_extrema.h"
+#include "../src/analysis/grids/smooth3d.h"
+#include "../src/analysis/grids/spectral.h"
+#include "../src/analysis/grids/spectrum3d.h"
 
 using namespace lamina;
 

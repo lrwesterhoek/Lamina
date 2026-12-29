@@ -414,7 +414,9 @@ The volume of the filaments hangs on the settings more than their mass does. Com
 ## The engine
 
 The programs run on the CPU. A run's `SUMMARY` has two lines for comparing run times: `engine`, what made the grids (as in
-`flat Delaunay, shared faces, CPU`), and `machine`, the processor, its cores and memory.
+`flat Delaunay, shared faces, CPU`), and `machine`, the processor, its cores and memory. With `--verbose 2` or more a line
+`partitions` says which way the run went (`the whole box in one sweep`, or `4 x 4 x 4, 3 at a time`); the short log has it
+at the top.
 
 ## Phase-space DTFE's shared faces
 
@@ -426,9 +428,9 @@ derivatives, the dispersion, the stream counts and the caustics. What a field ad
 a run of density and velocity, the dispersion about three quarters.
 
 The other ways to run cut every tetrahedron by itself (engine `cell by cell`), three to eight times slower, with the
-same grids to single-precision rounding: `--grid-window` (but for [one sweep](#phase-space-dtfe-in-one-sweep)),
+same grids to single-precision rounding: the gradients of a `--grid-window` that goes in partitions,
 `--per-tet-gradient` with any gradient field, a scalar field, `--ps-cell-streams`, `--ps-halo-release`,
-`--ps-caustic-cusps`, `--ps-tet-touch`, `--ps-map` (a way of its own), a box that is not periodic and the `-double`
+`--ps-caustic-cusps`, `--ps-diagnostics`, `--ps-map` (a way of its own), a box that is not periodic and the `-double`
 programs. `--tessellation-cache` without `--flat-mesh` and a field without `_a` keep CGAL's tessellation and still cut
 each face once; a partition with a velocity that is not a number goes that way too. One whose sums are too small for
 fixed point (velocities of next to nothing) goes by CGAL and cell by cell, and the log says so. Sampled averages
@@ -447,13 +449,14 @@ vorticity, or a scalar) in one sweep along x instead of partition by partition: 
 tessellated and cut into the grid side by side, each face between two tetrahedra once for both, and a plane of the grid
 is written as soon as nothing more reaches it. The grids themselves are never in memory: the particles (41 bytes each)
 and the planes in the making are, and where the list of particles is too long for the memory it stays on disk
-([particles on disk](#memory-and-long-runs)). With little free memory it makes the box's slabs one after the other, in
-smaller groups, for half the memory and some 15% more time, and if that is not enough on fewer threads. The result
-equals the partitioned run's to single-precision rounding and does not depend on the number of threads; groups of
-another size repeat it at rounding only. A run that needs more takes the partitions: `--partition`, `--region`, a
-tessellation cache, the per-tetrahedron gradient, the dispersion, momentum and density-gradient fields, the `-double`
-programs, or a grid whose planes do not fit the memory budget even so (the `--verbose` log says so). A stopped sweep
-starts again from the beginning; it has no checkpoints.
+([particles on disk](#memory-and-long-runs)). With little free memory it makes the box's slabs one after the other, at
+some 15% more time, and if that is not enough on fewer threads. The result equals the partitioned run's to
+single-precision rounding, and its bytes depend neither on the number of threads nor on the memory: the groups are of
+about 50,000 particles in every run. Only where not even one thread has the memory for the densest of them are they
+smaller, which changes the last digits; the run log says so. A run that needs more takes the partitions: `--partition`,
+`--region`, a tessellation cache, the per-tetrahedron gradient, the dispersion, momentum and density-gradient fields,
+the `-double` programs, or a grid whose planes do not fit the memory budget even so while partitions need less (the
+`--verbose` log says so). A stopped sweep starts again from the beginning; it has no checkpoints.
 
 ## Phase-space DTFE in one sweep
 
@@ -470,11 +473,11 @@ sweep holds fewer planes (the last digits can change) and tessellates some parti
 not). Where the list of particles leaves too little room, they stay [on disk](#memory-and-long-runs) and each partition's
 share is read when the sweep reaches it. A run that does not fit goes in partitions, as does one whose disk has no room for
 the particles beside the growing output files, and one with any other field, `--partition`, `--max-concurrent`, a
-tessellation cache, `--ps-flat-tets` or whatever leaves the shared faces: the log says why. A `--grid-window` is swept with
-`--ps-no-diagnostics` (without its `.tetTouch` file, which only the partitions count). `--scratch-dir` holds the grids of a
-sweep that cannot write its planes straight into the output files (another `--output-format` than 101); every other sweep
-has no large grids to put there. A sweep has no checkpoints: a stopped one starts again from the beginning, and
-`--resume` continues partitioned runs only. `LAMINA_PS_SWEEP=0` turns it off, `1` takes it whatever memory it needs.
+tessellation cache, `--ps-flat-tets` or whatever leaves the shared faces: the log says why. A `--grid-window` is swept as
+the whole box is. `--scratch-dir` holds the grids of a sweep that cannot write its planes straight into the output files
+(another `--output-format` than 101); every other sweep has no large grids to put there. A sweep has no checkpoints: a
+stopped one starts again from the beginning, and `--resume` continues partitioned runs only. `LAMINA_PS_SWEEP=0` turns
+it off, `1` takes it whatever memory it needs.
 
 ## Run mode
 
@@ -528,12 +531,11 @@ scalar fields and `--serve` read the particles into memory.
 
 Standard DTFE's sweep does the same, with the same option: it writes the particles by layers of the box, 12 bytes each for
 the density alone and 24 with the velocity (4 more where their masses differ), and reads the layers that its tasks have
-come to. The snapshot is read once, and the grids are byte-identical to those of a run with the list in memory whose tasks
-are as large; the memory left sets their size, and with another one the last digits can change. `auto` takes the disk when
-the list would pass the memory budget, or leave so little of it that the sweep had to go slower. 1250^3 particles on 1024^3
-cells then need some 10 GB of memory for the density and the velocity and 16 GB with the velocity's gradients, beside 47 GB
-of disk; a box with much of its mass in one place needs more. Without the room on disk `auto` says so and reads the particles
-into memory; a folder that `--particle-store` names ends the run instead.
+come to. The snapshot is read once, and the grids are byte-identical to those of a run with the list in memory. `auto` takes
+the disk when the list would pass the memory budget, or leave so little of it that the sweep had to go slower. 1250^3
+particles on 1024^3 cells then need some 10 GB of memory for the density and the velocity and 16 GB with the velocity's
+gradients, beside 47 GB of disk; a box with much of its mass in one place needs more. Without the room on disk `auto`
+says so and reads the particles into memory; a folder that `--particle-store` names ends the run instead.
 
 **Tessellation cache.** `--tessellation-cache DIR` writes the tessellation and its vertex densities once; later runs
 on the same inputs load them, whatever their grid, fields or sample points. Any change that would alter them is a

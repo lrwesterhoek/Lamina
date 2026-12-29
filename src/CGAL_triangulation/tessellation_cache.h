@@ -456,10 +456,7 @@ inline std::string makeDescriptor(User_options const &userOptions)
     if ( userOptions.randomSample >= Real(0.) )
         d << "sampleSeed=" << userOptions.randomSeed << '\n';
     d << "poisson="  << userOptions.poisson << '\n';
-    d << "redshiftSpace=" << (userOptions.transformToRedshiftSpaceOn?1:0) << ' ';
-    for (size_t i=0; i<userOptions.transformToRedshiftSpace.size(); ++i)
-        d << userOptions.transformToRedshiftSpace[i] << ',';
-    d << '\n';
+    d << "redshiftSpace=0 " << ( NO_DIM == 3 ? "0,0,0," : "0,0," ) << '\n';     // (no such option: the line is in every stored key)
     // vertex densities live in the file, and they are normalized by this
     d << "density0=" << userOptions.averageDensity << '\n';
 #ifndef PHASE_SPACE
@@ -1005,12 +1002,8 @@ inline void writePayload(std::ostream &os, DT &dt)
     std::vector<Real>     reals;   // weight, density [, velocity][, scalar][, eulerianPos]
     std::vector<uint8_t>  flags;   // bit0 = dummy, bit1 = dummyNeighbor
     size_t perVertex = 2;
-#ifdef VELOCITY
     perVertex += noVelComp;
-#endif
-#ifdef SCALAR
     perVertex += noScalarComp;
-#endif
 #ifdef PHASE_SPACE
     std::vector<PosReal>  euler;   // format 4: the Eulerian positions in their own PosReal block, after the degrees
     std::vector<uint64_t> ids;
@@ -1027,12 +1020,8 @@ inline void writePayload(std::ostream &os, DT &dt)
         vertexData &info = v->info();
         reals.push_back( info.weight() );
         reals.push_back( info.density() );
-#ifdef VELOCITY
         for (size_t c=0; c<noVelComp; ++c) reals.push_back( info.velocity(int(c)) );
-#endif
-#ifdef SCALAR
         for (size_t c=0; c<noScalarComp; ++c) reals.push_back( info.scalar()[c] );
-#endif
 #ifdef PHASE_SPACE
         for (int c=0; c<NO_DIM; ++c) euler.push_back( info.eulerianPosition(c) );
         ids.push_back( info.particleID() );
@@ -1062,12 +1051,8 @@ inline bool readPayload(std::istream &is, DT &dt, bool const legacyEuler = false
     if ( !is or count != uint64_t(dt.number_of_vertices()) ) return false;
 
     size_t perVertex = 2;
-#ifdef VELOCITY
     perVertex += noVelComp;
-#endif
-#ifdef SCALAR
     perVertex += noScalarComp;
-#endif
 #ifdef PHASE_SPACE
     if ( legacyEuler ) perVertex += NO_DIM;
 #endif
@@ -1097,12 +1082,8 @@ inline bool readPayload(std::istream &is, DT &dt, bool const legacyEuler = false
 
         info.weight()  = reals[r++];
         info.density() = reals[r++];
-#ifdef VELOCITY
         for (size_t c=0; c<noVelComp; ++c) info.velocity(int(c)) = reals[r++];
-#endif
-#ifdef SCALAR
         for (size_t c=0; c<noScalarComp; ++c) info.scalar()[c] = reals[r++];
-#endif
 #ifdef PHASE_SPACE
         for (int c=0; c<NO_DIM; ++c)
             info.eulerianPosition(c) = legacyEuler ? PosReal( reals[r++] ) : euler[k*NO_DIM + size_t(c)];
@@ -1416,12 +1397,8 @@ inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options con
         if ( d != 3 or n == 0 or n > ( uint64_t(1) << 40 ) or 20 + 24 * n > B.total() ) return 0;
     }
     size_t perVertex = 2, eulOff = 2;
-#ifdef VELOCITY
     perVertex += noVelComp; eulOff += noVelComp;
-#endif
-#ifdef SCALAR
     perVertex += noScalarComp; eulOff += noScalarComp;
-#endif
     if ( legacyEuler ) perVertex += NO_DIM;   // format 3: the Eulerian positions among the Real values (readPayload)
     uint64_t const eulBlock = 8 + n * ( uint64_t( perVertex * sizeof(Real) ) + 1 + 8 + 4 );   // format 4: PosReal block here
     uint64_t const payBytes = eulBlock + ( legacyEuler ? 0 : n * uint64_t( NO_DIM * sizeof(PosReal) ) );

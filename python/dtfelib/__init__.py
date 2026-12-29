@@ -1,15 +1,8 @@
 """dtfelib: load DTFE / PS-DTFE outputs (FieldSet, PointPlane), query a live tessellation (Estimator), and what the
-figure scripts share (config, cli, figures, settings, and lamina, which runs the compiled analysis). The analysis
-itself is ./lamina's; the old Python analysis modules live on in tests/oracle/dtfelib as the tests' reference."""
+figure scripts share (config, cli, figures, settings, and lamina, which runs the compiled analysis: the analysis itself is
+./lamina's)."""
 
-import os as _os
-
-# The tests' oracle (tests/_harness.py sets LAMINA_TEST_ORACLE): the old analysis modules join this package from
-# tests/oracle/dtfelib, so 'from dtfelib import pipeline' works there and in the processes the tests start.
-if _os.environ.get("LAMINA_TEST_ORACLE"):
-    __path__.append(_os.environ["LAMINA_TEST_ORACLE"])
-
-from . import _legacy_env  # noqa: E402
+from . import _legacy_env
 _legacy_env.sync()      # LAMINA_* and their old DTFE_* names agree before any module reads them
 
 # The loaders and the live-tessellation client load on first use (PEP 562): a figure script that imports

@@ -1,4 +1,4 @@
-// The Explore tab's critical points (tests/reference/gui/explore_critical.py, designed with Luuk on 15 Dec): the Overlays rows
+// The Explore tab's critical points: the Overlays rows
 // that find the shown field's minima, 1-saddles, 2-saddles and maxima (lamina critical in a helper process, cached per
 // output, field and smoothing: the map's own by default, the voids' when asked or the map is not smoothed), draw them with a marker per kind, filter them by persistence or by the void
 // catalogue's footprint-box rule, name the one under the mouse, and show their distributions (PDF and CDF of nu).
@@ -16,7 +16,7 @@
 
 #include <boost/json.hpp>
 
-#include "explore_canvas.h"
+#include "explore_layers.h"
 #include "explore_voids_ui.h"
 #include "overlay_search.h"
 
@@ -28,7 +28,6 @@ class QLabel;
 class QLayout;
 class QPushButton;
 class QTimer;
-class QToolButton;
 
 namespace lamina::app {
 
@@ -115,7 +114,7 @@ private:
     std::string away_;
     std::vector<QLayout*> rows_;               // the options' rows below the tick's own
     QCheckBox *tick_ = nullptr, *box_ = nullptr;
-    std::array<QToolButton*, 4> kind_{};
+    std::array<QCheckBox*, 4> kind_{};
     QDoubleSpinBox* persist_ = nullptr;
     int unit_ = 0;                             // persist_ is in 0: ln(1+δ), 1: σ
     std::array<double, 2> cut_{0, 0};          // the limit of the other unit (0: any)

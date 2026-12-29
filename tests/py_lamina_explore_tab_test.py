@@ -1,9 +1,9 @@
-"""The Qt app's Explore tab (src/app/explore_tab.cc, explore_canvas.cc; lamina-app --explore-steps), driven offscreen
+"""The Qt app's Explore tab (src/app/explore_tab.cc, explore_canvas.cc and the files beside them; lamina-app --explore-steps), driven offscreen
 on made-up runs: the tab shows its map in place of the run panel and lists the runs; the first map is the latest
 snapshot's density at the middle x slice, its plane the grid's plane and its colours those `lamina explore view`
-gives for the colour range of the whole cube (16 slices, choice 20); the arrow keys step slices (shift: 10) and fields,
-not in a number field and not on another tab; smoothing is entered in Mpc (choice 21), a slab is the mean of k slices
-(choice 24), a comparison with a coarser run block-averages the finer one onto the coarser cells (choice 23), the
+gives for the colour range of the whole cube (16 slices); the arrow keys step slices (shift: 10) and fields,
+not in a number field and not on another tab; smoothing is entered in Mpc, a slab is the mean of k slices,
+a comparison with a coarser run block-averages the finer one onto the coarser cells, the
 readout names the cell under the mouse, the velocity's arrows are mass-weighted, contour lines are drawn, a 2D run
 and the Runs tab's Explore button open their outputs.
 Usage:  python3 tests/py_lamina_explore_tab_test.py      (exit 0 = pass; needs ./lamina and ./lamina-app)"""
@@ -20,10 +20,11 @@ from pathlib import Path
 
 import numpy as np
 
-from _app_golden import AppGolden, outline, plain_env
+from _app_golden import AppGolden, draw_figure, outline, plain_env
 from _harness import REPO, Skip, check, setup, slow_reads, summary
+from _void_slices import Voids
 
-TMP = Path(setup("lamina_explore_tab_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_tab_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
@@ -104,6 +105,17 @@ def steps(*st, dirs=(CUSTOM,), env=None, root=ROOT, log=None):
     if log is not None:
         log.append(p.stderr)
     return json.loads(p.stdout)
+
+
+def t_unknown_step():
+    need()
+    for step in ({"no_such_step": 1}, {"sleep": 1, "untill": "drawn"}):          # a wrong name, a step with a wrong word beside its own
+        f = TMP / "unknown.json"
+        f.write_text(json.dumps({"steps": [{"tab": 5, "dump": True}, step]}))
+        p = subprocess.run([str(APP), "--root", str(ROOT), "--explore-steps", str(f)], capture_output=True, text=True, timeout=600,
+                           env=plain_env(TMP, HOME=TMP / "home"))
+        assert p.returncode == 2 and "no such step: " + json.dumps(step, separators=(",", ":")) in p.stderr and not p.stdout, (
+            step, p.returncode, p.stdout[:300], p.stderr[-300:])
 
 
 def view(req):
@@ -211,7 +223,7 @@ def t_left_panel():
     st.append({"drag_left": 100})
     look("dragged as far as it goes")
     st.append({"tab": 3})
-    for k in [s["key"] for s in json.loads((REPO / "src" / "analysis" / "figure_sets.json").read_text("utf-8"))["sets"]]:
+    for k in [s["key"] for s in json.loads((REPO / "src" / "analysis" / "jobs" / "figure_sets.json").read_text("utf-8"))["sets"]]:
         st += [{"figure_set": k}, {"overflow": True}]
         said.append(f"figure set {k}")
     st.append({"tab": 5})
@@ -227,7 +239,7 @@ def t_left_panel():
     least = got[0]["split_min"][0]               # (by the platform's fonts: 413 px on Linux, 608 with the rows on one line)
     assert least <= 540, f"the narrowest page takes {least} px: a long row again"
     for what, n in zip(said, got):
-        asked = (460 if what.startswith(("at first", "all open")) else 620 if "620" in what
+        asked = (480 if what.startswith(("at first", "all open")) else 620 if "620" in what
                  else 500 if what.startswith("back") else 0)
         assert n["split_min"][0] == least and n["split"][0] == max(asked, least), (what, n["split"], n["split_min"], least)
     past = [(what, a["past"]) for what, n in zip(said, got) for a in n["overflow"] if a["past"]]
@@ -1090,45 +1102,13 @@ def void_run():
     return d / "ps_output"
 
 
-def python_overlay(root, sigma, shape, dashed, axis, index, rmin=0.0, rmax=0.0, depth=0.0, n=32, box=50.0):
-    """What grids.py / explore_voids.py draw for this slice, from lamina's catalogue (the same cache: no search)."""
-    import grids as G
-    pr = subprocess.run([str(LAMINA), "voids", str(root) + ".a_den", "--json", "--smooth-mpc", repr(sigma),
-                         "--cache-dir", str(TMP / "cache" / "lamina")], capture_output=True, text=True, timeout=300)
-    assert pr.returncode == 0, pr.stderr[-800:]
-    res = json.loads(pr.stdout.strip().splitlines()[-1])
-    res["_centres"] = np.asarray(res["centres_mpc"], dtype=np.float64).reshape(-1, 3)
-    res["_r_v"] = np.array([np.nan if v is None else v for v in res["r_v_mpc"]], dtype=np.float64)
-    res["_shown"] = np.asarray(res["distinct"], dtype=bool)
-    res["_r_eff"] = np.array([np.nan if v is None else v for v in res["r_eff_mpc"]], dtype=np.float64)
-    res["_r_ell"] = G.drawn_ellipsoids(res)["r"]
-    res["_shown_ell"] = G.ellipsoid_sample(res)
-    radius = "_r_ell" if shape == "ellipsoid" else "_r_v"
-    keep = np.asarray(res["_shown_ell" if radius == "_r_ell" else "_shown"], dtype=bool).copy()
-    r = np.asarray(res[radius], dtype=np.float64)
-    with np.errstate(invalid="ignore"):
-        if rmin > 0:
-            keep &= r >= rmin
-        if rmax > 0:
-            keep &= r <= rmax
-        if depth < 0:                                       # choice 28
-            keep &= np.array([np.nan if v is None else v for v in res["delta"]], float) <= depth
-    rows = np.nonzero(keep)[0]
-    dd = G.drawn_ellipsoids(res)
-    M = dd["M"][rows]
-    other = (res["_r_v"][rows] if shape == "ellipsoid" else res["_r_eff"][rows]) if dashed else None
-    v = {"rows": rows, "centres": res["_centres"][rows], "box": float(res["box_mpc"]), "shape": shape,
-         "periodic": bool(res.get("periodic", True)), "r_v": res["_r_v"][rows], "M": M,
-         "reach": np.sqrt(np.einsum("kij,kij->ki", M, M)), "other": other}
-    cell = box / n
-    rest = [a for a in range(3) if a != axis]
-    ov = G.void_overlay(v, axis, (index + 0.5) * cell, rest, [0.0, 0.0], [box, box], n, n, cell / 2, v["periodic"])
-    res["_v"] = v
-    return [int(k) for k in rows], ov, res
+def found_voids(root, sigma):
+    """The voids the app finds there (its cache: no second search)."""
+    return Voids(LAMINA, root, sigma, TMP / "cache" / "lamina")
 
 
 def same_overlay(got, want):
-    """lamina-app's overlay == grids.void_overlay's (ellipse angles mod 180: an eigenvector's sign)."""
+    """lamina-app's overlay == that of 'lamina explore voids' (ellipse angles mod 180: an eigenvector's sign)."""
     for kind in ("circles", "dashed", "marks", "ellipses"):
         g, w = got[kind], [list(x) for x in want[kind]]
         assert len(g) == len(w), (kind, len(g), len(w))
@@ -1143,7 +1123,7 @@ def same_overlay(got, want):
             assert np.allclose(a, b, rtol=1e-9, atol=1e-9), (kind, a, b)
 
 
-def void_clicks(root, sig, at, ov, spheres, res):
+def void_clicks(root, sig, at, ov, spheres, found):
     """A click inside an outline chooses the void: marked on the map with its number, not on saved images, and a line under
     the map with Go to its centre and Close up; a click outside every outline lets it go and asks for the streams."""
     from PIL import Image
@@ -1172,7 +1152,7 @@ def void_clicks(root, sig, at, ov, spheres, res):
     into, out, there, near, both, hidden, grid, grid_click, back, rings = (e for e in d if "outputs" in e)
     c, v = into["void_chosen"], into["voids"]
     assert v["info"].startswith(f"<b>void {k}</b>") and c["line"].startswith(f"<b>void {k}</b>"), (v["info"][:200], c["line"])
-    r_ell, delta = res["_r_ell"][k], res["delta"][k]
+    r_ell, delta = found.r_ell[k], found.delta[k]
     assert np.allclose(numbers(c["line"].split("</b>")[1]), [r_ell, delta], atol=0.0051), (c["line"], r_ell, delta)
     assert c["mark"] == str(k) and c["outlines"] == sum(e[5] == k for e in ell), c
     assert into["server"]["answer"] == "", into["server"]["answer"]          # (no snapshot here: the void alone)
@@ -1187,7 +1167,7 @@ def void_clicks(root, sig, at, ov, spheres, res):
     assert (shot["in"][area] != shot["out"][area]).any(), "the void chosen is not marked on the map"
     saved = [np.asarray(Image.open(f).convert("RGB")).astype(int) for f in (marked, clean)]
     assert np.abs(saved[0] - saved[1]).max() < 16, "the void chosen is marked on a saved image"     # (letters drawn again: a few levels)
-    centre, cell = res["_centres"][k], 50.0 / n
+    centre, cell = found.centres[k], 50.0 / n
     for e in (there, near):
         assert e["map"]["index"] == int(np.floor(centre[0] / cell)) % n, (e["map"]["index"], centre)
     x0, y0, x1, y1 = near["view"]
@@ -1198,7 +1178,7 @@ def void_clicks(root, sig, at, ov, spheres, res):
         assert not e["void_chosen"]["line"] and not e["void_chosen"]["mark"] and not e["server"]["answer"], (e["void_chosen"], e["server"])
     assert back["void_chosen"]["mark"] == str(k), back["void_chosen"]
     j = int(rings["void_chosen"]["mark"])                 # (R_v and, dashed, R_eff)
-    assert np.allclose(numbers(rings["void_chosen"]["line"].split("</b>")[1]), [res["_r_v"][j], res["_r_eff"][j], res["delta"][j]], atol=0.0051), rings["void_chosen"]
+    assert np.allclose(numbers(rings["void_chosen"]["line"].split("</b>")[1]), [found.r_v[j], found.r_eff[j], found.delta[j]], atol=0.0051), rings["void_chosen"]
     assert rings["void_chosen"]["outlines"] == sum(e[-1] == j for e in spheres["circles"] + spheres["dashed"]), (rings["void_chosen"], spheres)
     # the same void clicked again: the map, with all its outlines, is not drawn again
     log, again = [], [{"click": [x, y]}, {"sleep": 100}]
@@ -1223,9 +1203,10 @@ def t_voids():
     # the slice through the first void drawn (its centre's cell along x)
     first = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig}, "dump": True},
                   dirs=(CUSTOM, root.parent))[-1]
-    rows0, _ov, res = python_overlay(root, sig, "ellipsoid", False, 0, first["map"]["index"])
+    cell, found = 50.0 / 32, found_voids(root, sig)
+    rows0, _ = found.outlines(0, (first["map"]["index"] + 0.5) * cell, 32, cell / 2)
     assert rows0, "no voids drawn"
-    at = int(np.floor(res["_centres"][rows0[0]][0] / (50.0 / 32))) % 32
+    at = int(np.floor(found.centres[rows0[0]][0] / cell)) % 32
     d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": at},
                                                   "dump": True},
               {"set": {"void_shape": "both"}, "dump": True},
@@ -1244,13 +1225,13 @@ def t_voids():
     idx = d[0]["map"]["index"]
     for dump, (shape, dashed, depth) in zip([*d[:4], d[6]], (("ellipsoid", False, 0.0), ("ellipsoid", True, 0.0), ("sphere", False, 0.0),
                                                              ("ellipsoid", False, -0.3), ("sphere", True, 0.0))):
-        rows, ov, res = python_overlay(root, sig, shape, dashed, 0, idx, depth=depth)
+        rows, ov = found.outlines(0, (idx + 0.5) * cell, 32, cell / 2, shape=shape, dashed=dashed, depth=depth)
         v = dump["voids"]
         assert v["rows"] == rows, (shape, dashed, depth, v["rows"], rows)
         same_overlay(v["overlay"], ov)
         assert bool(v["overlay"]["dashed"]) == dashed, (shape, dashed)
     assert len(d[3]["voids"]["rows"]) < len(d[0]["voids"]["rows"]), "the depth filter kept every void"
-    said = void_clicks(root, sig, at, d[0]["voids"]["overlay"], d[6]["voids"]["overlay"], res)
+    said = void_clicks(root, sig, at, d[0]["voids"]["overlay"], d[6]["voids"]["overlay"], found)
     # the field the voids are found in, one press away; not possible (memory): greyed, the reason as its tooltip
     st = ({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "thickness": 3, "smooth": 1.0}, "dump": True},
           {"press": "void_density", "dump": True}, {"set": {"smooth2d": True}, "dump": True})
@@ -1263,39 +1244,29 @@ def t_voids():
     return f"{v0['minima']} minima, {len(d[0]['voids']['rows'])} drawn, {len(d[3]['voids']['rows'])} at δ ≤ -0.3; {said}"
 
 
-def python_critical(root, sigma, axis, index, persist=0.0, box_only=False, kinds=(0, 1, 2, 3), n=32, box=50.0,
-                    field="density", grid=None):
-    """explore_critical._crit_overlay's points [x, y, kind, own, row] from lamina critical's JSON (the same cache)."""
-    import grids as G
+def critical_points(root, sigma, axis, index, persist=0.0, box_only=False, kinds=(0, 1, 2, 3), n=32, box=50.0, field="density",
+                    grid=None):
+    """The marks of 'lamina critical' on a slice of the n^3 map, [x, y, kind, on the slice's own cells, row], from its JSON (the same
+    cache): each point within the smoothing length of the slice, at every periodic image in the map."""
     pr = subprocess.run([str(LAMINA), "critical", str(root) + ".a_den", "--field", field, "--smooth-mpc",
                          repr(sigma), "--cache-dir", str(TMP / "cache" / "lamina"),
                          *(["--grid", str(grid)] if grid else [])],
                         capture_output=True, text=True, timeout=300)
     assert pr.returncode == 0, pr.stderr[-800:]
     res = json.loads(pr.stdout.strip().splitlines()[-1])
-    nan = lambda v: np.array([np.nan if (x is None or isinstance(x, str)) else x for x in v], float)
-    cell = box / n
-    rest = [a for a in range(3) if a != axis]
+    cell, (u, v) = box / n, [a for a in range(3) if a != axis]
     pts = []
     for t, k in enumerate(("minima", "saddle1", "saddle2", "maxima")):
-        if t not in kinds:
-            continue
-        p = res["points"][k]
-        keep = np.ones(len(p["nu"]), bool)
-        with np.errstate(invalid="ignore"):
-            if persist > 0:
-                keep &= nan(p["persistence"]) >= persist
-        if box_only and k in ("minima", "maxima"):
-            keep &= np.asarray(p["box_extremum"], bool)
-        keep &= ~np.asarray(p["split"], bool)           # the grid's split points: not drawn
-        rows = np.nonzero(keep)[0]
-        if not len(rows):
-            continue
-        c = np.asarray(p["pos_mpc"], float).reshape(-1, 3)[rows]
-        for x, y, j, own in G.void_marks(c, np.full(len(rows), float(res["sigma_mpc"])), float(res["box_mpc"]),
-                                         axis, (index + 0.5) * cell, rest, [0.0, 0.0], [box, box], n, n, cell / 2,
-                                         bool(res.get("periodic", True))):
-            pts.append([x, y, t, bool(own), int(rows[j])])
+        p = res["points"][k] if t in kinds else {"pos_mpc": []}
+        for row, at in enumerate(np.reshape(p["pos_mpc"], (-1, 3)).tolist()):
+            lasts = p["persistence"][row]
+            if p["split"][row] or persist > 0 and not (isinstance(lasts, (int, float)) and lasts >= persist) or \
+                    box_only and k in ("minima", "maxima") and not p["box_extremum"][row]:
+                continue                                # (the grid's split points: not drawn)
+            away = abs(((index + 0.5) * cell - at[axis] + box / 2) % box - box / 2)
+            if away < max(res["sigma_mpc"], cell / 2):
+                pts += [[x / cell, (box - y) / cell, t, away < cell / 2, row] for x in (at[u] - box, at[u], at[u] + box)
+                        for y in (at[v] - box, at[v], at[v] + box) if 0 <= x <= box and 0 <= y <= box]
     return pts, res
 
 
@@ -1313,7 +1284,7 @@ def t_critical():
     m = d[0]["map"]
     for dump, (persist, box_only, kinds) in zip(d, ((0.0, False, (0, 1, 2, 3)), (0.2, False, (0, 1, 2, 3)),
                                                     (0.2, True, (0, 1, 2, 3)), (0.2, True, (0, 3)))):
-        want, res = python_critical(root, sig, m["axis"], m["index"], persist, box_only, kinds)
+        want, res = critical_points(root, sig, m["axis"], m["index"], persist, box_only, kinds)
         got = dump["critical"]["points"]
         assert len(got) == len(want), (persist, box_only, kinds, len(got), len(want))
         for a, b in zip(got, want):
@@ -1337,19 +1308,18 @@ def t_critical():
     assert ms["smooth_mpc"] > 0 and abs(ms["smooth_mpc"] - sig) > 1e-3, ms["smooth_mpc"]
     c, cv = s[0]["critical"], s[1]["critical"]
     assert c["smooth"] == "map" and abs(c["sigma"] - ms["smooth_mpc"]) < 1e-9, (c["smooth"], c["sigma"])
-    want, rm = python_critical(root, ms["smooth_mpc"], ms["axis"], ms["index"], 0.0, False, (0, 1, 2, 3))
+    want, rm = critical_points(root, ms["smooth_mpc"], ms["axis"], ms["index"], 0.0, False, (0, 1, 2, 3))
     assert abs(float(rm["sigma_mpc"]) - ms["smooth_mpc"]) < 1e-6 and len(c["points"]) == len(want), \
         (rm["sigma_mpc"], len(c["points"]), len(want))
     assert cv["smooth"] == "voids" and abs(cv["sigma"] - sig) < 1e-9, (cv["smooth"], cv["sigma"])
-    want, _ = python_critical(root, sig, ms["axis"], ms["index"], 0.0, False, (0, 1, 2, 3))
+    want, _ = critical_points(root, sig, ms["axis"], ms["index"], 0.0, False, (0, 1, 2, 3))
     assert len(cv["points"]) == len(want), (len(cv["points"]), len(want))
     return (f"{n0} points on the slice, {n1} with persistence >= 0.2, Euler {res['euler']}; "
             f"{len(c['points'])} at the map's sigma {ms['smooth_mpc']:.3g}")
 
 
 def t_overlay_look():
-    """The overlays' colours, dashes and markers are one table: the field's own extrema are of the same amber on the screen and in a
-    figure, and a figure's description carries the table to the script, which draws with nothing else."""
+    """The overlays' colours are one table: the field's own extrema are of the same amber on the screen and in a figure."""
     from PIL import Image
     src, out = void_run(), TMP / "look"
     out.mkdir(exist_ok=True)
@@ -1364,24 +1334,16 @@ def t_overlay_look():
     each = [s for i in (8, 24) for s in ({"set": {**on, "index": i}, "dump": True}, {"grab": str(out / f"{i}.png")}, {"save_bundle": {"dir": str(out / str(i))}})]
     steps({"tab": 5}, {"select": str(root)}, *each, dirs=(CUSTOM, out))
     figures = {i: json.loads((out / str(i) / "figure.json").read_text()) for i in (8, 24)}
-    i, f = next((i, f) for i, f in figures.items() if any(own for *_, own in f["panels"][0]["overlay"]["voids"]["points"]))
-    style = f["style"]
-    assert style["amber"] == [1.0, 0.75, 0.2] and (style["dash"], style["dots"]) == ([4, 3], [1, 2]) and [k for k, _ in style["critical"]] == list("ox^+"), style
+    i = next(i for i, f in figures.items() if any(own for *_, own in f["panels"][0]["overlay"]["voids"]["points"]))
 
     def amber(path, rgb=(255, 191, 51)):
         return int((np.abs(np.asarray(Image.open(path).convert("RGB")).astype(int) - rgb).max(-1) <= 2).sum())
     screen = amber(out / f"{i}.png")
     assert screen > 3 and not amber(out / f"{i}.png", (255, 196, 0)), (screen, amber(out / f"{i}.png", (255, 196, 0)))
-    folder, drawn = out / str(i), {}
-    p = subprocess.run([str(APP), "--draw-figure", str(folder), str(out / "app.png")], capture_output=True, text=True, timeout=300)
-    assert p.returncode == 0, p.stderr[-800:]
-    for name, colour in (("as it is", style["amber"]), ("green", [0.0, 1.0, 0.0])):
-        (folder / "figure.json").write_text(json.dumps({**f, "style": {**style, "amber": colour}}))
-        p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_explore_figure.py"), str(folder), str(out / f"{name}.png")], capture_output=True, text=True, timeout=300)
-        assert p.returncode == 0, p.stderr[-800:]
-        drawn[name] = amber(out / f"{name}.png"), amber(out / f"{name}.png", (0, 255, 0))
-    assert amber(out / "app.png") > 3 and drawn["as it is"][0] > 3 and not drawn["as it is"][1] and not drawn["green"][0] and drawn["green"][1] > 3, (amber(out / "app.png"), drawn)
-    return f"{screen} amber pixels on the screen, {amber(out / 'app.png')} in the app's figure, {drawn['as it is'][0]} in the script's"
+    draw_figure(TMP, out / str(i), out / "figure.png")
+    figure = amber(out / "figure.png"), amber(out / "figure.png", (255, 196, 0))
+    assert figure[0] > 3 and not figure[1], figure
+    return f"{screen} amber pixels on the screen, {figure[0]} in the figure"
 
 
 def t_critical_grids():
@@ -1417,7 +1379,7 @@ def t_critical_grids():
 
     def same(dump, field, grid=None):
         m, c = dump["map"], dump["critical"]
-        want, res = python_critical(root, sig, m["axis"], m["index"], field=field, grid=grid)
+        want, res = critical_points(root, sig, m["axis"], m["index"], field=field, grid=grid)
         assert want and len(c["points"]) == len(want), (field, grid, len(c["points"]), len(want), c["note"])
         for p, q in zip(c["points"], want):
             assert np.allclose(p[:2], q[:2], rtol=1e-9, atol=1e-9) and p[2:] == q[2:], (field, grid, p, q)
@@ -1439,7 +1401,7 @@ def t_critical_grids():
     same(mean, "divergence", f"{root}.a_velDivMean")
     res = same(stored, "divergence")
     curvature(readout, res, "km/s/Mpc³", (1 + z) ** -0.5)
-    _, res = python_critical(root, sig, 0, 0, field="potential", grid=f"{root}.a_phi")
+    _, res = critical_points(root, sig, 0, 0, field="potential", grid=f"{root}.a_phi")
     at = int(res["points"]["saddle1"]["pos_mpc"][0] / (50 / 32))           # (a slice with a point on it)
     (phi,), readout = look({"field": "potential", "axis": 0, "index": at})
     curvature(readout, same(phi, "potential", f"{root}.a_phi"), "(km/s)²/Mpc²", 1.0)
@@ -1866,8 +1828,6 @@ def t_flow_resolution():
 def t_flow_save():
     """A saved map with flow lines: the bundle names its overlays (overlay_words) and the title gets them only with
     the save option 'title_overlays' (and only those its own options draw); the lines at flow_width (default half)."""
-    import shutil
-    import sys
     bundle = TMP / "fbundle"
     shutil.rmtree(bundle, ignore_errors=True)
     bundle.mkdir()
@@ -1876,15 +1836,18 @@ def t_flow_save():
     b = json.loads((bundle / "figure.json").read_text())
     flow = [w for k, w in b["overlay_words"] if k == "arrows"]
     words.say("a saved map with flow lines, its overlays in the title", flow)
-    sys.path.insert(0, str(REPO / "python" / "plot"))
-    import figsave
-    import plot_explore_figure as PE
-    off, on = figsave.options({}), figsave.options({"title_overlays": True})
-    assert off["flow_width"] == 0.5 and PE.overlay_words(b, off, {}) == "", off
-    got = PE.overlay_words(b, on, {})
-    assert " · " + flow[0] in got, got
-    assert flow[0] not in PE.overlay_words(b, dict(on, arrows=False), {}), "arrows off: the lines are not drawn"
-    return got
+    if b"QSvgGenerator" not in APP.read_bytes():
+        return "without the app's SVG"
+
+    def title(**options):
+        (bundle / "figure.json").write_text(json.dumps({**b, "options": {**b["options"], **options}}))
+        draw_figure(TMP, bundle, bundle / "f.svg")
+        return " ".join(re.findall(r"<text[^>]*>([^<]*)</text>", (bundle / "f.svg").read_text("utf-8")))
+    words_of = " ".join(flow[0].split())
+    seen = {name: words_of in " ".join(title(**o).split()) for name, o in
+            (("as it is", {}), ("overlays named", {"title_overlays": True}), ("not drawn", {"title_overlays": True, "arrows": False}))}
+    assert seen == {"as it is": False, "overlays named": True, "not drawn": False}, (seen, flow)
+    return flow[0]
 
 
 def particles(snap, on):
@@ -1966,7 +1929,7 @@ def t_grid():
     def img(snap, prefix, i):
         return G[(snap, prefix, "a_den")][i].astype(float).T[::-1].ravel()
 
-    # choice 27: one range from both panels' values pooled and clipped once
+    # one range from both panels' values pooled and clipped once
     for dump, i in ((d[0], N // 2), (d[1], 3)):
         g = dump["grid"]
         assert [p["index"] for p in g["panels"]] == [i, i], g["panels"]
@@ -1986,7 +1949,7 @@ def t_grid():
     g3 = d[3]["grid"]
     assert len(g3["panels"]) == 4 and len({p["field"] for p in g3["panels"]}) == 4, g3["panels"]
     assert g3["bar"] is None and all(lab for lab in g3["labels"]), g3["labels"]
-    # choice 26: the coarse run's panel shows the cell of ITS grid holding the map's place
+    # the coarse run's panel shows the cell of ITS grid holding the map's place
     g4 = d[4]["grid"]
     assert [p["root"] for p in g4["panels"]] == [FINE, COARSE], g4["panels"]
     pos = (3 + 0.5) * cell
@@ -2191,26 +2154,29 @@ def t_steps():
     assert size == [4096, 4096, 2048, 1024, 1000, 1024, 512, 512, 64], size
 
 
+def nested(req):
+    p = subprocess.run([str(LAMINA), "explore", "nested"], input=json.dumps([req]), capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr[-800:]
+    return json.loads(p.stdout)[0]
+
+
 def t_grid_nested():
-    """The nested zoom (explore_grid.py): 2 x 2 runs clockwise, each step the middle third of the one before on whole
+    """The nested zoom: 2 x 2 runs clockwise, each step the middle third of the one before on whole
     cells (at least 4), a drag sets the next step's square, the map's field followed, Reset, the squares and lines,
     the saved figure; squares to evaluate without a tessellation or a particle snapshot say why."""
-    import shutil
-
-    import explore  # noqa: F401  (explore_grid imports explore back)
-    import explore_grid as EG
     first = steps({"tab": 5}, {"set": {"nested_layout": "2x2"}}, {"set": {"view": "nested"}, "dump": True})[-1]["grid"]
     assert first["shown"] and first["zoom"] and not first["merge_enabled"], first["state"]
     T, gap = first["size"][2], first["size"][3]
-    order = EG.zoom_order(2, 2)
-    assert order == [0, 1, 3, 2] and first["links"]["T"] == T and gap > 0, (order, first["links"], gap)
+    order = [0, 1, 3, 2]
+    assert first["links"]["T"] == T and gap > 0, (first["links"], gap)
 
     def want(rels):
-        regs, cells = [EG.ZOOM_FULL], [(0, N, 0, N)]
+        """The squares step by step as 'lamina explore nested' has them (py_lamina_explore_nested_test.py): the middle third where none is drawn"""
+        regs, cells = [[0, 1, 0, 1]], [[0, N, 0, N]]
         for k in range(1, 4):
-            r, c = EG.zoom_region(regs[-1], rels.get(k) or EG.ZOOM_DEFAULT, (N, N))
-            regs.append(r)
-            cells.append(tuple(int(v) for v in c))
+            step = nested({"op": "region", "parent": regs[-1], "rel": rels.get(k) or [1 / 3, 2 / 3, 1 / 3, 2 / 3], "shape": [N, N]})
+            regs.append(step["region"])
+            cells.append(step["cells"])
         return regs, cells
 
     def same(g, rels):
@@ -2218,7 +2184,7 @@ def t_grid_nested():
         for k, cell in enumerate(order):
             p = g["panels"][cell]
             assert p["step"] == k and np.allclose(p["region"], regs[k], rtol=0, atol=1e-12), (k, p, regs[k])
-            assert tuple(p["cells"]) == cells[k], (k, p["cells"], cells[k])
+            assert p["cells"] == cells[k], (k, p["cells"], cells[k])
             assert (p["n0"], p["n1"]) == (cells[k][1] - cells[k][0], cells[k][3] - cells[k][2]), p
         assert len(g["links"]["rects"]) == 3 and len(g["links"]["lines"]) == 6, g["links"]
         assert [numbers(lab)[0] for lab in g["labels"][:2]] == [1, 2], g["labels"]
@@ -2239,7 +2205,7 @@ def t_grid_nested():
               {"set": {"view": "grid"}, "dump": True})
     dumps = [x for x in d if "outputs" in x]
     drag, last, vel, idx, reset, exact, point, off = dumps
-    rel = EG.zoom_square(0.0, 0.5, 0.5, 1.0)
+    rel = [0.0, 0.5, 0.5, 1.0]
     assert np.allclose(drag["grid"]["zoom_rel"]["1"], rel), drag["grid"]["zoom_rel"]
     same(drag["grid"], {1: rel})
     assert last["grid"]["zoom_rel"] == drag["grid"]["zoom_rel"]
@@ -2510,34 +2476,24 @@ def t_grid_greyed():
 
 
 def t_grid_voids():
-    """Each grid panel draws its own output's voids (explore_voids._panel_voids), clipped to its tile: the whole
-    slice's and a nested zoom square's outlines are grids.void_overlay's over that panel's extent."""
-    import explore  # noqa: F401
-    import explore_grid as EG
-    import grids as G
-    root = void_run()
-    sig = 3.2
-    rows, _ov, res = python_overlay(root, sig, "ellipsoid", False, 0, 16)
+    """Each grid panel draws its own output's voids, clipped to its tile: the whole slice's and a nested zoom square's outlines
+    are those of 'lamina explore voids' over that panel's extent."""
+    root, sig, cell = void_run(), 3.2, 50.0 / 32
+    found = found_voids(root, sig)
+    rows, _ = found.outlines(0, 16.5 * cell, 32, cell / 2)
     # the slice through the first void drawn, a square on it for the second panel
-    k0 = rows[0]
-    c = res["_centres"][k0]
-    idx = int(np.floor(c[0] / (50.0 / 32))) % 32
+    idx = int(np.floor(found.centres[rows[0]][0] / cell)) % 32
     d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": idx}},
               {"set": {"nested_layout": "1x2"}}, {"set": {"view": "nested"}, "dump": True},
               dirs=(CUSTOM, root.parent))[-1]
     g = d["grid"]
     assert g["shown"] and g["void_outlines"] > 0, (g["state"], g.get("void_outlines"))
     assert d["map"]["index"] == idx, (d["map"]["index"], idx)
-    rows, _ov, res = python_overlay(root, sig, "ellipsoid", False, 0, idx)
-    v = res["_v"]
     T = g["size"][2]
-    cell = 50.0 / 32
     total = 0
-    for k, c in enumerate(EG.zoom_order(1, 2)):
-        p = g["panels"][c]
-        u0, u1, v0, v1 = p["region"]
-        ov = G.void_overlay(v, 0, (idx + 0.5) * cell, [1, 2], [u0 * 50, v0 * 50], [u1 * 50, v1 * 50], T, T, cell / 2,
-                            v["periodic"])
+    for k, p in enumerate(g["panels"]):
+        u0, u1, v0, v1 = (50 * x for x in p["region"])
+        _, ov = found.outlines(0, (idx + 0.5) * cell, T, cell / 2, lo=[u0, v0], hi=[u1, v1])
         n = len(ov["circles"]) + len(ov["ellipses"]) + len(ov["dashed"])
         assert p["voids"] == n, (k, p["voids"], n)
         total += n
@@ -2545,9 +2501,8 @@ def t_grid_voids():
     # a slab of five cells: the centres within it filled
     g = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": idx, "thickness": 5}},
               {"set": {"grid_layout": "1x2", "grid_toggle": True}, "dump": True}, dirs=(CUSTOM, root.parent))[-1]["grid"]
-    marks = [len(G.void_overlay(v, 0, (idx + 0.5) * cell, [1, 2], [0, 0], [50, 50], T, T, h * cell / 2, v["periodic"])["marks"])
-             for h in (1, 5)]
-    assert g["void_marks"] == 2 * marks[1], (g["void_marks"], marks)
+    _, ov = found.outlines(0, (idx + 0.5) * cell, T, 5 * cell / 2)
+    assert g["void_marks"] == 2 * len(ov["marks"]), (g["void_marks"], ov["marks"])
     return f"{g['panels'][0]['voids']} + {g['panels'][1]['voids']} outlines"
 
 
@@ -2598,7 +2553,7 @@ def t_rescan_vanished():
 
 
 def t_open_output():
-    """Open Output (explore.open_file, extended: Luuk's choice of 16 Dec): any grid file of an output (not only den/vel)
+    """Open Output: any grid file of an output (not only den/vel)
     or a folder of outputs; listed under 'Opened files' (the figure grid's menus too), an output listed already shown
     where it is, remembered with the state and listed again in the next session, dropped by a rescan once gone."""
     import shutil
@@ -2685,9 +2640,9 @@ def t_copies_made_since():
 
 
 def t_full_load():
-    """The map's whole grid loaded in the background (explore.py _maybe_load_full; mapped, Luuk's choice of 16 Dec):
-    the note beside the slice's place while it runs, a z-plane waiting for it and equal to the grid's, another field's
-    map loading its component cube instead when the file does not fit, nothing loaded for a hi-res or compared map."""
+    """The map's whole grid loaded in the background: the note beside the slice's place while it runs, a z-plane waiting
+    for it and equal to the grid's, another field's map loading its component cube instead when the file does not
+    fit, nothing loaded for a hi-res or compared map."""
     env = {"LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_SLOW_FULL_LOAD": "4000",
            "LAMINA_NO_PLANE_GATHER": "1"}
     d = steps({"tab": 5}, {"dump": True}, {"set": {"axis": 2, "index": 3}, "dump": True},
@@ -2804,7 +2759,7 @@ KEPT_RANGE_GOLD = (-2.4248467415231243, 0.7866811947725318)   # the fixture's de
 
 
 def t_kept_ranges():
-    """Whole-cube colour ranges kept between sessions (Luuk's choice of 17 Dec): a range found is written to
+    """Whole-cube colour ranges kept between sessions: a range found is written to
     '<lamina cache>/explore/ranges-v1.tsv' with its files' identity; the next session draws in the kept range without
     reading its planes again; a grid written again (another identity) has its range found afresh."""
     cache = TMP / "ranges_cache"
@@ -2817,11 +2772,11 @@ def t_kept_ranges():
     assert mine, lines
     lo, hi = float(mine[0].split("\t")[3]), float(mine[0].split("\t")[4])
     assert (lo, hi) == (m1["lo"], m1["hi"]), (lo, hi, m1["lo"], m1["hi"])
-    # kept ranges are keyed on the range code's version (explore_tab.cc kRangeCode), not on the app's binary: when the
+    # kept ranges are keyed on the range code's version (explore_map_ranges.cc kRangeCode), not on the app's binary: when the
     # fixture's range changes, the range code changed -- bump kRangeCode there and record the new range here
     assert any("\trange-code-" in ln for ln in mine), mine
     assert all(abs(a - b) <= 1e-9 * abs(b) for a, b in zip((m1["lo"], m1["hi"]), KEPT_RANGE_GOLD)), (f"the range code gives ({m1['lo']!r}, {m1['hi']!r}), not "
-                                                     f"{KEPT_RANGE_GOLD}: bump kRangeCode in src/app/explore_tab.cc")
+                                                     f"{KEPT_RANGE_GOLD}: bump kRangeCode in src/app/explore_map_ranges.cc")
     # the kept values are the ones drawn next time: put others there, the same files' identity
     fake = [ln if ln not in mine else "\t".join(ln.split("\t")[:3] + ["0.125", "4.5"]) for ln in lines]
     kept.write_text("\n".join(fake) + "\n")
@@ -2842,9 +2797,9 @@ def t_kept_ranges():
 
 
 def t_grid_preview():
-    """A z-plane of a grid that is not in memory drawn first from the output's coarse copy (explore.py _maybe_preview;
-    'lamina coarse'): the copy's picture at once, labelled, no values meanwhile, then the full plane in its place; a
-    plane that is quick to read (an x-plane) is not previewed."""
+    """A z-plane of a grid that is not in memory drawn first from the output's coarse copy ('lamina coarse'): the copy's
+    picture at once, labelled, no values meanwhile, then the full plane in its place; a plane that is quick to
+    read (an x-plane) is not previewed."""
     p = subprocess.run([str(LAMINA), "coarse", FINE, "--levels", str(N // 2)], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr[-1500:]
     try:
@@ -3077,7 +3032,7 @@ def t_state():
 
 
 def t_ahead():
-    """Work done ahead (Luuk's choice of 16 Dec: preload, colour ranges, slices ahead): the output's other grid loaded
+    """Work done ahead (preload, colour ranges, slices ahead): the output's other grid loaded
     while nothing else loads, the neighbouring planes of a grid map made while it is shown, the velocity derivatives'
     whole-cube colour ranges found in the background. Every map and colour range equals the one made without any of
     it (LAMINA_NO_PRELOAD / LAMINA_NO_GRID_AHEAD / LAMINA_NO_RANGE_AHEAD)."""
@@ -3329,13 +3284,14 @@ def t_grid_kept():
            f"{sum(filter(None, before.values()))}"
 
 
+check("a step that --explore-steps does not know ends the run before the first is made", t_unknown_step)
 words.check("the tab opens on the latest run's density, its plane and its whole-cube colours", t_open, windows=None)
 words.check("a z-slice that read a whole grid: Make fast-read copies, queued once", t_copies, windows=None)
 check("a comparison on a slow disk: the coarse copies' difference first, in its own colours and scale", t_compare_preview)
 check("a map whose disk turns out to be busy: its coarse copy after a moment, then the map as ever", t_late_preview)
 check("what is read while the view rests: passes over the velocity for the output shown alone, none for a slab", t_ahead_reads)
 check("the Range menu: only the boxes that apply, a number that is none red, a fixed range for each field", t_range)
-check("Explore's state remembered across sessions (explore.py state / restore_state)", t_state)
+check("Explore's state remembered across sessions", t_state)
 check("the left panel: one width on every tab, dragged once for all, nothing cut off at its narrowest", t_left_panel)
 check("arrow keys step slices and fields (not in a number field, not on another tab); the Explore menu's keys before it was opened", t_keys)
 check("what the Explore menu's items can do now: the ends of the slices and fields, a zoomed map, 3D, a 2D run", t_can)
@@ -3366,13 +3322,13 @@ check("Enter on a run in the Runs table: that run in Explore", t_enter)
 words.check("a job that made grids: Explore lists them at once, what it shows stays; the green box leads to them, the red one stays",
             t_new_outputs, windows=None)
 check("a job that makes outputs on screen again: the map, the comparison and the figure grid of the files as they are now", t_made_again, windows=None)
-words.check("voids: lamina's catalogue drawn as grids.py draws it (ellipsoids, spheres, dashed), the depth filter "
-            "(choice 28), a click chooses a void: its mark, its line, its centre, its close-up", t_voids, windows=None)
-words.check("critical points: lamina critical's points drawn as explore_critical.py draws them, the persistence and box "
+words.check("voids: lamina's catalogue drawn (ellipsoids, spheres, dashed), the depth filter, "
+            "a click chooses a void: its mark, its line, its centre, its close-up", t_voids, windows=None)
+words.check("critical points: lamina critical's points drawn, the persistence and box "
             "filters, the kinds' buttons, the readout names the point under the mouse", t_critical, windows=None)
 check("critical points of the grid the map shows: the mean field or stream average of a divergence, the potential's own; "
       "the curvature in the map's unit", t_critical_grids)
-check("the overlays' colours and markers: the same on the screen, in the app's figures and in the script's", t_overlay_look)
+check("the overlays' colours and markers: the same on the screen and in a figure", t_overlay_look)
 words.check("a voids or critical points search asks for the memory it takes, not for a kept result", t_overlay_memory, windows=None)
 words.check("a search for voids or critical points: the time of the last ones like it, asked first when long", t_search_times, windows=None)
 check("a failed search ahead is not started again until ticked", t_overlay_ahead)
@@ -3385,8 +3341,8 @@ words.check("a saved map with flow lines: overlay words for the title, thinner l
 words.check("flow lines: the colours and the two spreads of every kind, white for all, kept with the view", t_flow_looks, windows=None)
 words.check("the Flow resolution menu: levels, sizes, lines at the level chosen", t_flow_resolution, windows=None)
 words.check("particle paths: the slice's own particles by ID, = lamina explore flow; why not, without particle files", t_flow_particles, windows=None)
-words.check("figure grid: across redshifts / fields / outputs, the same Mpc slice in every panel (choice 26), one range "
-            "from all panels' values (choice 27), merged axes, the map's next field in its panels", t_grid, windows=None)
+words.check("figure grid: across redshifts / fields / outputs, the same Mpc slice in every panel, one range "
+            "from all panels' values, merged axes, the map's next field in its panels", t_grid, windows=None)
 check("the figure grid while its planes are read: coarse copies first; the next slice made ahead", t_grid_first)
 words.check("figure grid: the map's thickness and colour range in every panel", t_grid_map_settings, windows=None)
 check("the nested zoom: a square drawn while the picture under the mouse is replaced", t_grid_nested_drag)

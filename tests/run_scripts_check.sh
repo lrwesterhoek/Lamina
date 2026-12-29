@@ -168,7 +168,7 @@ echo ""
 echo "(F) no macOS-only command sits on the critical path (so Linux/CI can run this driver)."
 # Test the INVOCATION, not the mention: lamina run resolves its time wrapper once (it probes '/usr/bin/time -l' and
 # '-v' on purpose) and runs the binary through it; time(1) never sits directly in front of the binary
-check_rc "$(has01 src/analysis/tool_run.cc 'run_piped\(chained\(TIME_WRAP, chained\(cmd, copies\)\)')" \
+check_rc "$(has01 src/analysis/tools/tool_run.cc 'run_piped\(chained\(TIME_WRAP, chained\(cmd, copies\)\)')" \
       "the binary is invoked through the resolved-once TIME_WRAP (tool_run.cc; the pair chosen by LAMINA_PRECISION)"
 check_rc "$(grep -lE "sed .*-i +''" scripts/*.sh >/dev/null && echo 1 || echo 0)" \
       "no script uses the BSD-only \"sed -i ''\" (GNU sed reads the '' as the script, not as the suffix)"
@@ -343,7 +343,7 @@ if [ -x "${DTFE_BIN}" ]; then
     check_rc "$([ -f "${TMP}/HASIC/snapdir_099/output.a_den" ] && echo 0 || echo 1)" "its density grid was written"
     env -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID LAMINA_EXACT_AVERAGE=1 scripts/run_dtfe.sh -s HASIC -g 16 99 >"${TMP}/h_env.log" 2>&1 || true
     # run_dtfe.sh reports failures in its exit status, passes the
-    # launcher's scratch folder, and the binaries refuse --redshiftSpace
+    # launcher's scratch folder
     rc_none=0; scripts/run_dtfe.sh -s HASIC -g 16 123 >"${TMP}/h_none.log" 2>&1 || rc_none=$?
     check_rc "$([ "${rc_none}" != "0" ] && echo 0 || echo 1)" "run_dtfe.sh exits non-zero when no snapshot was processed (${rc_none})"
     check_rc "$(has01 "${TMP}/h_none.log" 'processing complete: 0 processed, 1 skipped, 0 failed')" "... and says so in its summary line"
@@ -443,8 +443,8 @@ PYEOF
     rc_oct=0; scripts/run_ps_dtfe.sh -s HASIC -g 16 -n 1 099 >"${TMP}/h_oct_ps.log" 2>&1 || rc_oct=$?
     check_rc "$(has01 "${TMP}/h_oct_ps.log" 'Processing snapshot 099')" "run_ps_dtfe.sh reads 099 as snapshot 99 too (exit ${rc_oct})"
     rc_rs=0; "${DTFE_BIN}" "${TMP}/HASIC/snapdir_099/combined_099.hdf5" "${TMP}/rs_out" --grid 16 --redshiftSpace 0 0 1 --input-format 105 >"${TMP}/h_rs.log" 2>&1 || rc_rs=$?
-    check_rc "$([ "${rc_rs}" != "0" ] && echo 0 || echo 1)" "--redshiftSpace is refused (not a silent no-op), exit ${rc_rs}"
-    check_rc "$(has01 "${TMP}/h_rs.log" 'not implemented in this version')" "... with a message saying the transform is not implemented"
+    check_rc "$([ "${rc_rs}" != "0" ] && [ ! -e "${TMP}/rs_out.a_den" ] && echo 0 || echo 1)" "--redshiftSpace, which there is no more, ends the run before it starts (not a silent no-op), exit ${rc_rs}"
+    check_rc "$(has01 "${TMP}/h_rs.log" "unrecognised option '--redshiftSpace'")" "... and is named"
     check_rc "$(has01 "${TMP}/h_env.log" 'RUNNING: .*--exact( |$)')" "LAMINA_EXACT_AVERAGE=1 does the same"
     # the exact average is the default (the production standard); LAMINA_EXACT_AVERAGE=0 is the sampled one
     rc_pl=0; env -u LAMINA_EXACT_AVERAGE -u SUBSAMPLES -u LAMINA_RUN_MODE -u SLURM_JOB_ID -u PBS_JOBID scripts/run_dtfe.sh -s HASIC -g 16 99 \
@@ -1118,6 +1118,10 @@ for scr in scripts/run_dtfe.sh scripts/run_ps_dtfe.sh scripts/run_ps_pipeline.sh
 done
 check_rc "$(has01 "${TMP}/j_help_run_ps_pipeline.sh.log" 'COMPUTE ONLY')" "run_ps_pipeline.sh --help prints its header (and does not start the whole batch)"
 check_rc "$(has01 "${TMP}/j_help_run_dtfe.sh.log" '^Usage: ')" "run_dtfe.sh --help ends with the usage line"
+for scr in $(grep -l 'sed -n .2,/^$/p' scripts/*.sh scripts/package/*.sh); do      # (they print their own header)
+    check_rc "$([ "$(bash "${scr}" --help)" = "$(awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${scr}")" ] && echo 0 || echo 1)" \
+          "${scr##*/} --help prints the script's header and none of its code"
+done
 for scr in scripts/run_dtfe.sh scripts/run_ps_dtfe.sh scripts/download_snapshots.sh; do
     rc=0; env -u LAMINA_SIM "${scr}" 99 >"${TMP}/j_nosim_${scr##*/}.log" 2>&1 || rc=$?
     check_rc "$([ "${rc}" = "2" ] && [ "$(has01 "${TMP}/j_nosim_${scr##*/}.log" 'no simulation given: pass -s SIMULATION')" = 0 ] && echo 0 || echo 1)" \

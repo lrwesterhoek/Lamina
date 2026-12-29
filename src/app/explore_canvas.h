@@ -1,188 +1,35 @@
-// The Explore tab's drawing widgets (tests/reference/gui/explore_canvas.py, reviewed): MapCanvas, the map -- an RGB picture
-// scaled to fit, shrunk by area where it is larger than the screen (reviewed choice 22: no moire), with its axes, scale
-// bar, contour lines (styles, labels), arrows with their key, and a view zoom (wheel, pinch) and pan (drag);
-// ColorBar, the colour scale with its round ticks, the contour levels marked on it and the "no value" grey's key.
+// The Explore tab's map: MapCanvas, an RGB picture scaled to fit, shrunk by area where it is larger than the screen (no
+// moire), with its axes, scale bar, contour lines (styles,
+// labels), arrows with their key, and a view zoom (wheel, pinch) and pan (drag).
 #pragma once
-#include <QColor>
-#include <QFont>
-#include <QImage>
-#include <QPainterPath>
-#include <QPolygonF>
-#include <QRgb>
-#include <QWidget>
 
 #include <array>
+#include <cstdint>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <optional>
-#include <string>
 #include <vector>
 
-namespace lamina::app {
+#include <QColor>
+#include <QEvent>
+#include <QFont>
+#include <QImage>
+#include <QMouseEvent>
+#include <QPaintEvent>
+#include <QPainter>
+#include <QPoint>
+#include <QPointF>
+#include <QRect>
+#include <QRectF>
+#include <QSize>
+#include <QString>
+#include <QWheelEvent>
+#include <QWidget>
 
-struct ContourLayer {                      // one level's lines in IMAGE pixels
-    QColor colour;
-    double width_pt = 0.6;
-    bool dashed = false;
-    QPainterPath path;
-};
-struct ContourLabel {
-    double x, y, angle;                    // image pixels, degrees
-    QString text;
-    QColor colour;
-    double level = std::numeric_limits<double>::quiet_NaN();   // the level in the bar's units (log10 on a log map)
-};
-struct ArrowLayer {                        // explore::Arrows in image cells, the key
-    std::vector<double> x, y, dx, dy;
-    double spacing = 0;
-    double key_speed = 0, key_length = 0;  // a round speed and its length in spacings (0: no key)
-    QString unit;                          // the field's
-    double length = 0.9;                   // a unit vector: this many spacings
-    // a map of vectors (vector_arrows.h): filled arrows, each in its own colour; else white ones with dark edges
-    bool painted = false;
-    std::vector<QRgb> colours;
-    QRectF clip = {};                      // drawn inside this part of the picture only (a grid panel's tile; null: all)
-};
-// the filled arrows' outlines for a picture's pixel of sx x sy: the k-th's, its middle at 'at'
-QPolygonF painted_arrow(const ArrowLayer& a, size_t k, const QPointF& at, double sx);
-constexpr double kVoidLine = 2;            // the voids a preset is about: rings of twice the usual width
-struct VoidLayer {                         // explore::void_overlay + the field's extrema, in IMAGE pixels
-    struct Ring {
-        double x, y, rx, ry, angle;        // angle (degrees) turns an ellipsoid's section
-        bool dashed;
-        QRectF clip = {};                  // drawn inside this part of the picture only (a grid panel's tile; null: all)
-        double width = 1;                  // of the usual line, and dark over a light edge (on white) instead of the reverse
-        bool dark = false;
-        bool operator==(const Ring&) const = default;
-    };
-    struct Dot {
-        double x, y;
-        bool own;                          // on its own layer: filled
-        QRectF clip = {};
-        bool operator==(const Dot&) const = default;
-    };
-    std::vector<Ring> outlines;            // white over a dark edge
-    std::vector<Dot> marks;                // the voids' centres
-    std::vector<Ring> regions;             // the field's single-stream regions: dotted amber
-    std::vector<Dot> points;               // the field's maxima: amber crosses
-    bool operator==(const VoidLayer&) const = default;
-};
-struct VoidMark {                          // the void chosen: its outlines thicker and its number, on the screen only
-    std::vector<VoidLayer::Ring> outlines;
-    std::vector<VoidLayer::Dot> marks;     // its centres
-    QString text;
-    bool operator==(const VoidMark&) const = default;
-};
-struct CritLayer {                         // the shown field's critical points, in IMAGE pixels
-    struct Point {
-        double x, y;
-        int kind;                          // 0 minimum (circle), 1 1-saddle (cross), 2 2-saddle (triangle), 3 maximum (+)
-        bool own;                          // on this slice's own layer: large and thick
-        int64_t row;
-        bool operator==(const Point&) const = default;
-    };
-    std::vector<Point> points;
-    bool operator==(const CritLayer&) const = default;
-};
-struct FlowLayer {                         // explore_flow's lines, in FRACTIONS of the picture (y down)
-    struct Group {                         // the pieces of one opacity and colour
-        double alpha;
-        QColor colour;                     // white, or the line's colour there
-        std::vector<QLineF> segs;
-    };
-    std::vector<Group> groups;
-    std::vector<std::array<double, 5>> heads;   // fx, fy, dfx, dfy, the line's length (fraction of the width)
-    std::vector<QPointF> dots;             // a streakline's release point
-    double width = 1;                      // the lines' width, times the usual one (their dark edge as it is)
-    // the colour's key (top-right; empty label: none): the colour map's 256 RGB entries and the ends' texts
-    QString key_label, key_lo, key_hi;
-    std::array<uint8_t, 768> key_lut{};
-    // the part of the plane that the fractions span (left, top, right, bottom, growing to the right and downwards):
-    // lines of another part than the map's (the last ones, until its own are made) lie where they belong in it
-    std::array<double, 4> part{0, 0, 1, 1};
-};
-struct MarkLayer {                         // lines and dots that lie over the map (the caustic skeleton, tides, a wall
-                                           // between voids), in FRACTIONS of the picture (y down)
-    struct Lines {
-        QColor colour;
-        double width_pt = 1.2;
-        bool dashed = false, edge = true;  // edge: over a dark one
-        std::vector<QLineF> segs;          // (pieces that follow on from each other are one line)
-        bool operator==(const Lines&) const = default;
-    };
-    struct Dots {
-        QColor colour;
-        double size_pt = 5;                // across
-        char shape = 'o';                  // o: filled, a white rim; x: a cross
-        std::vector<QPointF> at;
-        bool operator==(const Dots&) const = default;
-    };
-    struct Key {                           // what a colour is: a line's ('-') or a filled dot's ('o'), top right
-        QColor colour;
-        char shape = '-';
-        QString text;
-        double length = 0;                 // a line whose length means something: it, as a fraction of the picture's width
-        bool operator==(const Key&) const = default;
-    };
-    std::vector<Lines> lines;
-    std::vector<Dots> dots;
-    std::vector<Key> key;
-    bool own = false;                      // fractions of the picture itself (a zoom's own), else of the overlays' (set_overlay_frame)
-    std::string words;                     // for a saved figure's title that names what is over the map
-    bool operator==(const MarkLayer&) const = default;
-};
-struct Axes {                              // what the picture's two directions are
-    QString x_name, y_name, unit;          // e.g. 'x', 'y', 'Mpc'
-    double x0 = 0, x1 = 1, y0 = 0, y1 = 1; // the picture's edges in those units (y0 at the bottom)
-    bool none = false;                     // tiles of several frames (the figure grid): no axes, no scale bar
-    double aspect = 1;                     // a pixel's height over its width on screen (a stack's cut: choice 38)
-    bool light = false;                    // the picture is light where it is empty: a dark scale bar
-};
-// the canvas's size and view, as a map worker sees it when the map is asked for: the worker shrinks the picture and
-// strokes the contour layer for it, and the canvas uses them when it still has that size and view (else makes its own)
-struct CanvasGeom {
-    QSize size;                            // the widget (logical pixels; empty: none)
-    double dpr = 1;                        // device pixels per logical pixel
-    double pt = 1;                         // logical pixels per point (logicalDpiY / 72)
-    std::array<double, 4> view{0, 0, 1, 1};
-    double bottom = 34;                    // the margin under the picture: its axis' numbers and name
-    bool operator==(const CanvasGeom&) const = default;
-};
-struct CanvasLayout {                      // where a w x h picture goes on a canvas of that geometry
-    QRectF t;                              // the shown part's place (logical pixels)
-    QRect src;                             // the shown part (picture pixels)
-    QRectF f;                              // where the whole picture would lie
-    QSize px;                              // the shown part's size on screen (device pixels)
-};
-CanvasLayout canvas_layout(const CanvasGeom& g, int w, int h, double aspect);
-// the contour layer of these levels for a canvas of that geometry (its own picture of size * dpr device pixels), as
-// MapCanvas strokes it: drawn in tiles on several threads, the same pixels as one drawPath per level
-struct ContourKey {
-    QSize dev;                             // the layer's device pixels
-    double dpr = 0, pt = 0;
-    QRectF t, f;
-    int w = 0, h = 0;
-    bool operator==(const ContourKey&) const = default;
-};
-ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect);
-// 'part': only these device pixels of the layer (null: all of it), the same as the whole layer has there
-QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads = 0,
-                       const QRect& part = {});
-QImage stroke_arrows(const ArrowLayer& arrows, const ContourKey& key);      // the layer of the arrows, their key aside
-QImage stroke_arrows(const std::vector<ArrowLayer>& painted, const ContourKey& key);
-QImage clear_layer(QSize size);            // a layer without a stroke
-// the shown part of an RGB picture shrunk by area to the screen's pixels (null: no shrinking needed)
-QImage shrink_shown(const uint8_t* rgb, int w, int h, const QRect& src, QSize size);
-struct CanvasPrep {                        // made by the map worker for the canvas
-    QImage scaled;                         // the shown part shrunk (null: none)
-    QRect src;
-    QSize size;
-    QImage contours;                       // the contour layer (null: none)
-    ContourKey key;
-    QImage arrows;                         // the arrows' layer (null: none)
-    ContourKey arrows_key;
-};
+#include "explore_canvas_strokes.h"
+#include "explore_layers.h"
+
+namespace lamina::app {
 
 // where the canvas shows its picture at a moment, and the look it draws with: what a layer of it is made for
 struct CanvasPlace {
@@ -196,19 +43,6 @@ struct CanvasPlace {
     QColor window;
     bool operator==(const CanvasPlace&) const = default;
 };
-
-struct PanelLabel {                        // a figure grid panel's text, inside its tile's top-left corner (IMAGE px)
-    double x, y;
-    QString text;
-    double w = 0, h = 0;                   // the tile's size
-    // the panel's own colour bar, small, in the tile's bottom-left corner (no colour map: none)
-    std::string cmap;
-    double lo = 0, hi = 1;
-    bool log = false;
-    QString unit;
-    std::vector<std::pair<double, std::string>> ticks() const;       // its marks: the names or numbers of flat colours, or some numbers
-};
-
 // a trackpad's two-finger scroll, which moves the picture; false: a mouse wheel, or a scroll with Ctrl, which zooms it
 bool two_finger_scroll(const QWheelEvent& e);
 
@@ -411,46 +245,6 @@ private:
     std::optional<QRectF> overlay_frame_;
     int ow_ = 0, oh_ = 0;
     std::array<double, 4> drag_view_{0, 0, 1, 1};
-};
-
-class ColorBar : public QWidget {
-public:
-    explicit ColorBar(QWidget* parent = nullptr);
-    // the colour map, the range in the bar's units (log10 on a log map), the quantity's label
-    void set(const std::string& cmap, double lo, double hi, const QString& label, bool log,
-             int64_t nodata_cells, std::vector<std::pair<double, QColor>> level_marks = {});
-    // ... of these colours; 'ticks': its own places (lo..hi) and texts, where the scale is neither linear nor log
-    void set(const std::array<uint8_t, 768>& lut, double lo, double hi, const QString& label, bool log,
-             std::vector<std::pair<double, std::string>> ticks = {});
-    // the map set() is of has the density as its colours' brightness (log10 from lo to hi): a small bar of it beside the
-    // colours, those at their brightest ('full'); 'floor': the brightness at its dark end (ex::lightness)
-    void set_light(double lo, double hi, double floor, bool full);
-    void clear();
-    void show_label(bool on) { label_on_ = on, update(); }        // (off: a saved picture's bar without it)
-    std::optional<std::pair<double, double>> range() const {      // ... as it stands on the bar
-        return shown_ ? std::optional(std::pair(lo_, hi_)) : std::nullopt;
-    }
-    bool log() const { return log_; }
-    // the bar's ends in this widget's coordinates (the map's left and right edge below it); left > right: the
-    // widget's own margins
-    void set_span(double left, double right);
-    QSize sizeHint() const override { return {400, 58}; }
-
-protected:
-    void paintEvent(QPaintEvent*) override;
-
-private:
-    std::array<uint8_t, 768> lut_{};
-    std::vector<std::string> names_;                 // of the values 0, 1, … (ex::named_colours)
-    std::vector<std::pair<double, std::string>> ticks_;      // the places given with the colours
-    std::vector<std::pair<double, std::string>> bands_;      // ... of flat colours (ex::band_ticks)
-    std::optional<std::array<double, 3>> light_;             // from, to, the brightness there at 'from'
-    double lo_ = 0, hi_ = 1;
-    QString label_;
-    bool log_ = false, shown_ = false, label_on_ = true;
-    int64_t nodata_ = 0;
-    std::vector<std::pair<double, QColor>> marks_;
-    double span_l_ = 1, span_r_ = 0;
 };
 
 }  // namespace lamina::app

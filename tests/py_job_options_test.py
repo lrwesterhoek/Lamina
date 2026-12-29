@@ -21,7 +21,7 @@ from _harness import REPO, check, setup, summary
 
 TMP = Path(setup("lamina_job_options_", paths=("python",), mpl_agg=False))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-SRC = REPO / "src" / "analysis"
+SRC = REPO / "src" / "analysis" / "jobs"
 # kind -> (header, the classes whose members it saves)
 CLASSES = {"grids": ("jobs.h", ["JobSpec", "RunSpec"]), "pipeline": ("jobs.h", ["JobSpec", "PipelineSpec"]),
            "custom": ("jobs.h", ["JobSpec", "CustomSpec"]), "data": ("jobs.h", ["DataSpec"]), "plots": ("jobs.h", ["PlotSpec"]),

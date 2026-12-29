@@ -1,4 +1,4 @@
-"""Two of the 3D view's presets (src/analysis/void_bodies.cc, presets3d.cc; the 3D tab's Preset menu), on small boxes made here:
+"""Two of the 3D view's presets (src/analysis/explore/void_bodies.cc, presets3d.cc; the 3D tab's Preset menu), on small boxes made here:
   * Fate of voids: every void's body recounted in numpy from the cells of the 'lamina basins' table, its level a fifth of the
     way up to its walls; each drawn body lies in one void, has the colour of that void's class, and the numbers of each are
     the table's own counts less the voids too small to draw; the surfaces lie on the level and close, also across the
@@ -535,7 +535,5 @@ def row_of(p):
 
 if __name__ == "__main__":
     for t in (t_fates, t_inside, t_missing, t_gpu, t_app_fates, t_app_alike, t_app_inside, t_app_no_table):
-        if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
-            continue
         check(t.__name__, t)
     sys.exit(summary())

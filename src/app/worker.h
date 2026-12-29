@@ -14,7 +14,7 @@
 #include <thread>
 #include <utility>
 
-#include "../analysis/cancel.h"
+#include "../analysis/base/cancel.h"
 
 namespace lamina::app {
 

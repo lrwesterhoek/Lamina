@@ -158,8 +158,13 @@ struct PSPlaneSweep
     std::vector<Spread> spread;
     std::vector<Particle_data> const *sample = nullptr;       // of a run planned without its particles (or null)
 
+    // How far around a partition the particles are that its tetrahedra can have: the plan's padding, which bounds their spheres. A sweep
+    // of the whole box looks 5 mean spacings around it (psFlatPartition begins with 3): enough unless the initial positions have a hole
+    // of some 4 of them, which shows (foreseen). In a window it would not: a partition taken for clear of it is not tessellated
+    double around(int const d) const { return windowed() ? double( plan.lagPadding[d] ) : std::min( 5. * spacing, double( plan.lagPadding[d] ) ); }
+
     // the planes each partition's tetrahedra reach, from the particles of its padded box; and their spread. A partition that stays
-    // clear of the window along another axis has none
+    // clear of the window along another axis has none. (Before the sweep's planes a .. b - 1 are set it looks as for a window's)
     std::vector< std::pair<double, double> > reach()
     {
         spread.assign( size_t( plan.total ), Spread() );
@@ -204,7 +209,7 @@ struct PSPlaneSweep
             {
                 Box region, padded;
                 plan.regions( pi, region, padded );
-                double const pad = std::min( 5. * spacing, double( plan.lagPadding[ax] ) );
+                double const pad = around( ax );
                 double const p0 = ( double( region[2*ax] ) - pad - lo ) / dx, p1 = ( double( region[2*ax+1] ) + pad - lo ) / dx;
                 planned[size_t(pi)] = { p0 + moved.front() / dx, p1 + moved.back() / dx };
                 if ( not spreads ) continue;
@@ -267,7 +272,7 @@ struct PSPlaneSweep
             std::vector< std::pair<long, long> > cells[3];
             for (int d = 0; d < 3; ++d)
             {
-                double const pad = std::min( 5. * spacing, double( plan.lagPadding[d] ) );   // (psFlatPartition begins with 3)
+                double const pad = around( d );
                 long const i0 = long( std::floor( ( double( region[2*d] ) - pad - base[d] ) / width[d] ) );
                 long const i1 = long( std::floor( ( double( region[2*d+1] ) + pad - base[d] ) / width[d] ) );
                 for (long i = i0; i <= i1; ++i)
@@ -325,12 +330,29 @@ struct PSPlaneSweep
         return c < count or c + B.cells[d] > n[d];
     }
 
+    // whether the planes a .. b - 1 of the window are a part of the box only (as none are, before a sweep and where there is none)
+    bool windowed() const { return wide[0] < n[across[0]] or wide[1] < n[across[1]] or b - a < n[axis]; }
+
     // whether a block has a part in the planes a .. b - 1 of the window, 'shift' planes on
     bool reaches(meshDeposit::SweepBlock const &B, long const shift) const
     {
         long const lo = B.first[axis] + shift;
         return ( round or ( lo + B.cells[axis] > a and lo < b ) ) and inWindow( B, across[0], from[0], wide[0] ) and inWindow( B, across[1], from[1], wide[1] );
     }
+
+    // whether every plane that a partition's tetrahedra reach was foreseen ('around'): whether each period that puts one of its blocks on
+    // the sweep's planes has its task
+    bool foreseen(int const pi, Part const &P) const
+    {
+        if ( round or P.blocks.empty() ) return true;
+        long lo = std::numeric_limits<long>::max(), hi = std::numeric_limits<long>::min();
+        for (meshDeposit::SweepBlock const &B : P.blocks) { lo = std::min( lo, B.first[axis] ); hi = std::max( hi, B.first[axis] + B.cells[axis] ); }
+        for (long k = -4; k <= 4; ++k)
+            if ( hi + k * n[axis] > a and lo + k * n[axis] < b
+                 and std::none_of( tasks.begin(), tasks.end(), [&](Task const &t) { return t.pi == pi and t.shift == k * n[axis]; } ) ) return false;
+        return true;
+    }
+    static constexpr char const *HOLE = "a hole in the initial positions, some 4 mean spacings or more in radius";
 
     // One partition tessellated and cut to blocks ('again': the second time). Null: refused
     std::shared_ptr<Part> tessellate(int const pi, bool const again = false)
@@ -366,7 +388,10 @@ struct PSPlaneSweep
         take( F );
         F.forgetKept();
         meshDeposit::Grid grid = cells();
-        meshDeposit::halveTall( F.mesh, axis, tall );
+        std::function<bool(meshDeposit::SweepBlock const &)> wanted;
+        if ( b > a and windowed() )
+            wanted = [&](meshDeposit::SweepBlock const &B) { for (long k = -4; k <= 4; ++k) if ( reaches( B, k * n[axis] ) ) return true; return false; };
+        meshDeposit::halveTall( F.mesh, axis, tall, wanted );
         meshDeposit::sweepBlocks( F.mesh, grid, axis, tall, P->blocks, faces );
         std::vector<float>().swap( F.mesh.q );
         meshDeposit::Mesh const &M = F.mesh;
@@ -477,14 +502,20 @@ struct PSPlaneSweep
         if ( not again )
         {
             std::shared_ptr<Part> const P = tessellate( T.pi, not first );
-            if ( P )
+            bool const good = P and foreseen( T.pi, *P );
+            if ( good )
             {
                 tets = P->F->mesh.tets();
                 flat = P->F->nFlatDropped;
                 volume = P->F->lagVolume;
                 mine = slices( *P, shifts );
             }
-            else tets = size_t( -1 );
+            else
+            {
+                tets = size_t( -1 );
+                std::lock_guard<std::mutex> turn( m );
+                if ( P and refused.empty() ) refused = HOLE;
+            }
         }
         double const t1 = now();
         lock.lock();
@@ -512,8 +543,7 @@ struct PSPlaneSweep
                 if ( not reaches( B, T.shift ) ) continue;
                 long const N = n[axis], shift = round ? ( ( B.first[axis] % N + N ) % N ) - B.first[axis] : T.shift;
                 long const lo = B.first[axis] + shift, g = round ? 0 : groupOf( lo );
-                if ( g < doneGroups or g < start )
-                    throwError( "internal: a tetrahedron of partition ", T.pi, " reaches a plane its particles do not (please report this run's command)." );
+                if ( g < doneGroups or g < start ) { if ( refused.empty() ) refused = HOLE; return; }      // (a plane below those foreseen)
                 ++open[size_t(g)];
                 ++nPieces;
                 std::vector<Piece> &q = queue[size_t(g)];

@@ -82,7 +82,7 @@ def mean_field_paths(velocity) -> dict:
 
 
 def manifest_path(root) -> Path:
-    """An output's manifest '<dir>/<prefix>.manifest.json' (src/analysis/manifest.h): how each part of the output was
+    """An output's manifest '<dir>/<prefix>.manifest.json' (src/analysis/runs/manifest.h): how each part of the output was
     made and from what, a section per step: "run", "meanfield", "coarse" (per level), "bricks" (the fast-read copies)."""
     root = Path(root)
     return root.with_name(f"{root.name}.manifest.json")
@@ -340,7 +340,7 @@ def _load_budget_bytes() -> int:
 
 # the PS-DTFE run-log header's line on the velocity moments (src/user_options.cc, printed by every PS-DTFE run beside
 # the command line): 'velocity moments : volume-weighted (the dispersion mass-weighted)'. A log of an older binary
-# has none (tests/reference/gui/results.py _MOMENTS reads it the same way)
+# has none (src/analysis/runs/runlog.cc reads it the same way)
 _MOMENTS_LINE = r"^\s*velocity moments\s+:\s+volume-weighted"
 
 
@@ -366,7 +366,7 @@ def run_velocity_weighting(method: str, runlog) -> tuple[str, str]:
 
 # the run-log header's line on the velocity gradient's route (src/user_options.cc, printed where a field built on the
 # gradient is computed): 'velocity gradient : from EXACT FACE sums, ...' for the face gradient, any other text for the
-# stream average of each stream's own gradient (the launcher reads it the same way: tests/reference/gui/results.py _GRADIENT)
+# stream average of each stream's own gradient (src/analysis/runs/runlog.cc reads it the same way)
 _GRADIENT_LINE = r"^\s*velocity gradient\s+:\s+(from EXACT FACE)?"
 # the warning of a pass whose face sums found no fixed-point unit: that pass keeps the stream average
 # (src/CGAL_triangulation/ps_interpolation.cc), and the warning does not say which pass
@@ -985,8 +985,7 @@ class PointPlane:
 
 def single_stream_mask(streams, hidden=None, tol: float = STREAM_TOL):
     """Boolean (N,N,N): the single-stream cells, |streams - 1| <= tol, and, when 'hidden_streams' is given,
-    bit 1 clear. THE one rule: velocity_single_stream masks its complement,
-    profiles.sample it."""
+    bit 1 clear. THE one rule: velocity_single_stream masks its complement."""
     import numpy as np
     s = np.asarray(streams, dtype=np.float32)
     out = np.abs(s - 1.0) <= tol

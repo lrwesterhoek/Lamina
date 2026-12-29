@@ -1,6 +1,6 @@
-"""lamina job pipeline (src/analysis/jobs_pipeline.cc) against the launcher's Python (tests/reference/gui/runspec_pipeline.py),
-which the Qt app replaces: the same Pipeline job worked out from the same saved settings.
-  * random: a few hundred random Pipeline jobs (plane size, axis, centre, slab, window, sub-samples, render options,
+"""lamina job pipeline (src/analysis/jobs/jobs_pipeline.cc): what a Pipeline job runs, worked out from its saved settings, against
+stored answers (tests/golden/answers/py_lamina_pipeline_job_test.json.xz, _answers.py).
+  * random: a few hundred Pipeline jobs drawn at random (plane size, axis, centre, slab, window, sub-samples, render options,
     the adaptive plan, Advanced overrides, missing folders and odd text) under a temp data root: the settings as kept,
     the memory key, whether it may start, the command and its environment in order, the steps (adaptive ones too), the
     exported script;
@@ -13,33 +13,28 @@ Usage:  python3 tests/py_lamina_pipeline_job_test.py      (exit 0 = pass; needs 
 import json
 import os
 import random
-import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from _app_golden import AppGolden, plain_env
-from _harness import REPO, Skip, check, hide_dtfe_runs, plain_machine_env, setup, summary
+import _job_reports
+from _answers import COMMANDS, Answers
+from _app_golden import AppGolden, plain_env, plain_repo
+from _harness import REPO, Skip, hide_dtfe_runs, setup, summary
 
-TMP = Path(setup("lamina_pjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_pjob_", paths=("python", "tests"), mpl_agg=True))
 hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 NOW = "2026-01-02 03:04"
 
-import runspec as rs  # noqa: E402
-import _job_reports  # noqa: E402
-import _reference_patches  # noqa: E402
-
-_reference_patches.apply_force()       # (Start over: FORCE=1 as well)
-_reference_patches.apply_pipeline()    # (the count of the snapshots to compute, adaptive jobs, replaced slices)
-_reference_patches.apply_quality()
-_reference_patches.apply_names()
-from runspec_pipeline import PipelineSpec  # noqa: E402
+ENV = plain_env(TMP, LAMINA_REPO=plain_repo(TMP, tbb=True))
+answers = Answers("py_lamina_pipeline_job_test", TMP, packed=True)
 
 
-# the command of a Pipeline job's own settings, in the options that change its grids (run_settings, src/analysis/tool_run.cc)
+
+# the command of a Pipeline job's own settings, in the options that change its grids (run_settings, src/analysis/tools/tool_run.cc)
 DEFAULT_COMMAND = ("./PS-DTFE in out --grid 512 --periodic --padding 50 --field density_a velocity_a gradient_a divergence_a "
                    "shear_a vorticity_a --exact --ps-vertex-mass --ps-caustics --face-gradient --ps-no-stream-average "
                    "--sample-points p.bin --pts-vel-grad")
@@ -97,124 +92,32 @@ def make_root():
     (TMP / "scratch").mkdir()
 
 
-def lamina_job(specs, env=None):
+def lamina_job(specs, env=ENV):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
-    pr = subprocess.run([str(LAMINA), "job", "pipeline", "--python", rs.PYTHON, "--now", NOW],
-                        input=json.dumps(specs), capture_output=True, text=True, timeout=120,
-                        env=env or {**plain_machine_env(), "LAMINA_REPO": str(REPO)})
+    pr = subprocess.run([str(LAMINA), "job", "pipeline", "--python", "/opt/python/bin/python3", "--now", NOW],
+                        input=json.dumps(specs), capture_output=True, text=True, timeout=120, env=env)
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
 
 
-def py_report(d):
-    s = PipelineSpec.from_dict(dict(d))
-    argv, env = s.command()
-    steps = s.steps()
-    summ = rs.job_summary("pipeline", s)
-    script = re.sub(r"(# exported by Lamina on )\d{4}-\d\d-\d\d \d\d:\d\d", r"\g<1>" + NOW,
-                    rs.export_script(steps, summ))
-    r = {"dict": s.to_dict(), "memory_key": s.memory_key(), "problems": [list(p) for p in s.problems()],
-         "command": {"argv": argv, "env": env}, "steps": [_job_reports.step_json(st) for st in steps], "script": script,
-         "summary": summ, "adaptive_sizes": s.adaptive_sizes(), "plane_points": s.plane_points(),
-         "advanced_text": rs.advanced_text(s)}
-    per = {}
-    for sim in s.sims:
-        todo, total = s.stale(sim)
-        per[sim] = {"plane_json": str(s.plane_json(sim)), "plane_matches": s.plane_matches(sim),
-                    "stale": [todo, total], "check_step": _job_reports.step_json(s.check_step(sim, todo, s.nu)),
-                    "adaptive_groups": [[nu, snaps] for nu, snaps in s.adaptive_groups(sim).items()],
-                    "planned_nu_4_33_99": [s.planned_nu(sim, n) for n in (4, 33, 99)]}
-    r["sims"] = per
-    return r
+def with_plans(specs):
+    """The jobs with the key of their memory check where it says 'its own': one made before the Advanced settings were touched."""
+    made = lamina_job([{k: v for k, v in d.items() if k not in ("plan_key", "advanced")} for d in specs])
+    return [{**d, "plan_key": r["memory_key"]} if d.get("plan_key") == "its own" else d for d, r in zip(specs, made)]
 
 
-def compare(specs):
-    _job_reports.compare("pipeline", specs, lamina_job(specs), py_report)
-
-
-ADV_VALUES = {"gpu": [True, False, "mixed"], "nsub": [1, 3, 7], "face_gradient": [True, False],
-              "partition": [1, 2, 9], "max_concurrent": [2, 20], "mem_budget_gb": [24, 5000],
-              "parallel_triangulation": [True], "ordered_merge": [False], "precision": ["double", "quad"]}
-
-
-def random_spec(rng):
-    pick = lambda xs: xs[rng.randrange(len(xs))]      # noqa: E731
-    d = {}
-    if rng.random() < 0.95:
-        d["data_root"] = pick([str(ROOT)] * 6 + ["", str(TMP / "missing")])
-    if rng.random() < 0.95:
-        d["sims"] = rng.sample(list(SIMS) + ["nosuch"], rng.randrange(0, 4))
-    if rng.random() < 0.9:
-        d["nu"] = pick([64, 64, 128, 8, 16, 1024, 4096, 8192, 65536, 70000])
-    if rng.random() < 0.5:
-        d["axis"] = pick(["z", "z", "x", "y", "w", "it's"])
-    if rng.random() < 0.5:
-        d["center"] = pick(["", " ", "17.5", " 17.5 ", "37.5", "abc", "1e1", "nan", "1_0"])
-    if rng.random() < 0.5:
-        d["planes"] = pick([1, 1, 2, 16, 0, 300])
-    if rng.random() < 0.4:
-        d["thickness"] = pick([2.0, 0.0, -1.0, 2.5])
-    if rng.random() < 0.4:
-        d["supersample"] = pick([1, 2, 9, 0])
-    if rng.random() < 0.5:
-        d["window"] = pick(["", "0 17.5 0 8.75", "0, 37.5, 0, 18.75", "1 2 3", "0 a 1 2", "5 1 0 2", "-1 2 0 1",
-                            "0 10 0 3"])
-    for k in ("vel_grad", "caustics", "caustic_cusps", "start_over", "force", "plan_only", "render",
-              "render_fixed_range", "render_force", "adaptive"):
-        if rng.random() < 0.4:
-            d[k] = rng.random() < 0.5
-    if rng.random() < 0.6:
-        d["grid"] = pick([256, 512, 1024, 2048])
-    if rng.random() < 0.5:
-        d["fields"] = rng.sample([n for n, _ in rs.PS_FIELDS], rng.randrange(0, 6))
-    if rng.random() < 0.7:
-        d["quality"] = pick(["exact", "fast", ""])
-    if rng.random() < 0.5:
-        d["favor"] = pick(["speed", "accuracy"])
-    if rng.random() < 0.5:
-        d["run_mode"] = pick(["gentle", "balanced", "performance"])
-    if rng.random() < 0.3:
-        d["tess_cache"] = pick(["", str(TMP / "tess")])
-    if rng.random() < 0.4:
-        d["output_prefix"] = pick(["ps_output", "other", "a b", ""])
-    if rng.random() < 0.3:
-        d["scratch_dir"] = pick(["", str(TMP / "scratch"), str(TMP / "no scratch")])
-    if rng.random() < 0.5:
-        d["render_fields"] = pick(["", "density", "density, velDiv", "density bogus", "speed,streams"])
-    if rng.random() < 0.3:
-        d["render_project"] = pick(["plane", "slab"])
-    if rng.random() < 0.3:
-        d["render_smooth"] = pick([0.0, 1.5, -1.0])
-    if rng.random() < 0.3:
-        d["render_smooth_derivatives"] = pick([10.0, 0.0, 4.0, -2.0])
-    if rng.random() < 0.3:
-        d["figures_root"] = pick([str(rs.REPO_ROOT / "python" / "figures"), str(TMP / "figs"), str(TMP / "figs") + "/",
-                                  os.environ["LAMINA_FIGURES_ROOT"]])
-    if rng.random() < 0.4:
-        sims = d.get("sims", [])
-        d["plan"] = {s: {f"{n:03d}": pick([64, 128, 1024]) for n in rng.sample([4, 17, 33, 99], rng.randrange(0, 4))}
-                     for s in sims if rng.random() < 0.8}
-    if rng.random() < 0.3:
-        tmp = PipelineSpec.from_dict({k: v for k, v in d.items() if k != "plan_key"})
-        d["plan_key"] = tmp.memory_key() if rng.random() < 0.7 else "stale"
-    if rng.random() < 0.4:
-        keys = rng.sample(list(ADV_VALUES), rng.randrange(1, 4))
-        d["advanced"] = {k: pick(ADV_VALUES[k]) for k in keys}
-    return d
-
-
-def random_jobs():
-    rng = random.Random(81920)
-    return [random_spec(rng) for _ in range(300)]
+def compare(key, specs):
+    got = lamina_job(with_plans(specs))
+    _job_reports.hold(answers, key, specs, got)
 
 
 def t_random():
-    compare(random_jobs())
+    compare("random", _job_reports.stored_jobs(answers, "random"))
 
 
 def t_words():
-    _job_reports.say_jobs(words, "pipeline", lamina_job(random_jobs(), plain_env(TMP)))
+    _job_reports.say_jobs(words, "pipeline", lamina_job(with_plans(_job_reports.stored_jobs(answers, "random")), plain_env(TMP)))
 
 
 def t_planes():
@@ -227,7 +130,7 @@ def t_planes():
                       dict(base, planes=16, thickness=2.0, supersample=2, window="0 37.5 0 18.75"),
                       dict(base, planes=16, thickness=3.0, supersample=2, window="0 37.5 0 18.75"),
                       dict(base, window="0 1 0 x"), dict(base, quality="fast", advanced={"gpu": True})]
-    compare(specs)
+    compare("planes", specs)
 
 
 def t_adaptive():
@@ -238,9 +141,9 @@ def t_adaptive():
              "render": rng.random() < 0.7, "plan_only": rng.random() < 0.2}
         d["plan"] = {s: {f"{n:03d}": rng.choice([1024, 2048, 4096]) for n in rng.sample([4, 17, 33, 67, 99], 3)}
                      for s in d["sims"]}
-        d["plan_key"] = PipelineSpec.from_dict(d).memory_key()
+        d["plan_key"] = "its own"
         specs.append(d)
-    compare(specs)
+    compare("adaptive", specs)
 
 
 def t_finished():
@@ -349,10 +252,10 @@ def t_finished():
 if __name__ == "__main__":
     make_root()
     words = AppGolden("py_lamina_pipeline_job_test", TMP)
-    check("planes on disk: match, staleness per snapshot, the memory check's step", t_planes)
-    check("adaptive plans: one pipeline call and render per plane size", t_adaptive)
+    answers.check("planes on disk: match, staleness per snapshot, the memory check's step", t_planes, windows=COMMANDS)
+    answers.check("adaptive plans: one pipeline call and render per plane size", t_adaptive, windows=COMMANDS)
     words.check("a finished run: what a change of the settings has it compute, and what is said", t_finished, required=True,
                 windows=None)
-    check("300 random Pipeline jobs: settings, whether they may start, commands, steps, script", t_random)
+    answers.check("300 random Pipeline jobs: settings, whether they may start, commands, steps, script", t_random, windows=COMMANDS)
     words.check("what the app says of the random jobs", t_words)
     raise SystemExit(summary())

@@ -302,10 +302,8 @@ static inline void psDepositThreadsInit(PSPassCtx const &passCtx, PSGridsCtx con
         zeroLike( D.ownQ.velocity, quantities->velocity );
         zeroLike( D.ownQ.velocity_gradient, quantities->velocity_gradient );
         zeroLike( D.ownQ.velocity_dispersion, quantities->velocity_dispersion );
-#ifdef SCALAR
         zeroLike( D.ownQ.scalar, quantities->scalar );
         zeroLike( D.ownQ.scalar_gradient, quantities->scalar_gradient );
-#endif
         zeroLike( D.ownReleasedMult, releasedMult );       zeroLike( D.ownExactMult, exactMult );
         zeroLike( D.ownDispWeight, dispWeight );           zeroLike( D.ownDispVel, dispVel );
         zeroLike( D.ownMassWeight, massWeight );

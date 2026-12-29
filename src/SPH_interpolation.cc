@@ -45,6 +45,7 @@ void SPH_interpolation(vector<Particle_data> &p,
                         User_options &userOptions,
                         kdtree2_array &gridPoints,
                         size_t const totalGrid,
+                        bool const onGrid,
                         Quantities *q);
 
 
@@ -78,7 +79,6 @@ void SPH_interpolation(vector<Particle_data> *particles,
     {
         size_t const *grid = &(userOptions.gridSize[0]);
         Box box = userOptions.region;
-        Real y[NO_DIM];
         Real dy[NO_DIM];
         for (size_t i=0; i<NO_DIM; ++i)
             dy[i] = (box[2*i+1] - box[2*i]) / grid[i];
@@ -130,7 +130,7 @@ void SPH_interpolation(vector<Particle_data> *particles,
     
     
     
-    SPH_interpolation( *particles, userOptions, gridPoints, totalGrid, q );
+    SPH_interpolation( *particles, userOptions, gridPoints, totalGrid, samples.empty() and not userOptions.redshiftConeOn, q );
     particles->clear();
 }
 
@@ -156,27 +156,6 @@ Real SPH_smoothingKernel(Real x)
         return Real(0.);
 }
 
-// SPH smoothing kernel derivative, without the h^-2 (2D) / h^-3 (3D) normalization factor.
-Real SPH_smoothingKernelDerivative(Real x)
-{
-#if NO_DIM==2
-    Real factor = Real(10./(7.*PI));
-#elif NO_DIM==3
-    Real factor = Real(1./PI);
-#endif
-    
-    if ( std::fabs(x)<=1. )
-        return factor * Real(-3.*x + 2.25*x*x);
-    else if ( std::fabs(x)<=2. )
-    {
-        Real temp = Real( 2.-x );
-        return factor * Real(-0.75 * temp*temp);
-    }
-    else
-        return Real(0.);
-}
-
-
 // Normalization constant in front of W(r,h); depends only on h.
 inline Real hFactor(Real h)
 {
@@ -189,12 +168,14 @@ inline Real hFactor(Real h)
 // SPH interpolation to a grid. Density uses the symmetric kernel
 // rho = sum_j m_j (1/2)[W(r_ij,h_i) + W(r_ij,h_j)], h = R/2 (R = distance to N-th neighbor).
 // Steps: (1) per-particle h and density, (2) per-grid-point h and the W(.,h_grid) half,
-// (3) scatter the W(.,h_i) half from each particle to nearby grid points via a kdtree.
+// (3) scatter the W(.,h_i) half from each particle to nearby grid points: those of a regular grid ('onGrid') by their place
+// in it, others via a kdtree.
 // Algorithm: http://ciera.northwestern.edu/StarCrash/manual/html/node7.html
 void SPH_interpolation(vector<Particle_data> &p,
                         User_options &userOptions,
                         kdtree2_array &gridPoints,
                         size_t const totalGrid,
+                        bool const onGrid,
                         Quantities *q)
 {
     MESSAGE::Message message(userOptions.verboseLevel);
@@ -226,12 +207,9 @@ void SPH_interpolation(vector<Particle_data> &p,
     // construct a table with the values of the smoothing kernel
     int const NTable = 1000;
     Real dx = Real( 2. / NTable);
-    Real W[NTable+1], W_deriv[NTable+1];
+    Real W[NTable+1];
     for (int i=0; i<=NTable; ++i)
-    {
         W[i] = SPH_smoothingKernel( dx*(i+0.5) );
-        W_deriv[i] = SPH_smoothingKernelDerivative( dx*(i+0.5) );
-    }
     
     
     // find the smoothing length and SPH density associated to each particle
@@ -323,10 +301,20 @@ void SPH_interpolation(vector<Particle_data> &p,
         }
     }
 
-    // build the kdtree over the grid points
+    // what particle i, of the kernel's factor c1, gives a grid point at the squared distance r2
+    auto const scatter = [&](size_t const i, Real const c1, size_t const id, float const r2)
+    {
+        Real const temp1 = c1 * W[int( Real(std::sqrt( r2 )) / (h[i]*dx))];
+        q->density[id] += temp1;
+        if ( userOptions.aField.velocity ) q->velocity[id] += p[i].velocity() * temp1;
+        if ( userOptions.aField.scalar )
+        {
+            if ( userOptions.extensive ) q->scalar[id] += p[i].scalar() * temp1 / d[i];
+            else q->scalar[id] += p[i].scalar() * temp1;
+        }
+    };
     delete tree;
-    tree = new kdtree2( gridPoints, false );
-    tree->sort_results = true;
+    tree = onGrid ? nullptr : new kdtree2( gridPoints, false );
     for (size_t i=0; i<noParticles; ++i)
     {
         amount100 = 50 + (50 * i) / noParticles;
@@ -335,30 +323,33 @@ void SPH_interpolation(vector<Particle_data> &p,
         
         for (size_t j=0; j<NO_DIM; ++j)
             y[j] = p[i].position(j);
-        Real const distance = Real(4.) * h[i]*h[i]; //(2h)^2
-        tree->r_nearest( y, distance, result );    // grid points within the particle's smoothing radius
-
+        float const distance = Real(4.) * h[i]*h[i]; //(2h)^2
         Real const c1 = Real(0.5) * p[i].weight() * hFactor(h[i]);
-        for (size_t j=0; j<result.size(); ++j)
+        if ( tree )                                // grid points within the particle's smoothing radius
         {
-            int const id = result[j].idx;
-            Real y2[NO_DIM];
-            for (int i1=0; i1<NO_DIM; ++i1)
-                y2[i1] = gridPoints[id][i1];
-            Real tempR = std::sqrt( result[j].dis );
-            int bin1 = int( tempR / (h[i]*dx));
-
-            Real temp1 = c1*W[bin1];
-            q->density[id] += temp1;
-            if ( userOptions.aField.velocity ) q->velocity[id] += p[i].velocity() * temp1;
-            if ( userOptions.extensive )
-            {
-                if ( userOptions.aField.scalar ) q->scalar[id] += p[i].scalar() * temp1 / d[i];
-            }
-            else
-            {
-                if ( userOptions.aField.scalar ) q->scalar[id] += p[i].scalar() * temp1;
-            }
+            tree->r_nearest( y, distance, result );
+            for (kdtree2_result const &r : result) scatter( i, c1, size_t( r.idx ), r.dis );
+            continue;
+        }
+        long first[NO_DIM], last[NO_DIM], at[NO_DIM];
+        bool any = true;
+        for (int j=0; j<NO_DIM; ++j)
+        {
+            double const n = double( userOptions.gridSize[j] ), lo = double( userOptions.region[2*j] ), dy = ( double( userOptions.region[2*j+1] ) - lo ) / n;
+            at[j] = first[j] = long( std::max( 0., std::min( n, std::floor( ( y[j] - 2.*h[i] - lo ) / dy ) - 1. ) ) );
+            last[j] = long( std::max( 0., std::min( n, std::floor( ( y[j] + 2.*h[i] - lo ) / dy ) + 2. ) ) );
+            any = any and first[j] < last[j];
+        }
+        while ( any )
+        {
+            size_t id = 0;
+            for (int j=0; j<NO_DIM; ++j) id = id * userOptions.gridSize[j] + size_t( at[j] );
+            float r2 = 0.;
+            for (int j=0; j<NO_DIM; ++j) { float const away = gridPoints[id][j] - y[j]; r2 += away * away; }
+            if ( r2 <= distance ) scatter( i, c1, id, r2 );
+            int j = NO_DIM-1;
+            for (++at[j]; j > 0 and at[j] == last[j]; ++at[--j]) at[j] = first[j];
+            any = at[0] < last[0];
         }
     }
     delete tree;

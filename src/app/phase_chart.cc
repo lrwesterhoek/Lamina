@@ -7,14 +7,15 @@
 #include <algorithm>
 #include <cmath>
 
-#include "../analysis/explore_view.h"
+#include "../analysis/explore/explore_view.h"
+#include "explore_canvas_strokes.h"
 
 namespace lamina::app {
 
 namespace ex = lamina::explore;
 
 namespace {
-constexpr double kLeft = 54, kRight = 10, kTop = 2, kBottom = 34;      // the canvas's margins (explore_canvas.cc)
+constexpr double kLeft = kMarginLeft, kRight = kMarginRight, kTop = 2, kBottom = kMarginBottom;      // the canvas's sides: the chart in line with the map
 QString num(double v, const std::vector<double>& ticks) { return QString::fromStdString(ex::tick_text(v, ticks)); }
 }  // namespace
 

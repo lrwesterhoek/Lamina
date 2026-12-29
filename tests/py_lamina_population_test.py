@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina population (src/analysis/tool_population.cc, theory.cc) against the numbers
-plot_void_population.py computed itself (tests/_population_ref.py, its functions as they were) and dtfelib.theory, on a
-synthetic snapshot folder (lognormal density, a snapshot header at z = 0.5) with catalogues built under --python:
-  * the samples, counts and percentiles (snapshot_stats) for each size-function radius, with and without overlaps;
-  * n(>R) and dn/dlnR with Poisson errors, the measured/model ratio at the median radius (ratio_at);
-  * the linear theory: sigma(R), the Vdn and SvdW size functions, their bin averages and n(>R), the Gaussian field's
-    minima shapes: to 1e-8 (numpy may round pow and exp differently, and the two-barrier series cancels);
-  * the fixed-R samples (catalogue or raw-sphere distinct, re-centred, ungated) and their comparison across smoothings
-    (fixed_r_statistics: range, counts, sub-cube bootstrap, ratios, chi^2 and the paired test).
+"""Tests for ./lamina population (src/analysis/tools/tool_population.cc, theory.cc) on a synthetic snapshot folder (lognormal density, a
+snapshot header at z = 0.5) with catalogues built under --python, and on voids drawn from a size function:
+  * the samples, counts, percentiles and densities against plain NumPy on the catalogue, for each size-function radius, with and
+    without overlaps; n(>R), dn/dlnR and the measured over the model's number at the median radius;
+  * the linear theory (Vdn and SvdW size functions, their bin averages and n(>R), the Gaussian field's minima shapes) against the
+    papers' formulas (_linear_theory.py) to 1e-8, and against what must come out: the share of walks, SvdW over Vdn, n(>R) as
+    an integral;
+  * the fixed-R samples (catalogue or raw-sphere distinct, re-centred, ungated) and their comparison across smoothings: the common
+    range, counts, sub-cube bootstrap, ratios, chi^2 and the paired test; voids drawn from Vdn agree with it, a thinned
+    sample does not;
+  * every table's numbers against the stored ones (tests/_answers.py).
 Usage:  python3 tests/py_lamina_population_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import os
@@ -16,19 +18,25 @@ from pathlib import Path
 
 import numpy as np
 
+from _answers import Answers, shapes
 from _harness import REPO, Skip, check, setup, summary
+from _linear_theory import DELTA_C, DELTA_V, R_OVER_RL, Linear, crossing, shape_pdf, shape_percentiles
+from _plain_sums import apart
+from _synthetic import fixed_r_table
 
-TMP = Path(setup("lamina_population_", paths=("python", "python/plot", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_population_", paths=("python", "tests"), mpl_agg=False))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
 os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-N, BOX, Z = 96, 96.0, 0.5
+answers = Answers("py_lamina_population_test", TMP)
+N, BOX, Z, CELL = 96, 96.0, 0.5, 1.0
 SNAP = TMP / "SIM" / "snapdir_050"
 ROOT = SNAP / "ps_output"
+PLANCK = Linear()
+PCT = (16, 50, 84)
 # the model: numpy's pow and exp may round otherwise than libm's (AVX-512 SVML), and the two-barrier series cancels
 # near its switch (x ~ 0.1, where its sum is ~1e-3 of its terms), so its last digits follow that rounding
 TH = 1e-8
-F32 = 2.5e-7     # numpy's float32 R_eff = (a b c)**(1/3) one float32 step off powf's there
 
 
 def make_snapshot():
@@ -71,252 +79,316 @@ def read_table(path):
     return t
 
 
+def table(name, *args, but=(), **kw):
+    """The table of one run, once per name and held against the stored one."""
+    path = TMP / f"{name}.h5"
+    if not path.is_file():
+        lamina("-o", path, *args, **kw)
+        answers.table(name, path, but, shapes("e", "e_med", "e_pct", "p", "p_med", "p_pct"))
+    return read_table(path)
+
+
 def catalogue(path):
-    """A catalogue lamina wrote, as the Python analysis's dict."""
     import h5py
     with h5py.File(path, "r") as f:
-        cat = {k: f["voids"][k][()] for k in f["voids"]}
-        cat["cell_mpc"] = float(f.attrs["cell_mpc"])
-    return cat
-
-
-def patched():
-    from dtfelib import catalog
-    catalog.frame_of = lambda products: (BOX / N, BOX, N, "header")
-    catalog.assert_frame = lambda cat, cell: None
+        return {k: f["voids"][k][()] for k in f["voids"]}
 
 
 def same(name, a, b):
     a, b = np.asarray(a), np.asarray(b)
-    assert a.shape == b.shape, f"{name}: shape {a.shape} vs {b.shape}"
-    ok = np.array_equal(a, b, equal_nan=True) if a.dtype.kind == "f" else np.array_equal(a, b)
-    if not ok:
-        bad = ~((a == b) | (np.isnan(a) & np.isnan(b))) if a.dtype.kind == "f" else a != b
-        i = np.argwhere(bad)[0]
-        raise AssertionError(f"{name} differs at {int(bad.sum())} of {a.size} (first {tuple(i)}: {a[tuple(i)]!r} vs "
-                             f"{b[tuple(i)]!r})")
+    assert a.shape == b.shape and np.array_equal(a, b, equal_nan=a.dtype.kind == "f"), f"{name}: {a} vs {b}"
 
 
 def close(name, a, b, rel=TH):
     a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
     assert a.shape == b.shape, f"{name}: shape {a.shape} vs {b.shape}"
-    assert np.array_equal(np.isnan(a), np.isnan(b)), f"{name}: NaN in other places"
-    assert np.array_equal(np.isinf(a), np.isinf(b)), f"{name}: inf in other places"
-    f = np.isfinite(a)
-    err = np.max(np.abs(a[f] - b[f]) / np.maximum(np.abs(b[f]), 1e-300)) if f.any() else 0.0
+    finite = np.isfinite(b)
+    assert np.array_equal(a[~finite], b[~finite], equal_nan=True), f"{name}: another place without a number"
+    err = np.max(np.abs(a[finite] - b[finite]) / np.maximum(np.abs(b[finite]), 1e-300), initial=0.0)
     assert err <= rel, f"{name} differs by {err:.2e} (relative)"
 
 
-def raw_of(cat, rc=False):
-    """raw_radius.raw_radii's dict from the radii the catalogue holds (lamina measures them as raw_radius does)."""
-    cell = cat["cell_mpc"]
-    pre = "raw08rc_" if rc else "raw08_"
-    out = {"r_cells": cat[pre + "r_cells"], "never_below": cat[pre + "never_below"].astype(bool),
-           "capped": cat[pre + "capped"].astype(bool)}
-    out["r_mpc"] = out["r_cells"] * cell
-    if rc:
-        out["coords_rc"] = cat["raw08rc_coords"]
-        out["offset_cells"] = cat["raw08rc_offset_cells"]
-        out["r0_mpc"] = cat["raw08_r_cells"] * cell
-    return out
+def abundance(r, radii, edges, vol=BOX ** 3):
+    """n(>R) and dn/dlnR with their Poisson errors and counts, as the tables name them."""
+    above, bins = (r[:, None] > radii).sum(axis=0), np.histogram(r, bins=edges)[0]
+    dln = np.diff(np.log(edges))
+    return {"n_cum": above / vol, "n_cum_err": np.sqrt(above) / vol, "count_cum": above, "dn_dlnr": bins / (vol * dln),
+            "dn_dlnr_err": np.sqrt(bins) / (vol * dln), "count_bin": bins}
 
 
-def t_snapshot_stats():
-    import _population_ref as R
-    patched()
+def distinct(cat):
+    """Per void whether it is one of the distinct: from the deepest on, none with its centre in the sphere of min(R_v, R_eff) of
+    one before it."""
+    claims = np.fmin(cat["r_v_cells"], np.prod(cat["semi_axes"].astype(float), axis=1) ** (1 / 3) / CELL)
+    claims[cat["well_resolved"] == 0] = np.nan
+    return np.isin(np.arange(len(claims)), apart(cat["coords"], claims, np.argsort(cat["delta_values"], kind="stable"), N))
+
+
+def t_samples():
+    radius = {"delta08": "r_v_delta08_cells", "crossing": "r_v_cells", "ridge": "r_v_ridge_cells", "delta08raw": "raw08_r_cells"}
     for size_rv, keep in (("delta08", False), ("crossing", False), ("ridge", True), ("delta08raw", False)):
-        out = TMP / f"pop_{size_rv}_{int(keep)}.h5"
-        lamina("-o", out, "--size-rv", size_rv, *(["--keep-overlaps"] if keep else []))
-        c = read_table(out)
+        c = table(f"samples {size_rv}", "--size-rv", size_rv, *(["--keep-overlaps"] if keep else []))
         cat = catalogue(c["@catalogue"])
-        raw = raw_of(cat) if size_rv == "delta08raw" else None
-        st = R.snapshot_stats(cat, N, keep, size_rv, raw)
-        assert st["n_resolved"] >= 20, f"only {st['n_resolved']} resolved voids: the test field is too small"
-        for k in ("n_total", "n_bbks", "n_resolved", "n_deep", "n_counted", "n_no_rv", "n_overlapping", "n_rv_all",
-                  "n_sf", "n_sf_never_below", "n_sf_capped"):
-            assert int(c[f"@{k}"]) == st[k], f"{size_rv}: {k} {c['@' + k]} vs {st[k]}"
-        assert c["@rv_sf_definition"] == st["rv_sf_definition"], (c["@rv_sf_definition"], st["rv_sf_definition"])
-        same(f"{size_rv}: frac_sf_defined", c["@frac_sf_defined"], st["frac_sf_defined"])
-        for k in ("r_v_pct", "e_pct", "p_pct", "delta_pct"):
-            same(f"{size_rv}: {k}", c[k], st[k])
-        close(f"{size_rv}: r_eff_pct", c["r_eff_pct"], st["r_eff_pct"], F32)
-        close(f"{size_rv}: sample r_eff", c["r_eff"], st["_r_eff"], F32)
-        for k in ("delta_resolved", "r_v", "delta_counted", "e", "p", "delta_valid", "r_v_sf", "delta"):
-            same(f"{size_rv}: sample {k}", c[k], st["_" + k])
-        # n(>R) and dn/dlnR (catalog.void_abundance / void_dn_dlnr), the ratio at the median radius
-        from dtfelib import catalog
-        sig = float(c["@sigma_mpc"])
-        assert sig == 3.0 * BOX / N, sig
-        radii, edges = np.geomspace(0.3 * sig, 30.0 * sig, 40), np.geomspace(0.3 * sig, 30.0 * sig, 16)
-        close(f"{size_rv}: radii", c["radii_mpc"], radii, 1e-14)
-        close(f"{size_rv}: edges", c["edges_mpc"], edges, 1e-14)
-        for pre, sample in (("abundance", st["_r_v"]), ("sf", st["_r_v_sf"])):
-            n_cum, err, cnt = catalog.void_abundance(sample, BOX, c["radii_mpc"])
-            dn, derr, dcnt = catalog.void_dn_dlnr(sample, BOX, c["edges_mpc"])
-            same(f"{pre} count_cum", c[f"{pre}_count_cum"], cnt)
-            same(f"{pre} count_bin", c[f"{pre}_count_bin"], dcnt)
-            for k, v in (("n_cum", n_cum), ("n_cum_err", err), ("dn_dlnr", dn), ("dn_dlnr_err", derr)):
-                close(f"{size_rv}: {pre} {k}", c[f"{pre}_{k}"], v, 1e-14)
-        med = float(np.median(st["_r_v_sf"]))
-        same(f"{size_rv}: median", c["@sf_median_rv_mpc"], med)
-        ratio, rerr, rn = R.ratio_at(st["_r_v_sf"], BOX, med, Z)
-        assert int(c["@sf_ratio_count"]) == rn, (c["@sf_ratio_count"], rn)
-        close(f"{size_rv}: ratio at median", c["@sf_ratio_at_median"], ratio)
-        close(f"{size_rv}: its error", c["@sf_ratio_at_median_err"], rerr)
+        resolved, own = cat["well_resolved"] > 0, keep | distinct(cat)
+        delta, (e, p) = cat["delta_values"].astype(float), cat["bbks_params"].T
+        valid = (e >= 0) & (np.abs(p) <= e)
+        r_v, r_sf = cat["r_v_cells"] * CELL, cat[radius[size_rv]] * CELL
+        r_eff = np.prod(cat["semi_axes"].astype(float), axis=1) ** (1 / 3)
+        counted, sized = resolved & np.isfinite(r_v) & own, resolved & np.isfinite(r_sf) & own
+        raw = size_rv == "delta08raw"
+        for k, v in {"n_total": len(e), "n_bbks": valid.sum(), "n_resolved": resolved.sum(), "n_deep": (resolved & (delta < c["@deep_threshold"])).sum(),
+                     "n_counted": counted.sum(), "n_no_rv": (resolved & np.isnan(r_v)).sum(), "n_rv_all": np.isfinite(r_v).sum(),
+                     "n_overlapping": (resolved & np.isfinite(r_v) & ~counted).sum(), "n_sf": sized.sum(), "rv_sf_definition": size_rv,
+                     "n_sf_never_below": raw and cat["raw08_never_below"][counted].sum(),
+                     "n_sf_capped": raw and cat["raw08_capped"][counted].sum(), "frac_sf_defined": np.isfinite(r_sf[counted]).mean()}.items():
+            assert c[f"@{k}"] == v, f"{size_rv}: {k} {c['@' + k]} vs {v}"
+        assert c["@n_resolved"] >= 20 and c["@n_sf"] > 5, f"only {c['@n_resolved']} resolved voids: the test field is too small"
+        for name, x in (("r_v", r_v[counted]), ("e", e[valid]), ("p", p[valid]), ("delta", delta), ("r_eff", r_eff[resolved])):
+            close(f"{size_rv}: {name}", c[name], x, 3e-7 if name == "r_eff" else 0)
+            close(f"{size_rv}: {name}_pct", c[f"{name}_pct"], np.percentile(x, PCT), 3e-7 if name == "r_eff" else 0)
+        for name, x in (("r_v_sf", r_sf[sized]), ("delta_resolved", delta[resolved]), ("delta_counted", delta[counted]), ("delta_valid", delta[valid])):
+            same(f"{size_rv}: {name}", c[name], x)
+        for k, n in (("counted", counted.sum()), ("total", len(e)), ("rv_all", np.isfinite(r_v).sum())):
+            close(k, c[f"@{k}_per_mpc3"], n / BOX ** 3, 1e-15)
+        close("the density's error", c["@counted_per_mpc3_err"], np.sqrt(counted.sum()) / BOX ** 3, 1e-15)
+        close("resolved_fraction", c["@resolved_fraction"], resolved.mean(), 1e-15)
+        assert c["@sigma_mpc"] == 3 * CELL, c["@sigma_mpc"]
+        close(f"{size_rv}: radii", c["radii_mpc"], np.geomspace(0.9, 90, 40), 1e-14)
+        close(f"{size_rv}: edges", c["edges_mpc"], np.geomspace(0.9, 90, 16), 1e-14)
+        for pre, r in (("abundance", r_v[counted]), ("sf", r_sf[sized])):
+            for k, v in abundance(r, c["radii_mpc"], c["edges_mpc"]).items():
+                close(f"{size_rv}: {pre} {k}", c[f"{pre}_{k}"], v, 1e-13)
+        # the ratio at the median radius: the number within exp(+-0.25) of it over the model averaged there
+        r, med = r_sf[sized], np.median(r_sf[sized])
+        near = ((r >= med * np.exp(-0.25)) & (r < med * np.exp(0.25))).sum()
+        model = PLANCK.dn_dlnr(med * np.exp(np.linspace(-0.25, 0.25, 41)), Z).mean() * BOX ** 3 * 0.5
+        assert c["@sf_median_rv_mpc"] == med and c["@sf_ratio_count"] == near, (c["@sf_median_rv_mpc"], med, near)
+        close(f"{size_rv}: ratio at the median", c["@sf_ratio_at_median"], near / model)
+        close(f"{size_rv}: its error", c["@sf_ratio_at_median_err"], np.sqrt(max(near, 1)) / model)
+
+
+def theory_of(c, linear, model="vdn"):
+    close(f"{model} dn/dlnR", c["sf_theory_dn_dlnr"], linear.dn_dlnr(c["sf_theory_r_mpc"], Z, model))
+    close(f"{model} n(>R)", c["sf_theory_n_cum"], linear.number_above(c["radii_mpc"], Z, model))
+    binned = linear.dn_dlnr_binned(c["edges_mpc"], Z, model)
+    close(f"{model} bin averages", c["sf_theory_dn_dlnr_binned"], binned)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        close("measured / model per bin", c["sf_ratio_bin"], c["sf_dn_dlnr"] / binned)
+        close("its error", c["sf_ratio_bin_err"], c["sf_dn_dlnr_err"] / binned)
 
 
 def t_theory():
-    from dtfelib import theory
-    out = TMP / "pop_delta08_0.h5"
-    if not out.is_file():
-        lamina("-o", out)
-    c = read_table(out)
-    close("sigma_8", theory.sigma_tophat(8.0 / 0.6774), 0.8159, 1e-4)        # the normalisation itself (grid accuracy)
-    close("Vdn dn/dlnR", c["sf_theory_dn_dlnr"], theory.void_size_function(c["sf_theory_r_mpc"], Z, "vdn"))
-    close("Vdn n(>R)", c["sf_theory_n_cum"], theory.void_cumulative(c["radii_mpc"], Z, model="vdn"))
-    e = c["edges_mpc"]
-    want = np.array([np.mean(theory.void_size_function(np.geomspace(lo, hi, 21), Z, "vdn")) for lo, hi in zip(e[:-1], e[1:])])
-    close("Vdn bin averages", c["sf_theory_dn_dlnr_binned"], want)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        close("measured / Vdn per bin", c["sf_ratio_bin"], c["sf_dn_dlnr"] / want)
-    grf = theory.minima_shape_percentiles(None)
-    close("Gaussian field minima: e", c["grf_e_pct"], grf["e"])
-    close("Gaussian field minima: p", c["grf_p_pct"], grf["p"])
-    # SvdW, and a redshift where the voids are exp-rare
-    out2 = TMP / "pop_svdw.h5"
-    lamina("-o", out2, "--model", "svdw")
-    s = read_table(out2)
-    close("SvdW dn/dlnR", s["sf_theory_dn_dlnr"], theory.void_size_function(s["sf_theory_r_mpc"], Z, "svdw"))
-    close("SvdW n(>R)", s["sf_theory_n_cum"], theory.void_cumulative(s["radii_mpc"], Z, model="svdw"))
+    close("sigma_8", PLANCK.sigma(8 / 0.6774), [0.8159], 1e-4)
+    assert 0.60 < PLANCK.growth(1.0) < 0.62 and abs(PLANCK.growth(50.0) * 51 / (PLANCK.growth(100.0) * 101) - 1) < 2e-3   # (D ~ a then)
+    c, s = table("samples delta08"), table("svdw", "--model", "svdw")
+    theory_of(c, PLANCK)
+    theory_of(s, PLANCK, "svdw")
     assert s["@model"] == "svdw"
+    close("SvdW / Vdn", s["sf_theory_dn_dlnr"], c["sf_theory_dn_dlnr"] * R_OVER_RL ** 3, 1e-10)
+    r, f = c["sf_theory_r_mpc"], c["sf_theory_dn_dlnr"]                # 0.9 to 90 Mpc
+    # the volume of the voids: the share of the walks that cross first between the two variances, of all delta_c / (delta_c + delta_v)
+    ends = PLANCK.sigma(r[[-1, 0]] / R_OVER_RL, Z)
+    sigma = np.geomspace(1e-2, 1e3, 20000)
+    share = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+    close("the walks that cross", share(crossing(sigma), np.log(sigma)), DELTA_C / (DELTA_C + DELTA_V), 2e-6)
+    walks = np.geomspace(*ends, 4000)
+    close("the voids' volume", share(4 / 3 * np.pi * r ** 3 * f, np.log(r)), share(crossing(walks), np.log(walks)), 3e-3)
+    above = np.append(np.cumsum(((f[1:] + f[:-1]) / 2 * np.diff(np.log(r)))[::-1])[::-1], 0)
+    close("n(>R) as the integral of dn/dlnR", c["sf_theory_n_cum"][:20], np.interp(np.log(c["radii_mpc"][:20]), np.log(r), above), 5e-3)
+    e, p = shape_percentiles()
+    close("Gaussian field minima: e", c["grf_e_pct"], e)
+    close("Gaussian field minima: p", c["grf_p_pct"], p)
+    assert 0.15 < e[1] < 0.25 and 0.0 < p[1] < 0.05, (e, p)            # (BBKS's figure 7: the most common e is near 0.2)
 
 
 def t_header_cosmology():
-    """The snapshot header's Omega0 and OmegaLambda reach the size function's theory (dtfelib.theory with that
-    cosmology); the counts do not move; a header without them keeps Planck 2015 (t_theory)."""
+    """The snapshot header's Omega0 and OmegaLambda reach the size function's theory; the counts do not move; a header without them
+    keeps Planck 2015 (t_theory)."""
     import shutil
     import h5py
-    from dtfelib import theory
     snap2 = TMP / "SIM2" / "snapdir_050"
     snap2.mkdir(parents=True, exist_ok=True)
     shutil.copy(f"{ROOT}.a_den", snap2 / "ps_output.a_den")
     shutil.copy(SNAP / "combined_050.hdf5", snap2 / "combined_050.hdf5")
     with h5py.File(snap2 / "combined_050.hdf5", "a") as f:
         f["Header"].attrs["Omega0"], f["Header"].attrs["OmegaLambda"] = 0.25, 0.75
-    out = TMP / "pop_cos.h5"
-    p = subprocess.run([str(LAMINA), "population", str(snap2 / "ps_output"), "--smooth-cells", "3.0", "--python", "-o",
-                        str(out)], capture_output=True, text=True, timeout=900)
-    assert p.returncode == 0, p.stderr[-600:]
-    c = read_table(out)
-    base_path = TMP / "pop_delta08_0.h5"
-    if not base_path.is_file():
-        lamina("-o", base_path)
-    b = read_table(base_path)
+    b, c = table("samples delta08"), table("cosmology", snap2 / "ps_output", "--smooth-cells", "3.0", "--python", smooth=None)
     assert b["@cosmology"] == "header+planck2015" and c["@cosmology"] == "header", (b["@cosmology"], c["@cosmology"])
     assert (c["@omega_m"], c["@omega_lambda"], c["@hubble_h"]) == (0.25, 0.75, 0.6774)
     for k in ("n_total", "n_resolved", "n_sf"):
         assert c[f"@{k}"] == b[f"@{k}"], k
     same("dn/dlnR measured", c["sf_dn_dlnr"], b["sf_dn_dlnr"])
-    cosmo = dict(theory.COSMOLOGY, Omega_m=0.25, Omega_Lambda=0.75)
-    close("Vdn dn/dlnR, header cosmology", c["sf_theory_dn_dlnr"],
-          theory.void_size_function(c["sf_theory_r_mpc"], Z, "vdn", cosmo=cosmo))
-    close("Vdn n(>R), header cosmology", c["sf_theory_n_cum"],
-          theory.void_cumulative(c["radii_mpc"], Z, model="vdn", cosmo=cosmo))
+    theory_of(c, Linear(om=0.25, ol=0.75))
     assert not np.allclose(c["sf_theory_dn_dlnr"], b["sf_theory_dn_dlnr"], rtol=1e-3), "the theory did not move"
 
 
-def fixed_entries(tables, recentre, distinct):
-    """fixed_r_samples' entries from the catalogues the tables used (the reference selection on lamina's radii)."""
-    import _population_ref as R
-    from dtfelib import catalog
-    entries = []
-    for path in tables:
-        c = read_table(path)
-        cat = catalogue(c["@catalogue"])
-        cell = cat["cell_mpc"]
-        raw = raw_of(cat, recentre)
-        resolved = np.asarray(cat["well_resolved"]).astype(bool)
-        r = np.asarray(raw["r_mpc"], dtype=np.float64)
-        centres = np.asarray(raw["coords_rc"] if recentre else cat["coords"], dtype=np.int64)
-        if distinct == "raw":
-            sel = R.raw_sphere_distinct(centres, r / float(cell), resolved, N)
-        else:
-            sel = catalog.distinct_mask(cat, resolved & np.isfinite(r), N)
-        n_dup = 0
-        if recentre and distinct != "raw":
-            sel, n_dup = R._drop_same_centre(sel, centres, np.asarray(cat["delta_values"]))
-        e = {"sigma_mpc": float(c["@sigma_mpc"]), "label": path.name, "r": {50: r[sel]},
-             "pos": {50: (centres[sel].astype(np.float64) + 0.5) * float(cell)},
-             "n_resolved": {50: int(resolved.sum())}, "n_never_below": {50: int(raw["never_below"][resolved].sum())},
-             "n_capped": {50: int(raw["capped"][resolved].sum())}, "n_dup": n_dup}
-        if recentre:
-            e["rc"] = {"offset_cells": np.asarray(raw["offset_cells"])[sel], "r0_mpc": np.asarray(raw["r0_mpc"])[sel]}
-        entries.append((c, e))
-    return entries
+def t_shapes():
+    """--shape-boot and --grf: the medians of e and p with the 16th and 84th percentile of their bootstrap, and what a Gaussian field
+    has at the heights nu = -delta / sigma_0 of the minima."""
+    c = table("shapes", "--shape-boot", 50, "--shape-seed", 7, "--grf", "--grf-redshift", repr(Z))
+    for k, seed in (("e", 7), ("p", 8)):
+        x = c[k]
+        again = np.median(x[np.random.default_rng(seed).integers(0, x.size, size=(50, x.size))], axis=1)
+        same(f"{k}_med", c[f"{k}_med"], [np.median(x), *np.percentile(again, (16, 84))])
+    s0, _, _, gamma = PLANCK.moments(3 * CELL, Z)
+    assert c["@grf_sigma_mpc"] == 3 * CELL and 0 < gamma < 1, (c["@grf_sigma_mpc"], gamma)
+    close("grf_gamma", c["@grf_gamma"], gamma)
+    nu = -c["delta_valid"] / s0
+    e, p = shape_percentiles(nu, gamma)
+    close("grf_heights_e_pct", c["grf_heights_e_pct"], e)
+    close("grf_heights_p_pct", c["grf_heights_p_pct"], p)
+    x, _, share = shape_pdf(nu, gamma)
+    close("grf_pdf_e_x", c["grf_pdf_e_x"], x)
+    close("grf_pdf_e", c["grf_pdf_e"], share.sum(axis=1) / (x[1] - x[0]), 1e-7)
+    deeper = [shape_percentiles(np.array([h]), gamma)[0][1] for h in (0.5, 2.0, 4.0)]
+    assert deeper[0] > deeper[1] > deeper[2], deeper                   # the higher a peak, the rounder
+    # no redshift: NaN at the heights, the all-minima numbers still there
+    c = table("shapes without a redshift", "--grf", "--grf-redshift", "nan")
+    assert np.isnan(c["grf_heights_e_pct"]).all() and c["grf_pdf_e"].size == 0 and np.isfinite(c["grf_e_pct"]).all()
+
+
+def compared(name, tables, box=BOX, z=Z, given=None):
+    """The table of --fixed-r-combine on --fixed-r tables, held against the sums on their samples."""
+    c = table(name, "--fixed-r-combine", *tables, *(["--range", *map(repr, given)] if given else []), smooth=None)
+    samples = [read_table(t) for t in tables]
+    rs, sigmas, vol = [s["fixed_r_r_mpc"] for s in samples], [float(s["@sigma_mpc"]) for s in samples], box ** 3
+    # the common range: from 3 of the largest smoothing lengths to the scarcest sample's 5th largest radius, below 0.45 L
+    lo = given[0] if given else 3 * max(sigmas)
+    hi = given[1] if given else min(0.45 * box, *(np.sort(r)[-5] if r.size >= 5 else -np.inf for r in rs))
+    same(f"{name}: n_above_lo", c["n_above_lo"], [(r >= lo).sum() for r in rs])
+    assert c["@lo0"] == lo and bool(c["@empty"]) == (not given and hi < 1.15 * lo), (c["@lo0"], lo, hi)
+    if c["@empty"]:
+        assert np.isnan([c["@r_lo"], c["@r_hi"]]).all()
+        return c
+    assert (c["@r_lo"], c["@r_hi"]) == (lo, hi), (c["@r_lo"], c["@r_hi"], lo, hi)
+    edges, radii = np.geomspace(lo, hi, 7), np.geomspace(lo, hi, 24)
+    close(f"{name}: edges", c["edges_mpc"], edges, 1e-14)
+    close(f"{name}: radii", c["radii_mpc"], radii, 1e-14)
+    close(f"{name}: mid", c["mid_mpc"], np.sqrt(edges[1:] * edges[:-1]), 1e-14)
+    edges, radii = c["edges_mpc"], c["radii_mpc"]
+    binned, total = PLANCK.dn_dlnr_binned(edges, z), PLANCK.number_between(lo, hi, z)
+    close(f"{name}: the model's dn/dlnR", c["theory_dn_dlnr"], binned)
+    close(f"{name}: its n(>R)", c["theory_n_cum"], PLANCK.number_above(radii, z))
+    close(f"{name}: its number in the range", c["@theory_total"], total)
+    # the bootstrap: 27 sub-cubes of the box, drawn 500 times for all smoothings alike
+    cubes, dln = np.arange(27), np.diff(np.log(edges))
+    times = np.stack([np.bincount(d, minlength=27) for d in np.random.default_rng(20261011).integers(0, 27, size=(500, 27))]).astype(float)
+    ratios, errors, boots = [], [], []
+    for k, (s, r) in enumerate(zip(samples, rs)):
+        i, j, l_ = (np.clip(np.floor(s["fixed_r_pos_mpc"] % box / box * 3).astype(int), 0, 2)).T
+        in_cube = (9 * i + 3 * j + l_)[:, None] == cubes                                      # (voids, cubes)
+        in_bin = (r[:, None] >= edges[:-1]) & (r[:, None] < edges[1:])                        # half open: r_hi is one void's radius
+        inside = (r >= lo) & (r < hi)
+        got = abundance(r[r < hi], radii, edges, vol)
+        got.update({key: v for key, v in abundance(r, radii, edges, vol).items() if "cum" in key})
+        got.update(n_cum_boot=(times @ (in_cube.T.astype(float) @ (r[:, None] > radii))).std(axis=0) / vol,
+                   dn_dlnr_boot=(times @ (in_cube.T.astype(float) @ in_bin)).std(axis=0) / (vol * dln),
+                   n_total=inside.sum(), n_distinct=r.size, n_expected=vol * total, ratio=inside.sum() / (vol * total),
+                   ratio_err=np.sqrt(max(inside.sum(), 1)) / (vol * total),
+                   **{key: s[f"@fixed_r_{key}"] for key in ("n_resolved", "n_never_below", "n_capped")})
+        boots.append(times @ in_cube[inside].sum(axis=0) / (vol * total))
+        got["ratio_boot"] = boots[-1].std()
+        for key in ("", "_err", "_boot"):
+            got[f"ratio_bin{key}"] = got[f"dn_dlnr{key}"] / binned
+        for key, v in got.items():
+            close(f"{name}, sample {k}: {key}", c[key][k], v, TH if "ratio" in key or key == "n_expected" else 1e-13)
+        ratios.append(got["ratio"])
+        errors.append(max(got["ratio_err"], got["ratio_boot"]))
+    q, err = np.array(ratios), np.array(errors)
+    assert bool(c["@consistent"]) == (np.abs(q - 1) <= 2 * err).all() and bool(c["@too_few"]) == (min(c["n_total"]) < 5)
+    close(f"{name}: mean, scatter, error", [c[f"@{k}"] for k in ("ratio_mean", "ratio_scatter", "ratio_err_typical", "chi2")],
+          [q.mean(), q.std(), np.median(err), (((q - q.mean()) / err) ** 2).sum()], TH)
+    from scipy.stats import chi2
+    close(f"{name}: chi2_95", c["@chi2_95"], chi2.ppf(0.95, len(q) - 1) if len(q) > 1 else np.inf, 1e-9)
+    # the paired test: the differences over their spread in the same draws, nothing between two samples that are one
+    d, boots, pairs = q[1:] - q[0], np.array(boots), [(j, k) for k in range(len(q)) for j in range(k)]
+    if len(q) > 1:
+        chi = d @ np.linalg.pinv(np.atleast_2d(np.cov(boots[1:] - boots[0])), 1e-9) @ d
+        close(f"{name}: paired chi2", c["@paired_chi2"], chi, 1e-7)
+    most = max((abs(q[k] - q[j]) / np.std(boots[k] - boots[j], ddof=1) for j, k in pairs if q[j] != q[k]), default=0)
+    close(f"{name}: paired max sigma", c["@paired_max_sigma"], most, 1e-7)
+    assert bool(c["@converged"]) == (c["@paired_chi2"] <= c["@chi2_95"])
+    return c
 
 
 def t_fixed_r():
-    import _population_ref as R
-    patched()
-    for recentre, distinct in ((False, "catalogue"), (True, "catalogue"), (True, "raw")):
-        tag = f"{int(recentre)}{distinct[0]}"
-        tables = []
-        for sm in (2.0, 1.5, 1.25):
-            out = TMP / f"fixed_{tag}_{sm:g}.h5"
-            lamina("-o", out, "--fixed-r", "--gate", "none", "--distinct", distinct,
-                   *(["--recentre"] if recentre else []), smooth=sm)
-            tables.append(out)
-        entries = fixed_entries(tables, recentre, distinct)
-        for c, e in entries:
+    for recentre, by in ((False, "catalogue"), (True, "catalogue"), (True, "raw")):
+        tables, tag = [], f"fixed R, {by}{', re-centred' * recentre}"
+        for smooth in (2.0, 1.5, 1.25):
+            name = f"{tag} at {smooth:g}"
+            c = table(name, "--fixed-r", "--gate", "none", "--distinct", by, *(["--recentre"] if recentre else []), smooth=smooth)
+            tables.append(TMP / f"{name}.h5")
             assert c["@gate"] == "none" and "_gatenone" in c["@catalogue"], (c["@gate"], c["@catalogue"])
-            same(f"{tag}: fixed-R radii", c["fixed_r_r_mpc"], e["r"][50])
-            same(f"{tag}: fixed-R centres", c["fixed_r_pos_mpc"], e["pos"][50])
-            for k in ("n_resolved", "n_never_below", "n_capped"):
-                assert int(c[f"@fixed_r_{k}"]) == e[k][50], (k, c[f"@fixed_r_{k}"], e[k][50])
+            cat = catalogue(c["@catalogue"])
+            pre = "raw08rc" if recentre else "raw08"
+            resolved, centres = cat["well_resolved"] > 0, cat["raw08rc_coords" if recentre else "coords"]
+            r = np.where(resolved, cat[f"{pre}_r_cells"], np.nan)
+            deepest = np.argsort(cat["delta_values"], kind="stable")
+            twice = 0
+            if by == "raw":                      # the largest sphere first, none that touches one before it
+                rows = apart(centres, r, np.argsort(-r, kind="stable"), N, touch=True)
+            else:
+                rows = np.flatnonzero(distinct(cat) & np.isfinite(r))
+            if by != "raw" and recentre:         # two voids of one raw minimum are one, the deeper
+                first = {tuple(centres[i]): i for i in deepest[::-1] if i in set(rows)}
+                rows, twice = np.array(sorted(first.values())), len(rows) - len(first)
+                assert c["@fixed_r_n_dup"] == twice, (c["@fixed_r_n_dup"], twice)
+            same(f"{name}: radii", c["fixed_r_r_mpc"], r[rows] * CELL)
+            same(f"{name}: centres", c["fixed_r_pos_mpc"], (centres[rows] + 0.5) * CELL)
+            for k, n in (("n_resolved", resolved.sum()), ("n_never_below", cat[f"{pre}_never_below"][resolved].sum()),
+                         ("n_capped", cat[f"{pre}_capped"][resolved].sum())):
+                assert c[f"@fixed_r_{k}"] == n, (k, c[f"@fixed_r_{k}"], n)
             if recentre:
-                same(f"{tag}: offsets", c["fixed_r_rc_offset_cells"], e["rc"]["offset_cells"])
-                same(f"{tag}: R0", c["fixed_r_rc_r0_mpc"], e["rc"]["r0_mpc"])
-                if distinct != "raw":
-                    assert int(c["@fixed_r_n_dup"]) == e["n_dup"], (c["@fixed_r_n_dup"], e["n_dup"])
-        assert sum(e["r"][50].size for _c, e in entries) >= 30, "too few fixed-R voids: the test field is too small"
-        # the comparison across the smoothings: the common range, and a given range that holds voids
-        rs = np.concatenate([e["r"][50] for _c, e in entries])
-        given = (float(np.percentile(rs, 30)), float(np.percentile(rs, 95)))
-        for rng_ in (None, given):
-            out = TMP / f"fixed_{tag}_{'auto' if rng_ is None else 'given'}.h5"
-            lamina("--fixed-r-combine", *tables, "-o", out, *(["--range", repr(rng_[0]), repr(rng_[1])] if rng_ else []),
-                   smooth=None)
-            c = read_table(out)
-            st = R.fixed_r_statistics([e for _c, e in entries], {50: BOX}, {50: Z}, [50], rng_)[50]
-            same(f"{tag}: n_above_lo", c["n_above_lo"], st["n_above_lo"])
-            same(f"{tag}: lo0", c["@lo0"], st["lo0"])
-            assert bool(c["@empty"]) == st["empty"], (c["@empty"], st["empty"])
-            same(f"{tag}: r_lo", c["@r_lo"], st["r_lo"])
-            same(f"{tag}: r_hi", c["@r_hi"], st["r_hi"])
-            if st["empty"]:
-                assert rng_ is None, "a given range with voids came out empty"
-                continue
-            for k in ("edges", "radii", "mid"):
-                close(f"{tag}: {k}", c[f"{k}_mpc"], st[k], 1e-14)
-            close(f"{tag}: theory dn/dlnR", c["theory_dn_dlnr"], st["theory_dn_dlnr"])
-            close(f"{tag}: theory n(>R)", c["theory_n_cum"], st["theory_n_cum"])
-            for k in ("n_cum", "n_cum_err", "n_cum_boot", "dn_dlnr", "dn_dlnr_err", "dn_dlnr_boot", "ratio_bin",
-                      "ratio_bin_err", "ratio_bin_boot"):
-                close(f"{tag}: {k}", c[k], np.array([p[k] for p in st["per"]]),
-                      1e-14 if k in ("n_cum", "n_cum_err", "n_cum_boot", "dn_dlnr", "dn_dlnr_err", "dn_dlnr_boot") else TH)
-            same(f"{tag}: count_cum", c["count_cum"], np.array([p["count_cum"] for p in st["per"]]))
-            same(f"{tag}: count_bin", c["count_bin"], np.array([p["count_bin"] for p in st["per"]]))
-            for k in ("n_total", "n_distinct", "n_resolved", "n_never_below", "n_capped"):
-                same(f"{tag}: {k}", c[k], np.array([p[k] for p in st["per"]]))
-            for k in ("ratio", "ratio_err", "ratio_boot", "n_expected"):
-                close(f"{tag}: {k}", c[k], np.array([p[k] for p in st["per"]]))
-            for k in ("ratio_mean", "ratio_scatter", "ratio_err_typical", "chi2"):
-                close(f"{tag}: {k}", c[f"@{k}"], st[k], 1e-9)
-            close(f"{tag}: chi2_95", c["@chi2_95"], st["chi2_95"], 1e-9)
-            close(f"{tag}: paired chi2", c["@paired_chi2"], st["paired_chi2"], 1e-8)
-            close(f"{tag}: paired max sigma", c["@paired_max_sigma"], st["paired_max_sigma"], 1e-9)
-            for k in ("consistent", "converged", "too_few"):
-                assert bool(c[f"@{k}"]) == bool(st[k]), (tag, k, c[f"@{k}"], st[k])
+                off, r0 = cat["raw08rc_offset_cells"][rows], cat["raw08_r_cells"][rows] * CELL
+                same(f"{name}: offsets", c["fixed_r_rc_offset_cells"], off)
+                same(f"{name}: R0", c["fixed_r_rc_r0_mpc"], r0)
+                close(f"{name}: the offsets' median", c["@fixed_r_rc_offset_median_cells"], np.median(off), 1e-14)
+                close(f"{name}: the radii's gain", c["@fixed_r_rc_r_over_r0_median"], np.nanmedian(r[rows] * CELL / r0), 1e-14)
+        rs = np.concatenate([read_table(t)["fixed_r_r_mpc"] for t in tables])
+        assert rs.size >= 30, "too few fixed-R voids: the test field is too small"
+        compared(f"{tag}, compared", tables)
+        c = compared(f"{tag}, compared within a range", tables, given=(float(np.percentile(rs, 30)), float(np.percentile(rs, 95))))
+        assert not c["@empty"], "a given range with voids came out empty"
+
+
+def fixed_tables(name, box, samples):
+    """--fixed-r tables of samples made by hand, (smoothing length, radii, centres) each, at z = 0."""
+    paths = [TMP / f"{name} {k}.h5" for k in range(len(samples))]
+    for path, (sigma, r, at) in zip(paths, samples):
+        fixed_r_table(path, sigma, box, 0.0, r, at)
+    return paths
+
+
+def t_known_ranges():
+    """The common range of hand-made radii: from 3 smoothing lengths to the 5th largest radius, empty when that is too narrow."""
+    def of(name, *samples, given=None):
+        c = compared(name, fixed_tables(name, 300.0, [(s, np.asarray(r, float), np.zeros((len(r), 3))) for s, r in samples]), 300.0, 0.0, given)
+        return float(c["@r_lo"]), float(c["@r_hi"])
+    assert of("two samples", (1.0, np.arange(1, 21)), (2.0, np.arange(1, 31))) == (6.0, 16.0)
+    assert np.isnan(of("too few above", (2.0, np.arange(1, 9)))[0]) and np.isnan(of("too narrow", (2.0, [1, 2, 3, 4, 5] + [6.3] * 5))[0])
+    assert of("a given range", (2.0, np.arange(1, 9)), given=(2.0, 7.0)) == (2.0, 7.0)
+
+
+def t_drawn_from_the_model():
+    """Voids drawn from the Vdn function: the measured number is the model's. All smoothings with 40 per cent of them agree with each
+    other and not with the model, one with 40 per cent disagrees with the others; a tenth missing shows in the paired test
+    alone, since the same voids are in both."""
+    rng, box = np.random.default_rng(7), 400.0
+    r, at = PLANCK.draw(rng, box, 3.0, 40.0)
+
+    def of(name, shares, sigmas, r=r, at=at, box=box, **kw):
+        kept = [rng.uniform(size=r.size) < share for share in shares]
+        return compared(name, fixed_tables(name, box, [(s, r[k], at[k]) for s, k in zip(sigmas, kept)]), box, 0.0, **kw)
+    good, thin, split = (of(f"drawn from the model, {shares}", shares, (2.0, 1.0, 0.6)) for shares in ((1, 1, 1), (.4, .4, .4), (1, 1, .4)))
+    assert good["@r_lo"] == 6.0 and good["@r_hi"] in r and (good["n_total"] > 100).all(), (good["@r_hi"], good["n_total"])
+    assert (np.abs(good["ratio"] - 1) < 3 * good["ratio_err"] + 0.05).all(), good["ratio"]
+    assert good["@consistent"] and good["@converged"] and good["@paired_chi2"] == 0
+    assert thin["@converged"] and not thin["@consistent"] and 0.3 < thin["@ratio_mean"] < 0.5, thin["@ratio_mean"]
+    assert not split["@converged"] and not split["@consistent"], (split["@chi2"], split["@chi2_95"])
+    assert of("hardly a void in the range", (1, 1, 1), (2.0, 1.0, 0.6), given=(39.0, 40.0))["@too_few"]
+    r, at = PLANCK.draw(np.random.default_rng(11), 200.0, 3.0, 40.0)
+    c = of("a tenth missing", (1, .9), (2.0, 1.0), r, at, 200.0)
+    assert 200 < c["n_total"][0] < 1000 and c["@chi2"] <= c["@chi2_95"] < c["@paired_chi2"], (c["n_total"], c["@chi2"], c["@paired_chi2"])
 
 
 def t_refusals():
@@ -328,49 +400,18 @@ def t_refusals():
                        (["-o", TMP / "x.h5", "--gate", "loose"], "gate")):
         p = lamina(*args, check_rc=False)
         assert p.returncode in (1, 2) and word in p.stderr, (args, p.returncode, p.stderr)
-    p = lamina("--fixed-r-combine", TMP / "pop_delta08_0.h5", "-o", TMP / "x.h5", smooth=None, check_rc=False)
+    lamina("-o", TMP / "plain.h5")
+    p = lamina("--fixed-r-combine", TMP / "plain.h5", "-o", TMP / "x.h5", smooth=None, check_rc=False)
     assert p.returncode == 1 and "--fixed-r sample" in p.stderr, p.stderr
 
 
-def t_crossbox_numbers():
-    """--shape-boot / --grf (plot_void_crossbox's worker before: median_ci, grf_shapes, the all-minima percentiles and
-    e's pdf) and the figures' densities."""
-    import _crossbox_ref as XB
-    from dtfelib import theory
-    out = TMP / "pop_crossbox.h5"
-    lamina("-o", out, "--shape-boot", 50, "--shape-seed", 7, "--grf", "--grf-redshift", repr(Z))
-    c = read_table(out)
-    same("e_med", c["e_med"], XB.median_ci(c["e"], 50, 7))
-    same("p_med", c["p_med"], XB.median_ci(c["p"], 50, 8))
-    sig = float(c["@grf_sigma_mpc"])
-    assert sig == float(c["@sigma_cells"]) * float(c["@cell_mpc"]), sig
-    ge, gp = XB.grf_shapes(c["delta_valid"], Z, sig)
-    close("grf_heights_e_pct", c["grf_heights_e_pct"], ge)
-    close("grf_heights_p_pct", c["grf_heights_p_pct"], gp)
-    gamma = theory.bbks_gamma(sig)[0]
-    close("grf_gamma", c["@grf_gamma"], gamma)
-    pdf = theory.minima_shape_pdf(-np.asarray(c["delta_valid"]) / theory.spectral_moments(sig, Z)[0], gamma)
-    close("grf_pdf_e_x", c["grf_pdf_e_x"], pdf["e"])
-    close("grf_pdf_e", c["grf_pdf_e"], pdf["pdf_e"], 1e-7)
-    vol = BOX ** 3
-    nt, nr, nc = int(c["@n_total"]), int(c["@n_resolved"]), int(c["@n_counted"])
-    same("resolved_fraction", c["@resolved_fraction"], nr / max(nt, 1))
-    same("counted_per_mpc3", c["@counted_per_mpc3"], nc / vol)
-    same("counted_per_mpc3_err", c["@counted_per_mpc3_err"], np.sqrt(nc) / vol)
-    same("total_per_mpc3", c["@total_per_mpc3"], nt / vol)
-    same("rv_all_per_mpc3", c["@rv_all_per_mpc3"], int(c["@n_rv_all"]) / vol)
-    # no redshift: NaN at the heights, the all-minima numbers still there
-    lamina("-o", out, "--grf", "--grf-redshift", "nan")
-    c = read_table(out)
-    assert np.isnan(c["grf_heights_e_pct"]).all() and c["grf_pdf_e"].size == 0 and np.isfinite(c["grf_e_pct"]).all()
-
-
-for name, fn in (("samples, counts, percentiles, abundance and ratio_at as snapshot_stats, for each radius", t_snapshot_stats),
-                 ("the cross-box worker's numbers: e, p medians with their bootstrap, the Gaussian-field shapes, "
-                  "densities", t_crossbox_numbers),
+for name, fn in (("samples, counts, percentiles, densities, abundance and the ratio at the median, for each radius", t_samples),
+                 ("e and p medians with their bootstrap, the Gaussian field's shapes at the minima's heights", t_shapes),
                  ("linear theory: Vdn / SvdW size function, bin averages, n(>R), Gaussian minima shapes", t_theory),
                  ("the snapshot header's cosmology reaches the size function's theory", t_header_cosmology),
-                 ("fixed R: samples (distinct, re-centred, raw spheres, ungated) and fixed_r_statistics", t_fixed_r),
-                 ("bad arguments refused", t_refusals)):
-    check(name, fn)
+                 ("fixed R: samples (distinct, re-centred, raw spheres, ungated) and their comparison", t_fixed_r),
+                 ("fixed R: the common range of hand-made radii", t_known_ranges),
+                 ("fixed R: voids drawn from the model agree with it, thinned ones do not", t_drawn_from_the_model)):
+    answers.check(name, fn)
+check("bad arguments refused", t_refusals)
 raise SystemExit(summary())

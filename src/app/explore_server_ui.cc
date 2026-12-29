@@ -25,11 +25,13 @@
 #include <limits>
 #include "../posix_compat.h"
 
-#include "../analysis/util.h"
+#include "../analysis/base/util.h"
+#include "app_style.h"
 #include "explore_zoom_ui.h"
 #include "folders.h"
 #include "widgets.h"
 #include "wrap_row.h"
+#include "../env_knobs.h"
 
 namespace lamina::app {
 
@@ -69,7 +71,7 @@ ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, st
     : QObject(owner), owner_(owner), repo_(std::move(repo)), data_root_(std::move(data_root)) {
     group_ = new Collapsible("Tessellation", "", nullptr, [this] { return state_ ? state_text() : std::string(); });
     auto* f = form_ = group_->form();
-    auto* srow = new QHBoxLayout;
+    auto* srow = beside();
     snapshot_ = new ElidedLabel("—");
     srow->addWidget(snapshot_, 1);
     auto* snap_btn = new QToolButton;
@@ -78,7 +80,7 @@ ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, st
     srow->addWidget(snap_btn);
     f->addRow("Snapshot", srow);
     ics_row_ = new QWidget;
-    auto* irow = new QHBoxLayout(ics_row_);
+    auto* irow = beside(ics_row_);
     irow->setContentsMargins(0, 0, 0, 0);
     ics_ = new ElidedLabel("—");
     irow->addWidget(ics_, 1);
@@ -87,13 +89,14 @@ ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, st
     connect(ics_btn_, &QToolButton::clicked, this, [this] { choose_ics(); });
     irow->addWidget(ics_btn_);
     f->addRow("Initial conditions", ics_row_);
-    auto* brow = new QHBoxLayout;
+    auto* brow = new WrapRow;
     state_ = new QLabel;
     state_->setWordWrap(true);
     brow->addWidget(state_, 1);
+    brow->join();
     btn_ = new QPushButton(ex::kTessBuildText);
     connect(btn_, &QPushButton::clicked, this, [this] { button(); });
-    brow->addWidget(btn_, 0, Qt::AlignTop);
+    brow->addWidget(btn_);
     f->addRow(brow);
     page->addWidget(group_);
     ahead_timer_ = new QTimer(this);
@@ -232,10 +235,6 @@ std::string ics_key(const ex::OutputSet& o0) {
     const ex::OutputSet& o = run_of(o0);
     return o.sidecar() ? o.root : fs::path(o.dir).parent_path().generic_string();
 }
-bool is_file(const std::string& path) {
-    std::error_code ec;
-    return !path.empty() && fs::is_regular_file(path, ec);
-}
 }  // namespace
 
 void ServerPanel::off_window(std::function<void()> job) {
@@ -311,9 +310,8 @@ ex::ServerPlan ServerPanel::plan_of(const ex::OutputSet& o, const Choice& c) {
     in.ic_roots = ex::ic_search_roots(c.data_root);
     const auto kw = ex::server_settings(run_of(o), in.snapshot, in.ics, in.ic_roots);
     in.folders = folders_of(kw ? kw->snapshot : "", c);
-    const char* flat = std::getenv("LAMINA_FLAT_MESH");
-    in.flat_mesh = !(flat && std::string(flat) == "0");
-    if (const char* p = std::getenv("LAMINA_SERVER_PARTITION")) in.partition = std::atoi(p);   // tests: a composite
+    in.flat_mesh = Env::flag("LAMINA_FLAT_MESH", true);
+    if (const char* p = Env::value("LAMINA_SERVER_PARTITION")) in.partition = std::atoi(p);   // tests: a composite
     return ex::server_plan(o, in);
 }
 
@@ -746,7 +744,7 @@ ServerPanel::Ahead::~Ahead() {
 }
 
 void ServerPanel::load_ahead(int ms) {
-    static const bool none = std::getenv("LAMINA_NO_QUIET_WORK") != nullptr;
+    static const bool none = Env::flag("LAMINA_NO_QUIET_WORK");
     if (!none && !ahead_) ahead_timer_->start(ms);
 }
 
@@ -801,7 +799,7 @@ void ServerPanel::begin(std::shared_ptr<const ex::OutputSet> o, const ex::Server
     post([this, opts, log, st, ahead = std::move(ahead), t0 = build_t0_] {
         release();
         try {
-            if (const char* d = std::getenv("LAMINA_TEST_START_DELAY_MS"))   // tests: time to press Cancel
+            if (const char* d = Env::value("LAMINA_TEST_START_DELAY_MS"))   // tests: time to press Cancel
                 for (int ms = std::atoi(d); ms > 0 && !start_cancelled_.load(); ms -= 10)
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (start_cancelled_.load()) throw lamina::Cancelled();

@@ -27,12 +27,13 @@
 #include <cstdio>
 #include <filesystem>
 
-#include "../analysis/explore_data.h"
-#include "../analysis/json_get.h"
-#include "../analysis/machine.h"
-#include "../analysis/presets3d.h"
-#include "../analysis/util.h"
+#include "../analysis/explore/explore_data.h"
+#include "../analysis/base/json_get.h"
+#include "../analysis/runs/machine.h"
+#include "../analysis/explore/presets3d.h"
+#include "../analysis/base/util.h"
 #include "../memory_budget.h"
+#include "../env_knobs.h"
 
 namespace lamina::app {
 
@@ -61,7 +62,7 @@ const char* const kReffTip = "R_eff, dashed: (a b c)^⅓ of the catalogue's fit"
 const char* const kDepthTip = "δ_min: the smoothed density contrast at the void's minimum";
 }  // namespace
 
-// The smoothing box (explore_voids.VoidSigmaBox): 0 is the standard smoothing; a real value at least two cells of the
+// The smoothing box: 0 is the standard smoothing; a real value at least two cells of the
 // shown grid
 class VoidSigmaBox : public QDoubleSpinBox {
 public:
@@ -527,13 +528,13 @@ void VoidsPanel::start_search(std::shared_ptr<const ex::OutputSet> op, const std
     if (waited_for) note();                   // (one ahead is said once it is asked for)
 }
 
-// Luuk's choice of 16 Dec (item 4): the shown output's catalogue at the committed smoothing found while the voids are
+// the shown output's catalogue at the committed smoothing found while the voids are
 // not ticked, so that ticking them draws at once (lamina voids keeps it on disk too); while they are ticked, that of the
 // next smoothing the way it was last stepped (a short search only) and of the output the next step of the Redshift menu
 // shows. On a lower priority, only when nothing else searches, no DTFE run is going, it fits the free memory with room to
 // spare and is not a long search.
 bool VoidsPanel::ahead(std::shared_ptr<const ex::OutputSet> next) {
-    if (compared_ || asking_ || std::getenv("LAMINA_NO_OVERLAYS_AHEAD")) return false;
+    if (compared_ || asking_ || Env::flag("LAMINA_NO_OVERLAYS_AHEAD")) return false;
     struct Want {
         std::shared_ptr<const ex::OutputSet> o;
         double sigma;
@@ -628,7 +629,7 @@ void VoidsPanel::ended(const std::shared_ptr<OverlaySearch>& s) {
 std::vector<int64_t> VoidsPanel::rows(const ex::VoidCatalogue& c) const {
     std::vector<int64_t> r = ex::void_rows(c, ellipsoids() ? "_r_ell" : largest() ? "largest" : "_r_v", rmin_->value(), rmax_->value());
     const double depth = depth_->value();
-    if (depth < 0) {        // choice 28: only voids at least this deep
+    if (depth < 0) {        // only voids at least this deep
         std::vector<int64_t> keep;
         for (int64_t k : r)
             if (c.delta[size_t(k)] <= depth) keep.push_back(k);
@@ -899,7 +900,7 @@ bool VoidsPanel::outlines_shown() const {
     return tick_->isChecked() && !(shown_.circles.empty() && shown_.ellipses.empty() && shown_.dashed.empty() && shown_.marks.empty());
 }
 
-// tools/void_outlines.write_csv with explore_voids._void_csv_columns: one row per void drawn (the outlines and the
+// one row per void drawn (the outlines and the
 // centres' marks on the map now), the catalogue's radii, R_eff, central delta, resolved and distinct, then the drawn
 // ellipsoid's semi-axes and R_ell; a '#' line first saying the snapshot, the frame and the smoothing
 std::string VoidsPanel::write_csv(const std::string& path) const {

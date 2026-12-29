@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Tests for ./lamina convergence (src/analysis/tool_convergence.cc) against dtfelib/convergence.py, the numbers
-plot_void_convergence.py computed itself, on a synthetic snapshot folder (lognormal density, a velocity grid, a
-snapshot header at z = 0.5; PS-DTFE grids and a perturbed DTFE density) with catalogues under --python:
-  * the block-averaged grids' catalogues equal convergence.build_catalog's (the same sigma in Mpc, the footprint for
-    the sigma in the coarse cells), a factor that does not divide the grid is left out;
-  * the distinct rows, the void-by-void match (nearest, distance, mutual) and its summary (match, match_summary);
-  * the stacked density and radial-velocity profiles at every grid (stacked_profile), the coarse velocity volume- or
-    mass-weighted as the run log says (block_average_velocity, io.run_velocity_weighting);
+"""Tests for ./lamina convergence (src/analysis/tools/tool_convergence.cc) on a synthetic snapshot folder (lognormal density, a
+velocity grid, a snapshot header at z = 0.5; PS-DTFE grids and a perturbed DTFE density), against NumPy sums and stored numbers
+(tests/_answers.py):
+  * the block-averaged grids at the same smoothing in Mpc, the footprint for it in the coarse cells; a factor that does not
+    divide the grid is left out;
+  * the distinct voids, the void-by-void match (nearest, distance, mutual) and its summary;
+  * the stacked density and radial-velocity profiles at every grid, the coarse velocity volume- or mass-weighted as the run
+    log says;
   * a grid that does not fit in memory: its 2^3 block averages take the first level's place;
-  * --pair: PS-DTFE against DTFE at the same grid, as estimator_rows; two PS-DTFE outputs: the matched voids' shapes and
-    their mean difference, the multi-stream shares of the box and inside R_v.
+  * --pair: PS-DTFE against DTFE at the same grid; two PS-DTFE outputs: the matched voids' shapes and their mean difference,
+    the multi-stream shares of the box and inside R_v; plot_void_convergence.py's numbers are the table's.
 Usage:  python3 tests/py_lamina_convergence_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import os
@@ -19,9 +19,13 @@ from pathlib import Path
 
 import numpy as np
 
+import _plain_sums as plain
+from _answers import Answers, shapes
 from _harness import REPO, Skip, check, same_floats, setup, summary
+from _synthetic import snapshot
 
-TMP = Path(setup("lamina_convergence_", paths=("python", "python/plot", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_convergence_", paths=("python", "python/plot"), mpl_agg=True))
+answers = Answers("py_lamina_convergence_test", TMP)
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
 os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -30,11 +34,11 @@ SIGMA = 3.0                        # Mpc = cells of the full grid
 SNAP = TMP / "SIM" / "snapdir_050"
 PS, DT = SNAP / "ps_output", SNAP / "output"
 POINTS, NBOOT, MATCH = 120, 60, 1.0
-RHO = VEL = None
+RHO = RHO_DT = KMS = None              # the snapshot's grids, the velocity in km/s
 
 
 def make_snapshot():
-    global RHO, RHO_DT, VEL_RAW
+    global RHO, RHO_DT, KMS
     import h5py
     from scipy import ndimage
     rng = np.random.default_rng(5)
@@ -48,10 +52,11 @@ def make_snapshot():
     rd = rho * np.exp(0.15 * noise / noise.std())
     RHO_DT = (rd / rd.mean()).astype(np.float32)
     RHO_DT.tofile(f"{DT}.a_den")
-    # a smooth velocity field in code units (lamina and FieldSet scale it by a^0.5)
-    VEL_RAW = np.stack([ndimage.gaussian_filter(rng.standard_normal((N, N, N)), 3.0, mode="wrap") * 300.0
-                        for _ in range(3)], axis=-1).astype(np.float32)
-    VEL_RAW.tofile(f"{PS}.a_vel")
+    # a smooth velocity field in code units (lamina scales it by a^0.5)
+    vel = np.stack([ndimage.gaussian_filter(rng.standard_normal((N, N, N)), 3.0, mode="wrap") * 300.0
+                    for _ in range(3)], axis=-1).astype(np.float32)
+    vel.tofile(f"{PS}.a_vel")
+    KMS = vel * np.float32((1.0 / (1.0 + Z)) ** 0.5)
     with h5py.File(SNAP / "combined_050.hdf5", "w") as f:
         h = f.create_group("Header")
         h.attrs["BoxSize"] = BOX * 1000.0
@@ -101,15 +106,6 @@ def catalogue(path):
     return cat
 
 
-def frame():
-    """config in the test box's frame (convergence.frame sets the grid, cell, sigma and footprint; the box here)."""
-    from dtfelib import config
-    config.BOX_SIZE, config.FIELD_RESOLUTION, config.CELL_SIZE = BOX, N, BOX / N
-    config.SMOOTHING_SIGMA_CELLS, config.SMOOTHING_SIGMA_MPC = SIGMA / (BOX / N), SIGMA
-    config.FOOTPRINT_SIZE = footprint()
-    config.VOID_GATE = "ellipsoid"                  # lamina --python's
-
-
 def same(name, a, b):
     a, b = np.asarray(a), np.asarray(b)
     assert a.shape == b.shape, f"{name}: shape {a.shape} vs {b.shape}"
@@ -121,49 +117,70 @@ def same(name, a, b):
                              f"{b[tuple(i)]!r})")
 
 
-def vel_kms():
-    """The velocity in km/s as FieldSet.load gives it: the float32 grid times float32(a^0.5) in float32."""
-    return VEL_RAW * np.float32((1.0 / (1.0 + Z)) ** 0.5)
+def near(name, a, b, rel=1e-6):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    assert np.allclose(a, b, rtol=0, atol=rel * np.nanmax(np.abs(b), initial=0), equal_nan=True), f"{name}: {a} vs {b}"
 
 
-def check_level_stack(t, pre, cat, rows, n_level, rho, vel):
-    from dtfelib import convergence as cv
-    st = cv.stacked_profile(rho, cat, rows, n_level, BOX, [t["@rv_lo_mpc"], t["@rv_hi_mpc"]], velocity=vel, m=POINTS,
-                            n_boot=NBOOT)
-    assert int(t[f"@{pre}stack_count"]) == int(st["count"][0]), (pre, t[f"@{pre}stack_count"], st["count"])
-    assert int(t[f"@{pre}stack_profiled"]) == st["profiled"] and int(t[f"@{pre}stack_dropped"]) == st["dropped"], pre
-    for part in ("mean", "lo", "hi"):
-        same(f"{pre}density {part}", t[f"{pre}stack_density_{part}"], st["density"][part])
-        if vel is not None:
-            same(f"{pre}v_r {part}", t[f"{pre}stack_v_r_{part}"], st["v_r"][part])
-    return st
+def distinct(cat):
+    """The rows of a catalogue's sample: resolved, with an R_v, and distinct."""
+    return np.flatnonzero(cat["well_resolved"].astype(bool) & np.isfinite(cat["r_v_cells"]) & cat["distinct"].astype(bool))
 
 
-def check_match(t, pre, ref, ref_rows, n_ref, test, rows, n_test):
-    from dtfelib import convergence as cv
-    m = cv.match(ref, ref_rows, n_ref, test, rows, n_test, BOX, MATCH * SIGMA)
-    s = cv.match_summary(m, SIGMA)
-    for k in ("ref", "test", "test_rows"):
-        same(f"{pre}{k}", t[f"{pre}{k}"], m[k])
-    for k in ("dist_mpc", "r_v_ref", "r_v_test", "delta_ref", "delta_test"):
-        same(f"{pre}{k}", t[f"{pre}{k}"], m[k])
-    same(f"{pre}mutual", t[f"{pre}mutual"].astype(bool), m["mutual"])
-    same(f"{pre}test_matched", t[f"{pre}test_matched"].astype(bool), m["test_matched"])
-    for k in ("n_ref", "n_test", "n_matched", "n_mutual"):
-        assert int(t[f"@{pre}{k}"]) == s[k], (pre, k, t[f"@{pre}{k}"], s[k])
-    for k in ("frac_ref_unmatched", "frac_test_unmatched", "offset_med_mpc", "offset_med_sigma", "delta_diff_med"):
-        same(f"{pre}{k}", t[f"@{pre}{k}"], s[k])
-    same(f"{pre}ratio_pct", t[f"{pre}ratio_pct"], s["ratio_pct"])
-    return m, s
+def blocks(grid, f):
+    """The means of f^3 cells."""
+    n = N // f
+    return grid.reshape((n, f, n, f, n, f) + grid.shape[3:]).mean(axis=(1, 3, 5), dtype=float)
+
+
+def check_stack(t, pre, cat, rho, vel):
+    """The shells of the sample's voids, POINTS points each, averaged over the voids of the radii at hand; the bootstrap's bands."""
+    n, x, r = len(rho), t["bins"], cat["r_v_cells"][distinct(cat)]
+    fits = x[-1] * r <= n / 2
+    assert int(t[f"@{pre}stack_profiled"]) == fits.sum() and int(t[f"@{pre}stack_dropped"]) == (~fits).sum(), pre
+    mine = fits & (r * BOX / n >= t["@rv_lo_mpc"]) & (r * BOX / n < t["@rv_hi_mpc"])
+    assert int(t[f"@{pre}stack_count"]) == mine.sum() >= 5, (pre, mine.sum())
+    at, draw = cat["coords"][distinct(cat)][mine], np.random.default_rng(0)
+    for name, grid in (("density", rho), ("v_r", vel)):
+        prof = plain.shells(grid, at, r[mine][:, None] * x, POINTS).mean(-1)
+        for part, want in zip(("mean", "lo", "hi"), (prof.mean(axis=0), *plain.band(prof, NBOOT, draw))):
+            near(f"{pre}{name} {part}", np.ravel(t[f"{pre}stack_{name}_{part}"]), want)
+
+
+def check_match(t, pre, ref, n_ref, test, n_test):
+    """Each reference void's nearest one around the periodic box, if within MATCH smoothing lengths, and whether it is that one's
+    nearest too."""
+    rows, others = distinct(ref), distinct(test)
+    d = (ref["coords"][rows][:, None] + 0.5) / n_ref - (test["coords"][others] + 0.5) / n_test
+    dist = BOX * np.sqrt(((d - np.rint(d)) ** 2).sum(axis=-1))
+    j = dist.argmin(axis=1)
+    off = dist[np.arange(len(rows)), j]
+    ok = off <= MATCH * SIGMA
+    same(f"{pre}ref", t[f"{pre}ref"], rows)
+    same(f"{pre}test_rows", t[f"{pre}test_rows"], others)
+    same(f"{pre}test", t[f"{pre}test"], np.where(ok, others[j], -1))
+    near(f"{pre}dist_mpc", t[f"{pre}dist_mpc"], off, 1e-12)
+    mutual = ok & (dist[:, j].argmin(axis=0) == np.arange(len(rows)))
+    same(f"{pre}mutual", t[f"{pre}mutual"].astype(bool), mutual)
+    found = np.isin(np.arange(len(others)), j[ok])
+    same(f"{pre}test_matched", t[f"{pre}test_matched"].astype(bool), found)
+    pairs = {}
+    for k, col in (("r_v", lambda c: c["r_v_cells"] * c["cell_mpc"]), ("delta", lambda c: c["delta_values"].astype(float))):
+        pairs[k] = (col(ref)[rows], np.where(ok, col(test)[others[j]], np.nan))
+        for side, want in zip(("ref", "test"), pairs[k]):
+            near(f"{pre}{k}_{side}", t[f"{pre}{k}_{side}"], want, 1e-12)
+    assert [int(t[f"@{pre}n_{k}"]) for k in ("ref", "test", "matched", "mutual")] == [len(rows), len(others), ok.sum(), mutual.sum()], pre
+    near(f"{pre}summary", [t[f"@{pre}{k}"] for k in ("frac_ref_unmatched", "frac_test_unmatched", "offset_med_mpc", "offset_med_sigma", "delta_diff_med")],
+         [(~ok).mean(), (~found).mean(), np.median(off[ok]), np.median(off[ok]) / SIGMA, np.median((pairs["delta"][1] - pairs["delta"][0])[ok])], 1e-12)
+    near(f"{pre}ratio_pct", t[f"{pre}ratio_pct"], np.percentile((pairs["r_v"][1] / pairs["r_v"][0])[ok], (16, 50, 84)), 1e-12)
 
 
 def t_grid_levels():
-    """The full grid and its 2^3 and 4^3 block averages (5 left out): catalogues, distinct rows, matches, stacks."""
-    from dtfelib import convergence as cv, catalog
-    frame()
+    """The full grid and its 2^3 and 4^3 block averages (5 left out): distinct voids, matches, stacks."""
     out = TMP / "grid.h5"
     p = grid_run(out)
     t = read_table(out)
+    answers.table("the full grid and two of its averages, --python", out)
     assert "factor 5" in p.stderr and "left out" in p.stderr, p.stderr[-400:]
     same("factors", t["factors"], [1, 2, 4])
     same("left out", t["factors_left_out"], [5])
@@ -171,30 +188,20 @@ def t_grid_levels():
         t["@velocity_weighting_why"]
     assert t["@sigma_mpc"] == SIGMA and t["@n_levels"] == 3
     native = catalogue(t["@level0_catalogue"])
-    ref_rows = cv.distinct_rows(native, N)
-    same("level0 rows", t["level0_rows"], ref_rows)
-    vel = vel_kms()
-    check_level_stack(t, "level0_", native, ref_rows, N, RHO, vel)
-    for L, f in ((1, 2), (2, 4)):
+    same("level0 rows", t["level0_rows"], distinct(native))
+    check_stack(t, "level0_", native, RHO, KMS)
+    for L, f, footprint_cells in ((1, 2, 3), (2, 4, 3)):
         pre = f"level{L}_"
         assert int(t[f"@{pre}factor"]) == f and int(t[f"@{pre}n_grid"]) == N // f
         assert t[f"@{pre}catalogue"].endswith(f"_avg{f}_py_light.h5"), t[f"@{pre}catalogue"]
+        assert int(t[f"@{pre}footprint_cells"]) == footprint_cells, t[f"@{pre}footprint_cells"]
         cat = catalogue(t[f"@{pre}catalogue"])
-        # the catalogue: convergence.build_catalog of the block mean at the same sigma in Mpc
-        ref = cv.build_catalog(cv.block_average(RHO, f), BOX, SIGMA)
-        for k in ("coords", "delta_values", "well_resolved", "r_v_cells", "deep"):
-            same(f"x{f} {k}", cat[k], ref[k])
-        with cv.frame(N // f, BOX, SIGMA):
-            from dtfelib import config
-            assert int(t[f"@{pre}footprint_cells"]) == config.FOOTPRINT_SIZE, (t[f"@{pre}footprint_cells"], config.FOOTPRINT_SIZE)
-        assert int(t[f"@{pre}n_minima"]) == len(ref["coords"])
-        rows = cv.distinct_rows(cat, N // f)
-        same(f"x{f} rows", t[f"{pre}rows"], rows)
-        same(f"x{f} r_v", t[f"{pre}r_v"], catalog.r_v_mpc(cat)[rows])
-        m, s = check_match(t, f"{pre}match_", native, ref_rows, N, cat, rows, N // f)
-        assert s["n_matched"] > 0, s
-        check_level_stack(t, pre, cat, rows, N // f, cv.block_average(RHO, f),
-                          cv.block_average_velocity(vel, RHO, f, "volume"))
+        assert int(t[f"@{pre}n_minima"]) == len(cat["coords"])
+        same(f"x{f} rows", t[f"{pre}rows"], distinct(cat))
+        same(f"x{f} r_v", t[f"{pre}r_v"], (cat["r_v_cells"] * cat["cell_mpc"])[distinct(cat)])
+        check_match(t, f"{pre}match_", native, N, cat, N // f)
+        assert t[f"@{pre}match_n_matched"] > 0
+        check_stack(t, pre, cat, blocks(RHO, f), blocks(KMS, f))
 
 
 def t_coarse_catalogues():
@@ -282,8 +289,6 @@ def t_little_memory():
 def t_mass_weighted():
     """A PS-DTFE run log without the volume-weighted moments line: the coarse velocity is the mass-weighted block
     mean; with the line, the plain mean again."""
-    from dtfelib import convergence as cv
-    frame()
     log = Path(f"{PS}.runlog")
     try:
         log.write_text("PS-DTFE run\nvelocity : mass\n")
@@ -292,15 +297,14 @@ def t_mass_weighted():
         t = read_table(out)
         assert t["@velocity_weighting"] == "mass", t["@velocity_weighting_why"]
         cat = catalogue(t["@level1_catalogue"])
-        rows = cv.distinct_rows(cat, N // 2)
-        vel = vel_kms()
-        check_level_stack(t, "level1_", cat, rows, N // 2, cv.block_average(RHO, 2),
-                          cv.block_average_velocity(vel, RHO, 2, "mass"))
-        plain = cv.stacked_profile(cv.block_average(RHO, 2), cat, rows, N // 2, BOX,
-                                   [t["@rv_lo_mpc"], t["@rv_hi_mpc"]], velocity=cv.block_average(vel, 2), m=POINTS,
-                                   n_boot=NBOOT)
-        assert not np.array_equal(plain["v_r"]["mean"], t["level1_stack_v_r_mean"], equal_nan=True), \
-            "the mass-weighted mean equals the plain one: the test field cannot tell them apart"
+        mass = blocks(RHO, 2)
+        check_stack(t, "level1_", cat, mass, blocks(KMS * RHO[..., None], 2) / mass[..., None])
+        try:
+            check_stack(t, "level1_", cat, mass, blocks(KMS, 2))
+        except AssertionError as e:
+            assert "v_r" in str(e), e
+        else:
+            raise AssertionError("the mass-weighted mean equals the plain one: the test field cannot tell them apart")
         log.write_text("PS-DTFE run\n  velocity moments  :  volume-weighted\n")
         grid_run(out, "--factors", 2)
         assert read_table(out)["@velocity_weighting"] == "volume"
@@ -312,21 +316,38 @@ def t_mass_weighted():
         log.unlink(missing_ok=True)
 
 
+def t_weighting_said():
+    """What the run log says of the velocity's weight, and that the table says from which line it knows."""
+    grids = dict(density=RHO[:16, :16, :16], velocity=np.zeros((16, 16, 16, 3)))
+    folder = TMP / "WEIGHT" / "snapdir_099"
+    ps, dtfe = (snapshot(folder, 0.0, 16.0, prefix, **grids) for prefix in ("ps_mw", "output"))
+    header = "\t velocity moments       : volume-weighted (the dispersion mass-weighted)\n"
+    for root, log, weight, why in (
+            (ps, None, "volume", "assumed"), (dtfe, "RUNNING: ./DTFE in out --grid 16\n", "volume", "standard DTFE"),
+            (ps, "RUNNING: ./PS-DTFE in out --ps-vertex-mass\n\n" + header, "volume", "'velocity moments"),
+            (ps, "RUNNING ./PS-DTFE in out --ps-vertex-mass --ps-volume-weighted --periodic\n", "volume", "--ps-volume-weighted"),
+            (ps, "RUNNING ./PS-DTFE in out --periodic\n--ps-volume-weightedness is no option\n", "mass", "an older PS-DTFE run")):
+        if log:
+            Path(f"{root}.runlog").write_text(log)
+        lamina(root, "-o", TMP / "weight.h5", "--smooth-cells", 1, "--factors", 2, "--points", 12, "--n-boot", 2)
+        t = read_table(TMP / "weight.h5")
+        assert t["@velocity_weighting"] == weight and why in t["@velocity_weighting_why"], (log, t["@velocity_weighting_why"])
+
+
 def t_pair():
-    """--pair: the PS-DTFE catalogue against the DTFE one at the same grid (estimator_rows)."""
-    from dtfelib import convergence as cv, catalog
-    frame()
+    """--pair: the PS-DTFE catalogue against the DTFE one at the same grid."""
     out = TMP / "pair.h5"
     lamina(PS, "--pair", DT, "-o", out, "--smooth-mpc", repr(SIGMA), "--footprint", footprint(), "--python",
            "--match-sigma", MATCH)
     t = read_table(out)
     ps, dt = catalogue(t["@catalogue"]), catalogue(t["@pair_catalogue"])
     assert t["@method"] == "ps" and t["@pair_method"] == "dtfe", (t["@method"], t["@pair_method"])
-    ref_rows, rows = cv.distinct_rows(ps, N), cv.distinct_rows(dt, N)
-    m, s = check_match(t, "", ps, ref_rows, N, dt, rows, N)
-    assert 0 < s["n_matched"] < s["n_ref"] or s["n_matched"] == s["n_ref"] > 0, s
-    same("r_v_pair", t["r_v_pair"], catalog.r_v_mpc(dt)[rows])
-    same("pos_ref_mpc", t["pos_ref_mpc"], np.asarray(ps["coords"], float)[ref_rows] * (BOX / N))
+    answers.table("PS-DTFE against DTFE, --python", out, loose=shapes(
+        "b_a_*", "c_a_*", "e_*", "p_*", "@*b_a_*", "@*c_a_*", "@e_*", "@p_*", "@d_e_*", "@d_p_*", "change"))
+    check_match(t, "", ps, N, dt, N)
+    assert t["@n_matched"] > 0, t["@n_matched"]
+    same("r_v_pair", t["r_v_pair"], (dt["r_v_cells"] * dt["cell_mpc"])[distinct(dt)])
+    same("pos_ref_mpc", t["pos_ref_mpc"], ps["coords"][distinct(ps)] * (BOX / N))
 
 
 def figure_numbers(t, a, b, s_ref, s_pair):
@@ -429,6 +450,7 @@ def t_pair_streams():
             assert np.isclose(t[f"touched_in_rv_{tag}"][v], (s[ball] > 1.001).mean()), (tag, v)
             assert np.isclose(t[f"streams_in_rv_{tag}"][v], s[ball].mean(dtype=float)), (tag, v)
     figure_numbers(t, a, b, s_ref, s_pair)
+    answers.table("two PS-DTFE outputs", out, loose={"change": (1e-9, 1e-6)})       # (R_eff's among them)
     assert t["@multi_volume_pair"] > t["@multi_volume_ref"] and t["@touched_volume_pair"] == t["@touched_volume_ref"]
 
 
@@ -440,8 +462,9 @@ def t_script_rows():
     from dtfelib import config, lamina as lam
     if not LAMINA.is_file():
         raise Skip("lamina is not built")
-    frame()
-    config.VOID_GATE = "none"                       # the script as it runs: the default gate
+    config.BOX_SIZE, config.FIELD_RESOLUTION, config.CELL_SIZE = BOX, N, BOX / N        # the folder's frame, as the script sets it
+    config.SMOOTHING_SIGMA_CELLS, config.SMOOTHING_SIGMA_MPC = SIGMA / (BOX / N), SIGMA
+    config.FOOTPRINT_SIZE, config.VOID_GATE = footprint(), "none"
     # the footprint that goes with the smoothing is lamina's to choose, in the cells of the grid at hand; another is said
     assert lam.catalogue_args() == ["--smooth-mpc", repr(SIGMA), "--gate", "none"], lam.catalogue_args()
     config.FOOTPRINT_SIZE = footprint() + 2
@@ -478,12 +501,16 @@ def t_script_rows():
     same("pair pos", est["pos_ps"], tp["pos_ref_mpc"])
     assert est["summary"]["n_ref"] == int(tp["@n_ref"]) and est["box"] == BOX
     # the numbers the figure and the summary quote, made by lamina: dn/dlnR_v, the median R_v, the ratios, the peaks
-    from dtfelib import catalog
+    def abundance(r, edges):
+        """The counts, the voids per Mpc^3 and per unit of ln R_v, and their Poisson errors."""
+        n = np.histogram(r[np.isfinite(r)], bins=edges)[0]
+        per = BOX ** 3 * np.log(edges[1:] / edges[:-1])
+        return n, n / per, np.sqrt(n) / per
     edges = np.geomspace(0.3 * SIGMA, 30.0 * SIGMA, 16)
     for L, lev in enumerate(g["levels"]):
         d = lev["dn"]
         assert np.allclose(d["edges"], edges, rtol=1e-14, atol=0), (d["edges"], edges)
-        dn, err, cnt = catalog.void_dn_dlnr(lev["r_v"], BOX, d["edges"])
+        cnt, dn, err = abundance(lev["r_v"], d["edges"])
         same(f"level{L} dn count", d["count"], cnt)
         same(f"level{L} dn", d["dn"], dn)
         same(f"level{L} dn err", d["err"], err)
@@ -501,7 +528,7 @@ def t_script_rows():
             same(f"level{L} ratio", m["ratio"][ok], m["r_v_test"][ok] / m["r_v_ref"][ok])
             assert np.isnan(m["ratio"][~ok]).all()
     for key, r in (("dn_ps", est["r_v_ps"]), ("dn_dtfe", est["r_v_dtfe"])):
-        dn, err, cnt = catalog.void_dn_dlnr(r, BOX, est[key]["edges"])
+        cnt, dn, err = abundance(r, est[key]["edges"])
         same(f"pair {key}", est[key]["dn"], dn)
         same(f"pair {key} count", est[key]["count"], cnt)
 
@@ -521,13 +548,13 @@ def t_refusals():
 
 
 def main():
-    print("lamina convergence against dtfelib/convergence.py")
-    check("block-averaged grids: catalogues, rows, matches, stacks", t_grid_levels)
+    answers.check("block-averaged grids: catalogues, rows, matches, stacks", t_grid_levels)
     check("the coarse grids' light catalogues: the full ones' voids, never in their place", t_coarse_catalogues)
     check("the coarse velocity mass- or volume-weighted as the run log says", t_mass_weighted)
+    check("the velocity's weighting from the run log's header, its command, or neither", t_weighting_said)
     check("a grid that does not fit in memory: its block averages take the first level's place", t_little_memory)
-    check("--pair: PS-DTFE against DTFE void by void", t_pair)
-    check("--pair: two PS-DTFE outputs' shapes and multi-stream shares", t_pair_streams)
+    answers.check("--pair: PS-DTFE against DTFE void by void", t_pair)
+    answers.check("--pair: two PS-DTFE outputs' shapes and multi-stream shares", t_pair_streams)
     check("plot_void_convergence's rows: the script's options reach lamina; its dicts are the table's", t_script_rows)
     check("refusals", t_refusals)
     return summary()
