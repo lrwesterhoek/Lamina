@@ -320,7 +320,9 @@ def t_figures(tmp):
     lists = [g["names"] for i, g in enumerate(seen) if not i or g["names"] != seen[i - 1]["names"]]
     assert lists == [[name(k) for k in range(len(l) - 1, -1, -1)] for l in lists] and len(lists) > 3 and len(lists[-1]) == 6, lists
     after = [g for g in seen if len(g["names"]) > 3]
-    assert {tuple(g["chosen"]) for g in after} == {(name(1), name(0))} and {g["top"] for g in after} == {name(1)}, after
+    assert {tuple(g["chosen"]) for g in after} == {(name(1), name(0))}, after
+    tops = {g["top"] for g in after}                                       # (one or two rows fit in the list's 40 points)
+    assert len(tops) == 1 and tops <= {name(1), name(0)}, after
     return f"{len(lists)} lists"
 
 

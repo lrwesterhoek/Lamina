@@ -4,9 +4,11 @@ three presets made of them (src/app/explore_preset_maps.cc), on a small box made
     the field's own through its colour map; the pixels on screen and of the saved picture are their product;
   * Density and streams: each count its own flat colour, the bar's words on the bands; Expanding and collapsing: red where the
     velocity spreads, blue where it closes;
-  * Flow in a void: the motion taken off is the mean velocity of the cells within half the void's radius (numpy's, over the
-    box's faces too), also read off a large grid in place; the lines follow the velocity less that motion; so do the arrows; the
-    window is four radii wide and the circle is the void's; another void clicked and another axis are followed;
+  * Flow out of voids, one of them: the motion taken off is the mean velocity of the cells within half the void's radius (numpy's,
+    over the box's faces too), also read off a large grid in place; the lines follow the velocity less that motion; so do the
+    arrows; the window is four radii wide and the circle is the void's; another void clicked and another axis are followed;
+  * ... the whole slice: lines and arrows inside the circles of the voids it cuts alone, across the box's faces too, each less the
+    motion of its own void; the Void menu goes to one and back;
   * 'none' puts everything back; the tick, the frame and the preset are remembered; the tick is not there for the density,
     in 2D or without a density, and greyed in a comparison; the presets a run cannot have are greyed with why.
 Usage:  python3 tests/py_lamina_explore_two_fields_test.py      (exit 0 = pass; needs ./lamina and ./lamina-app)"""
@@ -35,6 +37,7 @@ VOIDS = np.array([[15.0, 14.0, 20.0, 9.0], [44.0, 40.0, 41.0, 8.0], [14.0, 45.0,
 BULK = np.array([260.0, -180.0, 90.0])
 FLOOR, SIGNED, POWER = 0.12, 0.3, 0.8             # (explore_view.h kLightFloor, kLightFloorSigned, kLightPower)
 G = {}
+ONE = {"set": {"map_void": 1}}                    # (the Void menu: the whole slice, then the voids, the largest first)
 
 
 def build():
@@ -48,7 +51,7 @@ def build():
         far = np.sqrt((d ** 2).sum(-1))
         rho = np.minimum(rho, 0.05 + 1.25 / (1 + np.exp(-(far - r) / 0.7)))
         vel += (30.0 * d + np.roll([80.0, -50.0, 20.0], k)) * np.exp(-0.5 * (far / r) ** 4)[..., None]
-    rho *= np.exp(0.15 * rng.standard_normal(rho.shape))
+    rho *= np.exp(0.02 * rng.standard_normal(rho.shape))                 # (so little that there are no other voids)
     count = 1 + 2 * ((np.indices((N, N, N))[1] // 3) % 8)
     count = count + np.where(rng.random((N, N, N)) < 0.2, rng.random((N, N, N)) * 1.9, 0.0)
     G.update(den=rho.astype(np.float32), vel=(vel + BULK).astype(np.float32), streams=count.astype(np.float32))
@@ -317,12 +320,12 @@ def follows(d, v0):
 
 
 def t_void():
-    """Flow in a void: the largest first, then the one across the box's face clicked, then along another axis: the motion, the
+    """One void: the largest from the menu, then the one across the box's face clicked, then along another axis: the motion, the
     lines, the window, the circle; 'none' puts back the controls, the slice whole."""
     before = {"field": "streams", "cmap": "viridis", "axis": 2, "index": 9}
     b = bundle("void")
     full = bundle("void-full")
-    first = [{"set": before}, {"dump": True}, {"set": {"map_preset": "void_flow"}}, {"dump": True}, {"save_bundle": {"dir": str(b)}},
+    first = [{"set": before}, {"dump": True}, {"set": {"map_preset": "void_flow"}}, ONE, {"dump": True}, {"save_bundle": {"dir": str(b)}},
              {"save_bundle": {"dir": str(full), "options": {"kind": "full"}}}]
     out = app(*first)
     old, one = dumps(out)
@@ -375,11 +378,80 @@ def t_void():
         assert d["map"]["axis"] == axis and abs((d["map"]["index"] + 0.5) * CELL - (x, y, z)[axis]) <= CELL and len(d["zoom"]["steps"]) == 1, d["map"]["index"]
         assert np.mean(follows(d, want) > 0.99) > 0.95
         seen.append((k, 2 * half, cells))
-    assert beside["void_chosen"] == turned["void_chosen"], "a click beside the voids leaves the one shown"
+    assert beside["void_chosen"]["mark"] == turned["void_chosen"]["mark"] != "", "a click beside the voids leaves the one shown"
     m = none["map"]
     assert (m["field"], m["cmap"], m["axis"], m["index"]) == ("streams", "viridis", 2, int(VOIDS[k][2] / CELL)), (m["cmap"], m["axis"], m["index"])
     assert none["presets"]["on"] is None and none["flow"]["mode"] == "" and none["zoom"]["at"] == 0 and not none["zoom"]["steps"], none["zoom"]["steps"]
     return "; ".join(f"void {k}: r {r:.1f} Mpc, {n} cells" for k, r, n in seen)
+
+
+def in_circles(axis, position):
+    """The voids a slice cuts, their periodic images too: (centre in the slice, radius of the circle, the void)."""
+    rest, out = [a for a in range(3) if a != axis], []
+    for k, (*c, r) in enumerate(VOIDS):
+        for s in np.ndindex(3, 3, 3):
+            x = np.array(c) + BOX * (np.array(s) - 1)
+            cut = np.sqrt(max(0, r ** 2 - (position - x[axis]) ** 2))
+            if cut > 0 and np.hypot(*(x[rest] - np.clip(x[rest], 0, BOX))) < cut:
+                out.append((x[rest], cut, k))
+    return out
+
+
+def t_whole_slice():
+    """All the voids a slice cuts, along each axis: the lines, the arrows, the circles, the key; the menu to one void and back."""
+    b = bundle("slice")
+    slices = [(0, 45.0), (1, 13.0), (2, 58.5), (2, 20.0)]        # (the first three cut the void across the box's face)
+    st = [s for a, x in slices for s in ({"set": {"axis": a, "index": int(x / CELL)}}, {"dump": True})]
+    out = dumps(app({"set": {"map_preset": "void_flow"}}, *st, {"set": {"vectors": True, "smooth": 0}}, {"save_bundle": {"dir": str(b)}}, ONE, {"dump": True},
+                    {"set": {"map_void": 0}}, {"dump": True}))
+    for (axis, _), d in zip(slices, out):
+        position = (d["map"]["index"] + 0.5) * CELL
+        circles = in_circles(axis, position)
+        assert d["presets"]["void"]["now"] == "Whole slice" and d["flow"]["own_frames"] and "motion" not in d["flow"] and d["voids"]["ticked"], d["flow"]
+        seen = sorted((x * CELL, BOX - y * CELL, r * CELL) for x, y, r, *_ in d["voids"]["overlay"]["circles"])
+        assert np.abs(np.array(seen) - sorted((*c, r) for c, r, _ in circles)).max() < 2 * CELL, (circles, seen)
+        circles = [(*next((np.array([x, y]), r) for x, y, r in seen if np.hypot(x - c[0], y - c[1]) < 2 * CELL), k) for c, _, k in circles]      # (the void finder's)
+        cos = {}
+        for ln in d["flow"]["lines"]:
+            ln = np.array(ln)
+            depth = np.array([r - np.hypot(*(ln - c).T) for c, r, _ in circles])
+            assert depth.max(0).min() > -CELL, ("a line outside the voids", depth.max(0).min())
+            k = {circles[j][2] for j in set(depth.argmax(0)[1:-1])}
+            assert len(k) == 1, f"one line in two voids: {k}"
+            cos.setdefault(k.pop(), []).append({**d, "flow": {"lines": [ln]}})
+        assert set(cos) == {k for _, r, k in circles if r > 3}, (set(cos), circles)
+        for k, lines in cos.items():
+            at, cut = next((c, r) for c, r, j in circles if j == k)
+            best = []
+            for cell in range(-1, 2):                # (which of the cells at its middle the finder took: the slice does not say)
+                x = (np.floor(VOIDS[k][axis] / CELL) + 0.5 + cell) * CELL
+                off = (position - x + BOX / 2) % BOX - BOX / 2
+                own = np.concatenate([follows(q, motion(np.insert(at, axis, x), 0.5 * np.hypot(cut, off))[0]) for q in lines])
+                best.append(np.mean(own > 0.99))
+            assert len(own) > 20 and max(best) > 0.95, (axis, k, best, len(own))
+    _, p, *_ = read(b)
+    assert p["overlay"]["flow"]["key"]["label"] == "speed in each void's frame", p["overlay"]["flow"]["key"]
+    # the arrows: inside the circles alone, each less its own void's motion
+    a, i = p["overlay"]["arrows"], int(20.0 / CELL)            # (the last of the slices)
+    assert a["key"]["text"].endswith("km/s in each void's frame"), a["key"]["text"]
+    at = np.array([a["x"], a["y"]]).T
+    depth = np.array([r - np.hypot(*(at - c).T) for c, r, _ in circles])
+    assert len(at) > 20 and depth.max(0).min() > -0.01, (len(at), depth.max(0).min())
+    one, back = out[-2:]
+    assert {k for *_, k in circles} == {0}, circles             # (the largest, which the menu went to: its motion as t_void has it)
+    less = np.array(one["flow"]["motion"])
+    w, v = G["den"][:, :, i].astype(float), G["vel"][:, :, i].astype(float)
+    block = lambda x: x.reshape(N // 2, 2, N // 2, 2).sum((1, 3))
+    mean = np.stack([block(w * v[..., k]) / block(w) for k in range(2)], -1)[tuple((at / (2 * CELL)).astype(int).T)]
+    got = np.array([a["u"], a["v"]]).T * float(a["key"]["text"].split(" ")[0]) / a["key"]["length"]
+    want = mean - less[:2]
+    size = np.hypot(*want.T)
+    whole = size < 1.001 * np.hypot(*got.T).max()
+    assert whole.mean() > 0.7, whole.mean()
+    np.testing.assert_allclose(got[whole], want[whole], atol=0.03 * size.max())
+    assert one["presets"]["void"]["now"].startswith("void ") and one["flow"]["motion"] and not one["voids"]["ticked"] and one["zoom"]["at"] == 1, one["presets"]
+    assert back["presets"]["void"]["now"] == "Whole slice" and back["flow"]["own_frames"] and back["view"] == [0, 0, 1, 1] and back["map"]["index"] == one["map"]["index"], back["presets"]
+    return f"{len(at)} arrows"
 
 
 def t_in_place():
@@ -392,6 +464,12 @@ def t_in_place():
                "count": 8, "flow_n": flow_n, "cache_dir": str(TMP / "flow"), "frame": [*centre, radius]}
         got.append(flow(req)["motion"])
         np.testing.assert_allclose(got[-1], want, atol=1e-3)
+        # (two voids, each in its own frame: inside its sphere the lines of the one alone, as good as the flow grid is)
+        two = flow({**{k: v for k, v in req.items() if k != "frame"}, "voids": [*centre, radius, 20.0, 40.0, 30.0, 8.0], "count": 24})
+        assert "motion" not in two and len(two["lines"]) > 5, len(two["lines"])
+        depth = [max(np.sqrt(r ** 2 - (30.0 - z) ** 2) - np.hypot(*(np.array(ln) - at).T).max() if abs(30.0 - z) < r else -99
+                     for at, z, r in (([45.3, 12.2], 58.6, 7.0), ([20.0, 40.0], 30.0, 8.0))) for ln in two["lines"]]
+        assert min(depth) > -0.3, min(depth)
     return f"{cells} cells: {', '.join(f'{x:.2f}' for x in want)} km/s"
 
 
@@ -409,7 +487,7 @@ def t_arrows():
     says so; the streamlines switched off by hand end the preset."""
     b, c = bundle("arrows"), bundle("arrows-box")
     i = int(VOIDS[0][2] / CELL)
-    out = dumps(app({"set": {"map_preset": "void_flow"}}, {"set": {"flow_mode": ""}}, {"dump": True},
+    out = dumps(app({"set": {"map_preset": "void_flow"}}, ONE, {"set": {"flow_mode": ""}}, {"dump": True},
                     {"set": {"frame": "box", "voids": True, "field": "density", "smooth": 0, "axis": 2, "index": i}},
                     {"click": [VOIDS[0][0] / CELL, N - VOIDS[0][1] / CELL]}, {"set": {"vectors": True}}, {"save_bundle": {"dir": str(c)}},
                     {"set": {"flow_mode": "stream", "frame": "void"}}, {"dump": True}, {"save_bundle": {"dir": str(b)}}))
@@ -437,10 +515,11 @@ def t_column():
     """In a figure as wide as a paper's column the two bars' labels stand apart, and the keys' words inside the map."""
     from matplotlib.textpath import TextPath
     from PIL import Image
-    b, c, i = bundle("diverging"), bundle("keys"), int(VOIDS[0][2] / CELL)
+    b, c, e, i = bundle("diverging"), bundle("keys"), bundle("keys-slice"), int(VOIDS[0][2] / CELL)
     app({"set": {"field": "divergence", "light": True, "cmap": "RdBu_r", "log": False, "index": 20}}, {"save_bundle": {"dir": str(b)}},
-        {"set": {"map_preset": "void_flow"}}, {"set": {"axis": 2, "index": i, "vectors": True}}, {"save_bundle": {"dir": str(c)}})
-    for folder in (b, c):
+        {"set": {"map_preset": "void_flow"}}, {"set": {"axis": 2, "index": i, "vectors": True}}, {"save_bundle": {"dir": str(e)}},
+        ONE, {"set": {"axis": 2}}, {"save_bundle": {"dir": str(c)}})
+    for folder in (b, c, e):
         f = json.loads((folder / "figure.json").read_text())
         f["options"]["width"] = 3.4
         (folder / "figure.json").write_text(json.dumps(f))
@@ -448,7 +527,7 @@ def t_column():
         assert abs(Image.open(picture).width - 3.4 * f["options"]["dpi"]) <= 1, Image.open(picture).width
         answers.picture(f"as wide as a column: {folder.name}", picture)
     try:
-        bars, keys = (drawn(x, "labels", "svg").read_text() for x in (b, c))
+        bars, *both = (drawn(x, "labels", "svg").read_text() for x in (b, c, e))
     except AssertionError as e:
         if "cannot write SVG" not in str(e):
             raise
@@ -460,27 +539,30 @@ def t_column():
     top = at[small] - long(small, 10)
     lines = [y for t, y in at.items() if t.startswith(("velocity", "("))]
     assert len(lines) == 2 and max(lines) < top, at
-    x0, y0, x, y, w, h = (float(v) for v in re.search(                                           # the map's frame
-        r'<g fill="none" stroke="#000000"[^>]*matrix\(1,0,0,1,([^,]+),([^)]+)\)"[^>]*>\s*<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"', keys).groups())
-    words = re.findall(r'<g fill="none" stroke="#ffffff"[^>]*matrix\(1,0,0,1,([^,]+),([^)]+)\)"[^>]*font-size="([^"]+)"[^>]*>\s*<text[^>]*>([^<]+)</text>', keys)
-    assert len(words) == 4 and w > 100, (words, w)
-    for tx, ty, size, text in words:
-        tx, ty, size = float(tx) - x0 - x, float(ty) - y0 - y, float(size)
-        assert tx >= 0 and tx + long(text, size) <= w and size <= ty <= h, (text, tx, ty, w, h)
+    for keys in both:
+        x0, y0, x, y, w, h = (float(v) for v in re.search(                                       # the map's frame
+            r'<g fill="none" stroke="#000000"[^>]*matrix\(1,0,0,1,([^,]+),([^)]+)\)"[^>]*>\s*<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"', keys).groups())
+        words = re.findall(r'<g fill="none" stroke="#ffffff"[^>]*matrix\(1,0,0,1,([^,]+),([^)]+)\)"[^>]*font-size="([^"]+)"[^>]*>\s*<text[^>]*>([^<]+)</text>', keys)
+        assert len(words) == 4 and w > 100, (words, w)
+        for tx, ty, size, text in words:
+            tx, ty, size = float(tx) - x0 - x, float(ty) - y0 - y, float(size)
+            assert tx >= 0 and tx + long(text, size) <= w and size <= ty <= h, (text, tx, ty, w, h)
     return f"{len(words)} words of the keys; {top - max(lines):.1f} points between the labels"
 
 
 # ------------------------------------------------------------------------------------------------- remembered, refused
 def t_state():
     """The tick, the frame and the preset are remembered; a preset's void is found again at the next start."""
-    out = app({"set": {"map_preset": "void_flow"}}, {"state": True}, {"set": {"map_preset": "none"}},
+    out = app({"set": {"map_preset": "void_flow"}}, {"state": True}, ONE, {"state": True}, {"set": {"map_preset": "none"}},
               {"set": {"field": "streams", "light": True, "flow_mode": "stream", "frame": "void"}}, {"state": True}, {"dump": True})
     states = [s["state"] for s in out if "state" in s]
-    own, tick = states
+    whole, own, tick = states
     assert tick["light"] is True and tick["frame"] == "void", {k: tick.get(k) for k in ("light", "frame")}
     assert dumps(out)[0]["frame_note"] == "no void chosen", dumps(out)[0]["frame_note"]
     again, = dumps(app({"restore": own}, {"dump": True}))
     assert again["presets"]["on"] == "void_flow" and again["void_chosen"] and again["flow"]["motion"] and again["zoom"]["at"] == 1, again["presets"]
+    again, = dumps(app({"restore": whole}, {"dump": True}))
+    assert again["presets"]["void"]["now"] == "Whole slice" and again["flow"]["own_frames"] and again["zoom"]["at"] == 0, again["presets"]
     lit, = dumps(app({"restore": tick}, {"dump": True}))
     assert lit["light"] and lit["map"]["field"] == "streams" and lit["flow"]["mode"] == "stream" and not lit["flow"].get("motion")
     return "the preset, the tick and the frame"
@@ -512,7 +594,8 @@ if __name__ == "__main__":
     answers.check("the figure with both bars as PNG, PDF and SVG", t_files)
     check("Density and streams: flat colours on the counts, and their words", t_streams)
     check("Expanding and collapsing: the divergence, red where positive", t_expansion)
-    check("Flow in a void: its motion, its lines, its circle, another void, another axis, none", t_void)
+    check("Flow out of one void: its motion, its lines, its circle, another void, another axis, none", t_void)
+    check("Flow out of voids: the whole slice, each void in its own frame", t_whole_slice)
     check("the void's motion off a large grid in place", t_in_place)
     check("arrows in the void's frame", t_arrows)
     answers.check("a figure as wide as a column", t_column)

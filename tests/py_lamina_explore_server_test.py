@@ -357,7 +357,8 @@ def t_qt():
     cell = (s["a0"][1] - s["a0"][0]) / 64
     pt = [s["a0"][0] + 10.5 * cell, s["a1"][0] + 54.5 * cell, 12.5 * 40.0 / N]
     ref = server(req("ps_output", "points", points=[pt]))[0]["clicks"][0]
-    assert c["server"]["answer"] == ref["title"], (c["server"]["answer"], ref["title"])
+    said = c["server"]["answer"].replace("\u0305", "\u0304")        # (the bar of ρ̄ on macOS: src/app/text.h)
+    assert said == ref["title"], (said, ref["title"])
     assert c["server"]["streams"] == ref["rows"] and c["server"]["streams_visible"], c["server"]["streams"]
     assert gone["server"]["phase"] == "stopped" and gone["server"]["button"] != z["server"]["button"], gone["server"]
     words.say("the tessellation: before, loaded by a zoom, unloaded", says(before=first, loaded=z, unloaded=gone))
@@ -365,8 +366,8 @@ def t_qt():
 
 
 def t_qt_group():
-    """The Tessellation group is closed, without a button, while a click or a zoom loads the tessellation by itself, and
-    opens where it must be built first; the size and the colours of a zoom stand there only where they do something."""
+    """The Tessellation group is open, without a button while a click or a zoom loads the tessellation by itself; closed by hand it
+    opens where one must be built first. The size and the colours of a zoom stand there only where they do something."""
     build()
     fresh()
     kind = lambda k, **more: {"set": {f"zoom_kind_{k}": True}, "dump": True, **more}
@@ -374,14 +375,15 @@ def t_qt_group():
     a, b, c, e, out = app({"set": {"field": "density", "axis": 2, "index": 12, "zoom_res": 64}, "dump": True}, kind("point"), drag, kind("view"),
                           {"press": "step_0", "dump": True})
     assert [x["zoom"]["rows"] for x in (a, b, c, e, out)] == [False, True, True, False, False], [x["zoom"]["rows"] for x in (a, b, c, e, out)]
-    assert [(x["server"]["open"], x["server"]["button"]) for x in (a, b, c)] == [(False, ""), (False, ""), (False, "Unload")], \
+    assert [(x["server"]["open"], x["server"]["button"]) for x in (a, b, c)] == [(True, ""), (True, ""), (True, "Unload")], \
         [x["server"] for x in (a, b, c)]
     fresh()
     small = {"LAMINA_RAM_GB": "0.01"}                    # (a computer that must split it)
-    a, b, c = app({"dump": True}, kind("exact"), kind("point"), env=small)
-    assert [(x["server"]["open"], x["server"]["button"]) for x in (a, b, c)] == [(False, "Build"), (False, "Build"), (True, "Build")], \
-        [x["server"] for x in (a, b, c)]
-    a, b = app({"dump": True}, {"click": [10, 9], "dump": True}, env=small)
+    shut = {"open_groups": False, "dump": True}
+    first, a, b, c = app({"dump": True}, shut, kind("exact"), kind("point"), env=small)
+    assert [(x["server"]["open"], x["server"]["button"]) for x in (first, a, b, c)] == [(True, "Build"), (False, "Build"), (False, "Build"), (True, "Build")], \
+        [x["server"] for x in (first, a, b, c)]
+    a, b = app(shut, {"click": [10, 9], "dump": True}, env=small)
     assert (a["server"]["open"], b["server"]["open"]) == (False, True), b["server"]
     n = app(*nested("point"), env=small)[-1]
     words.say("a tessellation to build first", [*says(clicked=b), c["zoom"]["state"], n["grid"]["zoom_text"]])

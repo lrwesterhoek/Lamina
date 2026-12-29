@@ -514,7 +514,7 @@ def t_lacking():
     why = [{i: t for i, t, _ in d["presets"]["grid"]} for d in (page, six, one, bare)]
     assert why[1]["one_void_six_fields"] == "One void, six fields (needs PS-DTFE's streams)", why[1]
     assert why[2]["void_through_time"] == "Void through time (needs another snapshot's particles)", why[2]
-    assert why[3]["void_through_time"] == "Void through time (needs the particles beside the grids)", why[3]
+    assert why[3]["void_through_time"] == "Void through time (needs the snapshot's particles)", why[3]
 
 
 def t_left():

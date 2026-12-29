@@ -287,6 +287,8 @@ void gesture(ExploreDrive& app, const Ask& ask) {
         return QPointF(a.at(0).to_number<double>(), a.at(1).to_number<double>());
     };
     const QPointF at = g.contains("at") ? two("at") : QRectF(to->rect()).center(), there = to->mapToGlobal(at);
+    const QPointF in_window = to->mapTo(to->window(), at);
+    ask.note["in_window"] = json::array{in_window.x(), in_window.y()};
     if (const json::value* m = g.if_contains("mouse")) {
         for (const json::value& ev : m->as_array()) {
             const json::array& a = ev.as_array();
@@ -299,8 +301,8 @@ void gesture(ExploreDrive& app, const Ask& ask) {
             QApplication::sendEvent(to, &e);
         }
     } else if (const json::value* p = g.if_contains("pinch")) {
-        QNativeGestureEvent e(Qt::ZoomNativeGesture, QPointingDevice::primaryPointingDevice(), 2, at, at, there,
-                              p->to_number<double>(), QPointF());
+        QNativeGestureEvent e(Qt::ZoomNativeGesture, QPointingDevice::primaryPointingDevice(), 2, in_window, in_window, there,
+                              p->to_number<double>(), QPointF());        // (Qt gives a widget the window's own event)
         QApplication::sendEvent(to, &e);
     } else {
         const bool fingers = g.contains("scroll");

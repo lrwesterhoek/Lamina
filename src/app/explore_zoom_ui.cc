@@ -3,7 +3,6 @@
 #include <QButtonGroup>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSpinBox>
@@ -144,7 +143,7 @@ bool start_ok(QWidget* owner, const std::string& title, ex::Takes takes, bool is
         text += (text.empty() ? "" : "\n\n") + runs.front().name + " is running" + (fits ? "" : " and may be killed if memory runs out");
     text += (text.empty() ? "" : "\n\n") + (title == kZoomExactText ? std::string("Start the zoom") : title) + "?";
     if (heavy_ok_test_answer) return heavy_ok_test_answer(title, text);
-    return QMessageBox::question(owner, qs(title), qs(text)) == QMessageBox::Yes;
+    return question(owner, qs(title), qs(text), "Start", !runs.empty() && !fits ? Return::no : Return::yes);
 }
 
 ExactAsk ask_exact(const ex::OutputSet& o, const ex::ZoomRegion& z, const std::function<ex::PlanOptions()>& options,
@@ -240,7 +239,7 @@ ZoomPanel::ZoomPanel(QFormLayout* form, QWidget* owner) : QObject(owner), owner_
         kinds_->addButton(b);
         krow->addWidget(b);
     }
-    form->addRow(krow);
+    form->addRow("Method", krow);
     auto* zrow = new WrapRow;
     res_ = new SideBox;
     res_->setRange(64, 4096);
@@ -251,7 +250,7 @@ ZoomPanel::ZoomPanel(QFormLayout* form, QWidget* owner) : QObject(owner), owner_
     zrow->addWidget(res_);
     evaluate_ = new QPushButton("Evaluate");
     zrow->addWidget(evaluate_);
-    form->addRow(zrow);
+    form->addRow("Resolution", zrow);
     state_ = new QLabel;
     state_->setWordWrap(true);
     state_->setStyleSheet("color: gray");

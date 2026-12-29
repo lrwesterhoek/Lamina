@@ -42,6 +42,7 @@ class QTimer;
 
 namespace lamina::explore {
 class OutputSet;
+struct VoidCatalogue;
 }
 
 namespace lamina::app {
@@ -244,6 +245,9 @@ private:
     QLabel* frame_note_ = nullptr;
     QLayout* frame_row_ = nullptr;
     std::optional<explore::flow::Frame> void_frame() const;      // the chosen void, where its frame is asked for
+    explore::flow::Spheres void_frames() const;
+    mutable std::pair<std::shared_ptr<const explore::VoidCatalogue>, std::string> frames_of_;     // the last ones: of which voids
+    mutable explore::flow::Spheres frames_;
     void frame_sync();
     QComboBox *compare_ = nullptr, *compare_mode_ = nullptr;
     void fill_compare();

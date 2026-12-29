@@ -12,11 +12,13 @@
 #include <vector>
 
 #include <QDialog>
+#include <QHBoxLayout>
 #include <QWidget>
 class QShowEvent;
 
 #include "../analysis/explore/explore_data.h"
 #include "../analysis/runs/runlog.h"
+#include "app_style.h"
 #include "looks.h"
 
 class QLabel;
@@ -86,6 +88,11 @@ public:
     QPlainTextEdit* detail() const { return detail_; }
     QLineEdit* filter() const { return filter_; }
     QLabel* summary() const { return summary_; }
+    // a window's button at the right of the row under the table, which stands as far under it as in any window
+    void add_last(QWidget* w) {
+        foot_->addWidget(w, 0, Qt::AlignTop);
+        foot_->setContentsMargins(0, sizes::kBetween - sizes::kRow, 0, 0);
+    }
     // the buttons by name: log, load, explore, missing, reveal, trash
     QPushButton* button(const std::string& what) const {
         return what == "log" ? b_log_ : what == "load" ? b_load_
@@ -154,6 +161,7 @@ private:
     QTableWidget* table_;
     QPlainTextEdit* detail_;
     QLabel* summary_;
+    QHBoxLayout* foot_;
     QTimer* timer_;
 };
 

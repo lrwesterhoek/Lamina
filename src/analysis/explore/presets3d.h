@@ -20,13 +20,19 @@ namespace lamina::explore::presets {
 
 using view3d::V3;
 
+// what the menu under the presets chooses for one: the whole box or one void of it ...
+enum class Of : uint8_t {
+    box,                                         // ... in the same picture, closed up on it
+    one_void,                                    // ... in a picture of its own
+    inside,                                      // always one void
+    cluster,                                     // the whole box or one cluster: build() finds those there are, and its window
+};
 struct Preset {
     const char* id;                              // in the saved settings
     const char* name;                            // in the menu
     bool voids;                                  // needs a void catalogue
-    bool skeleton;                               // needs the caustic skeleton (and takes its smoothing)
-    bool close_up;                               // the window is a close-up on one void
-    bool finds = false;                          // ... on something build() finds in the whole box: the volume's window
+    bool skeleton;                               // needs the caustic skeleton (and takes its smoothing); 'one_void': of one alone
+    Of of = Of::box;
     const char* table = "";                      // the void table it reads (void_tables.h): "tree" or "fates"
 };
 const std::vector<Preset>& all();
@@ -39,14 +45,16 @@ struct Request {
     int detail = vol::kDefaultDetail;
     double smoothing = 0;                        // Mpc, the skeleton's and the voids' surfaces' (0: the default)
     std::shared_ptr<const VoidCatalogue> voids;
-    int64_t row = -1;                            // the void shown close up
+    int64_t row = -1;                            // the void chosen (-1: the whole box)
     std::string ics;                             // the initial conditions chosen, '' the output's own
     std::vector<std::string> ic_roots;
-    bool walls = true;                           // false: 'one_void' without the skeleton
-    int cluster = 0;                             // which of Built::clusters
+    bool walls = true;                           // false: one void without the skeleton
+    int cluster = 0;                             // which of Built::clusters, from 1 (0: the whole box)
     std::string table;                           // the void table's file
     int later = 1;                               // which of a fates table's outputs, the first the shown one
 };
+bool own_window(const Request& q);               // a picture of one void, in a window of its own
+bool with_skeleton(const Request& q);
 // '' when the preset can be made of this output, else the reason in a few words ("needs the initial conditions"); a
 // missing void catalogue is no reason: the caller has one made
 std::string why_not(const std::string& id, const std::shared_ptr<const OutputSet>& out, const std::string& ics,
@@ -82,6 +90,11 @@ struct Bar {
     std::vector<std::array<uint8_t, 3>> colours;
     std::vector<std::pair<double, std::string>> ticks;   // where the scale is neither linear nor log: its own (lo..hi)
 };
+struct Place {                                   // a void (its row) or a cluster (from 1), where the picture shows it
+    int64_t row;
+    V3 centre;
+    double radius;
+};
 struct Built {
     std::shared_ptr<const vol::Prepared> volume;
     std::string field;                           // what the volume holds: "Density", "Streams"…
@@ -94,8 +107,9 @@ struct Built {
     bool volume_bar = false;                     // the volume's own colours are the bar
     std::string note;                            // a word on what is shown ("the 4000 heaviest halos")
     double smoothing = 0;
-    std::vector<std::string> clusters;           // those to choose from, the heaviest first, and the one shown
-    int cluster = -1;
+    std::vector<std::string> clusters;           // those to choose from, the heaviest first, and the one shown, from 1
+    int cluster = 0;                             // (0: the whole box, or another preset)
+    std::vector<Place> places;                   // the voids or clusters that a picture of the whole box is about
     std::string subject;                         // what a picture is of, beside the preset's name ("M₂₀₀c = 1.3×10¹⁴ M☉")
 };
 // 'first' is handed the picture without its shapes as soon as the volume is there, where the shapes take a while more. The
@@ -114,6 +128,12 @@ std::string radius_name(const VoidCatalogue& c, int64_t k);  // ... and which of
 // the largest of those the map shows that hardly overlap, the largest first; 'first' (a row, where >= 0) before them; by
 // void_radii, or by those given
 std::vector<int64_t> largest_voids(const VoidCatalogue& c, int most, int64_t first = -1, const std::vector<double>* radii = nullptr);
+// the smallest of the largest voids (c.r_largest) of which a slice cuts 'cut': one of radius R lies across 2 R / L of the
+// slices (Mpc, half ones; infinite: there are none)
+double least_radius(const VoidCatalogue& c, double cut);
+// the void of this catalogue that one at 'at' (Mpc) in a box of side 'box' is, of another output or smoothing: the nearest with that
+// place in its middle
+std::optional<int64_t> void_at(const VoidCatalogue& c, const std::array<double, 3>& at, double box);
 // all of these for the map's spheres of the largest voids (c.r_largest ..); while most voids are not yet as empty as a fifth
 // of the mean, of the ellipsoids' mean radii
 void add_largest(VoidCatalogue& c);

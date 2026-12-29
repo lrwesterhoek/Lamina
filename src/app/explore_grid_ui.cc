@@ -924,6 +924,8 @@ void GridPanel::submit(GridRequest q) {
     QuietWork::app().touched();
     q.serial = ++serial_;
     q.geom = context_().geom;
+    if (const QColor window = QApplication::palette().color(QPalette::Active, QPalette::Window); window.lightness() < 128)
+        q.ground = {uint8_t(window.red()), uint8_t(window.green()), uint8_t(window.blue())};
     submitted_ = q.serial;
     {
         std::lock_guard<std::mutex> l(m_);

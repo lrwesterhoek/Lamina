@@ -187,7 +187,7 @@ int run_steps(MainWindow& w, const std::string& path) {
             p->next_problem();
         }
         more["problems"] = seen;
-        more["link"] = p->status()->text() != p->status_text();
+        more["link"] = p->status()->is_link();
     }
     if (spec.contains("tab") || spec.contains("demo")) {
         more["after"] = strip_texts(w);

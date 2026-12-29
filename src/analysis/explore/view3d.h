@@ -55,6 +55,7 @@ struct Camera {
     std::pair<V2, double> project(const V3& p) const;
     int facing(int axis, double pos) const;
     V3 unproject(double x, double y) const;
+    bool on_bounds(double x, double y) const;       // the line of sight through that pixel meets the bounds (none: it does)
     void turn(double dx, double dy);
     void pan(double dx, double dy);
     void zoom(double factor, std::optional<double> x = std::nullopt, std::optional<double> y = std::nullopt);

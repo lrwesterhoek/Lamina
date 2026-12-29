@@ -286,9 +286,7 @@ void MapPresets::phase_follow() {
     const double top = g.hi[1] - v[1] * high, bottom = g.hi[1] - v[3] * high;
     if (s.y != s.drawn_y || s.y < bottom || s.y > top || !c_.view_->canvas->has_image()) c_.voids_redraw();
     c_.view_->canvas->set_line((g.hi[1] - s.y) / high);
-    const double w = std::max(1, c_.view_->canvas->image_width());
-    const QRect shown = c_.view_->canvas->source();         // (whole pixels of the picture are shown)
-    const double x0 = g.lo[0] + wide * shown.left() / w, x1 = g.lo[0] + wide * (shown.left() + shown.width()) / w;
+    const double x0 = g.lo[0] + wide * v[0], x1 = g.lo[0] + wide * v[2];
     chart->set_ends(x0, x1, QString(QChar("xyz"[g.rest[0]])));
     char b[200];
     std::snprintf(b, sizeof b, "%d %.9g %.9g %.9g %.9g %d", g.axis, g.position, s.y, x0, x1, int(s.dragging));

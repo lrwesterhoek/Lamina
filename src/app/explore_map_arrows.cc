@@ -71,6 +71,7 @@ std::optional<MadeArrows> arrows_for(const MapRequest& q, bool wait) {
         std::snprintf(b, sizeof b, "|%.9g,%.9g,%.9g,%.9g", q.frame->centre[0], q.frame->centre[1], q.frame->centre[2], q.frame->radius);
         key += b;
     }
+    if (!q.voids.empty()) key += "|" + q.voids.key();
     if (auto kept = g_arrows.get(key)) return kept;
     if (!wait && (of == q.field ? o.computes_mean_field(of, gradient)
                                 : !ex::plane_ready(o, of, q.axis, q.index, gradient, preview_min_bytes(), "")))
@@ -78,6 +79,20 @@ std::optional<MadeArrows> arrows_for(const MapRequest& q, bool wait) {
     ex::ArrowOptions ao;
     ao.thickness = q.thickness;
     if (q.frame) ao.motion = ex::flow::frame_motion(q.out, *q.frame);
+    std::optional<ex::flow::SliceVoids> in;
+    std::vector<std::array<double, 3>> motions;
+    if (!q.voids.empty()) {
+        const auto rest = rest_of(q.axis);
+        const auto lo = o.lo(), len = o.length();
+        const size_t a = size_t(rest[0]), b1 = size_t(rest[1]);
+        const std::array<double, 2> from{lo[a], lo[b1]}, cell{len[a] / double(o.n), len[b1] / double(o.n)};
+        in.emplace(q.voids, o, q.axis, lo[size_t(q.axis)] + (double(q.index) + 0.5) * o.cell(q.axis), rest, from, std::array<double, 2>{from[0] + len[a], from[1] + len[b1]});
+        motions = ex::flow::frame_motions(q.out, in->frames());
+        ao.motion_at = [&in, &motions, from, cell](double row, double column) {
+            const int k = in->at({from[0] + row * cell[0], from[1] + column * cell[1]});
+            return k < 0 ? std::nullopt : std::optional(motions[size_t(k)]);
+        };
+    }
     auto made = std::make_shared<const std::optional<ex::Arrows>>(ex::arrow_field(o, of, q.axis, q.index, 32, sigma, gradient, ao));
     g_arrows.put(key, made);
     return made;
@@ -89,7 +104,7 @@ ArrowLayer arrow_layer(const ex::Arrows& s, const MapRequest& q) {
     a.spacing = s.spacing;
     a.key_speed = s.key_speed;
     a.key_length = s.key_length;
-    a.unit = qs(ex::field_unit(arrows_of(*q.out, q.field)) + (q.frame ? " in the void's frame" : ""));
+    a.unit = qs(ex::field_unit(arrows_of(*q.out, q.field)) + (q.frame ? " in the void's frame" : !q.voids.empty() ? " in each void's frame" : ""));
     return a;
 }
 

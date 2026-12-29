@@ -2,11 +2,12 @@
   * Formation time of walls: one wave whose strength changes along its crest, so that the wall's folding is known at every
     place: each corner's colour is the redshift numpy finds from D(folded) = D(now) / l1, the bar's ticks stand where they
     should, the line of what folds now runs along the wall's two edges, at another snapshot the times stay the same;
-  * Around one cluster: R200c, M200c and the centre measured from the grid against a profile known in closed form, across the
-    box's face; the lines run along the flow in the cluster's own frame, end at R200c and are coloured by their infall speed;
-    with a group catalogue its heaviest halos and the neighbours near them;
+  * Flow into clusters: R200c, M200c and the centre measured from the grid against a profile known in closed form, across the
+    box's face; the lines run along the flow in the cluster's own frame, end at R200c and are coloured by their infall speed,
+    around one cluster and around all of the box; with a group catalogue its heaviest halos and the neighbours near them;
   * why one is not there; the graphics card's picture is the CPU's;
-  * the app: the menu, the next cluster, Whole box, the state, a run without the data, the saved picture's bar and name.
+  * the app: the menu, the whole box, a cluster from its menu and by a double click, the state, a run without the data, the
+    saved picture's bar and name.
 Usage:  python3 tests/py_lamina_presets3d_more_a_test.py      (exit 0 = pass; needs ./lamina and ./lamina-app)"""
 import json
 import os
@@ -265,7 +266,7 @@ def ball_of(c, r):
 def t_cluster_measured():
     """Without a group catalogue: the densest first, their R200c and M200c from the grid, a window of 9 R200c around them."""
     for k, (x, core, top, _) in enumerate(CLUSTERS):
-        r, c, _, _, b = shapes("cluster", PEAKS, cluster=k)
+        r, c, _, _, b = shapes("cluster", PEAKS, cluster=k + 1)
         R, M = r200c(core, top)
         at, got = ball_of(c, r)
         assert np.abs(near(at - x)).max() < 0.05 and abs(got / R - 1) < 0.03, (k, at, x, got, R)
@@ -277,14 +278,14 @@ def t_cluster_measured():
         lo, hi = np.array(r["window"])
         assert np.abs((hi - lo) / (2 * 4.5 * R) - 1).max() < 0.12 and np.abs(near(0.5 * (lo + hi) - x)).max() < 0.3, (lo, hi)
         assert ("coarse grid" in r["note"]) == (R < 4 * BOX / NG), (r["note"], R)
-        assert r["cluster"] == k and len(r["clusters"]) == 2 and r["clusters"][k].startswith(f"{k + 1} · x, y, z = "), r["clusters"]
+        assert r["cluster"] == k + 1 and len(r["clusters"]) == 2 and r["clusters"][k] == f"{k + 1} · {r['subject'][8:]} · R₂₀₀c {got:.2f} Mpc", (r["clusters"], r["subject"])
 
 
 def t_infall():
     """The lines: along the flow without the cluster's own motion, from 0.94 x 4.5 R200c to R200c, coloured by the speed inward."""
     from scipy.ndimage import gaussian_filter, map_coordinates
     x, core, top, _ = CLUSTERS[0]
-    r, c, _, l, _ = shapes("cluster", PEAKS)
+    r, c, _, l, _ = shapes("cluster", PEAKS, cluster=1)
     at, R = ball_of(c, r)
     glass = (l["ca"][:, :3] == [230, 245, 255]).all(1)     # (the circles around R200c)
     ring = np.linalg.norm(l["a"][glass] + np.array(r["window"][0]) - at, axis=1)
@@ -311,9 +312,26 @@ def t_infall():
     assert miss.max() < 0.03 * fast and 0.6 * fast < speed.max() < 1.1 * fast, (miss.max(), fast, speed.max())
 
 
+def t_infall_everywhere():
+    """The whole box: the same clusters as balls of R200c, each with lines straight in, in its own frame, ending there."""
+    r, _, _, l, b = shapes("cluster", PEAKS)
+    assert r["cluster"] == 0 and r["note"].endswith("the 2 heaviest") and r["window"][0] == [0, 0, 0], (r["cluster"], r["note"], r["window"])
+    R = np.array([r200c(core, top)[0] for _, core, top, _ in CLUSTERS])
+    at = np.array([x for x, *_ in CLUSTERS])
+    assert np.abs(near(b["x"] - at)).max() < 0.05 and np.abs(b["r"] / R - 1).max() < 0.03, (b, R)      # (the heaviest first)
+    a, e = l["a"].astype(float), l["b"].astype(float)
+    d = np.array([near(a - x) for x in at])
+    far = np.linalg.norm(d, axis=2)
+    of = (far / R[:, None]).argmin(0)
+    d, far = d[of, np.arange(len(l))], far[of, np.arange(len(l))]
+    assert min((of == k).sum() for k in (0, 1)) > 100 and (far > 0.95 * R[of]).all(), ((of == 0).sum(), (of == 1).sum(), (far / R[of]).min())
+    inward = -((e - a) * d).sum(1) / np.linalg.norm(e - a, axis=1) / far
+    assert np.percentile(inward, 2) > 0.95, np.percentile(inward, [0, 2, 50])
+
+
 def t_catalogue():
     """The group catalogue's heaviest halos, by mass; its R200c and M200c; the others near it as balls, none far or tiny."""
-    r, c, _, _, b = shapes("cluster")
+    r, c, _, _, b = shapes("cluster", cluster=1)
     at, R = ball_of(c, r)
     assert np.abs(near(at - HALOS[0][:3])).max() < 0.01 and abs(R / HALOS[0][3] - 1) < 0.01, (at, R)
     assert r["subject"] == "M₂₀₀c = 1.3×10¹⁴ M☉" and r["note"] == "", (r["subject"], r["note"])
@@ -328,7 +346,7 @@ def t_catalogue():
         with h5py.File(f, "a") as h:
             del h["Group/Group_R_Crit200"]
         r = preset("cluster")
-        assert r["note"].startswith("no halos: ") and r["scene"]["lines"] > 1000 and "x, y, z" in r["clusters"][0], r
+        assert r["note"].startswith("no halos: ") and r["scene"]["lines"] > 1000 and len(r["clusters"]) == 2, r
     finally:
         f.write_bytes(keep)
 
@@ -353,10 +371,10 @@ def t_gpu():
     if env is None:
         raise Skip("no X display and no Xvfb")
     f = TMP / "scenes.json"
-    rs = [{"id": p, "root": str(ROOT.parent), "output": str(ROOT), "lo": [0, 0, 0], "hi": [BOX] * 3, "detail": 128, "voids": [], "row": 0, "smoothing": SMOOTH,
+    rs = [{"id": p, "root": str(ROOT.parent), "output": str(ROOT), "lo": [0, 0, 0], "hi": [BOX] * 3, "detail": 128, "voids": [], "row": 0, "smoothing": SMOOTH, "cluster": k,
            "cam_before": {"yaw": 50, "pitch": -20, "width": 360, "height": 300, "scale": 9.0, "target": [12, 12, 12]},
            "cam": {"yaw": -35, "pitch": 25, "width": 360, "height": 300}, "fit": 0.92, "width": 360, "height": 300,
-           "back": [0.1, 0.1, 0.12], "out": str(TMP / f"{p}.gpu"), "quick": quick} for p in ("ages", "cluster") for quick in (False, True)]
+           "back": [0.1, 0.1, 0.12], "out": str(TMP / f"{p}{k}.gpu"), "quick": quick} for p, k in (("ages", 0), ("cluster", 0), ("cluster", 1)) for quick in (False, True)]
     f.write_text(json.dumps({"scenes": rs}))
     p = app(["--volume-check", f], env)
     if "no GPU" in p.stdout + p.stderr or "no RHI" in p.stdout + p.stderr:
@@ -393,41 +411,47 @@ def pick(name, **more):
 
 
 def t_app():
-    """The menu's two entries, the next cluster, Whole box, a smoothing for the walls' times alone, the state and back."""
-    d = steps(*SHOW, pick("Around one cluster"), WAIT, {"set": {"view3d_cluster": 1}}, WAIT, {"state": True}, {"press": "view3d_back"}, WAIT,
-              pick("Formation time of walls"), WAIT, {"set": {"view3d_smoothing": 1.4}}, WAIT, pick("The map's field"), WAIT)
-    first, one, two, back, ages, wide, last = dumps(d)
-    assert {"Formation time of walls", "Around one cluster"} <= set(first["presets"]), first["presets"]
+    """The menu's two entries, the clusters one by one, the whole box, a smoothing for the walls' times alone, the state and back."""
+    d = steps(*SHOW, pick("Flow into clusters"), WAIT, {"set": {"view3d_cluster": 1}}, WAIT, {"set": {"view3d_cluster": 2}}, WAIT, {"state": True},
+              {"set": {"view3d_cluster": 0}}, WAIT, pick("Formation time of walls"), WAIT, {"set": {"view3d_smoothing": 1.4}}, WAIT, pick("The map's field"), WAIT)
+    first, whole, one, two, back, ages, wide, last = dumps(d)
+    assert {"Formation time of walls", "Flow into clusters"} <= set(first["presets"]), first["presets"]
+    for v in (whole, back):
+        assert v["built"]["cluster"] == 0 and v["cluster"] == "Whole box" and v["lo"] == first["lo"] and v["hi"] == first["hi"] and v["settled"], v
+    assert back["built"] == whole["built"], back["built"]
+    at = lambda v, row: next([x, y] for k, x, y in v["void_outlines"] if k == row)      # noqa: E731
+    hit = [[what, *at(whole, 2)] for what in ("move", "press", "release", "double", "release")]          # (a double click on the second)
+    v = dumps(steps(*SHOW, pick("Flow into clusters"), {"wait3d": 120000}, {"gesture": {"on": "3d", "mouse": hit}}, WAIT))[-1]
+    assert v["built"] == two["built"] and v["cluster"] == two["cluster"], v
     middle = lambda v: 0.5 * (np.array(v["lo"]) + v["hi"])      # noqa: E731
     for v, k in ((one, 0), (two, 1)):
-        assert v["settled"] and v["built"]["cluster"] == k and v["cluster"] == v["built"]["clusters"][k] and "smoothing" not in v, v
+        assert v["settled"] and v["built"]["cluster"] == k + 1 and v["cluster"] == v["built"]["clusters"][k] and "smoothing" not in v, v
         assert np.abs(near(middle(v) - HALOS[k][:3])).max() < 0.3 and v["title"].endswith(v["built"]["subject"]), (middle(v), v["title"])
         assert np.abs(np.array(v["camera"]["target"]) - middle(v)).max() < 0.3, (v["camera"], middle(v))
-    assert back["preset"] == "" and "cluster" not in back and back["lo"] == first["lo"] and back["hi"] == first["hi"] and back["tf"] == first["tf"], back
     assert ages["built"]["id"] == "ages" and ages["built"]["bar"] == ["folded at z", 0, 1] and ages["built"]["ticks"][0] == "0.5" and "cluster" not in ages, ages["built"]
     assert wide["smoothing"][0] == 1.4 and wide["built"]["shapes"] != ages["built"]["shapes"] and ages["settled"] and wide["settled"], wide["built"]
-    assert last["preset"] == "" and "built" not in last and last["tf"] == first["tf"], last
+    assert last["preset"] == "" and "cluster" not in last and "built" not in last and last["tf"] == first["tf"], last
     s = [x["state"] for x in d if "state" in x][0]
-    assert s["view3d_preset"] == "cluster" and s["view3d_cluster"] == 1, s
+    assert s["view3d_preset"] == "cluster" and s["view3d_one_cluster"] == 2, s
     v = dumps(steps({"restore": s}, {"set": {"view3d_toggle": True}}, WAIT))[0]
-    assert v["built"]["cluster"] == 1 and v["built"]["shapes"] == two["built"]["shapes"] and v["lo"] == two["lo"], v
+    assert v["built"]["cluster"] == 2 and v["built"]["shapes"] == two["built"]["shapes"] and v["lo"] == two["lo"], v
     # the third lies in the second's outskirts, nothing falls into it: said, and another can still be chosen
-    none, on = dumps(steps({"restore": dict(s, view3d_cluster=1)}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000}, {"set": {"view3d_cluster": 2}}, WAIT,
-                           {"set": {"view3d_cluster": 1}}, WAIT))
-    assert none["message"] == "Around one cluster: nothing falls in here" and none["cluster"].startswith("3 · ") and on["built"] == two["built"], (none, on)
-    v = dumps(steps({"restore": dict(s, view3d_cluster=2)}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000}, pick("The map's field"), {"wait3d": 60000},
-                    pick("Around one cluster"), WAIT))[0]
+    none, on = dumps(steps({"restore": s}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000}, {"set": {"view3d_cluster": 3}}, WAIT,
+                           {"set": {"view3d_cluster": 2}}, WAIT))
+    assert none["message"] == "Flow into clusters: nothing falls in here" and none["cluster"].startswith("3 · ") and on["built"] == two["built"], (none, on)
+    v = dumps(steps({"restore": dict(s, view3d_one_cluster=3)}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000}, pick("The map's field"), {"wait3d": 60000},
+                    pick("Flow into clusters"), WAIT))[0]
     assert v["built"]["cluster"] == 0, v
 
 
 def t_app_follows():
     """Another output while a preset is on: its own cluster, or why not, and back; the times at another snapshot."""
-    d = dumps(steps(*SHOW, pick("Around one cluster"), WAIT, {"select": str(PEAKS)}, WAIT, {"select": str(BARE)}, WAIT, {"select": str(ROOT)}, WAIT,
+    d = dumps(steps(*SHOW, pick("Flow into clusters"), WAIT, {"set": {"view3d_cluster": 1}}, WAIT, {"select": str(PEAKS)}, WAIT, {"select": str(BARE)}, WAIT, {"select": str(ROOT)}, WAIT,
                     pick("Formation time of walls"), WAIT, {"select": str(LATER)}, WAIT, {"select": str(PEAKS)}, WAIT))
-    _, one, peaks, bare, again, ages, later, none = d
-    assert one["cluster"].startswith("1 · 1.3×10¹⁴") and peaks["cluster"].startswith("1 · x, y, z"), (one["cluster"], peaks["cluster"])
-    assert bare["message"] == "Around one cluster: needs the velocity" and "cluster" not in bare and "built" not in bare, bare
-    assert "Around one cluster (needs the velocity)" in bare["presets"], bare["presets"]
+    _, _, one, peaks, bare, again, ages, later, none = d
+    assert one["cluster"].startswith("1 · 1.3×10¹⁴") and peaks["cluster"].startswith("1 · 2.1×10¹⁴"), (one["cluster"], peaks["cluster"])
+    assert bare["message"] == "Flow into clusters: needs the velocity" and "built" not in bare, bare
+    assert "Flow into clusters (needs the velocity)" in bare["presets"], bare["presets"]
     assert again["built"]["shapes"] == one["built"]["shapes"], again["built"]
     assert ages["built"]["ticks"][0] == "0.5" and later["built"]["ticks"][0] == "0", (ages["built"], later["built"])
     assert none["message"].startswith("Formation time of walls: needs the ") and any(p.startswith("Formation time of walls (needs the ") for p in none["presets"]), none
@@ -439,16 +463,16 @@ def t_saved():
     if env is None:
         raise Skip("no X display and no Xvfb")
     st = SHOW[:]
-    for n, f in (("Formation time of walls", "ages"), ("Around one cluster", "cluster")):
-        st += [pick(n), {"wait3d": 120000}, {"save_info": True}, {"save_dialog": {"accept": False}}, {"save3d": {"path": str(TMP / f"{f}.png"), "side": 1500}}, WAIT]
+    for n, f in (("Formation time of walls", "ages"), ("Flow into clusters", "cluster")):
+        st += [pick(n), {"wait3d": 120000}, *([{"set": {"view3d_cluster": 1}}, {"wait3d": 120000}] if f == "cluster" else []), {"save_info": True}, {"save_dialog": {"accept": False}}, {"save3d": {"path": str(TMP / f"{f}.png"), "side": 1500}}, WAIT]
     d = steps(*st, env=env)
     stems = [x["stem"] for x in d if "stem" in x]
-    assert "_Formation-time-of-walls_" in stems[0] and "_Around-one-cluster_" in stems[1] and stems[1].endswith("_cluster1"), stems
+    assert "_Formation-time-of-walls_" in stems[0] and "_Flow-into-clusters_" in stems[1] and stems[1].endswith("_cluster1"), stems
     assert all(x["dialog"]["enabled"]["colorbar"] for x in d if "dialog" in x)
     from PIL import Image
     for f, pid in (("ages", "ages"), ("cluster", "cluster")):
         a = np.asarray(Image.open(TMP / f"{f}.png").convert("RGB")).astype(int)
-        r = preset(pid, **({"smoothing": SMOOTH} if pid == "ages" else {}))
+        r = preset(pid, **({"smoothing": SMOOTH} if pid == "ages" else {"cluster": 1}))
         ramp = np.array(r["bar"]["colours"])[8:248:8]
         # a row under the picture that runs through the bar's colours from left to right
         rows = a[int(0.85 * len(a)):]
@@ -457,6 +481,6 @@ def t_saved():
 
 
 if __name__ == "__main__":
-    for t in (t_ages, t_ages_later, t_cluster_measured, t_infall, t_catalogue, t_why_not, t_gpu, t_app, t_app_follows, t_saved):
+    for t in (t_ages, t_ages_later, t_cluster_measured, t_infall, t_infall_everywhere, t_catalogue, t_why_not, t_gpu, t_app, t_app_follows, t_saved):
         check(t.__name__, t)
     raise SystemExit(summary())

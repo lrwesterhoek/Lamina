@@ -56,8 +56,8 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : SimWindo
                               {"set", "Box set", "Boxes of one size, each with its own seed, for error bars"}});
     make_->setObjectName("make");
     make_->on_changed.push_back([this] { make_changed(); });
-    column_->addWidget(make_);
     form_ = add_form();
+    form_->addRow("Kind", make_);
     sim_ = new QComboBox;
     sim_->setObjectName("sim");
     connect(sim_, &QComboBox::currentIndexChanged, this, [this](int) {
@@ -90,6 +90,7 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : SimWindo
         own_.boxes = v;
         changed();
     });
+    boxes_->setMinimumWidth(particles_->sizeHint().width());
     form_->addRow("Boxes", button_row({boxes_}));
     rows_.boxes = form_->rowCount() - 1;
     no_dark_energy_ = new QCheckBox("Also without dark energy");

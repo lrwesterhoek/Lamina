@@ -63,6 +63,7 @@ struct VoidSource3D {
     std::string key;                                      // the catalogue's (output, smoothing)
     std::vector<int64_t> rows;
     bool ellipsoids = true, largest = false, dashed = false;
+    bool ticked = true;                                   // else a preset has them found, and none is drawn
     std::optional<int64_t> picked;
 };
 
@@ -73,7 +74,10 @@ public:
 
     std::function<std::optional<Ctx3D>()> context;
     std::function<std::optional<VoidSource3D>()> voids;
-    std::function<void(bool)> want_voids;                 // a preset needs the void catalogue, ticked or not
+    std::function<void(bool)> want_voids;                 // this view needs the void catalogue, ticked or not
+    std::function<bool()> voids_wanted;                   // ... which it is: they are there, being found, or void_state says why not
+    std::function<bool()> voids_stopped;                  // ... their search was stopped, refused or failed, as void_state says
+    std::function<void()> find_voids;                     // ... it is made again
     // the initial conditions chosen for this output ('' its own) and the folders to look for them
     std::function<std::pair<std::string, std::vector<std::string>>(const explore::OutputSet&)> ics;
     std::function<VoidTables*()> tables;                  // the void tables some presets read
@@ -100,6 +104,7 @@ public:
     bool closed_up() const { return shown_ && close_.has_value(); }
     bool fits(const std::shared_ptr<const explore::OutputSet>& o) const;      // the preset chosen can be made of this output
     bool preset_on() const { return shown_ && !preset().empty(); }    // ... of its own fields and colours
+    bool needs_voids(const std::shared_ptr<const explore::OutputSet>& o) const;       // ... that voids are needed for
     // the picture on screen: what it is of, a volume's detail (0: the planes); none before the first one
     std::optional<std::pair<Ctx3D, int>> drawn() const;
     std::vector<std::string> preset_drawn() const;        // its name, smoothing and void, for a file name; none: a field
@@ -123,7 +128,7 @@ public:
     void restore_state(const boost::json::object& d);
     boost::json::object dump() const;
     QWidget* widget(const std::string& name) const;       // reset, style, persp, detail, opacity, lo, hi,
-                                                          // vol_opacity, shade, void, close, back, axis_x.._z
+                                                          // vol_opacity, shade, void, cluster, axis_x.._z
     bool wait_settled(int ms = 60000);                    // tests: the request served and the picture settled
     // the view as it is saved: the title, the picture at 'side' pixels on its longer side, the colour bar. What draws it (on
     // any thread) is handed out now, with a close-up's contours once those are found (null: the view was left before)
@@ -133,7 +138,7 @@ public:
     bool has_bar() const;                                 // a colour bar under the picture
     std::string save_title(bool html = false) const;      // a saved picture's own title: with the simulation and redshift
     View3D* view() const { return v3_; }
-    bool close_up(std::optional<int64_t> row);
+    bool close_up(std::optional<int64_t> row);            // on the void of this row, as chosen by hand
     std::optional<std::pair<view3d::V3, view3d::V3>> around(int64_t row) const;     // the window a close-up shows (Mpc)
 
 private:
@@ -142,7 +147,15 @@ private:
     void preset_changed();
     void list_presets(const std::shared_ptr<const explore::OutputSet>& o);     // which of them this output can show
     void leave_preset();                                  // the map's field again (nothing asked for)
-    bool finds() const;                                   // the preset chosen finds its own window
+    void drop_carried();
+    bool clusters() const;                                // the preset chosen is about clusters: their menu in place of the voids'
+    void want();                                          // the voids, where the preset or the void chosen needs them
+    void keep_void();                                     // the void closed up on, in the window that the preset chosen gives it
+    bool own_window() const;
+    bool make_window(int64_t row);                        // close_ is this void; false: it has no window
+    bool go_to(int64_t row);                              // ... and shown
+    void list_clusters(const std::string& of, const std::vector<std::string>& lines);       // the Cluster menu, of this output
+    void choice_rows();                                   // the Void menu, or the Cluster menu
     // why the preset cannot be made of this output: presets3d.h's why_not, and what the run's other outputs lack
     std::string why_not(const std::string& id, const std::shared_ptr<const explore::OutputSet>& o) const;
     void find_run(const std::shared_ptr<const explore::OutputSet>& o);      // run_, and the later ones' menu
@@ -206,6 +219,9 @@ private:
     void build_voids();
     void select(int64_t row);
     void whole_box();
+    void quiet_voids();                                   // a preset's own voids or clusters, for the mouse
+    std::optional<int> row_at(double x, double y) const;  // the void or cluster there, of those that the menus list
+    void pick_again();                                    // the void closed up on, once its details went with the view
     std::string window_of(int64_t row) const;             // 'inside': what the window around this void is made from
     void hover(double x, double y);
     std::pair<view3d::V3, view3d::V3> window(const explore::OutputSet& o) const;
@@ -219,7 +235,7 @@ private:
     QWidget* owner_;
     QFormLayout* form_;
     std::vector<int> planes_rows_, volume_rows_;          // the rows of one style alone
-    QPushButton *reset_ = nullptr, *default_ = nullptr, *close_btn_ = nullptr, *back_ = nullptr;
+    QPushButton *reset_ = nullptr, *default_ = nullptr;
     QComboBox *preset_ = nullptr, *style_ = nullptr, *detail_ = nullptr, *void_ = nullptr;
     MissingPresets* missing_ = nullptr;
     QCheckBox *persp_ = nullptr, *shade_ = nullptr;
@@ -246,9 +262,17 @@ private:
         std::string key;                                   // the catalogue 'row' is of
         bool one = false;                                  // the window is the preset's own
         std::string of;                                    // ... of this void table and place
+        double box = 0;                                    // the side of the box it lies in
+        bool carried = false;                              // of the output before, not found in this one yet
     };
     std::optional<Close> close_;
-    std::optional<int64_t> chose_;                         // the void a preset chose by itself: none was before it
+    std::optional<Close> aside_;                           // the one before the preset about clusters
+    struct Chose {                                         // the void a preset closed up on by itself
+        int64_t row;
+        bool picked;                                       // ... and picked: none was inspected
+    };
+    std::optional<Chose> chose_;
+    std::string voids_of_;                                 // the output whose voids were needed: they stay at hand
     struct Tf {
         std::string of;
         double lo = 0, hi = 1;
@@ -275,7 +299,6 @@ private:
     std::thread worker_;
     std::shared_ptr<explore::vol::Progress> progress_;
     std::shared_ptr<struct Request3D> inflight_;
-    std::string list_key_;
     std::shared_ptr<const explore::OutputSet> presets_of_;                    // what the menu's grey entries are for
     std::string presets_ics_;
     bool presets_listed_ = false;
@@ -294,7 +317,7 @@ private:
     };
     std::optional<Look> own_;                             // the map's field's settings, while a preset is shown
     std::map<std::string, double> smooth_of_;             // a preset's smoothing where changed, Mpc
-    int cluster_n_ = 0;                                   // the cluster asked for, by mass (0: the heaviest)
+    int cluster_n_ = 0;                                   // the cluster asked for, by mass from 1 (0: the whole box)
     std::string cluster_of_;                              // the output whose clusters the menu lists
     QTimer* smooth_later_ = nullptr;                      // a smoothing that needs another table: once it stands still
     std::vector<std::shared_ptr<const explore::OutputSet>> run_;       // the output shown, then its run's others by redshift, the latest first

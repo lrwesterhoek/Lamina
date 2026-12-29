@@ -78,7 +78,7 @@ std::function<QImage()> View3DPanel::picture(int side) {
         std::string words;
         if (o.at("title_overlays").as_bool()) {
             if (shells_ || res_->marks_of) words += " · contours";
-            if (v3_->voids() && !v3_->voids()->centres.empty()) words += " · voids";
+            if (v3_->voids() && !v3_->voids()->quiet && !v3_->voids()->centres.empty()) words += " · voids";
         }
         QLabel head;
         head.setFont(view_->title->font());

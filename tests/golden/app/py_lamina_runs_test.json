@@ -219,12 +219,15 @@
   "  | ps_output.a_div",
   "  | ps_output.a_vel",
   "  | ps_output.runlog",
-  "  | ps_output.runlog.failed"
+  "  | ps_output.runlog.failed",
+  "button Cancel",
+  "button Move to Trash"
  ],
  "the Runs tab: TNG's own fields among the missing files": [
   "text 2 runs",
-  "[ ] Void catalogue",
-  "text ",
+  "group Voids",
+  "  [ ] Void catalogue",
+  "  text ",
   "group TNG's own fields",
   "  [ ] potential φ",
   "  text < 0.1 GB",
@@ -252,8 +255,9 @@
  ],
  "the Runs tab: the missing files on a nearly full disk": [
   "text TNG50-3-Dark snapshot 033 (ps_output)",
-  "[ ] Void catalogue (out of date)",
-  "text ",
+  "group Voids",
+  "  [ ] Void catalogue (out of date)",
+  "  text ",
   "group For Explore's presets",
   "  [ ] Void tree",
   "    tip: The voids inside each void, and the walls between them",
@@ -271,8 +275,9 @@
  ],
  "the Runs tab: the missing files of several runs": [
   "text 2 runs",
-  "[ ] Void catalogue",
-  "text ",
+  "group Voids",
+  "  [ ] Void catalogue",
+  "  text ",
   "group Mean-field grids",
   "  [ ] Divergence, shear, vorticity and gradient",
   "  text < 0.1 GB",

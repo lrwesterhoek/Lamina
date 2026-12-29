@@ -1,8 +1,10 @@
 // The look of the app's controls (app_style.h).
 #include "app_style.h"
+#include "text.h"
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include <QAbstractItemView>
 #include <QAbstractScrollArea>
@@ -36,13 +38,16 @@ using namespace sizes;
 namespace {
 
 using Way = AppStyle::Way;
+constexpr double kGreyed = 0.4;                                  // of the letters' colour: the words of what cannot be used now
 
 QColor thin(QColor c, double by) {
     c.setAlphaF(float(c.alphaF() * by));
     return c;
 }
 
-QColor ink(const QPalette& p) { return p.color(QPalette::Active, QPalette::WindowText); }
+// the letters of a label, for the words of every control (macOS gives each kind a white of its own)
+QPalette of_labels() { return QApplication::palette("QLabel"); }
+QColor ink() { return of_labels().color(QPalette::Active, QPalette::WindowText); }
 
 bool folds(const QStyleOption* o) {                              // a section's title, with the arrow that opens it
     const auto* t = qstyleoption_cast<const QStyleOptionToolButton*>(o);
@@ -77,17 +82,17 @@ void field(QPainter* p, const QRect& r, const QPalette& pal, bool focus, bool on
     p->save();
     p->setRenderHint(QPainter::Antialiasing);
     p->setBrush(on ? pal.brush(QPalette::Active, QPalette::Base) : QBrush(Qt::NoBrush));
-    p->setPen(QPen(focus && on ? AppStyle::accent(pal) : thin(ink(pal), on ? 0.24 : 0.12), focus && on ? 2 : 1));
+    p->setPen(QPen(focus && on ? AppStyle::accent(pal) : thin(ink(), on ? 0.24 : 0.12), focus && on ? 2 : 1));
     const double in = focus && on ? 1 : 0.5;
     p->drawRoundedRect(QRectF(r).adjusted(in, in, -in, -in), kRound - in, kRound - in);
     p->restore();
 }
 
 // the frame of a titled group and of the pages of a tab bar
-void box(QPainter* p, const QRect& r, const QPalette& pal) {
+void box(QPainter* p, const QRect& r) {
     p->save();
     p->setRenderHint(QPainter::Antialiasing);
-    p->setPen(QPen(thin(ink(pal), 0.10), 1)), p->setBrush(thin(ink(pal), 0.03));
+    p->setPen(QPen(thin(ink(), 0.10), 1)), p->setBrush(thin(ink(), 0.03));
     p->drawRoundedRect(QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5), kBoxRound, kBoxRound);
     p->restore();
 }
@@ -111,9 +116,9 @@ void mark(QPainter* p, const QRect& r, const QStyleOption* o, bool round) {
     p->setBrush(on && f.down ? fill.darker(120) : fill);
     if (on && (o->state & QStyle::State_Selected)) p->setPen(QPen(AppStyle::on_accent(o->palette), 1));
     else if (on) p->setPen(Qt::NoPen);
-    else p->setPen(QPen(thin(ink(o->palette), f.off ? 0.18 : f.hover ? 0.55 : 0.38), 1));
+    else p->setPen(QPen(thin(ink(), f.off ? 0.18 : f.hover ? 0.55 : 0.38), 1));
     p->drawRoundedRect(on ? box.adjusted(-0.5, -0.5, 0.5, 0.5) : box, corner, corner);
-    const QColor c = AppStyle::on_accent(o->palette);
+    const QColor c = thin(AppStyle::on_accent(o->palette), f.off ? 0.7 : 1);
     if (on && round) {
         p->setPen(Qt::NoPen), p->setBrush(c);
         p->drawEllipse(box.center(), side * 0.19, side * 0.19);
@@ -134,7 +139,7 @@ void bar(QPainter* p, const QStyleOptionProgressBar& o, const QWidget* w) {
     const QRectF all(o.rect.x(), o.rect.y() + (o.rect.height() - h) / 2, o.rect.width(), h);
     QPainterPath shape;
     shape.addRoundedRect(all, h / 2, h / 2);
-    p->fillPath(shape, thin(ink(o.palette), 0.12));
+    p->fillPath(shape, thin(ink(), 0.12));
     p->setClipPath(shape);
     QRectF done = all;
     if (o.maximum <= o.minimum) {                                // nothing to measure by: a part that goes round
@@ -175,7 +180,7 @@ void slider(QPainter* p, const QStyleOptionSlider& s) {
     const bool off = !(s.state & QStyle::State_Enabled);
     const QRectF knob = slider_part(s, QStyle::SC_SliderHandle);
     QRectF line(s.rect.x() + 1, s.rect.y() + (s.rect.height() - kGroove) / 2.0, s.rect.width() - 2, kGroove);
-    p->setBrush(thin(ink(s.palette), off ? 0.08 : 0.18));
+    p->setBrush(thin(ink(), off ? 0.08 : 0.18));
     p->drawRoundedRect(line, kGroove / 2.0, kGroove / 2.0);
     if (s.upsideDown) line.setLeft(knob.center().x());
     else line.setRight(knob.center().x());
@@ -200,14 +205,15 @@ void heading(QPainter* p, const QStyleOptionHeader& h, const QWidget* w) {
     int in = AppStyle::cell_margin();
     if (head && across && head->model()) {
         const auto first = head->model()->index(0, h.section);
-        const int has = first.data(Qt::TextAlignmentRole).toInt();
+        const int has = (first.isValid() ? first.data(Qt::TextAlignmentRole)          // (an empty table: line_up_right)
+                                         : head->model()->headerData(h.section, h.orientation, Qt::TextAlignmentRole)).toInt();
         side = has & Qt::AlignRight ? Qt::AlignRight : Qt::AlignLeft;
         if (const auto* view = qobject_cast<const QAbstractItemView*>(head->parentWidget()); view && view->indexWidget(first)) in = kField;
     }
     p->save();
     p->fillRect(h.rect, h.palette.brush(QPalette::Active, QPalette::Base));
-    p->fillRect(h.rect, thin(ink(h.palette), 0.05));
-    const QColor line = thin(ink(h.palette), 0.14);
+    p->fillRect(h.rect, thin(ink(), 0.05));
+    const QColor line = thin(ink(), 0.14);
     if (across) p->fillRect(QRect(h.rect.x(), h.rect.bottom(), h.rect.width(), 1), line);
     const bool last = h.position == QStyleOptionHeader::End || h.position == QStyleOptionHeader::OnlyOneSection;
     if (across && head && !last) p->fillRect(QRect(h.rect.right(), h.rect.y() + 5, 1, h.rect.height() - 10), line);
@@ -215,11 +221,11 @@ void heading(QPainter* p, const QStyleOptionHeader& h, const QWidget* w) {
     QRect r = h.rect.adjusted(in, 0, -in - (across && cells && cells->showGrid() ? 1 : 0), 0);      // (a cell ends at its line)
     if (h.sortIndicator != QStyleOptionHeader::None) {
         // (Qt's 'down' is the smallest one first)
-        AppStyle::chevron(p, QPointF(r.right() + 1 - kSortRoom / 2.0 + 2, r.y() + r.height() / 2.0), h.sortIndicator == QStyleOptionHeader::SortDown ? Way::up : Way::down, thin(ink(h.palette), 0.8), 3);
+        AppStyle::chevron(p, QPointF(r.right() + 1 - kSortRoom / 2.0 + 2, r.y() + r.height() / 2.0), h.sortIndicator == QStyleOptionHeader::SortDown ? Way::up : Way::down, thin(ink(), 0.8), 3);
         r.setRight(r.right() - kSortRoom);
     }
-    p->setPen(thin(ink(h.palette), h.state & QStyle::State_Enabled ? 1 : 0.35));
-    p->drawText(r, Qt::AlignVCenter | side, h.fontMetrics.elidedText(h.text, Qt::ElideRight, r.width()));
+    p->setPen(thin(ink(), h.state & QStyle::State_Enabled ? 1 : kGreyed));
+    p->drawText(r, Qt::AlignVCenter | side, h.fontMetrics.elidedText(drawn(h.text), Qt::ElideRight, r.width()));
     p->restore();
 }
 
@@ -242,11 +248,19 @@ QVBoxLayout* below(QWidget* parent) {
     return col;
 }
 
+// macOS has smaller letters for some of these, and a palette of its own for each
+static void one_font() {
+    for (const char* kind : {"QToolButton", "QTabBar", "QPushButton", "QCheckBox", "QRadioButton", "QComboBox", "QAbstractSpinBox", "QLineEdit", "QHeaderView",
+                             "QAbstractItemView", "QListView"})
+        if (QApplication::font(kind) != QApplication::font()) QApplication::setFont(QApplication::font(), kind);
+}
+
 void AppStyle::put_on(QApplication& app) {
     app.setStyle(new AppStyle);
-    // (macOS has smaller letters for these)
-    for (const char* kind : {"QToolButton", "QTabBar", "QPushButton", "QCheckBox", "QRadioButton", "QComboBox", "QAbstractSpinBox", "QLineEdit", "QHeaderView"})
-        QApplication::setFont(QApplication::font(), kind);
+    one_font();
+    for (const char* kind : {"QToolButton", "QAbstractButton", "QCheckBox", "QRadioButton", "QHeaderView", "QAbstractItemView", "QTabBar", "QLabel", "QGroupBox", "QTextEdit",
+                             "QTextControl", "QLineEdit"})
+        if (const QPalette own = QApplication::palette(kind); own != QApplication::palette()) QApplication::setPalette(own, kind);      // (with polish)
 }
 
 QFont AppStyle::title_font() {
@@ -271,6 +285,18 @@ QColor AppStyle::words(const QColor& c, const QPalette& p) {
     return c;
 }
 
+QPalette AppStyle::letters(QPalette p) {
+    for (const auto group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) p.setColor(group, QPalette::WindowText, of_labels().color(group, QPalette::WindowText));
+    return p;
+}
+
+QColor AppStyle::row_text(const QStyleOptionViewItem& o) {
+    const auto group = !(o.state & State_Enabled) ? QPalette::Disabled : (o.state & State_Active) ? QPalette::Normal : QPalette::Inactive;
+    if (!(o.state & State_Selected)) return words(o.palette.color(group, QPalette::Text), o.palette);
+    const QColor c = o.palette.color(group, QPalette::HighlightedText);
+    return o.index.data(Qt::ForegroundRole).value<QColor>() == QColor("gray") ? thin(c, 0.6) : c;       // (paler than the others still)
+}
+
 QString AppStyle::words_sheet(const char* colour) { return "color: " + words(QColor(colour), QApplication::palette()).name(); }
 
 void AppStyle::mark_wrong(QWidget* field, bool wrong) {      // (no style sheet: the field would keep the other colours of now when the window turns dark)
@@ -289,8 +315,8 @@ QColor AppStyle::on_accent(const QPalette& p) {
 }
 
 QColor AppStyle::button_text(const QPalette& pal, const Face& f) {
-    const QColor c = f.on ? on_accent(pal) : pal.color(QPalette::Active, QPalette::ButtonText);
-    return f.off ? thin(c, f.on ? 0.7 : 0.35) : f.pale ? thin(c, 0.55) : c;
+    const QColor c = f.on ? on_accent(pal) : ink();
+    return f.off ? thin(c, f.on ? 0.7 : kGreyed) : f.pale ? thin(c, 0.55) : c;
 }
 
 void AppStyle::paint_button(QPainter* p, const QRectF& r, const QPalette& pal, const Face& f) {
@@ -300,11 +326,11 @@ void AppStyle::paint_button(QPainter* p, const QRectF& r, const QPalette& pal, c
     // (drawn beyond the edge that joins the next one)
     QPainterPath shape;
     shape.addRoundedRect(r.adjusted(f.joined_left ? -2 * kRound : 0, 0, f.joined_right ? 2 * kRound : 0, 0), kRound, kRound);
-    QColor fill = f.on ? accent(pal) : thin(ink(pal), f.off ? 0.05 : f.down ? 0.24 : f.hover ? 0.15 : f.pale ? 0.06 : 0.10);
+    QColor fill = f.on ? accent(pal) : thin(ink(), f.off ? 0.05 : f.down ? 0.24 : f.hover ? 0.15 : f.pale ? 0.06 : 0.10);
     if (f.on && f.off) fill = thin(fill, 0.45);
     else if (f.on && (f.down || f.hover)) fill = fill.darker(f.down ? 125 : 108);
     p->fillPath(shape, fill);
-    if (f.joined_left && !f.on && !f.after_on) p->fillRect(QRectF(r.x(), r.y() + 5, 1, r.height() - 10), thin(ink(pal), 0.14));
+    if (f.joined_left && !f.on && !f.after_on) p->fillRect(QRectF(r.x(), r.y() + 5, 1, r.height() - 10), thin(ink(), 0.14));
     if (f.focus) {
         p->setPen(QPen(f.on ? on_accent(pal) : accent(pal), 2));
         p->setBrush(Qt::NoBrush);
@@ -328,10 +354,28 @@ void AppStyle::chevron(QPainter* p, const QPointF& at, Way way, const QColor& c,
     p->restore();
 }
 
+void AppStyle::polish(QPalette& p) {
+    QProxyStyle::polish(p);
+    for (const auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText}) p.setColor(QPalette::Disabled, role, thin(p.color(QPalette::Active, role), kGreyed));
+    // (what an empty field asks for, in a field that cannot be used: macOS greys the field only)
+    p.setColor(QPalette::Disabled, QPalette::PlaceholderText, thin(p.color(QPalette::Active, QPalette::PlaceholderText), 0.5));
+    // (a window that turns dark or light gets macOS's fonts back, and its colours, which come by here)
+    static bool waits = false;
+    if (!qApp || std::exchange(waits, true)) return;
+    QTimer::singleShot(0, qApp, [] {
+        waits = false;
+        one_font();
+    });
+}
+
 void AppStyle::polish(QWidget* w) {
     QProxyStyle::polish(w);
     // (drawn again when the mouse comes and goes: macOS's style does not ask for that)
     if (qobject_cast<QAbstractButton*>(w) || qobject_cast<QComboBox*>(w) || qobject_cast<QAbstractSpinBox*>(w) || qobject_cast<QTabBar*>(w)) w->setAttribute(Qt::WA_Hover);
+}
+
+void AppStyle::drawItemText(QPainter* p, const QRect& r, int flags, const QPalette& pal, bool on, const QString& text, QPalette::ColorRole ink) const {
+    QProxyStyle::drawItemText(p, r, flags, pal, on, drawn(text), ink);
 }
 
 void AppStyle::drawPrimitive(PrimitiveElement e, const QStyleOption* o, QPainter* p, const QWidget* w) const {
@@ -350,8 +394,10 @@ void AppStyle::drawPrimitive(PrimitiveElement e, const QStyleOption* o, QPainter
             }
             break;
         case PE_FrameLineEdit: return field(p, o->rect, o->palette, o->state & State_HasFocus, o->state & State_Enabled);
-        case PE_FrameTabWidget: return box(p, o->rect, o->palette);
-        case PE_FrameTabBarBase: return;
+        case PE_FrameTabWidget: return box(p, o->rect);
+        case PE_FrameTabBarBase:
+        case PE_PanelStatusBar:                                  // (macOS: a bright line over it)
+        case PE_FrameStatusBarItem: return;
         case PE_FrameFocusRect:                                  // (each control shows it on its own edge, but for the current row of a list)
             if (qobject_cast<const QAbstractItemView*>(w) && !(o->state & State_Selected)) {
                 p->save();
@@ -372,7 +418,7 @@ void AppStyle::drawControl(ControlElement e, const QStyleOption* o, QPainter* p,
         case CE_PushButton:
             if (const auto* b = qstyleoption_cast<const QStyleOptionButton*>(o)) {
                 Face f = face_of(o);
-                f.on = f.on || ((b->features & QStyleOptionButton::DefaultButton) && !f.off);
+                f.on = f.on || (((b->features & QStyleOptionButton::DefaultButton) || (w && w->property(kMain).toBool())) && !f.off);
                 if (!(b->features & QStyleOptionButton::Flat) || f.on || f.down || f.hover || f.focus) paint_button(p, o->rect, o->palette, f);
                 const bool menu = b->features & QStyleOptionButton::HasMenu;
                 const QRect in = o->rect.adjusted(2, 0, menu ? 4 - kChevron : -2, 0);
@@ -384,14 +430,14 @@ void AppStyle::drawControl(ControlElement e, const QStyleOption* o, QPainter* p,
                     const int words = b->text.isEmpty() ? 0 : 4 + o->fontMetrics.size(Qt::TextShowMnemonic, b->text).width();
                     const int x = in.x() + (in.width() - s.width() - words) / 2;
                     b->icon.paint(p, QRect(x, in.y() + (in.height() - s.height()) / 2, s.width(), s.height()), Qt::AlignCenter, f.off ? QIcon::Disabled : QIcon::Normal);
-                    p->drawText(QRect(x + s.width() + 4, in.y(), words, in.height()), Qt::AlignVCenter | Qt::AlignLeft | Qt::TextShowMnemonic, b->text);
+                    p->drawText(QRect(x + s.width() + 4, in.y(), words, in.height()), Qt::AlignVCenter | Qt::AlignLeft | Qt::TextShowMnemonic, drawn(b->text));
                 } else if (b->text == QString::fromUtf8("▲") || b->text == QString::fromUtf8("▼")) {      // (as every other arrow)
                     chevron(p, QRectF(in).center(), b->text == QString::fromUtf8("▲") ? Way::up : Way::down, c, 4);
                 } else {
-                    p->drawText(in, Qt::AlignCenter | Qt::TextShowMnemonic, b->text);
+                    p->drawText(in, Qt::AlignCenter | Qt::TextShowMnemonic, drawn(b->text));
                 }
                 p->restore();
-                if (menu) chevron(p, QPointF(o->rect.right() + 1 - kChevron / 2.0 - 1, o->rect.y() + o->rect.height() / 2.0), Way::down, c);
+                if (menu) chevron(p, QPointF(o->rect.right() + 1 - kChevron / 2.0 - 2, o->rect.y() + o->rect.height() / 2.0), Way::down, thin(c, f.on ? 1 : 0.8));
                 return;
             }
             break;
@@ -402,7 +448,7 @@ void AppStyle::drawControl(ControlElement e, const QStyleOption* o, QPainter* p,
                 QStyleOptionButton box(*b);
                 box.rect = subElementRect(round ? SE_RadioButtonIndicator : SE_CheckBoxIndicator, b, w);
                 mark(p, box.rect, &box, round);
-                QPalette inks = b->palette;
+                QPalette inks = letters(b->palette);
                 if (const QVariant ink = w ? w->property(kInk) : QVariant(); ink.isValid() && (b->state & State_Enabled) && (b->state & State_On)) inks.setColor(QPalette::WindowText, ink.value<QColor>());
                 drawItemText(p, subElementRect(round ? SE_RadioButtonContents : SE_CheckBoxContents, b, w), Qt::AlignVCenter | Qt::AlignLeft | Qt::TextShowMnemonic,
                              inks, b->state & State_Enabled, b->text, QPalette::WindowText);
@@ -417,8 +463,11 @@ void AppStyle::drawControl(ControlElement e, const QStyleOption* o, QPainter* p,
                     r.setLeft(r.left() + c->iconSize.width() + 4);
                 }
                 p->save();
-                p->setPen(button_text(c->palette, face_of(c)));
-                p->drawText(r, Qt::AlignVCenter | Qt::AlignLeft, c->fontMetrics.elidedText(c->currentText, Qt::ElideRight, r.width()));
+                Face f = face_of(c);
+                const auto* menu = qobject_cast<const QComboBox*>(w);
+                f.pale = menu && menu->currentIndex() < 0;       // (what it says while it has nothing to choose)
+                p->setPen(button_text(c->palette, f));
+                p->drawText(r, Qt::AlignVCenter | Qt::AlignLeft, c->fontMetrics.elidedText(drawn(c->currentText), Qt::ElideRight, r.width()));
                 p->restore();
                 return;
             }
@@ -439,7 +488,7 @@ void AppStyle::drawControl(ControlElement e, const QStyleOption* o, QPainter* p,
                 f.on = o->state & State_Selected;
                 p->save();
                 p->setPen(button_text(o->palette, f));
-                p->drawText(o->rect, Qt::AlignCenter | Qt::TextShowMnemonic, t->text);
+                p->drawText(o->rect, Qt::AlignCenter | Qt::TextShowMnemonic, drawn(t->text));
                 p->restore();
                 return;
             }
@@ -458,12 +507,19 @@ void AppStyle::drawControl(ControlElement e, const QStyleOption* o, QPainter* p,
         }
         case CE_ItemViewItem:                                    // (its own colour, if it has one, as this ground wants it)
             if (const auto* v = qstyleoption_cast<const QStyleOptionViewItem*>(o)) {
-                const QColor own = v->palette.color(QPalette::Text), seen = words(own, v->palette);
-                if (seen == own) break;
+                const QColor c = row_text(*v);
                 QStyleOptionViewItem item(*v);
-                item.palette.setColor(QPalette::Text, seen);
+                item.palette.setColor(v->state & State_Selected ? QPalette::HighlightedText : QPalette::Text, c);
+                item.text = drawn(v->text);
                 QProxyStyle::drawControl(e, &item, p, w);
                 return;
+            }
+            break;
+        case CE_MenuItem:                                        // (a menu's choices, opened)
+            if (const auto* m = qstyleoption_cast<const QStyleOptionMenuItem*>(o)) {
+                QStyleOptionMenuItem item(*m);
+                item.text = drawn(m->text);
+                return QProxyStyle::drawControl(e, &item, p, w);
             }
             break;
         case CE_ShapedFrame:                                     // of a list, a table or a longer text: a field's
@@ -486,11 +542,11 @@ void AppStyle::drawComplexControl(ComplexControl c, const QStyleOptionComplex* o
         if (folds(o)) {
             const QRect r = o->rect;
             const bool on = o->state & State_Enabled;
-            const QColor text = thin(ink(o->palette), on ? 1 : 0.35);
+            const QColor text = thin(ink(), on ? 1 : kGreyed);
             chevron(p, QPointF(r.x() + kTickText + 0.5, r.y() + r.height() / 2.0), t->arrowType == Qt::DownArrow ? Way::down : Way::right, text);
             p->save();
             p->setFont(title_font()), p->setPen(text);
-            p->drawText(r.adjusted(kTick + 2, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft | Qt::TextShowMnemonic, t->text);
+            p->drawText(r.adjusted(kTick + 2, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft | Qt::TextShowMnemonic, drawn(t->text));
             p->restore();
             if ((o->state & State_HasFocus) && (o->state & State_KeyboardFocusChange)) {
                 p->save();
@@ -520,7 +576,7 @@ void AppStyle::drawComplexControl(ComplexControl c, const QStyleOptionComplex* o
                 paint_button(p, o->rect, o->palette, f);
             }
             const QRectF a = subControlRect(CC_ComboBox, o, SC_ComboBoxArrow, w);
-            chevron(p, a.center(), Way::down, thin(ink(o->palette), on ? 0.8 : 0.3));
+            chevron(p, a.center(), Way::down, thin(ink(), on ? 0.8 : 0.3));
             return;
         }
     } else if (c == CC_SpinBox) {
@@ -535,21 +591,21 @@ void AppStyle::drawComplexControl(ComplexControl c, const QStyleOptionComplex* o
                 if (here && (o->state & (State_Sunken | State_MouseOver))) {
                     p->save();
                     p->setRenderHint(QPainter::Antialiasing);
-                    p->setPen(Qt::NoPen), p->setBrush(thin(ink(o->palette), o->state & State_Sunken ? 0.24 : 0.10));
+                    p->setPen(Qt::NoPen), p->setBrush(thin(ink(), o->state & State_Sunken ? 0.24 : 0.10));
                     p->drawRoundedRect(QRectF(r).adjusted(1, up ? 1 : 0, -1, up ? 0 : -1), 3, 3);
                     p->restore();
                 }
-                chevron(p, QRectF(r).center() + QPointF(0, up ? 0.8 : -0.8), up ? Way::up : Way::down, thin(ink(o->palette), can ? 0.8 : 0.3), 2.8);
+                chevron(p, QRectF(r).center() + QPointF(0, up ? 0.8 : -0.8), up ? Way::up : Way::down, thin(ink(), can ? 0.8 : 0.3), 2.8);
             }
             return;
         }
     } else if (c == CC_GroupBox) {
         if (const auto* g = qstyleoption_cast<const QStyleOptionGroupBox*>(o)) {
-            box(p, subControlRect(CC_GroupBox, o, SC_GroupBoxFrame, w), o->palette);
+            box(p, subControlRect(CC_GroupBox, o, SC_GroupBoxFrame, w));
             if (!g->text.isEmpty()) {
                 p->save();
-                p->setFont(title_font()), p->setPen(thin(ink(o->palette), o->state & State_Enabled ? 1 : 0.35));
-                p->drawText(subControlRect(CC_GroupBox, o, SC_GroupBoxLabel, w), Qt::AlignVCenter | Qt::AlignLeft | Qt::TextShowMnemonic, g->text);
+                p->setFont(title_font()), p->setPen(thin(ink(), o->state & State_Enabled ? 1 : kGreyed));
+                p->drawText(subControlRect(CC_GroupBox, o, SC_GroupBoxLabel, w), Qt::AlignVCenter | Qt::AlignLeft | Qt::TextShowMnemonic, drawn(g->text));
                 p->restore();
             }
             if (g->subControls & SC_GroupBoxCheckBox) {
@@ -588,7 +644,7 @@ QSize AppStyle::sizeFromContents(ContentsType t, const QStyleOption* o, const QS
                 return button(b->text, !b->icon.isNull(), b->features & QStyleOptionToolButton::HasMenu);
             }
             break;
-        case CT_ComboBox: return {s.width() + kText + kChevron + 7, h};     // (Qt measures the ink, which is a little narrower)
+        case CT_ComboBox: return {s.width() + kField + kChevron + 7, h};     // (Qt measures the ink, which is a little narrower)
         case CT_LineEdit: return {s.width() + 2 * kField, h};
         case CT_SpinBox: {
             const auto* b = qstyleoption_cast<const QStyleOptionSpinBox*>(o);
@@ -605,7 +661,7 @@ QSize AppStyle::sizeFromContents(ContentsType t, const QStyleOption* o, const QS
         case CT_ProgressBar: return {s.width(), h};
         case CT_ItemViewItem: {
             const QSize own = QProxyStyle::sizeFromContents(t, o, s, w);
-            return {own.width(), std::max(own.height(), kTick + 4)};      // (ticks under each other)
+            return {own.width(), std::max(own.height(), row_height(o ? o->fontMetrics : QFontMetrics(QApplication::font())))};      // (as a table's)
         }
         case CT_HeaderSection:
             if (const auto* h = qstyleoption_cast<const QStyleOptionHeader*>(o))
@@ -678,7 +734,7 @@ QRect AppStyle::subControlRect(ComplexControl c, const QStyleOptionComplex* o, S
         const bool typed = b && b->editable, cell = in_cell(w);
         const int arrow = cell ? kCellChevron : kChevron;
         if (s == SC_ComboBoxArrow) return {r.right() + 1 - arrow - 2, r.y(), arrow, r.height()};
-        if (s == SC_ComboBoxEditField) return typed ? r.adjusted(kField - 2, 1, -arrow - 2, -1) : r.adjusted(cell ? kField : kText, 0, -arrow - 4, 0);
+        if (s == SC_ComboBoxEditField) return typed ? r.adjusted(kField - 2, 1, -arrow - 2, -1) : r.adjusted(cell ? kCell : kField, 0, -arrow - 4, 0);
         if (s == SC_ComboBoxFrame) return r;
     } else if (c == CC_SpinBox) {
         const auto* b = qstyleoption_cast<const QStyleOptionSpinBox*>(o);
@@ -731,7 +787,7 @@ QStyle::SubControl AppStyle::hitTestComplexControl(ComplexControl c, const QStyl
 int AppStyle::pixelMetric(PixelMetric m, const QStyleOption* o, const QWidget* w) const {
     switch (m) {
         case PM_DefaultFrameWidth:                               // (the corners of what is in it stay inside the round ones)
-            if (qobject_cast<const QFrame*>(w)) return 2;       // (a list asks while it is being made, and is no more than a frame then)
+            if (qobject_cast<const QFrame*>(w)) return 3;       // (a list asks while it is being made, and is no more than a frame then)
             break;
         case PM_FocusFrameHMargin: return cell_margin() - 1;     // (Qt adds one)
         case PM_LayoutHorizontalSpacing: return kBeside;
@@ -753,11 +809,30 @@ int AppStyle::pixelMetric(PixelMetric m, const QStyleOption* o, const QWidget* w
         case PM_TabBarTabOverlap:
         case PM_TabBarBaseOverlap:
         case PM_TabBarBaseHeight: return 0;
+        case PM_HeaderMargin: return 2;                          // (macOS: 4, more than a row's height leaves)
+        case PM_HeaderDefaultSectionSizeVertical: return row_height(w ? w->fontMetrics() : QFontMetrics(QApplication::font()));
         case PM_SliderLength:
         case PM_SliderThickness: return kKnob;
         default: break;
     }
     return QProxyStyle::pixelMetric(m, o, w);
+}
+
+// the cross that empties a field, on every platform and in both modes the same
+QIcon AppStyle::standardIcon(StandardPixmap which, const QStyleOption* o, const QWidget* w) const {
+    if (which != SP_LineEditClearButton) return QProxyStyle::standardIcon(which, o, w);
+    QIcon icon;
+    for (const int scale : {1, 2, 3}) {
+        QPixmap cross(16 * scale, 16 * scale);
+        cross.setDevicePixelRatio(scale);
+        cross.fill(Qt::transparent);
+        QPainter p(&cross);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(QPen(QColor(0x88, 0x88, 0x88), 1.6, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(4.8, 4.8), QPointF(11.2, 11.2)), p.drawLine(QPointF(11.2, 4.8), QPointF(4.8, 11.2));
+        icon.addPixmap(cross);
+    }
+    return icon;
 }
 
 int AppStyle::styleHint(StyleHint h, const QStyleOption* o, const QWidget* w, QStyleHintReturn* r) const {

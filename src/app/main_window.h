@@ -237,7 +237,7 @@ private:
     QLabel* mem_strip_;
     JobStrip* job_strip_;
     FiguresTab* figures_ = nullptr;
-    HelpWindow* help_ = nullptr;
+    HelpWindow *help_ = nullptr, *credits_ = nullptr;
     double job_start_ = 0;
     bool was_running_ = false;
     bool starting_ = false;               // Run was clicked, and what it will do is being looked up

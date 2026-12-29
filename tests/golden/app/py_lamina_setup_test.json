@@ -393,7 +393,7 @@
   "    hint: <TMP>",
   "  button …",
   "  text 2,000 GB free",
-  "  text Cache folder",
+  "  text Cache folder  (grey)",
   "  field <TMP>/cache  (grey)",
   "    tip: Set by LAMINA_ANALYSIS_CACHE",
   "  button …  (grey)",

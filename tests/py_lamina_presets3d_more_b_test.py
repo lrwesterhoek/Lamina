@@ -13,6 +13,7 @@
 Usage:  python3 tests/py_lamina_presets3d_more_b_test.py      (exit 0 = pass; needs ./lamina and ./lamina-app)"""
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -344,7 +345,7 @@ def t_inside():
 
 def t_missing():
     """What each needs, said in a word."""
-    assert ask(BARE, id="fates")["why"] == "needs the particles beside the grids"
+    assert ask(BARE, id="fates")["why"] == "needs the snapshot's particles"
     assert "why" not in ask(BARE, id="inside", table=str(tree_table()), voids=VOIDS, inside=True, row=0)
     for pid in ("fates", "inside"):
         assert ask(TMP / "none" / "ps_output", id=pid).get("why") or ask(TMP / "none" / "ps_output", id=pid).get("error")
@@ -415,7 +416,8 @@ def t_app_fates():
     assert one["later"] == {"all": ["z = 0.00", "z = 1.00"], "at": 0} and one["built"]["head"] == "At z = 0.00" and one["smoothing"][0] == SIGMA, one
     assert two["later"]["at"] == 1 and two["built"]["head"] == "At z = 1.00" and two["built"]["shapes"] == one["built"]["shapes"], two
     assert wide["smoothing"][0] == 3.5 and 0 < wide["built"]["shapes"][0] != two["built"]["shapes"][0] and wide["built"]["head"] == "At z = 1.00", wide
-    assert "Fate of voids (needs a later snapshot)" in none["presets"] and none["message"] == "Fate of voids: needs a later snapshot" and "later" not in none, none
+    why = "last snapshot of the run, choose an earlier redshift"
+    assert f"Fate of voids ({why})" in none["presets"] and none["message"] == f"Fate of voids: {why}" and "later" not in none, none
     assert mid["later"] == {"all": ["z = 0.00"], "at": 0} and mid["built"]["head"] == "At z = 0.00", mid
     assert field["preset"] == "" and "later" not in field and "smoothing" not in field, field
     stem = [x["stem"] for x in d if "stem" in x][0]
@@ -424,7 +426,7 @@ def t_app_fates():
     back = dumps(steps({"restore": s}, *SHOW, WAIT, root=first))[0]
     assert back["preset"] == "fates" and back["later"]["at"] == 1 and back["built"] == two["built"], back
     v = dumps(steps(*SHOW, WAIT, root=BARE))[0]
-    assert "Fate of voids (needs the particles beside the grids)" in v["presets"] and "Voids inside a void" in v["presets"], v["presets"]
+    assert "Fate of voids (needs the snapshot's particles)" in v["presets"] and "Voids inside a void" in v["presets"], v["presets"]
 
 
 def t_app_inside():
@@ -452,14 +454,14 @@ def t_app_inside():
         a = a[a[:, 0].max(-1) < 60]               # (without the title and the bar)
         return ((a.min(-1) > 120) & (a.max(-1) - a.min(-1) < 10)).mean()
     assert lines(larger) > 0.8 * lines(big) > 0, (lines(larger), lines(big))                # (as wide for its size)
-    # another void, from the menu, as in Inside one void
+    # another void, from the menu
     s = [x["state"] for x in d if "state" in x][0]
     lone = row_of(LONE)
-    e = dumps(steps({"restore": s}, *SHOW, WAIT, {"set": {"view3d_void": {"data": lone}}}, {"press": "view3d_close"}, WAIT, {"press": "view3d_back"}, WAIT, root=NEST, env=env))
+    e = dumps(steps({"restore": s}, *SHOW, WAIT, {"set": {"view3d_void": {"data": lone}}}, WAIT, pick("The map's field"), WAIT, {"set": {"view3d_void": 0}}, WAIT, root=NEST, env=env))
     assert e[0]["built"] == v["built"] and e[0]["lo"] == v["lo"], (e[0]["built"], e[0]["lo"], v["lo"])
     assert e[1]["close_void"][0] == lone and e[1]["built"]["note"] == "no voids inside that stand out from the noise", e[1]
     assert apart(0.5 * (np.array(e[1]["lo"]) + e[1]["hi"]), LONE) < 8 and e[1]["hi"][0] - e[1]["lo"][0] < 32, e[1]                 # (with a part of the passage)
-    assert e[2]["preset"] == "" and not e[2]["close"], e[2]
+    assert e[2]["preset"] == "" and e[2]["close_void"][0] == lone and e[3]["void"] == "Whole box" and not e[3]["close"], (e[2], e[3])      # (one chosen stays)
 
 
 def t_app_alike():
@@ -473,6 +475,38 @@ def t_app_alike():
     names = ["z = 0.00 · snapshot 040", "z = 0.00 · snapshot 041"]
     a, b = dumps(steps(*SHOW, pick("Fate of voids"), WAIT, pick("Fate of voids", later=names[1]), WAIT, root=data / RUN.name / "snapdir_010" / "ps_output", data=data))
     assert a["later"] == {"all": names, "at": 0} and b["later"]["at"] == 1 and a["built"] == b["built"], (a, b)
+
+
+def t_app_twin():
+    """A twin's folders: the snapshots apart from the grids and numbered in their own way, some of them after today. Which
+    snapshot is missing is said."""
+    data = TMP / "twins"
+    run, (first, later, last) = data / "Flat-twin", [data / "Flat-twin" / f"snapdir_{s}" / "ps_output" for s in ("099", "100", "101")]
+    import h5py
+    (run / "output").mkdir(parents=True)
+    z = [0.0, -1 / 3, -2 / 3]                    # (a = 1, 1.5 and 3)
+    for (s, (a, _)), root, k, to in zip(SNAPS.items(), (first, later, last), (8, 9, 10), z):
+        grids(root, np.fromfile(RUN / f"snapdir_{s}" / "ps_output.a_den", np.float32).reshape(G, G, G), to)
+        side = json.loads(root.with_name("ps_output.gui.json").read_text())
+        root.with_name("ps_output.gui.json").write_text(json.dumps(dict(side, input_file=str(run / "output" / f"snapshot_{k:03d}.hdf5"))))
+        of = Path(shutil.copy(RUN / f"snapdir_{s}" / f"combined_{s}.hdf5", run / "output" / f"snapshot_{k:03d}.hdf5"))
+        with h5py.File(of, "a") as f:
+            f["Header"].attrs["Time"], f["Header"].attrs["Redshift"] = 1 / (1 + to), to
+    v, gone = dumps(steps(*SHOW, pick("Fate of voids"), WAIT, {"select": str(last)}, WAIT, root=first, data=data))
+    assert v["later"]["all"] == ["a = 3", "a = 1.5"] and v["built"]["head"] == "At a = 3" and v["built"]["key"] == [LIVES, MERGED, COLLAPSED], v
+    assert gone["message"].endswith("last snapshot of the run, choose an earlier redshift"), gone["message"]
+    why = lambda: re.search(r"Fate of voids \((.*)\)", "\n".join(dumps(steps(*SHOW, WAIT, root=first, data=data))[0]["presets"]))[1]      # noqa: E731
+    for k in (9, 10):
+        (run / "output" / f"snapshot_{k:03d}.hdf5").rename(run / f"{k}")
+    assert why() == "needs the later snapshot's particles"
+    for root in (later, last):
+        shutil.rmtree(root.parent)
+    assert why() == "needs a future snapshot of this run"
+    grids(first, np.fromfile(first.with_name("ps_output.a_den"), np.float32).reshape(G, G, G), 1.0)
+    shutil.copy(RUN / "snapdir_010" / "combined_010.hdf5", first.parent / "combined_099.hdf5")
+    assert why() == "needs a later snapshot of this run"
+    shutil.copytree(first.parent, run / "snapdir_098")                                      # (one of the same redshift is no earlier one)
+    assert why() == "needs a later snapshot of this run"
 
 
 def t_app_no_table():
@@ -534,6 +568,6 @@ def row_of(p):
 
 
 if __name__ == "__main__":
-    for t in (t_fates, t_inside, t_missing, t_gpu, t_app_fates, t_app_alike, t_app_inside, t_app_no_table):
+    for t in (t_fates, t_inside, t_missing, t_gpu, t_app_fates, t_app_alike, t_app_twin, t_app_inside, t_app_no_table):
         check(t.__name__, t)
     sys.exit(summary())

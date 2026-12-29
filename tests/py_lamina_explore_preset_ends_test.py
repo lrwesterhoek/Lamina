@@ -39,6 +39,7 @@ MENUS = {"map_preset": ("expansion", "density_streams", "void_flow", "tides"), "
          "grid_preset": ("void_through_time", "one_void_six_fields")}
 PRESETS = [(menu, name) for menu, names in MENUS.items() for name in names]
 NONE = {"set": {"map_preset": 0, "zoom_preset": 0, "grid_preset": 0}}
+VOID = {"set": {"map_void": 1}}                 # (the Void menu of Flow out of voids: the largest)
 NOTE = {"state": 1, "dump": True}
 
 
@@ -341,7 +342,8 @@ def t_as_without():
          [six, tides], [late], []),
         ("the nested zoom, then the 3D view", [see["nested"]], [maps[1], *walls[:1]], [small, bare, see["3d"], small], [see["nested"]]),
         ("the nested zoom, opened by hand", [], [six, times], [see["nested"], bare, flat_, early], []),
-        ("the figure grid, opened on the preset's zoom", OWN, [*walls, maps[2]], [see["grid"]], [late]),
+        ("the figure grid, opened on the preset's zoom", OWN, walls, [see["grid"]], [late]),
+        ("... on a void of its menu", OWN, [[maps[2], VOID]], [see["grid"]], [late]),
         ("... then another output", OWN, walls, [see["grid"], fine], []),
         ("... on a zoom before it", [*OWN, {"zoom_view": 2.0}], walls, [see["grid"]], []),
         ("the user's panels, shown by hand on the preset's map", [rows("streams", "density"), streams, see["grid"]], [tides, walls[1]], [see["grid"], early, plain], []),
@@ -353,9 +355,10 @@ def t_as_without():
     ]
     for of, own, presets, since, look in ways:
         # (each in a session of its own: the panels are not set back between them)
-        notes = [app(late, *own, *([on] if on else []), *since, NONE, *look, NOTE)[0] for on in (None, *presets)]
+        presets = [on if isinstance(on, list) else [on] for on in presets]
+        notes = [app(late, *own, *on, *since, NONE, *look, NOTE)[0] for on in ([], *presets)]
         for on, note in zip(presets, notes[1:]):
-            name = (of, *on["set"].values())
+            name = (of, *on[0]["set"].values())
             same(notes[0], note, of=name)
             nothing_left(note, name)
             for k in ("rows", "nested_layout", "shown", "zoom", "zoom_rel"):
@@ -374,7 +377,7 @@ def t_as_without():
     same(was, none, of="a field lacked in between")
     assert was["grid"]["rows"] == none["grid"]["rows"], (was["grid"]["rows"], none["grid"]["rows"])
     # (the axis turned by hand is the preset's again: what lay across the user's comes back with it)
-    again = {"void_flow": [turned[2]], "lowest_wall": [turned[2], early, late]}
+    again = {"void_flow": [VOID, turned[2]], "lowest_wall": [turned[2], early, late]}
     for on, view in ((on, view) for on in (maps[2], walls[0]) for view in ([see["nested"], {"drag": [100, 100, 220, 220]}], [see["grid"], {"press": "step_0"}])):
         own = [{"set": {"field": "density"}}, turned[0], {"zoom_view": 2.0}, *view]
         was, none = app(late, *own, NOTE, on, *again[next(iter(on["set"].values()))], NONE, NOTE)
@@ -499,7 +502,7 @@ def t_job():
         stopped, again, none = app(*st, LAMINA_CACHE_DIR=TMP / f"cold_{name}")
         assert stopped["presets"]["on"] == name and not stopped["line"]["steps"], (name, stopped["presets"]["on"], stopped["line"]["steps"])
         assert again["presets"]["on"] == name and not again["presets"]["waiting"], name
-        assert again["title"].startswith("<b>One void") or again["line"]["steps"], (name, again["title"])
+        assert again["title"].startswith("<b>One void") or again["line"]["steps"] or again["flow"].get("own_frames"), (name, again["title"])
         nothing_left(none, name)
 
 
@@ -519,11 +522,63 @@ def t_void_chosen():
     x, y = drawn[on.index("")][:2]
     notes = app(*st, {"click": [x, y]}, NOTE, tides, wall, NOTE, NONE, NOTE)
     assert [chosen(x) for x in notes] == [was[on.index("")]] * 3, [chosen(x) for x in notes]
-    was, on, wall_on, none = (chosen(x) for x in app(*st, NOTE, flow, NOTE, wall, NOTE, NONE, NOTE))
+    was, on, wall_on, none = (chosen(x) for x in app(*st, NOTE, flow, VOID, NOTE, wall, NOTE, NONE, NOTE))
     assert not was and on and wall_on == on and not none, (was, on, wall_on, none)
+    # (another of its menu, which the Sizes leave out: none has the one before)
+    few = [{"select": str(LATE)}, {"set": {"voids": True, "axis": 2}}, {"set": {"void_rmin": 8.0}}, {"set": {"index": 19}}]
+    (x, y, *_), = app(*few, NOTE)[0]["voids"]["overlay"]["ellipses"]
+    was, on, none = (chosen(x) for x in app(*few, {"click": [x, y]}, NOTE, flow, {"set": {"map_void": 4}}, NOTE, NONE, NOTE))
+    assert was and on and on != was and none == was, (was, on, none)
 
 
 check("the void chosen before a preset", t_void_chosen)
+
+
+def t_void_menu():
+    """Flow out of voids: the menu to one void, to another, to the whole slice, to another output; 'none' after each: as before. What is
+    set by hand on the way stays."""
+    late, early = ({"select": str(r)} for r in (LATE, EARLY))
+    on, two, whole = {"set": {"map_preset": "void_flow"}}, {"set": {"map_void": 2}}, {"set": {"map_void": 0}}
+    clicked = [{"set": {"voids": True, "axis": 2}}, {"set": {"index": 36}}, {"click": [40, 25]}]
+    ways = {"one": [on, VOID], "another": [on, VOID, two], "the whole slice again": [on, VOID, whole], "after another output": [on, VOID, early, late],
+            "there": [on, early, VOID, whole, late], "another axis": [on, VOID, {"set": {"axis": 0}}, two, {"set": {"axis": 1}}],
+            "and other presets": [on, VOID, {"set": {"map_preset": "tides"}}, {"set": {"zoom_preset": "lowest_wall"}}, on, whole]}
+    for of, own in (*WAYS.items(), ("a void clicked", clicked)):
+        was, *notes = app(late, *own, NOTE, *(s for way in ways.values() for s in (*way, NOTE, NONE, NOTE)))
+        for k, way in enumerate(ways):
+            there, none = notes[2 * k], notes[2 * k + 1]
+            assert there["presets"]["on"] == "void_flow" and there["presets"].get("void") and not none["presets"].get("void"), (of, way, there["presets"])
+            assert there["flow"]["own_frames"] == (there["presets"]["void"]["now"] == "Whole slice") == (not there["flow"].get("motion")), (of, way, there["flow"])
+            same(was, none, of=(of, way))
+            assert was["voids"]["info"] == none["voids"]["info"], (of, way, was["voids"]["info"], none["voids"]["info"])
+            nothing_left(none, (of, way))
+    # (the slice moved and the colours chosen by hand while it is on: these stay)
+    note = app(late, *OWN, on, VOID, {"set": {"cmap": "magma"}}, whole, {"set": {"index": 21}}, NONE, NOTE)[0]
+    assert (note["map"]["cmap"], note["map"]["index"]) == ("magma", 21), (note["map"]["cmap"], note["map"]["index"])
+
+
+check("the Void menu of a preset", t_void_menu)
+
+
+def t_void_and_sizes():
+    """Flow out of voids where the Sizes leave none: the slice's voids are there. A void of its menu stays whatever they are set to, is
+    found again at another smoothing and in the session after one that kept its place alone. 'none': the person's own Sizes."""
+    on, sizes = {"set": {"map_preset": "void_flow"}}, {"set": {"void_rmax": 0.5, "void_depth": 3.0}}
+    rings = lambda x: len((x["voids"]["overlay"] or {}).get("circles", []))      # noqa: E731
+    was, all_, none = app({"select": str(LATE)}, {"set": {"voids": True, "axis": 2}}, {"set": {"index": 19}}, sizes, NOTE, on, NOTE, NONE, NOTE)
+    assert rings(was) == 0 and rings(all_) > 0 and all_["flow"]["own_frames"], (rings(was), rings(all_))
+    same(was, none)
+    one, small, other = app({"select": str(LATE)}, on, VOID, NOTE, {"set": {"void_rmin": 25.0}}, NOTE, {"set": {"void_sigma": 5.0}}, NOTE)
+    now = lambda x: x["presets"]["void"]["now"]      # noqa: E731
+    assert now(one) == now(small) != "Whole slice" and small["flow"]["motion"] == one["flow"]["motion"] and small["voids"]["info"] == one["voids"]["info"], small["voids"]
+    assert now(other).startswith("void ") and other["flow"]["motion"] != one["flow"]["motion"], other["presets"]
+    kept = json.loads(json.dumps(one["state"]))
+    assert kept["preset"]["set"]["void"].pop("box") == BOX, kept["preset"]
+    again, = app({"restore": kept}, NOTE)
+    assert now(again) == now(one) and again["flow"]["motion"] == one["flow"]["motion"], again["presets"]
+
+
+check("Flow out of voids and the Sizes, another smoothing, an older session", t_void_and_sizes)
 
 
 def t_while_listed():

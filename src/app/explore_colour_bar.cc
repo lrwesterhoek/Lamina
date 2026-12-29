@@ -23,6 +23,7 @@
 #include "../analysis/explore/explore_data.h"
 #include "../analysis/explore/explore_view.h"
 #include "explore_canvas_strokes.h"
+#include "text.h"
 
 namespace lamina::app {
 
@@ -76,7 +77,7 @@ void ColorBar::paintEvent(QPaintEvent*) {
     const QFontMetricsF fm(p.font());
     const double key_w = nodata_ > 0 ? fm.horizontalAdvance("no value") + 26 : 0;
     const bool span = span_l_ < span_r_ && span_l_ >= 0 && span_r_ <= width();
-    const double l = span ? span_l_ : kMarginLeft, r = span ? span_r_ : width() - kMarginRight;
+    const double l = whole_ ? 1 : span ? span_l_ : kMarginLeft, r = whole_ ? width() - 2 : span ? span_r_ : width() - kMarginRight;
     const double light_w = light_ ? std::clamp(0.2 * (r - l), 70.0, 160.0) : 0;
     const QRectF bar(l, 4, std::max(40.0, r - l - key_w - (light_ ? light_w + 30 : 0)), 14);
     QImage strip(256, 1, QImage::Format_RGB888);
@@ -115,7 +116,7 @@ void ColorBar::paintEvent(QPaintEvent*) {
     if (names_.empty() && bands_.empty()) ticks = ticks_.empty() ? ex::colorbar_ticks(lo_, hi_, log_, 6) : ticks_;
     ticks_at(bar, lo_, hi_, ticks);
     if (label_on_)
-        p.drawText(QRectF(bar.left(), bar.bottom() + 5 + fm.height(), bar.width(), fm.height() + 2), Qt::AlignHCenter | Qt::TextDontClip, label_);
+        p.drawText(QRectF(bar.left(), bar.bottom() + 5 + fm.height(), bar.width(), fm.height() + 2), Qt::AlignHCenter | Qt::TextDontClip, drawn(label_));
     if (light_) {                  // the brightness: a grey as dark as the density makes the colours
         const QRectF b(bar.right() + 30, bar.top(), light_w, bar.height());
         const auto [lo, hi, floor] = *light_;
@@ -129,7 +130,7 @@ void ColorBar::paintEvent(QPaintEvent*) {
         ticks_at(b, lo, hi, ex::light_ticks(lo, hi));
         if (label_on_)
             p.drawText(QRectF(b.left(), b.bottom() + 5 + fm.height(), b.width(), fm.height() + 2), Qt::AlignHCenter | Qt::TextDontClip,
-                       QString::fromStdString(ex::field_label_base("density")));
+                       drawn(qs(ex::field_label_base("density"))));
     }
     if (nodata_ > 0) {             // the "no value" grey: NaN, or a log map's cells <= 0
         const QRectF sw(bar.right() + 12 + (light_ ? light_w + 30 : 0), bar.top(), 14, bar.height());

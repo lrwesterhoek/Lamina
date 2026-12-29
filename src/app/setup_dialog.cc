@@ -132,7 +132,7 @@ SetupDialog::SetupDialog(QWidget* parent, const std::string& data_root, bool fir
     : QDialog(parent), first_(first), was_(now) {
     setWindowTitle(first ? "Setup" : "Settings");
     resize(720, 520);
-    auto* v = new QVBoxLayout(this);
+    auto* v = boxes(this);
     if (!first) {
         tabs_ = new QTabWidget;
         tabs_->addTab(build_folders_page(data_root), "Folders");
@@ -199,7 +199,7 @@ SetupDialog::SetupDialog(QWidget* parent, const std::string& data_root, bool fir
     v->addLayout(nav);
 
     for (QWidget* page : {build_root_page(data_root), build_programs_page(), build_key_page(), build_demo_page()}) {
-        page->layout()->setContentsMargins(0, sizes::kInside, 0, 0);      // (no frame around it: in line with the window's edges)
+        page->layout()->setContentsMargins(0, 0, 0, 0);      // (no frame around it: in line with the window's edges)
         pages_->addWidget(page);
     }
     root_note();
@@ -277,7 +277,9 @@ QWidget* SetupDialog::build_folders_page(const std::string& data_root) {
         state->setStyleSheet("color: gray");
         state->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         const int r = grid->rowCount();
-        grid->addWidget(new QLabel(name), r, 0);
+        auto* label = new QLabel(name);
+        grey_with(label, edit);
+        grid->addWidget(label, r, 0);
         grid->addWidget(edit, r, 1);
         grid->addWidget(browse_button([this, edit, name] {
             const QString from = edit->text().isEmpty() ? QDir::homePath() : edit->text();

@@ -186,7 +186,7 @@ void MapCanvas::copy(Kind k, const Layers& from, Layers& to) {
     case kShrunk: to.shrunk = from.shrunk, to.src = from.src, to.px = from.px, to.shrunk_of = from.shrunk_of; break;
     case kLines: to.lines = from.lines; break;
     case kArrows: to.arrows = from.arrows; break;
-    case kFlow: to.flow = from.flow, to.flow_lines = from.flow_lines, to.flow_part = from.flow_part; break;
+    case kFlow: to.flow = from.flow, to.flow_part = from.flow_part; break;
     case kOver: to.over = from.over, to.over_at = from.over_at, to.over_on = from.over_on; break;
     case kMarks: to.marks = from.marks; break;
     case kWhole: to.whole = from.whole, to.whole_at = from.whole_at, to.whole_of = from.whole_of; break;
@@ -285,13 +285,7 @@ void MapCanvas::make(Kind k, Contents& in, const CanvasPlace& at, Layers& out, c
             for (int b = 0; b < bands; b++)
                 if (!part[size_t(b)].isNull()) q.drawImage(QPointF(0, b * band_px / key.dpr), part[size_t(b)]);
         }
-        out.flow_lines = Layer{pic, own, in.flow_no};
         out.flow_part = flow.part;
-        if (!flow.key_label.isEmpty()) {
-            QPainter q(&pic);
-            q.setFont(at.font);
-            paint_flow_key(q, flow, key.t);
-        }
         out.flow = Layer{std::move(pic), own, in.flow_no};
         break;
     }
@@ -362,7 +356,8 @@ void MapCanvas::lay(QPainter& p, const Contents& in, const CanvasPlace& at, cons
     if (fits(kShrunk, L, in, at)) {
         // shrunk by area already, or cells enlarged: drawn without filtering (a cell is a square of one colour)
         p.setRenderHint(QPainter::SmoothPixmapTransform, L.shrunk.width() < at.src.width());
-        p.drawImage(t, L.shrunk);
+        if (at.on != t) p.setClipRect(t);
+        p.drawImage(at.on, L.shrunk);
         p.setClipRect(t);
     } else {
         // (its cells where the last shrunk one does not reach)
@@ -375,7 +370,7 @@ void MapCanvas::lay(QPainter& p, const Contents& in, const CanvasPlace& at, cons
         p.save();
         if (last) p.setClipRegion(QRegion(t.toAlignedRect()) - QRegion(whole), Qt::IntersectClip);
         p.setRenderHint(QPainter::SmoothPixmapTransform, false);
-        p.drawImage(t, QImage(in.rgb->data(), in.w, in.h, 3 * in.w, QImage::Format_RGB888), at.src);
+        p.drawImage(at.on, QImage(in.rgb->data(), in.w, in.h, 3 * in.w, QImage::Format_RGB888), at.src);
         p.restore();
         if (last) {
             p.setRenderHint(QPainter::SmoothPixmapTransform, true);
@@ -404,10 +399,9 @@ void MapCanvas::lay(QPainter& p, const Contents& in, const CanvasPlace& at, cons
     if (in.flow) {
         if (fits(kFlow, L, in, at)) {
             p.drawImage(QPointF(0, 0), L.flow.pic);
-        } else if (!L.flow_lines.pic.isNull()) {
+        } else if (!L.flow.pic.isNull()) {
             // the lines before these stay until these are stroked: where they lie in the part shown now
-            lay_at(p, L.flow_lines.pic, L.flow_lines.key, flow_place(L.flow_part, in.flow_in, in.flow_own ? f : at.over), false);
-            paint_flow_key(p, *in.flow, t);
+            lay_at(p, L.flow.pic, L.flow.key, flow_place(L.flow_part, in.flow_in, in.flow_own ? f : at.over), false);
         }
     }
     done("flow");

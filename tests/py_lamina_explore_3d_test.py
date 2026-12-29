@@ -165,6 +165,30 @@ def t_gestures():
             np.testing.assert_allclose(zoomed, 1.5)
 
 
+def t_pointer():
+    """The picture itself: a pinch and the wheel enlarge it about the pointer; beside the box they do nothing, and zooming out
+    ends with the box large enough to point at."""
+    def act(at, times=1, **what):
+        return [{"gesture": {"on": "3d", **what, "at": at}}] * times + [{"dump": True}]
+    at, beside, wait = [300, 250], [6, 6], {"wait3d": 120000, "dump": True}
+    d = steps({"set": {"view3d_persp": False}}, {"set": {"view3d_toggle": True}}, wait, {"grab": str(TMP / "whole.png")},
+              *act(at, 6, pinch=0.05), {"grab": str(TMP / "near.png")}, *act(at, wheel=1), *act(beside, pinch=0.5), *act(beside, wheel=-2),
+              {"set": {"view3d_persp": True}}, wait, *act(at, 8, pinch=0.4), *act(beside, pinch=0.1), *act(at, 30, pinch=-0.3),
+              env={"LAMINA_RHI": "none"})
+    flat, near, wheeled, *left, solid, inside, still, far = [x["view3d"]["camera"] for x in dumps(d)]
+    x, y = next(e["in_window"] for e in d if "in_window" in e)
+    v, u = np.mgrid[-130:131, -130:131] + 0.5
+    was, now = (png(TMP / f"{n}.png")[np.floor(y + v / k).astype(int), np.floor(x + u / k).astype(int)]
+                for n, k in (("whole", 1.05**6), ("near", 1)))
+    alike = np.corrcoef(was.ravel(), now.ravel())[0, 1]
+    assert alike > 0.9, alike                    # (two pixels off: 0.65)
+    np.testing.assert_allclose((near["scale"], wheeled["scale"]), (flat["scale"] * 1.05**6, flat["scale"] * 1.05**6 * 2**0.25))
+    assert left == [wheeled] * 2, (wheeled, left)
+    assert still["target"] != inside["target"], inside          # (inside the box, which is all around)
+    np.testing.assert_allclose(far["scale"], solid["scale"] / 4)
+    return f"{alike:.2f} alike"
+
+
 def t_range():
     """The range's ends typed: held as typed, for another redshift and in the next session too, also past the values there
     are; what will not do is refused with a word; a slider's box says the value drawn. The line under them: the share of the
@@ -454,8 +478,8 @@ def t_voids():
               {"set": {"void_depth": -1.0}}, {"wait3d": 120000, "dump": True},
               {"set": {"void_depth": 0.0}}, {"wait3d": 120000, "dump": True})
     v = dumps(d)[3]["view3d"]
-    # the list's first line: why there is no void to choose, by the Voids overlay's own state
-    words.say("3D view, the list of voids, its first line", [x["view3d"]["void_first"] for x in dumps(d)])
+    # the menu's lines before the voids: why there is none to choose, by the Voids overlay's own state
+    words.say("3D view, the Void menu without a void", [" / ".join(t for t in x["view3d"]["void_first"] if not t.startswith("void ")) for x in dumps(d)])
     cat = catalogue()
     C, semi = cat.centres, cat.semi
     places = v["void_places"]
@@ -486,8 +510,8 @@ def t_voids():
     edge = min(rows, key=lambda k: min(np.min(C[k]), np.min(BOX - C[k])))
     d = steps({"set": {"voids": True, "void_sigma": SIG}}, {"set": {"view3d_style": "planes"}},
               {"set": {"view3d_toggle": True}}, {"wait3d": 120000},
-              {"set": {"view3d_void": {"data": int(edge)}}}, {"press": "view3d_close"}, {"wait3d": 120000, "dump": True}, {"widgets": True},
-              {"press": "view3d_back"}, {"wait3d": 120000, "dump": True},
+              {"set": {"view3d_void": {"data": int(edge)}}}, {"wait3d": 120000, "dump": True}, {"widgets": True},
+              {"set": {"view3d_void": 0}}, {"wait3d": 120000, "dump": True},
               {"press": "void_close_up"}, {"wait3d": 120000, "dump": True},
               {"set": {"view3d_toggle": False}}, {"press": "void_close_up"}, {"dump": True})
     listed = next(json.dumps(x["controls"], ensure_ascii=False) for x in d if "controls" in x)
@@ -520,7 +544,7 @@ def t_voids():
                        "void_rmin": (r[1] + r[2]) / 2}}, *show, menu,
               {"set": {"view3d_toggle": False}}, {"set": {"void_rmin": (r[3] + r[4]) / 2}}, {"set": {"void_rmax": (r[1] + r[2]) / 2}}, *show, menu)
     drawn = [{p[0] for p in x["view3d"]["void_places"]} for x in dumps(d)]
-    menus = [{int(re.search(r"void (\d+)", t)[1]) for t in x["items"][1:]} for x in d if "items" in x]
+    menus = [{int(re.search(r"void (\d+)", t)[1]) for t in x["items"] if t != "Whole box"} for x in d if "items" in x]
     assert menus == drawn and len(drawn[0]) == len(drawn[1]) == 2 and drawn[0] != drawn[1], (menus, drawn)
     return f"{len(rows)} voids, {images} periodic images; close-up on void {edge}"
 
@@ -553,7 +577,7 @@ def t_open_box():
     wait = {"wait3d": 120000, "dump": True}
     v = dumps(steps(*show, wait, dirs=(root.parent,)))[-1]["view3d"]
     row, *c = min(v["void_places"], key=lambda p: min(min(p[1:]), BOX - max(p[1:])))
-    d = dumps(steps(*show, wait, {"set": {"view3d_void": {"data": int(row)}}}, {"press": "view3d_close"}, wait,
+    d = dumps(steps(*show, wait, {"set": {"view3d_void": {"data": int(row)}}}, wait,
                     {"set": {"view3d_style": "planes"}}, wait, dirs=(root.parent,)))
     v, planes = d[1]["view3d"], d[2]["view3d"]
     lo, hi = np.array(v["window"])
@@ -726,11 +750,11 @@ def t_shells():
     cat = catalogue()
     big = int(np.argmax(cat.r_v))
     d = dumps(steps({"set": {"voids": True, "void_sigma": SIG, "contours": True}}, {"set": {"view3d_toggle": True}},
-                    {"wait3d": 120000}, {"set": {"view3d_void": {"data": big}}}, {"press": "view3d_close"},
+                    {"wait3d": 120000}, {"set": {"view3d_void": {"data": big}}},
                     {"wait3d": 120000, "dump": True},
                     # (to and fro before the contours of the first are found)
                     *({"set": {"view3d_lo": k}, "no_wait": True} for k in (300, 500, 300, 500, 300)), {"wait3d": 120000, "dump": True},
-                    {"press": "view3d_back"}, {"wait3d": 120000, "dump": True}, env=e))
+                    {"set": {"view3d_void": 0}}, {"wait3d": 120000, "dump": True}, env=e))
     a, moved, b = (x["view3d"] for x in d)
     s3, there = a.get("shells"), moved.get("shells")
     assert there and all(there["edge"] < x < moved["tf"]["lo"] for x in there["levels"]) and moved["tf"]["lo"] != a["tf"]["lo"], (there, moved["tf"])
@@ -749,8 +773,8 @@ def t_greyed():
     d = [outline(x["controls"]) + outline(x["view"]) for x in steps(
         {"set": everything}, {"widgets": True}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000}, {"widgets": True},
         {"set": {"view3d_style": "planes"}}, {"wait3d": 60000}, {"widgets": True},
-        {"set": {"view3d_void": {"data": 0}}}, {"press": "view3d_close"}, {"wait3d": 60000}, {"widgets": True},
-        {"press": "view3d_back"}, {"set": {"field": "density", "view3d_style": "volume"}}, {"wait3d": 120000}, {"widgets": True},
+        {"set": {"view3d_void": {"data": 0}}}, {"wait3d": 60000}, {"widgets": True},
+        {"set": {"view3d_void": 0}}, {"set": {"field": "density", "view3d_style": "volume"}}, {"wait3d": 120000}, {"widgets": True},
         {"set": {"field": "velocity", "view3d_toggle": False}}, {"widgets": True}) if "controls" in x]
     rows = [{} for _ in d]
     for x, r in zip(d, rows):
@@ -799,7 +823,7 @@ def t_flat_and_state():
 
 
 if __name__ == "__main__":
-    for t in (t_volume, t_gestures, t_range, t_same_range, t_planes, t_computed, t_derivative, t_computed_refused,
+    for t in (t_volume, t_gestures, t_pointer, t_range, t_same_range, t_planes, t_computed, t_derivative, t_computed_refused,
               t_change_while_computing, t_save, t_voids, t_run_again, t_open_box, t_back_to_the_map,
               t_first_look, t_preset_first, t_ahead, t_shells, t_greyed, t_no_box,
               t_flat_and_state):

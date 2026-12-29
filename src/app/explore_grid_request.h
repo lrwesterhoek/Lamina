@@ -104,6 +104,7 @@ struct GridRequest {
                                         // (fractions of the box; none: the whole slice)
     std::optional<double> at;           // the stack plane's place along the axis (Mpc) when the map shows a stack
     CanvasGeom geom;                    // the canvas it is for (empty: none, a saved figure)
+    std::array<uint8_t, 3> ground{255, 255, 255};        // what is between the panels (a dark window's colour in one)
     // whole-cube colours: the range a panel's output has on the map (its plane's cell along the axis; true: that plane
     // found in the same pass), nullopt where there is none. Unset: the colours are the shown values'
     std::function<GridColours(const GridRequest&, const GridPanelSpec&, int64_t, bool)> cube_range;

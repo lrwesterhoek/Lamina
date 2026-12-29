@@ -1,6 +1,7 @@
 #include "explore_voids_ui.h"
 #include "explore_rows.h"
 #include "text.h"
+#include "widgets.h"
 #include "wrap_row.h"
 
 #include <QCheckBox>
@@ -11,7 +12,6 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QMessageBox>
 #include <QProcessEnvironment>
 #include <QPushButton>
 #include <QTimer>
@@ -273,6 +273,8 @@ const VoidsPanel::Entry* VoidsPanel::entry() const {
 
 bool VoidsPanel::on() const { return wanted_ || tick_->isChecked(); }
 
+bool VoidsPanel::ticked() const { return tick_->isChecked(); }
+
 bool VoidsPanel::needed(Needs by) const { return (wanted_ & by) || tick_->isChecked(); }
 
 void VoidsPanel::want(bool on, Needs by) {
@@ -287,6 +289,11 @@ void VoidsPanel::try_again() {
     refused_.clear();
     finds_.forget_errors();
     request();
+}
+
+bool VoidsPanel::stopped() const {
+    const Entry* e = entry();
+    return on() && out_ && why_not().empty() && (!refused_.empty() || (e && !e->what));
 }
 
 void VoidsPanel::unpick() {
@@ -457,8 +464,7 @@ void VoidsPanel::request_for(std::shared_ptr<const ex::OutputSet> op, bool queue
             const std::string b = fmt("Finding the voids at %.3g Mpc ", sigma) + (t ? "takes " + times::about(*t) : "") +
                                   (t && many ? " and " : "") + (many ? "gives thousands of small ones" : "") + ". Start?";
             asking_ = true;
-            const bool ok = confirm ? confirm(b)
-                                    : QMessageBox::question(owner_, "Find the voids", qs(b)) == QMessageBox::Yes;
+            const bool ok = confirm ? confirm(b) : question(owner_, "Find the voids", qs(b), "Start", Return::yes);
             asking_ = false;
             if (!ok) {          // declined: the box and the committed smoothing back to the value before
                 const double back = std::fabs(sigma_back_ - sigma_now_) > 1e-9 ? sigma_back_ : 0.0;
@@ -626,6 +632,8 @@ void VoidsPanel::ended(const std::shared_ptr<OverlaySearch>& s) {
     if (quiet && ahead_done) ahead_done();
 }
 
+std::string VoidsPanel::sizes() const { return fmt("|%.9g|%.9g|%.9g", rmin_->value(), rmax_->value(), depth_->value()); }
+
 std::vector<int64_t> VoidsPanel::rows(const ex::VoidCatalogue& c) const {
     std::vector<int64_t> r = ex::void_rows(c, ellipsoids() ? "_r_ell" : largest() ? "largest" : "_r_v", rmin_->value(), rmax_->value());
     const double depth = depth_->value();
@@ -719,6 +727,7 @@ std::optional<VoidMark> VoidsPanel::mark() const {
 }
 
 void VoidsPanel::drop_hidden() {
+    if (((wanted_ & map) && !tick_->isChecked()) || (about_one && about_one())) return;         // (a map about one void keeps it)
     const auto row = picked_row();
     const Entry* e = row ? entry() : nullptr;
     if (!e || !e->what) return;

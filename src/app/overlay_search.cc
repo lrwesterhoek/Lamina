@@ -1,7 +1,6 @@
 // The overlays' searches away from the window's thread: see overlay_search.h.
 #include "overlay_search.h"
 
-#include <QMessageBox>
 
 #include <algorithm>
 #include <cerrno>
@@ -23,6 +22,7 @@
 #include "../analysis/base/util.h"
 #include "../memory_budget.h"
 #include "explore_voids_ui.h"
+#include "widgets.h"
 
 namespace lamina::app {
 
@@ -65,8 +65,7 @@ std::string memory_question(QWidget* owner, const std::string& title, std::optio
     text += " Start anyway?";
     const bool yes = heavy_ok_test_answer ? heavy_ok_test_answer(title, text)
                      : confirm            ? confirm(title, text)
-                                          : QMessageBox::question(owner, QString::fromStdString(title),
-                                                                  QString::fromStdString(text)) == QMessageBox::Yes;
+                                          : question(owner, QString::fromStdString(title), QString::fromStdString(text), "Start", beside ? Return::no : Return::yes);
     if (yes) return "";
     return beside ? "not started beside the run: tick again to start" : "not started, memory is short: tick again to start";
 }

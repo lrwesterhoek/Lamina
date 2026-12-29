@@ -32,6 +32,7 @@
 #include "../grids/theory.h"
 #include "tools.h"
 #include "../base/util.h"
+#include "../voids/void_tables.h"
 #include "../voids/voids.h"
 #include "../voids/watershed.h"
 
@@ -51,7 +52,7 @@ constexpr double kSurroundings = 3.;   // a void's surroundings: the contrast sm
 // ------------------------------------------------------------------ one snapshot
 struct Snap {
     OutputInput in;
-    std::string combined;
+    std::string particles;                       // its file
     double a = 0;
 };
 
@@ -137,7 +138,7 @@ po::options_description options_of(Options& o) {
         "lamina basins <output> <output> [<output> ...] -o <table.h5> [--ref-snap SNAP] [options]\n\n"
         "What the voids of one snapshot become in the others: each grows, shrinks, merges into another or collapses, followed "
         "by the particles in its core. The voids are the density's basins, which do not overlap (unlike 'lamina fate''s "
-        "spheres). Each output lies beside its combined_NNN.hdf5.\n\n"
+        "spheres). Each output lies beside its combined_NNN.hdf5, or its .gui.json names the snapshot it was made from.\n\n"
         "Options");
     opts.add_options()
         ("help,h", "this help")
@@ -198,10 +199,10 @@ Snaps read_snaps(const Options& o) {
         const fs::path dir = fs::path(s.in.root).parent_path();
         const std::string name = dir.filename().generic_string();
         if (s.in.snap.empty() && name.rfind("snapdir_", 0) == 0) s.in.snap = name.substr(8);
-        s.combined = (dir / ("combined_" + s.in.snap + ".hdf5")).generic_string();
-        if (!fs::is_regular_file(s.combined))
-            throw std::runtime_error(s.in.root + ": no merged particle file " + s.combined + " ('lamina merge' makes it)");
-        s.a = scale_factor(s.combined, s.in.redshift);
+        s.particles = explore::tables::particles_file(s.in.density_path);
+        if (s.particles.empty())
+            throw std::runtime_error(s.in.root + ": no particle file combined_" + s.in.snap + ".hdf5 beside it ('lamina merge' makes it), nor the one its .gui.json names");
+        s.a = scale_factor(s.particles, s.in.redshift);
         snaps.push_back(std::move(s));
     }
     r.ref = o.ref_snap.empty() ? 0 : snaps.size();
@@ -346,7 +347,7 @@ bool follow(const Snaps& sn, const Particles& p, const Basins& r, const Centres&
 
 Matter follow_reference(const Options& o, const Snaps& sn, const Basins& r, const Centres& centre, Rows& rows) {
     Matter mt;
-    const std::string& file = sn.reference().combined;
+    const std::string& file = sn.reference().particles;
     const double r_core = o.core * sn.sigma / sn.box;
     const Particles p(file);
     const int64_t np = p.n, chunk = rows.chunk();
@@ -421,7 +422,7 @@ void write_header(TableWriter& tw, const Options& o, const Snaps& sn, int64_t np
     tw.attr("n_particles", np);
     std::vector<std::string> labels;
     std::vector<double> as, zs, ages;
-    const theory::Cosmo cosmo = theory::snapshot_cosmology(ref.combined);
+    const theory::Cosmo cosmo = theory::snapshot_cosmology(ref.particles);
     for (const Snap& s : sn.all) {
         labels.push_back(s.in.snap);
         as.push_back(s.a);
@@ -500,7 +501,7 @@ Shared share_matter(const Snaps& sn, size_t s, const Voids& voids, const Basins&
     const uint64_t nb = b.size(), nv = voids.size();
     const size_t nt = size_t(omp_get_max_threads());
     std::vector<PairCounts> cores(nt), matter(nt);
-    const Particles p(sn.all[s].combined);
+    const Particles p(sn.all[s].particles);
     Shared out;
     // the reference snapshot's own matter is all in its own basins, and its moments are known, when every particle has an ID
     // of its own; where two share one, that one is followed twice as in any other snapshot

@@ -1,5 +1,5 @@
 // The Explore tab's tessellation server: the Zoom tab's
-// Tessellation group, closed until it is needed (the output's snapshot and initial conditions, one line on the tessellation
+// Tessellation group (the output's snapshot and initial conditions, one line on the tessellation
 // and one button: Build / Load / Unload / Cancel, none where a click on the map or a zoom loads it by itself) and the query server on its own thread, which answers a click on
 // the map (the streams at that point) and point values over a dragged region (the point zoom).
 // The window never says 'server': it says what is loaded, the tessellation.

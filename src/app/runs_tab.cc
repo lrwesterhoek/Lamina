@@ -21,7 +21,6 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
@@ -46,6 +45,7 @@
 #include "app_style.h"
 #include "missing_files.h"
 #include "run_logs.h"
+#include "widgets.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
@@ -91,6 +91,7 @@ namespace {
 struct StateLook {
     const char *text, *colour;
 };
+const std::vector<int> kNumbers = {C_BOX, C_PARTICLES, C_Z, C_SNAP, C_GRID, C_TIME, C_MEMORY, C_SIZE};      // (columns lined up at the right)
 constexpr StateLook kStates[] = {{"✔ ok", colours::kDone}, {"⚠ out of date", colours::kLookOut}, {"✖ failed", colours::kWrong}, {"⏸ resumable", colours::kLookOut},
                                  {"▶ running", colours::kDone}};       // (in the order of RunState)
 
@@ -389,6 +390,7 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Fol
     QStringList heads;
     for (const char* c : kRunsColumns) heads << c;
     table_->setHorizontalHeaderLabels(heads);
+    line_up_right(table_, kNumbers);
     table_->verticalHeader()->setVisible(false);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -403,6 +405,7 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Fol
     detail_ = new QPlainTextEdit;
     detail_->setTabStopDistance(detail_->fontMetrics().horizontalAdvance("GPU retries   "));
     detail_->setReadOnly(true);
+    detail_->setPlaceholderText("Select a run for its details");
     auto* split = new QSplitter(Qt::Vertical);
     split->addWidget(table_);
     split->addWidget(detail_);
@@ -436,7 +439,9 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Fol
     summary_ = new QLabel;
     summary_->setStyleSheet("color: gray");
     btns->addWidget(summary_);
-    v->addLayout(btns);
+    foot_ = beside();
+    foot_->addLayout(btns, 1);
+    v->addLayout(foot_);
 
     // a rescan, off this thread, every 30 s while the table is shown, when it is shown and at a job's end
     timer_ = new QTimer(this);
@@ -578,15 +583,16 @@ void RunsTab::draw(int row, size_t line) {
         it->order = *l.key[C_SIM];
         it->line = line;
         it->setText(q(l.text[size_t(c)]));
-        if (made && (c == C_BOX || c == C_PARTICLES || c == C_Z || c == C_SNAP || c == C_GRID || c == C_TIME || c == C_MEMORY || c == C_SIZE))
+        it->setData(Qt::ForegroundRole, l.text[size_t(c)] == dash() ? QVariant(QColor("gray")) : QVariant());
+        if (made && std::count(kNumbers.begin(), kNumbers.end(), c))
             it->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         if (c == C_VOIDS) {
             const std::string& s = l.void_state;
-            it->setData(Qt::ForegroundRole, s.empty() ? QVariant() : QBrush(QColor(s == "cached" ? colours::kDone : s == "stale" ? colours::kLookOut : "gray")));
+            if (!s.empty()) it->setData(Qt::ForegroundRole, QBrush(QColor(s == "cached" ? colours::kDone : s == "stale" ? colours::kLookOut : "gray")));
             it->setToolTip(q(l.void_why));
         }
         if (c == C_STATUS) {
-            it->setData(Qt::ForegroundRole, l.state ? QBrush(QColor(kStates[int(l.then_failed ? RunState::out_of_date : *l.state)].colour)) : QVariant());
+            if (l.state) it->setData(Qt::ForegroundRole, QBrush(QColor(kStates[int(l.then_failed ? RunState::out_of_date : *l.state)].colour)));
             it->setToolTip(q(l.notes));
         }
         if (made) table_->setItem(row, c, it);
@@ -659,7 +665,7 @@ void RunsTab::show_detail() {
     b_explore_->setEnabled(row && row->grids());
     const auto rows = chosen();
     const QString text = row            ? q(runs_detail(*row, void_state(*row)))
-                         : rows.empty() ? QString("Select a run for its details")
+                         : rows.empty() ? QString()
                                         : QString::number(rows.size()) + " runs selected";
     if (detail_->toPlainText() != text) detail_->setPlainText(text);
     if (rows.empty()) {
@@ -688,12 +694,13 @@ void RunsTab::make_missing() {
     std::vector<std::pair<const RunRow*, std::string>> of;          // (rows_ keeps them)
     for (const RunRow* row : chosen())
         if (row->log) of.emplace_back(row, void_state(*row).first);
-    files_.ask("make", [this, kept = rows_, of, all = outputs(), data_root = root_]() -> Looks::Then {
+    files_.ask("make", [this, kept = rows_, of, all = outputs(), data_root = root_, look = void_status, cache = jobs::void_cache_dir()]() -> Looks::Then {
         std::vector<Incomplete> todo;
         double free = std::numeric_limits<double>::infinity();
         for (const auto& [row, voids] : of) {
             const rl::RunRecord& r = *row->log;
-            auto missing = missing_files(r, voids);
+            const bool ask = look && voids.empty() && rl::void_candidate(r);     // (not known yet)
+            auto missing = missing_files(r, ask ? void_state_memo(rl::density_output(r), cache).first : voids);
             const auto tables = missing_tables(row->set, all, data_root);       // (before the copies: the window's order)
             missing.insert(std::find_if(missing.begin(), missing.end(), [](const MissingFile& m) { return m.what > MissingFile::table; }), tables.begin(), tables.end());
             if (missing.empty()) continue;
@@ -819,9 +826,9 @@ void RunsTab::trash() {
         char head[64];
         std::snprintf(head, sizeof head, "%zu file%s (%s)", files.size(), files.size() == 1 ? "" : "s", gb::disk(total).c_str());
         const std::string dir = k == std::string::npos ? "." : r.path.substr(0, k);
-        const std::string question = "Move " + std::string(head) + " of " + r.prefix + " in\n" + dir + "\nto the Trash?\n\n" + names;
-        return [this, files, question] {
-            if (QMessageBox::question(this, "Move to Trash", q(question)) == QMessageBox::Yes) to_trash(files);
+        const std::string text = "Move " + std::string(head) + " of " + r.prefix + " in\n" + dir + "\nto the Trash?\n\n" + names;
+        return [this, files, text] {
+            if (question(this, "Move to Trash", q(text), "Move to Trash", Return::no)) to_trash(files);
         };
     });
 }
@@ -846,6 +853,10 @@ RunsWindow::RunsWindow(RunsTab* table, QWidget* parent) : QDialog(parent), table
     constexpr int m = sizes::kWindow - sizes::kInside;       // (the table has its own)
     v->setContentsMargins(m, m, m, m);
     v->addWidget(table);
+    auto* close = new QPushButton("Close");
+    close->setAutoDefault(false);                            // (Return opens the run chosen)
+    connect(close, &QPushButton::clicked, this, &QDialog::reject);
+    table->add_last(close);
     const int room = screen() ? screen()->availableGeometry().width() * 95 / 100 : 1400;
     resize(std::min(1400, room), 640);
 }

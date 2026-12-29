@@ -223,7 +223,7 @@ def t_left_panel():
     st.append({"drag_left": 100})
     look("dragged as far as it goes")
     st.append({"tab": 3})
-    for k in [s["key"] for s in json.loads((REPO / "src" / "analysis" / "jobs" / "figure_sets.json").read_text("utf-8"))["sets"]]:
+    for k in [s["key"] for s in json.loads((REPO / "src" / "analysis" / "jobs" / "figure_sets.json").read_text("utf-8"))["sets"] if not s.get("old")]:
         st += [{"figure_set": k}, {"overflow": True}]
         said.append(f"figure set {k}")
     st.append({"tab": 5})

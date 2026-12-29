@@ -934,6 +934,37 @@ def t_qt_gestures():
     assert at(left) == at(last) == (2, 1) and left["zoom"]["view"] == last["zoom"]["view"] != [0, 0, 1, 1], (at(left), left["zoom"], last["zoom"])
 
 
+def t_qt_pointer():
+    """The picture itself: a pinch and the wheel enlarge the map about the pointer, whatever part of a cell that is, also in steps
+    far smaller than a cell; at the nearest view it stays put, and beside the map nothing happens."""
+    from PIL import Image
+    n = 0
+
+    def look():
+        nonlocal n
+        n += 1
+        return {"grab": str(TMP / f"pointer{n}.png")}
+
+    def act(at, times=1, **what):
+        return [{"gesture": {"on": "map", **what, "at": at}, "no_wait": True}] * times + [{"dump": True}]
+    at, beside = [330, 215], [8, 300]
+    d = app({"set": {**SLICE, "zoom_kind_view": True}}, look(), *act(at, 10, pinch=0.03), look(), *act(at, wheel=1), look(),
+            *act(at, 40, pinch=0.03), look(), *act(at, 5, pinch=0.03), look(), *act(beside, pinch=0.3), *act(beside, wheel=-2),
+            *act(at, 9, pinch=-0.2), *act(beside, wheel=2), dumps=False)
+    x, y = next(e["in_window"] for e in d if "in_window" in e)
+    pics = [np.asarray(Image.open(TMP / f"pointer{k}.png").convert("RGB")).astype(int) for k in range(1, n + 1)]
+    v, u = np.mgrid[-150:151:2, -150:151:2] + 0.5
+    for k, times in enumerate((1.03**10, 1.25 * 1.03**10, 3, 3), 1):       # (three times: the nearest view, 8 of the 24 cells)
+        def cells(pic, by, dy=0, dx=0):
+            return pics[pic][np.floor(y + v / by).astype(int) + dy, np.floor(x + u / by).astype(int) + dx]
+        same = [np.abs(cells(k, 1, dy, dx) - cells(0, times)).max(-1) < 3 for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
+        off = 1 - np.any(same, 0).mean()             # (the sides of the cells: to a pixel)
+        assert off < 1e-3, (k, times, off)
+    views = [e["zoom"]["view"] for e in d if "zoom" in e]
+    assert views[2] == views[3] == views[4] == views[5] and np.isclose(views[2][2] - views[2][0], 1 / 3), views[2:6]
+    assert views[6] == views[7] == [0, 0, 1, 1], views[6:]
+
+
 def t_qt_slab_face():
     """The title of a thick slice across the face of a periodic box, and of its zoom: the cells both are made from."""
     face = {**SLICE, "index": 0, "thickness": 3}
@@ -1247,6 +1278,7 @@ words.check("the Qt tab: a deep zoom's window on another slice, about its middle
 words.check("the Qt tab: Magnify, a step back and forward without a run, a 3-cell slab's zoom (33)", t_qt_magnify_back_slab, windows=None)
 check("the Qt tab: a zoom that ends once the step, the slice, the axis or the output has changed; the parts it evaluates", t_qt_meanwhile)
 check("the Qt tab: a rectangle dragged, the wheel, a pinch and double clicks at once", t_qt_gestures)
+check("the Qt tab: a pinch and the wheel enlarge the picture about the pointer, beside the map nothing", t_qt_pointer)
 check("the Qt tab: a thick slice across the face of a periodic box and its zoom: the same cells, the same title", t_qt_slab_face)
 words.check("the Qt tab: the nested zoom evaluated by exact runs (the cells of lamina explore zoom), none before "
       "Evaluate nor by a slice step, from the store", t_qt_grid_exact, windows=None)

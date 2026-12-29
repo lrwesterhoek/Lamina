@@ -29,6 +29,7 @@ struct MapRequest {
     bool light = false;                                   // the colours as bright as the density is high (MapLight)
     bool light_now = false;                               // ... from dark to light by a range at hand (provisional_first)
     std::optional<explore::flow::Frame> frame;                 // the void whose own motion is taken off the arrows' velocity
+    explore::flow::Spheres voids;                         // ... or each of these its own, with arrows inside them alone
     std::optional<std::pair<double, double>> fixed;       // a fixed range in the bar's units
     int detail = explore::contours::kDetail;
     int64_t target = 1024;                                // the map's larger side on screen (device pixels)

@@ -18,7 +18,6 @@
 #include <QPalette>
 #include <QPen>
 #include <QPointF>
-#include <QRect>
 #include <QRectF>
 #include <QString>
 #include <QStringList>
@@ -26,6 +25,7 @@
 #include "../analysis/explore/explore_view.h"
 #include "explore_canvas_strokes.h"
 #include "overlay_style.h"
+#include "text.h"
 
 namespace lamina::app {
 
@@ -191,9 +191,10 @@ void MapCanvas::draw_panel_labels(QPainter& p, const QRectF& t) {
         const QRectF box(tile.left() + 6, tile.top() + 6, w + 10, fm.height() * lines.size() + 6);
         p.setPen(Qt::NoPen);
         p.setBrush(QColor(0, 0, 0, 165));
+        p.setRenderHint(QPainter::Antialiasing, true);
         p.drawRoundedRect(box, 3, 3);
         p.setPen(Qt::white);
-        p.drawText(box.adjusted(5, 3, -5, -3), Qt::AlignLeft | Qt::AlignTop, lines.join('\n'));
+        p.drawText(box.adjusted(5, 3, -5, -3), Qt::AlignLeft | Qt::AlignTop, drawn(lines.join('\n')));
         p.setFont(usual);
         if (!l.cmap.empty()) draw_panel_bar(p, l, tile, box.bottom());
     }
@@ -309,12 +310,9 @@ void MapCanvas::draw_arrow_key(QPainter& p, const QRectF& t) {
 }
 
 void MapCanvas::draw_axes(QPainter& p, const QRectF& t) {
-    const QRect s = source();
     // the units of the part shown: x left to right, y bottom to top
-    const double ax0 = axes_.x0 + (axes_.x1 - axes_.x0) * double(s.left()) / w_;
-    const double ax1 = axes_.x0 + (axes_.x1 - axes_.x0) * double(s.left() + s.width()) / w_;
-    const double ay1 = axes_.y1 - (axes_.y1 - axes_.y0) * double(s.top()) / h_;
-    const double ay0 = axes_.y1 - (axes_.y1 - axes_.y0) * double(s.top() + s.height()) / h_;
+    const double ax0 = axes_.x0 + (axes_.x1 - axes_.x0) * view_[0], ax1 = axes_.x0 + (axes_.x1 - axes_.x0) * view_[2];
+    const double ay1 = axes_.y1 - (axes_.y1 - axes_.y0) * view_[1], ay0 = axes_.y1 - (axes_.y1 - axes_.y0) * view_[3];
     p.setRenderHint(QPainter::Antialiasing, false);
     const QColor ink = palette().color(QPalette::WindowText);
     p.setPen(ink);

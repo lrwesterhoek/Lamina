@@ -118,7 +118,7 @@ public:
             for (const auto& m : missing_) {
                 if (!in(m.what)) continue;
                 if (!grid) {
-                    QWidget* box = *title ? new QGroupBox(title) : new QWidget;
+                    auto* box = new QGroupBox(title);
                     grid = new QGridLayout(box);
                     grid->setColumnStretch(0, 1);
                     col->addWidget(box);
@@ -140,7 +140,7 @@ public:
             }
         };
         // (in the order of missing_files, so that ticks_ goes with missing_)
-        part("", [](MissingFile::What w) { return w == MissingFile::voids; });
+        part("Voids", [](MissingFile::What w) { return w == MissingFile::voids; });
         part("Mean-field grids", [](MissingFile::What w) { return w == MissingFile::mean_field || w == MissingFile::extra_field; });
         part("TNG's own fields", [](MissingFile::What w) { return w == MissingFile::tng_field; });
         part("For Explore's presets", [](MissingFile::What w) { return w == MissingFile::table; });

@@ -101,6 +101,27 @@ M3 rotation(double yaw, double pitch) {
     return {right, cross(toward, right), toward};
 }
 
+namespace {
+
+// the part of q + t u inside lo..hi: (enter, leave), with enter above leave where it misses it; 'eps': how far past a side is on it
+std::pair<double, double> chord(const V3& q, const V3& u, const V3& lo, const V3& hi, double eps) {
+    double near = -kInf, far = kInf;
+    for (size_t k = 0; k < 3; k++) {
+        const bool within = q[k] >= lo[k] - eps && q[k] <= hi[k] + eps;
+        double n, f;
+        if (u[k] != 0.0) {
+            const double t1 = (lo[k] - q[k]) / u[k], t2 = (hi[k] - q[k]) / u[k];
+            n = std::min(t1, t2), f = std::max(t1, t2);
+        } else {
+            n = within ? -kInf : kInf, f = within ? kInf : -kInf;
+        }
+        near = std::max(near, n), far = std::min(far, f);
+    }
+    return {near, far};
+}
+
+}  // namespace
+
 // ---- Camera
 double Camera::distance() const { return perspective ? focal() / scale : kInf; }
 
@@ -154,6 +175,18 @@ V3 Camera::unproject(double x, double y) const {
     return add(target, mul(sub(mul(r[0], x - 0.5 * width), mul(r[1], y - 0.5 * height)), 1.0 / scale));
 }
 
+bool Camera::on_bounds(double x, double y) const {
+    if (!bounds) return true;
+    const V3 p = unproject(x, y);
+    if (!perspective) {
+        const auto [enter, leave] = chord(p, toward(), bounds->first, bounds->second, 0.0);
+        return enter <= leave;
+    }
+    const V3 from = eye();
+    const auto [enter, leave] = chord(from, sub(p, from), bounds->first, bounds->second, 0.0);
+    return std::max(enter, 0.0) <= leave;
+}
+
 void Camera::turn(double dx, double dy) {
     yaw -= kTurnPerPixel * dx;
     pitch = std::clamp(pitch + kTurnPerPixel * dy, -kPitchLimit, kPitchLimit);
@@ -182,23 +215,6 @@ void Camera::zoom(double factor, std::optional<double> x, std::optional<double> 
             if (!(q[size_t(k)] >= lo[size_t(k)] - eps && q[size_t(k)] <= hi[size_t(k)] + eps)) return false;
         return true;
     };
-    // the part of q + t u, t >= 0, inside the bounds: (enter, leave)
-    auto chord = [&](const V3& q, const V3& u) {
-        double near = -kInf, far = kInf;
-        for (int k = 0; k < 3; k++) {
-            const size_t K = size_t(k);
-            const bool within = q[K] >= lo[K] - eps && q[K] <= hi[K] + eps;
-            double n, f;
-            if (u[K] != 0.0) {
-                const double t1 = (lo[K] - q[K]) / u[K], t2 = (hi[K] - q[K]) / u[K];
-                n = std::min(t1, t2), f = std::max(t1, t2);
-            } else {
-                n = within ? -kInf : kInf, f = within ? kInf : -kInf;
-            }
-            near = std::max(near, n), far = std::min(far, f);
-        }
-        return std::pair<double, double>{std::max(near, 0.0), far};
-    };
     const double d = distance();
     const V3 eye0 = eye(), fwd = mul(toward(), -1.0);
     const V3 u = sub(keep, eye0);
@@ -207,11 +223,12 @@ void Camera::zoom(double factor, std::optional<double> x, std::optional<double> 
     double d2;
     if (factor > 1.0) {
         double t = 1.0;
-        const auto [enter, leave] = chord(eye0, u);
+        const auto [before, leave] = chord(eye0, u, lo, hi, eps);
+        const double enter = std::max(before, 0.0);
         if (leave > enter) t = std::min(std::max(t, enter + std::min(nearest / d, leave - enter)), leave);
         e = add(eye0, mul(u, (1.0 - 1.0 / factor) * t));
         d2 = t * d / factor;
-        if (inside(e)) d2 = std::min(std::max(d2, nearest), std::max(chord(e, fwd).second, 1e-6 * span));
+        if (inside(e)) d2 = std::min(std::max(d2, nearest), std::max(chord(e, fwd, lo, hi, eps).second, 1e-6 * span));
     } else {
         const double t = std::max(1.0, nearest / d);
         e = sub(eye0, mul(u, (1.0 / factor - 1.0) * t));

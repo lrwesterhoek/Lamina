@@ -97,6 +97,7 @@ QuijoteDialog::QuijoteDialog(QWidget* parent, const std::string& data_root) : Si
     connect(run_no_, &QLineEdit::textChanged, this, [this](const QString&) { changed(); });
     runs_ = new QLabel;
     runs_->setObjectName("runs");
+    runs_->setStyleSheet("color: gray");
     f->addRow("Box number", button_row({run_no_, runs_}));
     auto* zs = beside();
     for (const auto& [n, z] : quijote::snapshots()) {

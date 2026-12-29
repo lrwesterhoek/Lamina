@@ -60,8 +60,14 @@ references:
     authors:
       - family-names: Feldbrugge
         given-names: Job
+    journal: "Monthly Notices of the Royal Astronomical Society"
+    volume: 536
+    start: "807"
     year: 2024
-    doi: "10.48550/arXiv.2402.16234"
+    doi: "10.1093/mnras/stae2627"
+    identifiers:
+      - type: other
+        value: "arXiv:2402.16234"
   - type: article
     title: "An exact general remeshing scheme applied to physically conservative voxelization"
     authors:
@@ -72,5 +78,9 @@ references:
     journal: "Journal of Computational Physics"
     volume: 297
     start: "340"
+    end: "356"
     year: 2015
-    doi: "10.48550/arXiv.1412.4941"
+    doi: "10.1016/j.jcp.2015.05.022"
+    identifiers:
+      - type: other
+        value: "arXiv:1412.4941"

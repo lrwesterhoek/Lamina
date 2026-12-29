@@ -4,6 +4,7 @@
 #pragma once
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,6 +33,7 @@ class QScrollArea;
 class QSettings;
 class QCheckBox;
 class QSpinBox;
+class QTableWidget;
 class QToolButton;
 
 namespace lamina::app {
@@ -46,6 +48,15 @@ inline constexpr const char* kOpenKey = "open_sections";
 bool section_open(QSettings* settings, const std::string& key, bool dflt);
 void keep_section(QSettings* settings, const std::string& key, bool open);
 inline const int kGridPresets[] = {512, 1024, 2048, 4096};
+
+// A question in a window with the app's own buttons; 'yes' says what it does. Return presses the other one where something
+// would be lost
+enum class Return { yes, no };
+bool question(QWidget* owner, const QString& title, const QString& text, const QString& yes, Return presses, const QString& no = "Cancel");
+// ... where Cancel (none) is another answer than 'no'
+std::optional<bool> question_or_cancel(QWidget* owner, const QString& title, const QString& text, const QString& yes, Return presses, const QString& no);
+void tell(QWidget* owner, const QString& title, const QString& text);       // ... with nothing to choose
+QString ask_text(QWidget* owner, const QString& title, const QString& what, const QString& yes);       // a name, say; "": cancelled
 
 QLayout* flush(QLayout* layout);
 QVBoxLayout* boxes(QWidget* parent = nullptr);          // a page: its boxes under each other
@@ -94,6 +105,8 @@ void grow_fields(QWidget* root);
 void forget_sizes(QWidget* root);
 QListWidget* checkable(QListWidget* view);
 void checkable_view(QWidget* view);                     // a list or table: CheckDelegate
+void say_empty(QListWidget* list, const QString& text); // grey, in the middle, while it has no rows
+void line_up_right(QTableWidget* table, const std::vector<int>& columns);        // the headings of these while the table is empty
 std::string state_text(int64_t chunks, bool merged, int64_t of = 0);      // of: how many chunks there are to be
 int64_t to_int(const QString& text);                    // 0 when not a number
 
@@ -127,13 +140,15 @@ public:
     explicit ElidedLabel(const QString& text = QString(), Qt::TextElideMode where = Qt::ElideRight, bool grey = true);
     void set_full_text(const QString& text);
     const QString& full_text() const { return full_; }
+    void set_link(const QString& to);                // the text is a link until it says something else
+    bool is_link() const { return !link_.isEmpty(); }
 
 protected:
     void resizeEvent(QResizeEvent* e) override;
 
 private:
     void elide();
-    QString full_;
+    QString full_, link_;
     Qt::TextElideMode where_;
 };
 
@@ -213,6 +228,14 @@ public:
 
 protected:
     void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override;
+};
+
+// ... with what a row says in columns: a snapshot's number, its redshift (right-aligned) and what it has on the disk
+class SnapRows : public CheckDelegate {
+public:
+    using CheckDelegate::CheckDelegate;
+    static constexpr int kParts = Qt::UserRole + 2;       // the three of them, a list of texts
+    void paint(QPainter* p, const QStyleOptionViewItem& option, const QModelIndex& ix) const override;
 };
 
 // a stack of pages as big as the page shown: the others hidden in a column (a QStackedWidget is as big as its biggest

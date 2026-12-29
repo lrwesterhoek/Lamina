@@ -19,10 +19,27 @@ source "${REPO_ROOT}/scripts/legacy_env.sh"   # DTFE_* settings from before the 
 cd "${REPO_ROOT}"
 export LAMINA_REPO="${REPO_ROOT}"
 
+# opened from the Dock or Applications there is no terminal that shows a build: a window says why nothing opens yet (after 5 s: most are shorter)
+NOTICE=""
+no_terminal() { [ "$(uname -s)" = "Darwin" ] && [ ! -t 2 ]; }
+say_wait() {
+    if [ -n "${NOTICE}" ] || ! no_terminal; then return 0; fi
+    { sleep 5; exec osascript -e 'display dialog "Lamina is being brought up to date. It opens by itself when that is done, in a few minutes." with title "Lamina" buttons {"OK"} default button 1 giving up after 3600'; } >/dev/null 2>&1 &
+    NOTICE=$!
+}
+end_wait() {
+    if [ -n "${NOTICE}" ]; then kill "${NOTICE}" 2>/dev/null || true; fi
+    NOTICE=""
+}
+trap end_wait EXIT
+
 if [ ! -x ./lamina-app ] || [ ! -x ./lamina ]; then
+    say_wait
     echo "building lamina and lamina-app (first start) ..." >&2
     if ! make lamina lamina-app -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)" >&2; then
+        end_wait
         echo "the build failed (see above). The app needs Qt 6: brew install qt / apt-get install qt6-base-dev" >&2
+        if no_terminal; then osascript -e 'display alert "Lamina could not be built" message "The reason is in ~/Library/Logs/Lamina.log" as critical' >/dev/null 2>&1 || true; fi
         exit 1
     fi
 fi
@@ -36,6 +53,7 @@ if [ -x ./lamina ] && [ -z "${LAMINA_NO_PROGRAM_BUILD:-}" ]; then
     for prog in PS-DTFE DTFE; do
         objdir=o; [ "${prog}" = PS-DTFE ] && objdir=o_ps
         if [ ! -x "./${prog}" ] || [ "./${prog}" -ot ./lamina ]; then
+            say_wait
             echo "make ${prog} (older than ./lamina; only what changed is rebuilt) ..." >&2
             # shellcheck disable=SC2046  # (the build mode's words, e.g. 'DOUBLE=1 TBB=1', split on purpose)
             if make "${prog}" $(cat "${objdir}/.build_mode" 2>/dev/null || true) \
@@ -47,6 +65,8 @@ if [ -x ./lamina ] && [ -z "${LAMINA_NO_PROGRAM_BUILD:-}" ]; then
         fi
     done
 fi
+
+end_wait                                         # (exec runs no trap)
 
 HOST_APP="${LAMINA_APP_BUNDLE:-${HOME}/Library/Application Support/Lamina/Lamina.app}"
 HOST="${HOST_APP}/Contents/MacOS/lamina-app"

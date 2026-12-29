@@ -51,6 +51,7 @@ public:
     bool can_zoom_out() const;                    // Zoom out: the canvas's zoom_by
     bool zoomed_in() const;                       // whole_slice does something: magnified, or a zoom is on screen
     void whole_slice();                           // Whole slice
+    void map_whole();                             // ... of the map, also while another picture is in its place
     void go_step(int k);                          // a step of the zoom on the map (0: the whole slice)
     bool can_step_zoom(int delta) const;
     void step_zoom(int delta);                    // the step before (-1) or after the one shown

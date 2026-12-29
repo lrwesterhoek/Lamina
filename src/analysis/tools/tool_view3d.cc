@@ -344,7 +344,7 @@ json::value preset_picture(const json::object& r, const std::shared_ptr<const ex
     }
     if (!r.contains("cam")) return res;
     v3::Camera cam = camera(r.at("cam").as_object());
-    const bool finds = ps::find(q.id)->finds;    // (its own window)
+    const bool finds = ps::find(q.id)->of == ps::Of::cluster;       // (its own window)
     if (r.contains("fit")) cam.fit(finds ? b->volume->lo : q.lo, finds ? b->volume->hi : q.hi, num(r.at("fit")));
     const int w = int(num(r.at("width"))), h = int(num(r.at("height")));
     std::array<float, 3> back{0, 0, 0};

@@ -255,6 +255,8 @@ bool output_less(const OutputSet& a, const OutputSet& b);
 std::vector<std::shared_ptr<const OutputSet>> output_sims(const std::vector<std::shared_ptr<const OutputSet>>& outputs);
 // one number or place per snapshot of a run: the snapshot's number, else its redshift, else its folder
 std::string output_moment(const OutputSet& o);
+bool later_than(const OutputSet& a, const OutputSet& b);       // by their redshifts, which both have
+std::string at_redshift(double z);       // "z = 0.50", and after today "a = 1.5": wherever a moment is named
 // (menu title, run) for every run with grids: every simulation under the data root, wherever in it its grids are, then
 // the custom output folders and the runs in them. 'only': of these outputs (their roots) alone, looked for in their own
 // folders

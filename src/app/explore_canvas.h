@@ -34,8 +34,9 @@ namespace lamina::app {
 // where the canvas shows its picture at a moment, and the look it draws with: what a layer of it is made for
 struct CanvasPlace {
     ContourKey key;                        // (key.t: the shown part's place; key.f: where the whole picture lies)
-    QRect src;                             // the shown part, in picture pixels
-    QSize px;                              // ... its size on screen, in device pixels
+    QRect src;                             // the picture pixels shown, those at the edges in part
+    QRectF on;                             // where they lie
+    QSize px;                              // ... in device pixels
     QRectF over;                           // where the overlays' whole picture lies, 'ow' of its pixels wide
     int ow = 0;
     std::array<double, 4> view{0, 0, 1, 1};
@@ -45,6 +46,12 @@ struct CanvasPlace {
 };
 // a trackpad's two-finger scroll, which moves the picture; false: a mouse wheel, or a scroll with Ctrl, which zooms it
 bool two_finger_scroll(const QWheelEvent& e);
+// a pinch on a trackpad over 'on': how much larger, and where the pointer is on it (nullopt: another event)
+struct Pinch {
+    double factor = 1;
+    QPointF at;
+};
+std::optional<Pinch> pinch(const QEvent& e, const QWidget& on);
 
 class MapCanvas : public QWidget {
 public:
@@ -111,7 +118,9 @@ public:
     // the target size the map is drawn at (device pixels): the contour tracer's resolution
     QSize target_pixels() const;
 
+    // what lies at 'about' (left out: the middle) stays there
     void zoom_by(double factor, std::optional<QPointF> about = std::nullopt);
+    void zoom_at(double factor, const QPointF& pointer);          // ... under the pointer; beside the picture: nothing
     void reset_view();
     void zoom_to(double x0, double y0, double x1, double y1);      // the view on a rectangle of the picture (image pixels)
     void set_view(std::array<double, 4> v);             // ... as fractions of the picture, from its top left
@@ -133,7 +142,6 @@ public:
 
     // the part shown, as fractions of the picture (x0, y0, x1, y1 from the top-left)
     std::array<double, 4> view() const { return view_; }
-    QRect source() const;                               // ... in whole pixels of the picture, as drawn
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -179,7 +187,7 @@ private:
         QSize px;
         uint64_t shrunk_of = 0;
         Layer lines, arrows;
-        Layer flow, flow_lines;                         // the flow lines with their colours' key, and without
+        Layer flow;                                     // the flow lines, without their colours' key
         std::array<double, 4> flow_part{0, 0, 1, 1};    // ... FlowLayer::part, which lay at key.f
         Layer over;                                     // the lines and dots of set_marks
         QRectF over_at;                                 // ... CanvasPlace::over then
@@ -197,6 +205,7 @@ private:
     QRectF full(const QRectF& t) const;                 // where the WHOLE picture would lie
     QRectF ofull(const QRectF& t) const;                // ... the overlays' picture (the overlay frame)
     int ow() const;                                     // the overlays' picture's width in its pixels
+    std::array<double, 2> view_sides(double w, double h) const;      // w and h, as far as a view may be so wide and high
     std::optional<QPoint> pixel(const QPointF& pos) const;
     void draw_axes(QPainter& p, const QRectF& t);
     void draw_arrow_key(QPainter& p, const QRectF& t);

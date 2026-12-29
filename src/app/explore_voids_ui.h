@@ -100,6 +100,7 @@ public:
 
     std::function<void()> changed;                             // the overlay changed: redraw
     std::function<void()> noted;                               // state_text() may have changed
+    std::function<bool()> about_one;                           // what is drawn is about the chosen void: it stays, whatever the Sizes
     std::function<void()> picked;                              // another void is chosen, or none
     // the density smoothed in 3D at sigma: nullopt when it is the field shown, '' when it can be shown, else why not
     std::function<std::optional<std::string>(double sigma)> density_state;
@@ -122,12 +123,15 @@ public:
     enum Needs { solid = 1, map = 2 };
     void want(bool on, Needs by = solid);
     void try_again();                          // a search stopped, refused or failed before is made again
+    bool stopped() const;                                      // ... it was, and try_again() may find them
     bool needed(Needs by) const;                               // ticked, or needed by that one
+    bool ticked() const;
     std::string shown_key() const;
     std::string state_text() const;                            // why no void is drawn ('' where some are)
     std::vector<int64_t> shown_rows() const;
     void hide(bool on) { hidden_ = on; }                       // the map draws none, and a click there chooses none
     std::string drawn_as() const;                              // 'ellipsoid', 'sphere' or 'largest' (void_set)
+    std::string sizes() const;                                 // the Sizes, as a key
     bool ellipsoids() const { return drawn_as() == "ellipsoid"; }
     bool largest() const { return drawn_as() == "largest"; }
     bool dashed() const;                                       // R_v dashed beside the ellipsoids, R_eff beside R_v

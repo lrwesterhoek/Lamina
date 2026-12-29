@@ -83,6 +83,8 @@ What `lamina multistream` (commit abf5d2c) and `lamina nexus` (5ac6e95) touched:
   `tests/py_shared_helpers_test.py` allows no function of more than 300 lines and no large circle of includes.
 - **What the docs name exists:** `tests/docs_drift_check.py` checks every option, variable and knob that the README
   and `docs/` name against the code, and the knob tables' defaults against the scripts.
+- **A main method taken from a paper, a program or a person gets a line in [credits.md](credits.md)**: what Lamina does with
+  it, and the work with its volume and page. Small tricks and tools do not; the page stays under 100 entries.
 - **No typed number of time, speed, memory or disk in the app's texts**, and one name for each thing:
   `tests/app_words_check.py`.
 - **The app's controls come from one place.** `src/app/app_style.h` draws and measures every button, menu, field, tick, slider and
@@ -182,4 +184,5 @@ free), `LAMINA_TEST_CACHE_HOLD_S` (the seconds between a compact copy's claim of
 
 The standard program extends Cautun's DTFE public software ([github.com/MariusCautun/DTFE](https://github.com/MariusCautun/DTFE),
 [ascl:1105.003](https://ascl.net/1105.003)), whose user guide describes the 2011 options. For the options of the
-programs here, use their `--full-help`.
+programs here, use their `--full-help`. The other main works Lamina builds on are in
+[credits.md](credits.md).

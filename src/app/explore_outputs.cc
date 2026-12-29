@@ -758,14 +758,14 @@ bool same_box(const ex::OutputSet& a, const ex::OutputSet& b) {
 void OutputMenus::look_files(bool again) {
     if (!c_.current_) return;
     const auto [chosen, roots] = c_.v3d_->ics(*c_.current_);
-    std::string of = c_.current_->root + "|" + chosen;
+    std::string of = c_.current_->root + "|" + chosen + "|" + std::to_string(list_.size());
     for (const auto& r : roots) of += "|" + r;
     if (files_of_ != of) files_of_ = of, again = true;       // (another question)
     if (!again && (files_look_.asked("files") || (files_age_.isValid() && files_age_.elapsed() < 500))) return;
     if (again) files_found_.reset();
     files_age_.start();
-    files_look_.ask("files", [this, o = std::shared_ptr<const ex::OutputSet>(c_.current_), chosen = chosen, roots = roots]() -> Looks::Then {
-        const std::string found = ex::presets::look(*o, chosen, roots);
+    files_look_.ask("files", [this, o = std::shared_ptr<const ex::OutputSet>(c_.current_), all = output_list(), chosen = chosen, roots = roots]() -> Looks::Then {
+        const std::string found = ex::presets::look(*o, chosen, roots) + ex::needs::look_run(o, all);
         return [this, o, found] {
             files_age_.start();
             if (o != c_.current_ || files_found_ == found) return;

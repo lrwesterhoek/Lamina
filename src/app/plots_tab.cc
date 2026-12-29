@@ -356,6 +356,7 @@ QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
         const bool starts_empty = o.dflt.is_string() && o.dflt.as_string().empty();
         auto* edit = qobject_cast<QLineEdit*>(w);
         if (edit && o.row.empty() && starts_empty) edit->setPlaceholderText(qs(o.help));
+        else if (const auto at = o.help.find("lank: "); edit && starts_empty && at != std::string::npos) edit->setPlaceholderText(qs(o.help.substr(at + 6))), w->setToolTip(qs(o.help));
         else if (o.kind != "simulation" && o.kind != "run" && o.kind != "box_set" && !o.outputs) w->setToolTip(qs(o.help));    // (theirs: the first entry)
         OptWidget ow{fs.key, o, w, in, w, nullptr, {w}};
         ow.tip = w->toolTip();
@@ -366,7 +367,7 @@ QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
                     if (other.key == key) ow.why = "Not with " + qs(other.label);
             }
         if (o.row.empty()) {
-            if (o.kind == "bool" && o.names.empty()) in->addRow(w);
+            if (o.kind == "bool" && o.names.empty()) in->addRow("", w);
             else if (auto* list = qobject_cast<QListWidget*>(w); list && o.kind == "multi" && o.choices.size() > 3) {
                 auto* both = new QWidget;
                 auto* v = new QVBoxLayout(both);

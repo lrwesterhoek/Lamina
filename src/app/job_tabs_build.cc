@@ -88,7 +88,6 @@ QWidget* JobTabs::build_data_panel() {
     f->addRow("", d_target_);
     snap_list_ = new QListWidget;
     snap_list_->setObjectName("snapshots");
-    snap_list_->setFont(mono());
     snap_list_->setFixedHeight(150);              // (fill_snaps fits it to its rows)
     connect(snap_list_, &QListWidget::itemChanged, this, [this](QListWidgetItem*) { changed(); });
     f->addRow("Snapshots", snap_list_);
@@ -133,8 +132,8 @@ QWidget* JobTabs::build_data_tab() {
     auto* v = new QVBoxLayout(g);
     d_table_ = new QTableWidget(0, 4);
     d_table_->setHorizontalHeaderLabels({"Snapshot", "z", "Particles", "Group catalogue"});
+    line_up_right(d_table_, {1});
     d_table_->verticalHeader()->setVisible(false);
-    d_table_->verticalHeader()->setDefaultSectionSize(22);
     d_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     d_table_->setSelectionMode(QAbstractItemView::NoSelection);
     QHeaderView* head = d_table_->horizontalHeader();
@@ -581,7 +580,14 @@ QWidget* JobTabs::build_own_tab() {
     for (const auto& [text, value] : std::vector<std::pair<const char*, double>>{{"Mpc", 1.0}, {"kpc", 1000.0}}) {
         auto* b = new QToolButton;
         b->setText(text);
-        connect(b, &QToolButton::clicked, this, [this, v = value](bool) { o_unit_->setValue(v); });
+        b->setCheckable(true);
+        const auto sync = [b, v = value](double now) { b->setChecked(now == v); };
+        connect(b, &QToolButton::clicked, this, [this, sync, v = value](bool) {
+            o_unit_->setValue(v);
+            sync(v);
+        });
+        connect(o_unit_, &QDoubleSpinBox::valueChanged, b, sync);
+        sync(o_unit_->value());
         un->addWidget(b);
         un->join();
     }

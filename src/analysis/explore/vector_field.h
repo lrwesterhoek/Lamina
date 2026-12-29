@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -22,6 +23,8 @@ struct ArrowOptions {
     std::optional<bool> wrap;          // the smoothing's edges (default: OutputSet::wraps)
     int64_t thickness = 1;             // the mean over slab_plane's planes, by mass for a velocity
     std::array<double, 3> motion{0, 0, 0};       // taken off the vectors, in the field's unit (a void's own)
+    // ... another at every place (the plane's rows and columns, cells); nothing: no arrow there
+    std::function<std::optional<std::array<double, 3>>(double, double)> motion_at;
 };
 struct Arrows {
     std::vector<double> x, y, dx, dy;          // block centres (image cells from the top-left), scaled vectors

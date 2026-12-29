@@ -146,6 +146,30 @@ struct Frame {
 };
 // ... that motion (km/s), of a large grid read off its own cells there, else off the flow grid
 std::array<double, 3> frame_motion(const std::shared_ptr<const OutputSet>& o, const Frame& f, Progress* prog = nullptr);
+std::vector<std::array<double, 3>> frame_motions(const std::shared_ptr<const OutputSet>& o, const std::vector<Frame>& of,
+                                                 Progress* prog = nullptr);      // the last ones are kept
+
+// voids, each in its own frame (the mean velocity within half its radius) and seen inside its own sphere alone (Mpc)
+struct Sphere {
+    std::array<double, 3> centre{0, 0, 0};
+    double radius = 0;
+    bool operator==(const Sphere&) const = default;
+};
+// ... any number of them: copies share one list, and are compared by its key
+class Spheres {
+public:
+    Spheres() = default;
+    explicit Spheres(std::vector<Sphere> of);
+    bool empty() const { return !of_; }
+    size_t size() const { return of_ ? of_->size() : 0; }
+    const Sphere& operator[](size_t k) const { return (*of_)[k]; }
+    const std::string& key() const { return key_; }
+    bool operator==(const Spheres& o) const { return key_ == o.key_; }
+
+private:
+    std::shared_ptr<const std::vector<Sphere>> of_;
+    std::string key_;
+};
 
 // the flow grid's cells a side for an n-cell grid: at most 'at_most' (0: settings().flow_n), a divisor of n
 int64_t flow_level(int64_t n, int64_t at_most = 0);
@@ -237,9 +261,29 @@ struct Streamlines {
     std::vector<std::vector<double>> across, speed;    // per point: the velocity across the slice, the speed (km/s)
 };
 constexpr std::array<double, 2> kSpacing{0.4, 2.0};
-// 'motion' (km/s) is taken off the velocity.
+// 'motion' (km/s) is taken off the velocity; 'within': the part of the window that has lines (empty: all of it);
+// 'apart' (Mpc): d_sep itself, 'count' then those along the longer side.
 Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
-                             int count, const FlowGrid* dense = nullptr, const std::array<double, 3>& motion = {0, 0, 0});
+                             int count, const FlowGrid* dense = nullptr, const std::array<double, 3>& motion = {0, 0, 0},
+                             const std::function<bool(Pt)>& within = {}, double apart = 0);
+
+// what a slice cuts of voids: circles, the periodic images' too; where two overlap, a point is in the one it lies deeper in
+class SliceVoids {
+public:
+    SliceVoids(const Spheres& voids, const OutputSet& o, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi);
+    struct Cut {
+        size_t of = 0;                    // which void
+        Pt at{};                          // the circle's centre in the slice
+        double off2 = 0, r2 = 0, reach = 0;      // the slice's distance from the void's centre, the sphere's radius (squared); the circle's
+    };
+    const std::vector<Cut>& cuts() const { return cuts_; }
+    int at(Pt p) const;                   // of cuts() (-1: in none)
+    std::vector<Frame> frames() const;    // of cuts()
+
+private:
+    Spheres voids_;
+    std::vector<Cut> cuts_;
+};
 std::vector<Pt> seed_points(Pt lo, Pt hi, int count, uint64_t rng_seed = 0);
 std::vector<double> lift(const std::vector<Pt>& seeds, int d, int axis, std::array<int, 2> rest, double position);
 using Head = std::array<double, 5>;      // x, y, dx, dy, length
@@ -283,6 +327,7 @@ struct Request {
     double half_width = 0;                // particle paths: the slab's half width in Mpc (0: half a grid cell)
     int64_t resolution = 0;               // the flow grid's cells a side at most (0: settings().flow_n)
     std::optional<Frame> frame;           // streamlines of the velocity in a void's own frame
+    Spheres voids;                        // ... inside these voids alone, in each one's own (none: all over the window)
     Progress* progress = nullptr;
 };
 std::string own_seeding(const std::string& mode);      // path lines and particle paths "mass", the others "area"
@@ -303,6 +348,7 @@ struct Result {
     std::optional<double> z_other;
     std::optional<double> moved, out_of_plane;
     std::optional<std::array<double, 3>> motion;      // Request::frame's, taken off the velocity (km/s)
+    bool own_frames = false;              // ... each of Request::voids its own
     std::string note;                     // cosmology_note of what carried the matter (streamlines: none)
 };
 Result compute(const Request& req);

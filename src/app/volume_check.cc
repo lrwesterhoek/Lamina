@@ -172,7 +172,7 @@ json::object one_scene(VolumeGpu& gpu, const json::object& r) {
     const auto b = ps::build(q);
     const auto& p = *b->volume;
     auto cam = camera(r.at("cam").as_object());
-    const bool finds = ps::find(q.id)->finds;    // (its own window)
+    const bool finds = ps::find(q.id)->of == ps::Of::cluster;       // (its own window)
     if (r.contains("fit")) cam.fit(finds ? p.lo : q.lo, finds ? p.hi : q.hi, num(r.at("fit")));
     const int w = int(num(r.at("width"))), h = int(num(r.at("height"))), layers = r.contains("layers") ? int(num(r.at("layers"))) : 14;
     std::array<float, 3> back{0, 0, 0};

@@ -48,7 +48,7 @@ json::object View3DPanel::state() const {
     json::object ranges, smooth;
     for (const auto& [of, r] : ranges_) ranges[of] = json::array{r.first, r.second};
     for (const auto& [k, v] : smooth_of_) smooth[k] = v;
-    return {{"view3d_preset", preset()}, {"view3d_smoothing", smooth}, {"view3d_cluster", cluster_n_}, {"view3d_later", later_of_},
+    return {{"view3d_preset", preset()}, {"view3d_smoothing", smooth}, {"view3d_one_cluster", cluster_n_}, {"view3d_later", later_of_},
             {"view3d_style", ss(style_->currentData().toString())}, {"view3d_persp", persp_->isChecked()},
             {"view3d_opacity", plane_opacity_->value()}, {"view3d_detail", detail_->currentData().toInt()},
             {"view3d_planes", planes}, {"vol3d_opacity", own_ ? own_->opacity : opacity_->value()},
@@ -111,21 +111,24 @@ void View3DPanel::restore_state(const json::object& d) {
     if (const json::value* v = d.if_contains("view3d_smoothing"); v && v->is_object())
         for (const auto& [k, x] : v->as_object())
             if (x.is_number()) smooth_of_[std::string(k)] = x.to_number<double>();
-    if (auto o = num("view3d_cluster")) cluster_n_ = std::max(0, *o);
+    if (auto o = num("view3d_one_cluster")) cluster_n_ = std::max(0, *o);
     if (const json::value* v = d.if_contains("view3d_later"); v && v->is_string()) {
         const QSignalBlocker b(later_);
         later_of_ = std::string(v->as_string());
         if (later_->count()) later_->setCurrentIndex(std::max(0, later_of_.empty() ? 0 : later_->findData(qs(later_of_))));
     }
     if (const json::value* v = d.if_contains("view3d_preset"); v && v->is_string() && !v->as_string().empty() && volume_style()) {
-        const int j = preset_->findData(qs(std::string(v->as_string())));
+        const std::string id(v->as_string());
+        const int j = preset_->findData(qs(id == "one_void" ? "flow" : id));       // (as older sessions have it)
         const QSignalBlocker b(preset_);
         if (j > 0) {
             preset_->setCurrentIndex(j);
             preset_was_ = preset();
             own_look(true);
+            choice_rows();
         }
     }
+    list_clusters("", {});                       // (their names come with the picture)
     if (shown_) request();
     apply_tf();
 }
@@ -151,8 +154,6 @@ QWidget* View3DPanel::widget(const std::string& name) const {
         if (list_late_) const_cast<View3DPanel*>(this)->fill_list(true);
         return void_;
     }
-    if (name == "close") return close_btn_;
-    if (name == "back") return back_;
     if (name == "default") return default_;
     for (int a = 0; a < 3; a++)
         if (name == std::string("axis_") + kAxes[a]) return axes_[size_t(a)];
@@ -226,7 +227,7 @@ json::object View3DPanel::dump() const {
             for (const auto& [at, text] : b.bar->ticks) ticks.push_back(json::value(text));
             o["ticks"] = ticks;
         }
-        if (b.cluster >= 0) o["cluster"] = b.cluster, o["clusters"] = json::value_from(b.clusters), o["subject"] = b.subject;
+        if (clusters()) o["cluster"] = b.cluster, o["clusters"] = json::value_from(b.clusters), o["subject"] = b.subject;
         if (b.scene)
             o["shapes"] = json::array{b.scene->mesh.triangles(), int64_t(b.scene->lines.size()), int64_t(b.scene->balls.size())};
         d["built"] = o;
@@ -290,12 +291,15 @@ json::object View3DPanel::dump() const {
         for (size_t i = 0; i < v->centres.size() && i < v->rows.size(); i++)
             places.push_back(json::array{v->rows[i], v->centres[i][0], v->centres[i][1], v->centres[i][2]});
         d["void_places"] = places;
+        json::array found;                                // (row, x, y): where the mouse finds them in the picture
+        for (const auto& o : v3_->outlines()) found.push_back(json::array{o.row, o.cx, o.cy});
+        d["void_outlines"] = found;
         d["window"] = json::array{json::array{res ? res->lo[0] : 0.0, res ? res->lo[1] : 0.0, res ? res->lo[2] : 0.0},
                                   json::array{res ? res->hi[0] : 0.0, res ? res->hi[1] : 0.0, res ? res->hi[2] : 0.0}};
     }
     if (v3_->selected) d["selected"] = *v3_->selected;
     if (list_late_) const_cast<View3DPanel*>(this)->fill_list(true);
-    d["void_first"] = ss(void_->itemText(0));
+    if (!void_->isHidden()) d["void"] = ss(void_->currentText()), d["void_first"] = json::array{ss(void_->itemText(0)), ss(void_->itemText(1))};
     d["lo"] = json::array{v3_->lo()[0], v3_->lo()[1], v3_->lo()[2]};
     d["hi"] = json::array{v3_->hi()[0], v3_->hi()[1], v3_->hi()[2]};
     return d;

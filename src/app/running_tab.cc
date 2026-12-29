@@ -4,6 +4,7 @@
 #include "off_window.h"
 #include "run_panel.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -12,13 +13,13 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
-#include <QMessageBox>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
 
 #include "app_style.h"
+#include "widgets.h"
 
 namespace lamina::app {
 
@@ -27,6 +28,7 @@ namespace mc = lamina::machine;
 namespace {
 
 QString q(const std::string& s) { return QString::fromStdString(s); }
+const std::vector<int> kNumbers{1, 3, 5, 6, 7, 8};      // of kRunningColumns
 
 bool same_entry(const mc::RunningEntry& a, const mc::RunningEntry& b) {
     return a.pid == b.pid && a.output == b.output;
@@ -49,6 +51,7 @@ RunningTab::RunningTab(QWidget* parent) : QWidget(parent) {
     QStringList heads;
     for (const char* c : mc::kRunningColumns) heads << c;
     table_->setHorizontalHeaderLabels(heads);
+    line_up_right(table_, kNumbers);
     table_->verticalHeader()->setVisible(false);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -103,6 +106,7 @@ void RunningTab::show_entries(std::vector<mc::RunningEntry> entries) {
         for (int c = 0; c < int(cells.size()); c++) {
             auto* it = new QTableWidgetItem(q(cells[size_t(c)]));
             if (c == last) more |= cells[size_t(c)] != e.state;
+            if (std::find(kNumbers.begin(), kNumbers.end(), c) != kNumbers.end()) it->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
             if (!e.output.empty()) it->setToolTip(q(e.output));
             table_->setItem(k, c, it);
         }
@@ -138,9 +142,8 @@ void RunningTab::stop() {
         what += " on " + e->sim + " snapshot " + b;
     }
     const bool run = e->name.find("DTFE") != std::string::npos || e->name == "lamina run";
-    if (QMessageBox::question(this, run ? "Stop run" : "Stop", q("Stop " + what + "?" + (run ? "\n\nIts outputs so far are not kept as a finished run."
-                                                                                           : ""))) != QMessageBox::Yes)
-        return;
+    const std::string lost = run ? "\n\nIts outputs so far are not kept as a finished run." : "";
+    if (!question(this, run ? "Stop run" : "Stop", q("Stop " + what + "?" + lost), "Stop", Return::no)) return;
     looks_.ask("", [this, pid, what] {
         const auto tree = process_tree(pid);                       // (deepest first: a batch waits for the run it started)
         for (size_t k = tree.size(); k-- > 1;) ::kill(pid_t(tree[k]), SIGTERM);

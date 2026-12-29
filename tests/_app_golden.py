@@ -29,7 +29,7 @@ FOLDER = REPO / "tests" / "golden" / "app"
 HOME = "plain_home"
 WINDOWS = "the app's texts are checked on Linux and macOS"
 # what the app calls the same thing on another system: written as the first of each
-SYSTEMS = (("Show in Finder", "Show folder"),
+SYSTEMS = (("Show in Finder", "Show folder"), ("\u0304", "\u0305"),       # (the bar of ρ̄: src/app/text.h)
            ("See the log.", "Give Lamina Full Disk Access in System Settings > Privacy & Security."))
 PROGRAMS = ("DTFE", "PS-DTFE")
 # what the programs' own logs say of the machine

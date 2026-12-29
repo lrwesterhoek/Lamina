@@ -191,7 +191,7 @@ void paint_flow_key(QPainter& p, const FlowLayer& fl, const QRectF& t) {
     if (fl.key_label.isEmpty()) return;
     p.save();
     p.setClipRect(t, Qt::IntersectClip);
-    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform, true);
     const QFontMetricsF fm(p.font());
     const double rw = 90, bw = std::max(rw + fm.horizontalAdvance(fl.key_lo) + fm.horizontalAdvance(fl.key_hi) + 28,
                                         fm.horizontalAdvance(fl.key_label) + 16);

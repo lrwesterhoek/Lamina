@@ -180,6 +180,7 @@ void SimWindow::add_footer(const std::vector<QPushButton*>& left, const std::vec
         if (queue_job) queue_job(b);
         say_queued(b);
     });
+    run_->setProperty(AppStyle::kMain, true);
     auto* close = make_button("close", "Close", "", [this] { reject(); });
     auto* row = beside();
     for (QPushButton* b : left) row->addWidget(b);

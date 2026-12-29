@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <set>
 #include <utility>
 
@@ -21,6 +22,7 @@
 #include "../analysis/base/json_get.h"
 #include "../analysis/explore/presets3d.h"
 #include "explore_3d_ui.h"
+#include "explore_3d_voids.h"
 #include "explore_canvas.h"
 #include "explore_layers.h"
 #include "explore_colours.h"
@@ -28,6 +30,7 @@
 #include "explore_grid_ui.h"
 #include "explore_marks_ui.h"
 #include "explore_outputs.h"
+#include "explore_rows.h"
 #include "explore_stacks.h"
 #include "explore_tab.h"
 #include "explore_tables.h"
@@ -134,6 +137,43 @@ void MapPresets::add_menu(QFormLayout* form, const std::string& menu) {
     row->addWidget(box, 1);
     row->addWidget(missing_[menu] = new MissingPresets(menu, [this] { return missing_shown(); }, [this] { return missing_queue(); }));
     form->addRow("Preset", row);
+    if (menu != "map") return;
+    map_form_ = form;
+    void_menu_ = VoidMenu::combo();
+    QObject::connect(void_menu_, qOverload<int>(&QComboBox::activated), &c_, [this](int j) {
+        if (const QVariant d = void_menu_->itemData(j); d.isValid()) choose_void(d.toLongLong());
+        list_voids();
+    });
+    form->addRow("Void", void_menu_);
+    list_voids();
+}
+
+void MapPresets::list_voids() {
+    const auto* p = preset();
+    const bool on = p && p->one_void;
+    map_form_->setRowVisible(void_menu_, on);
+    if (!on) return;
+    std::vector<VoidMenu::Line> first{{"Whole slice", VoidMenu::kWhole}};
+    const auto cat = c_.voids_->shown_catalogue();
+    if (!cat) {
+        if (const std::string why = c_.voids_->state_text(); !why.empty()) first.push_back({qs(sentence(preset_words(why))), std::nullopt});
+        all_voids_.reset();
+    } else if (!all_voids_ || all_voids_->cat != cat) {          // (whatever the Sizes of those drawn)
+        all_voids_ = std::make_shared<VoidSource3D>();
+        all_voids_->cat = cat, all_voids_->key = c_.voids_->shown_key(), all_voids_->ellipsoids = false, all_voids_->largest = true;
+        for (size_t k = 0; k < cat->size(); k++)
+            if (cat->shown[k] && std::isfinite(cat->r_largest[k])) all_voids_->rows.push_back(int64_t(k));
+    }
+    const auto row = cat ? c_.voids_->picked_row() : std::nullopt;
+    auto* menu = static_cast<VoidMenu*>(void_menu_->model());
+    menu->set(void_menu_, std::move(first), all_voids_.get(), row, [&] { return row ? menu->place(*row) : 0; });
+}
+
+void MapPresets::choose_void(int64_t row) {
+    whole_slice_ = row == VoidMenu::kWhole;
+    if (!whole_slice_) return c_.voids_->pick_row(row);          // (the preset follows the void chosen)
+    c_.voids_->unpick();
+    preset_place();
 }
 
 MissingPresets::Shown MapPresets::missing_shown() const {
@@ -186,6 +226,7 @@ void MapPresets::list_presets() {
         box->setCurrentIndex(at);
         missing_.at(menu)->set(std::move(grey));
     }
+    list_voids();
 }
 
 void MapPresets::choose_preset(const std::string& id) {
@@ -288,7 +329,9 @@ json::object MapPresets::end_preset(bool back, bool next) {
     const bool users = own_panels(*preset_on_);
     squares_over(*preset_on_);
     if (preset_on_->turned) preset_on_->grid_steps.reset();
+    const bool its_void = c_.voids_->picked_row() == preset_on_->picked;        // (its own Sizes or tick, put back, may let it go)
     const PresetOn on = *std::exchange(preset_on_, std::nullopt);
+    whole_slice_ = false;
     const auto* p = preset(on.id);
     json::object own = own_now(on, c_.controls_state());
     const bool flat = c_.current_ && c_.current_->dim != 3;
@@ -388,7 +431,7 @@ json::object MapPresets::end_preset(bool back, bool next) {
     if ((std::exchange(preset_said_, false) || said) && c_.status) c_.status("");       // (what it waited for, or why it was not placed or drawn)
     if (!next) c_.voids_->want(false, VoidsPanel::map);
     // the void chosen before it; for the next preset the one that this one chose will do
-    if (back && c_.voids_->picked_row() == on.picked && on.picked != on.chosen) {
+    if (back && its_void && on.picked != on.chosen) {
         const auto rows = c_.voids_->shown_rows();
         if (on.chosen && on.chosen_of == c_.voids_->shown_key() && std::find(rows.begin(), rows.end(), *on.chosen) != rows.end()) c_.voids_->pick_row(*on.chosen);
         else if (!next && on.picked) c_.voids_->unpick();
@@ -415,7 +458,7 @@ void MapPresets::preset_follow() {
     field_along();
     // the slices along another axis: through the void again (one that follows chose its own)
     if (const auto* p = preset(preset_on_->id); p && p->voids && !p->follows && preset_on_->axis >= 0 && preset_on_->axis != c_.axis_->currentIndex()) preset_place();
-    if (const auto* p = preset(preset_on_->id); p && p->follows && preset_on_->sigma != c_.voids_->sigma_now()) preset_place();
+    if (const auto* p = preset(preset_on_->id); p && (p->follows || p->one_void) && preset_on_->sigma != c_.voids_->sigma_now()) preset_place();
 }
 
 void MapPresets::preset_place() {
@@ -435,6 +478,7 @@ void MapPresets::preset_place() {
     auto its = by_preset();
     const ViewPreset::Placed placed = p->place();
     its.reset();
+    if (p->one_void) preset_on_->picked = c_.voids_->picked_row();            // (its own menu chose it)
     preset_applying_--;
     preset_on_->axis = c_.axis_->currentIndex();
     preset_placed(placed.why, placed.coming);
@@ -567,6 +611,15 @@ void MapPresets::preset_again(const std::string& name, const json::value& to) {
     preset_on_->set[key] = c_.value_of(w);
 }
 
+void MapPresets::preset_also(const std::string& name, const json::value& to) {
+    const std::string key = "~" + name;
+    QWidget* w = c_.widget(name);
+    if (preset_on_->set.contains(key) || !w) return preset_again(name, to);
+    preset_on_->before[key] = c_.value_of(w);
+    c_.set_value(w, to);
+    preset_on_->set[key] = c_.value_of(w);
+}
+
 // the figure grid's layout and panels: the preset's from here on
 void MapPresets::preset_page(const std::string& layout, const json::array& rows) {
     QWidget* w = c_.grid_->widget("grid_layout");
@@ -606,6 +659,8 @@ json::value MapPresets::preset_dump() const {
         d[menu] = items;
     }
     d["on"] = preset_on_ ? json::value(preset_on_->id) : json::value(nullptr);
+    if (map_form_->isRowVisible(void_menu_))
+        d["void"] = json::object{{"now", ss(void_menu_->currentText())}, {"first", json::array{ss(void_menu_->itemText(0)), ss(void_menu_->itemText(1))}}, {"lines", void_menu_->count()}};
     d["waiting"] = preset_on_ && preset_on_->waiting;
     d["zooms"] = zoom_presets_dump();
     json::object lacks;                                // (only where a button is there)
@@ -677,6 +732,7 @@ QWidget* MapPresets::widget(const std::string& name) const {
         const auto it = preset_menus_.find(name.substr(0, name.size() - 7));
         if (it != preset_menus_.end()) return it->second;
     }
+    if (name == "map_void") return void_menu_;
     if (name.starts_with("missing_")) {
         const auto it = missing_.find(name.substr(8));
         return it == missing_.end() ? c_.v3d_->widget("missing") : it->second;

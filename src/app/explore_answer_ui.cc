@@ -13,6 +13,7 @@
 #include <algorithm>
 
 #include "app_style.h"
+#include "text.h"
 
 namespace lamina::app {
 
@@ -64,10 +65,7 @@ AnswerStrip::AnswerStrip(QWidget* parent) : QWidget(parent) {
     hdr->setSectionResizeMode(4, QHeaderView::Stretch);      // 'came from q': three coordinates
     const QFontMetrics fm = hdr->fontMetrics();
     hdr->setMinimumSectionSize(fm.horizontalAdvance(QString::fromUtf8("ρ/ρ̄")) + 3 * fm.averageCharWidth());
-    const int row = fm.height() + 8;
-    table_->verticalHeader()->setMinimumSectionSize(row);
-    table_->verticalHeader()->setDefaultSectionSize(row);
-    table_->setFixedHeight(hdr->sizeHint().height() + kRowsShown * row + 2 * table_->frameWidth());
+    table_->setFixedHeight(hdr->sizeHint().height() + kRowsShown * table_->verticalHeader()->defaultSectionSize() + 2 * table_->frameWidth());
     v->addWidget(table_);
     v->addStretch(1);
 
@@ -94,7 +92,7 @@ void AnswerStrip::set_void(const QString& html, bool chosen) {
 }
 
 void AnswerStrip::say(const QString& html, const QString& button) {
-    text_->setText(html);
+    text_->setText(drawn(html));
     button_->setText(button);
     table_->setRowCount(0);
     arrange();

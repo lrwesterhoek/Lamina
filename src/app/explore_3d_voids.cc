@@ -5,13 +5,17 @@
 #include <cmath>
 #include <cstdio>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include <QComboBox>
 #include <QEvent>
 #include <QFontMetrics>
 #include <QLabel>
+#include <QListView>
 #include <QObject>
+#include <QSignalBlocker>
 
 #include "../analysis/explore/explore_data.h"
 #include "../analysis/explore/presets3d.h"
@@ -32,30 +36,70 @@ namespace ps = lamina::explore::presets;
 namespace {
 
 constexpr double kMarkCells = 1.5;           // a void without an ellipsoid: a sphere of this many cells (its mark)
-constexpr double kOneVoidReach = 1.75;       // "Inside one void": the window's half side, in the void's radii
+constexpr double kOneVoidReach = 1.75;       // the flow out of one void: the window's half side, in the void's radii
 
 }  // namespace
 
-void VoidMenu::set(const QString& first, const VoidSource3D* of) {
+QComboBox* VoidMenu::combo() {
+    auto* box = new QComboBox;
+    box->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    box->setMinimumContentsLength(18);
+    box->setModel(new VoidMenu(box));
+    if (auto* v = qobject_cast<QListView*>(box->view())) v->setUniformItemSizes(true);
+    return box;
+}
+
+std::string VoidMenu::key(const std::vector<Line>& first, const VoidSource3D* of, std::optional<int64_t> also) {
+    std::string key;
+    if (of) {
+        uint64_t rows = 1469598103934665603ULL;        // (of which voids, not only how many: FNV-1a)
+        for (const int64_t k : of->rows) rows = (rows ^ uint64_t(k)) * 1099511628211ULL;
+        key = of->key + "|" + (of->ellipsoids ? "e" : of->largest ? "l" : "s") + "|" + std::to_string(of->rows.size()) + "|" + std::to_string(rows);
+        if (also && std::find(of->rows.begin(), of->rows.end(), *also) == of->rows.end()) key += "|" + std::to_string(*also);
+    }
+    for (const Line& l : first) key += "|" + ss(l.text);
+    return key;
+}
+
+void VoidMenu::set(QComboBox* box, std::vector<Line> first, const VoidSource3D* of, std::optional<int64_t> also, const std::function<int()>& at) {
+    const QSignalBlocker quiet(box);
+    std::string now = key(first, of, also);
+    if (now == key_) {
+        box->setCurrentIndex(at());
+        return;
+    }
     beginResetModel();
-    first_ = first, cat_ = of ? of->cat : nullptr, rows_ = of ? of->rows : std::vector<int64_t>();
+    key_ = std::move(now);
+    first_ = std::move(first), cat_ = of ? of->cat : nullptr, rows_ = of ? of->rows : std::vector<int64_t>();
+    if (cat_ && also && std::find(rows_.begin(), rows_.end(), *also) == rows_.end()) rows_.push_back(*also);
     ellipsoids_ = of && of->ellipsoids, largest_ = of && of->largest, sorted_ = false;
     endResetModel();
+    box->setCurrentIndex(at());
+    const QFontMetrics fm = box->fontMetrics();      // (a line is read in full)
+    int widest = fm.horizontalAdvance(qs(longest()));
+    for (const Line& l : first_) widest = std::max(widest, fm.horizontalAdvance(l.text));
+    box->setMinimumWidth(std::min(widest, 40 * fm.averageCharWidth()) + 40);
 }
 
 QVariant VoidMenu::data(const QModelIndex& at, int role) const {
     if (role == Qt::EditRole) role = Qt::DisplayRole;         // (macOS: its own menu asks for this one)
-    if (!at.isValid() || at.row() > int(rows_.size())) return {};
-    if (at.row() == 0) return role == Qt::DisplayRole ? QVariant(first_) : QVariant();
+    if (!at.isValid() || at.row() >= rowCount()) return {};
+    if (const size_t i = size_t(at.row()); i < first_.size())
+        return role == Qt::DisplayRole ? QVariant(first_[i].text) : role == Qt::UserRole && first_[i].data ? QVariant(qlonglong(*first_[i].data)) : QVariant();
     in_order();
-    const int64_t k = rows_[size_t(at.row() - 1)];
+    const int64_t k = rows_[size_t(at.row()) - first_.size()];
     return role == Qt::DisplayRole ? QVariant(qs(line(k))) : role == Qt::UserRole ? QVariant(qlonglong(k)) : QVariant();
 }
 
-int VoidMenu::place(int64_t k) const {                          // of a void in the menu (0: not in it)
+Qt::ItemFlags VoidMenu::flags(const QModelIndex& at) const {
+    if (at.isValid() && size_t(at.row()) < first_.size() && !first_[size_t(at.row())].data) return Qt::NoItemFlags;
+    return QAbstractListModel::flags(at);
+}
+
+int VoidMenu::place(int64_t k) const {                          // of a void in the menu (-1: not in it)
     in_order();
     const auto it = std::find(rows_.begin(), rows_.end(), k);
-    return it == rows_.end() ? 0 : 1 + int(it - rows_.begin());
+    return it == rows_.end() ? -1 : int(first_.size()) + int(it - rows_.begin());
 }
 
 std::string VoidMenu::longest() const {                         // the first of the lines with the most letters
@@ -75,7 +119,7 @@ std::string VoidMenu::line(int64_t k) const {
     const double r = radius(k);
     char b[48];
     std::snprintf(b, sizeof b, "%s %.2f Mpc", ellipsoids_ ? "R_ell" : ex::sphere_name(*cat_, largest_).c_str(), r);
-    std::string t = "void " + std::to_string(k) + " · " + (std::isfinite(r) ? b : "no ellipsoid");
+    std::string t = "void " + std::to_string(k) + " · " + (std::isfinite(r) ? b : ellipsoids_ ? "no ellipsoid" : "no " + ex::sphere_name(*cat_, largest_));
     if (std::isfinite(cat_->delta[size_t(k)])) t += " · " + ex::depth_text(cat_->delta[size_t(k)]);
     return t;
 }
@@ -90,9 +134,15 @@ void VoidMenu::in_order() const {
 }
 
 void View3DPanel::voids_changed() {
-    if (const auto* p = ps::find(preset()); p && (p->voids || *p->table) && shown_) request();     // (a preset waiting for them)
+    if (const auto* p = ps::find(preset()); shown_ && ((p && (p->voids || *p->table)) || aside_)) request();     // (waiting for them)
+    pick_again();
     if (shown_) build_voids();
     else fill_list();
+}
+
+void View3DPanel::pick_again() {
+    const auto vs = shown_ && close_ && voids ? voids() : std::nullopt;
+    if (vs && vs->key == close_->key && !vs->ticked && !vs->picked && pick_void) pick_void(close_->row);
 }
 
 void View3DPanel::voids_noted() {
@@ -118,50 +168,40 @@ bool View3DPanel::eventFilter(QObject* w, QEvent* e) {
 
 void View3DPanel::fill_list(bool now) {
     const auto vs = voids ? voids() : std::nullopt;
-    const std::string none = !(vs && !vs->rows.empty()) && void_state ? void_state() : "";
-    std::string key;
-    if (vs) {
-        uint64_t rows = 1469598103934665603ULL;        // (of which voids, not only how many: FNV-1a)
-        for (const int64_t k : vs->rows) rows = (rows ^ uint64_t(k)) * 1099511628211ULL;
-        key = vs->key + "|" + (vs->ellipsoids ? "e" : vs->largest ? "l" : "s") + "|" + std::to_string(vs->rows.size()) + "|" + std::to_string(rows);
-    }
-    key += "|" + none;
+    const auto* p = shown_ ? ps::find(preset()) : nullptr;
+    const bool any = vs && !vs->rows.empty(), one = p && p->of == ps::Of::inside, asked = !voids_wanted || voids_wanted();
+    const std::string none = !any && asked && void_state ? void_state() : "";
+    // the void closed up on (of voids found another way: none of the menu's)
+    const bool here = close_ && vs && close_->key == vs->key;
     auto* menu = static_cast<VoidMenu*>(void_->model());
-    if (key == list_key_ && void_->count()) {
-        list_late_ = false;
-        void_->setCurrentIndex(vs && vs->picked ? menu->place(*vs->picked) : 0);
-        return;
-    }
-    if (vs && !shown_ && !void_->isVisible() && !now) {
-        list_late_ = true;                             // (nobody sees it: once it is seen)
-        return;
-    }
-    list_late_ = false, list_key_ = key;
-    void_->blockSignals(true);
-    menu->set(vs && !vs->rows.empty() ? QString("%1 voids: choose one").arg(vs->rows.size()) : qs(none), vs ? &*vs : nullptr);
-    void_->setCurrentIndex(vs && vs->picked ? menu->place(*vs->picked) : 0);
-    std::string longest = menu->longest();
-    if (longest.size() < none.size()) longest = none;
-    const QFontMetrics fm = void_->fontMetrics();      // a line read in full (the buttons wrap to the next line)
-    void_->setMinimumWidth(std::min(fm.horizontalAdvance(qs(longest)), 40 * fm.averageCharWidth()) + 40);
-    void_->blockSignals(false);
+    std::vector<VoidMenu::Line> first;
+    if (any && one) first.push_back({QString("%1 voids: choose one").arg(vs->rows.size()), std::nullopt});
+    else first.push_back({"Whole box", VoidMenu::kWhole});
+    if (asked && !none.empty()) first.push_back({qs(sentence(none.substr(0, none.find(": tick")))), std::nullopt});
+    if (!asked || (!any && voids_stopped && voids_stopped())) first.push_back({"Find the voids", VoidMenu::kFind});
+    const auto also = here ? std::optional(close_->row) : std::nullopt;
+    const auto* of = vs ? &*vs : nullptr;
+    list_late_ = of && !shown_ && !void_->isVisible() && !now && !menu->same(first, of, also);
+    if (list_late_) return;                            // (nobody sees it: once it is seen)
+    menu->set(void_, std::move(first), of, also, [&] { return here ? menu->place(close_->row) : close_ ? -1 : none.empty() ? 0 : 1; });
 }
 
 // the voids over the volume or the planes: as the map draws them (ellipsoids or spheres of R_v); in the whole box
 // every periodic image that reaches into it, in a close-up those reaching into its cube at their image
-// nearest the void looked at
+// nearest the void looked at. Voids not ticked: that one alone
 void View3DPanel::build_voids() {
     fill_list();
     const auto vs = shown_ && res_ && !res_->built && voids ? voids() : std::nullopt;     // (a preset has its own shapes)
-    if (!vs) {
+    const bool here = vs && close_ && close_->key == vs->key;
+    if (!vs || !(vs->ticked || here)) {
         v3_->selected.reset(), v3_->hover_row.reset();
-        v3_->set_voids(std::nullopt);
+        quiet_voids();
         buttons();
         return;
     }
     const auto& c = *vs->cat;
-    std::vector<int64_t> rows = vs->rows;
-    if (close_ && close_->key == vs->key && std::find(rows.begin(), rows.end(), close_->row) == rows.end()) rows.push_back(close_->row);
+    std::vector<int64_t> rows = vs->ticked ? vs->rows : std::vector<int64_t>();
+    if (here && std::find(rows.begin(), rows.end(), close_->row) == rows.end()) rows.push_back(close_->row);
     const double mark = kMarkCells * (c.cell > 0 ? c.cell : c.box / std::max<int64_t>(c.n_grid, 1));
     Voids3D v;
     v.box = c.box, v.periodic = c.periodic;
@@ -232,13 +272,40 @@ void View3DPanel::build_voids() {
     buttons();
 }
 
-void View3DPanel::select(int64_t row) {
-    if (pick_void) pick_void(row);
-    if (const auto* p = ps::find(preset()); p && p->close_up && shown_ && close_ && close_->row != row) {
-        close_up(row);
+// in the whole box's picture of a preset: the voids or clusters that it shows, not drawn, but outlined under the mouse
+void View3DPanel::quiet_voids() {
+    const auto b = shown_ && res_ && !close_ ? res_->built : nullptr;
+    if (!b || b->places.empty()) {
+        v3_->set_voids(std::nullopt);
         return;
     }
-    v3_->selected = int(row);
+    Voids3D v;
+    v.quiet = true, v.box = out_ ? out_->length()[0] : 0, v.periodic = out_ && out_->wraps();
+    for (const auto& s : b->places) {
+        v.centres.push_back(s.centre), v.M.push_back(view3d::sphere_matrix(s.radius));
+        v.rows.push_back(int(s.row)), v.labels.emplace_back();
+    }
+    v3_->focus = false;
+    v3_->set_voids(std::move(v));
+}
+
+// (the picture may be of the preset or the catalogue before)
+std::optional<int> View3DPanel::row_at(double x, double y) const {
+    const auto row = v3_->sphere_at(x, y);
+    const auto& drawn = v3_->voids();
+    if (!row || !drawn) return std::nullopt;              // (none now: of the picture that is about to go)
+    if (!drawn->quiet) return row;
+    if (!res_) return std::nullopt;
+    const auto vs = voids ? voids() : std::nullopt;
+    const auto& of = res_->req.preset;
+    const bool its = of.id == preset() && out_ && of.out->root == out_->root &&
+                     (clusters() ? *row < cluster_->count() : vs && of.voids && of.voids->sigma == vs->cat->sigma && of.voids->size() == vs->cat->size());
+    return its ? row : std::nullopt;
+}
+
+void View3DPanel::select(int64_t row) {
+    if (pick_void) pick_void(row);
+    if (v3_->voids() && !v3_->voids()->quiet) v3_->selected = int(row);
     v3_->update();
     fill_list();
     buttons();
@@ -253,8 +320,7 @@ std::optional<std::pair<view3d::V3, view3d::V3>> View3DPanel::around(int64_t row
     const ex::OutputSet& o = *c->out;
     const double ball = ex::sphere_radii(cat, vs->largest)[K];
     const double reach = vs->ellipsoids && cat.drawn.ok[K] ? cat.drawn.semi[K][0] : ball;
-    const auto* p = shown_ ? ps::find(preset()) : nullptr;
-    const bool one = p && p->close_up;
+    const bool one = own_window();
     double r = one ? ps::void_radius(cat, row) : vs->ellipsoids ? cat.drawn.r[K] : ball;
     if (!std::isfinite(r)) r = reach;
     if (!std::isfinite(r)) return std::nullopt;
@@ -275,48 +341,77 @@ std::optional<std::pair<view3d::V3, view3d::V3>> View3DPanel::around(int64_t row
     return std::pair{lo, hi};
 }
 
+// the preset on screen gives a void a window of its own
+bool View3DPanel::own_window() const {
+    const auto* p = shown_ ? ps::find(preset()) : nullptr;
+    return p && (p->of == ps::Of::one_void || p->of == ps::Of::inside);
+}
+
 bool View3DPanel::close_up(std::optional<int64_t> row) {
-    if (row && shown_ && finds()) preset_->setCurrentIndex(0);       // (a void's window is not a cluster's)
-    const auto window = row && shown_ ? around(*row) : std::nullopt;
+    if (!row || !shown_) return false;
+    if (clusters()) aside_.reset(), preset_->setCurrentIndex(0);     // (a void's window is not a cluster's)
+    chose_.reset();
+    return go_to(*row);
+}
+
+bool View3DPanel::make_window(int64_t row) {
+    const auto window = around(row);
     if (!window) return false;
     const auto [lo, hi] = *window;
     const auto vs = voids();
     const auto& cat = *vs->cat;
-    const size_t K = size_t(*row);
+    const size_t K = size_t(row);
     const auto c = context();
     const ex::OutputSet& o = *c->out;
     const auto len = o.length(), L = o.lo();
-    const auto* p = ps::find(preset());
-    const bool one = p && p->close_up;
+    const bool one = own_window();
     if (!close_) box_index_ = index_;
     double small = ex::sphere_radii(cat, vs->largest)[K];     // the void's smallest radius: where its shells start
     if (vs->ellipsoids && cat.drawn.ok[K])
         small = std::min({cat.drawn.semi[K][0], cat.drawn.semi[K][1], cat.drawn.semi[K][2]});
-    close_ = Close{*row, cat.centres[K], lo, hi, small, vs->key, one, one && groups_.count(window_of(*row)) ? window_of(*row) : ""};
+    close_ = Close{row, cat.centres[K], lo, hi, small, vs->key, one, one && groups_.count(window_of(row)) ? window_of(row) : "", cat.box};
     for (int a = 0; a < 3; a++) {
         const int64_t i = int64_t(std::floor((cat.centres[K][size_t(a)] - L[size_t(a)]) / (len[size_t(a)] / double(o.n))));
         index_[size_t(a)] = ((i % o.n) + o.n) % o.n;
     }
-    select(*row);
-    v3_->fly_to(lo, hi);
+    return true;
+}
+
+bool View3DPanel::go_to(int64_t row) {
+    if (!shown_ || !make_window(row)) return false;
+    select(row);
+    v3_->fly_to(close_->lo, close_->hi);
     request();
     buttons();
     if (restyled) restyled();
     return true;
 }
 
+void View3DPanel::keep_void() {
+    const auto* p = ps::find(preset());
+    if (clusters()) {
+        if (close_) aside_ = std::exchange(close_, std::nullopt), index_ = box_index_, refit_ = true;
+        return;
+    }
+    const bool back = !close_ && aside_;
+    if (!close_ && !back) return;
+    const Close c = close_ ? *close_ : *aside_;
+    const bool inside = p && p->of == ps::Of::inside;        // (its window needs its table: preset_wanted)
+    if (!back && c.one == own_window() && (inside || c.of.empty())) return;
+    const auto vs = voids ? voids() : std::nullopt;
+    if (!vs) return;                             // (being found: the request comes again)
+    aside_.reset();
+    if (vs->key == c.key && make_window(c.row)) v3_->fly_to(close_->lo, close_->hi);
+}
+
 void View3DPanel::whole_box() {
-    if (finds()) {
-        preset_->setCurrentIndex(0);
+    if (clusters()) {
+        cluster_->setCurrentIndex(0);
         return;
     }
     const auto c = context ? context() : std::nullopt;
     if (!close_ || !c || !c->out) return;
-    if (const auto* p = ps::find(preset()); p && p->close_up) {
-        preset_->setCurrentIndex(0);             // (preset_changed goes back)
-        return;
-    }
-    close_.reset();
+    close_.reset(), chose_.reset();
     index_ = box_index_;
     const auto [lo, hi] = window(*c->out);
     v3_->fly_to(lo, hi);
@@ -326,7 +421,7 @@ void View3DPanel::whole_box() {
 }
 
 void View3DPanel::hover(double x, double y) {
-    const auto row = x >= 0 ? v3_->sphere_at(x, y) : std::nullopt;
+    const auto row = x >= 0 ? row_at(x, y) : std::nullopt;
     if (row != v3_->hover_row) {
         v3_->hover_row = row;
         v3_->update();
@@ -343,7 +438,8 @@ void View3DPanel::hover(double x, double y) {
         parts.push_back(!ex::class_cmap(res_->req.c.field, res_->req.c.component, 3).empty() && !res_->built
                             ? ex::class_words(pt->value, res_->req.c.field, res_->req.c.component, 3) : "value = " + fmt("%.5g", pt->value));
     }
-    if (row && void_text) parts.push_back(void_text(*row, true));
+    if (row && clusters() && res_->built && *row > 0 && size_t(*row) <= res_->built->clusters.size()) parts.push_back(res_->built->clusters[size_t(*row - 1)]);
+    else if (row && void_text) parts.push_back(void_text(*row, true));
     std::string t;
     for (const auto& p : parts) t += (t.empty() ? "" : "      ") + p;
     view_->readout->setText(qs(t.empty() ? " " : t));

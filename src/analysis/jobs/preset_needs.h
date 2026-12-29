@@ -16,6 +16,10 @@ using Output = std::shared_ptr<const OutputSet>;
 // The outputs whose voids are followed when 'o' is shown: 'o', then the run's other outputs (its prefix, one a snapshot) by
 // redshift, the latest first. The table's name holds the list, so the app and the runs make it by this one rule.
 std::vector<Output> run_of(const Output& o, const std::vector<Output>& all);
+// ... why none of them is later than 'o', for which its voids have no fate yet ('': one is)
+std::string no_later(const Output& o, const std::vector<Output>& all);
+// ... looks for the particles of those outputs (what a LastAnswers of util.h then goes by), and which have them
+std::string look_run(const Output& o, const std::vector<Output>& all);
 
 struct Places {
     std::string ics;                     // the initial conditions chosen, '' the output's own

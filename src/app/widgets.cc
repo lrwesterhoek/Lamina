@@ -8,6 +8,8 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QGridLayout>
@@ -20,6 +22,7 @@
 #include <QListWidget>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPushButton>
 #include <QRadioButton>
 #include <QResizeEvent>
 #include <QScrollArea>
@@ -41,6 +44,71 @@ namespace lamina::app {
 void emit_all(const Callbacks& cbs) {
     for (const auto& f : cbs)
         if (f) f();
+}
+
+namespace {
+// (away: left without either, where that is another answer than 'no')
+std::optional<bool> asked(QWidget* owner, const QString& title, const QString& text, const QString& yes, Return presses, const QString& no, bool away) {
+    QDialog window(owner);
+    window.setWindowTitle(title);
+    window.setAccessibleDescription(text);
+    auto* col = new QVBoxLayout(&window);
+    col->setSizeConstraint(QLayout::SetFixedSize);
+    auto* words = new QLabel(text);
+    words->setTextFormat(Qt::PlainText);
+    words->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    words->setWordWrap(true);
+    words->setMinimumWidth(std::clamp(words->fontMetrics().size(0, text).width() + 2, 240, 480));
+    col->addWidget(words);
+    col->addSpacing(sizes::kBetween - sizes::kRow);
+    auto* buttons = new QDialogButtonBox;
+    if (away) buttons->addButton(QDialogButtonBox::Cancel);
+    QPushButton* go = buttons->addButton(yes, QDialogButtonBox::YesRole);
+    QPushButton* back = no.isEmpty() ? go : buttons->addButton(no, away ? QDialogButtonBox::NoRole : QDialogButtonBox::RejectRole);
+    col->addWidget(buttons);
+    QPushButton* first = presses == Return::yes ? go : back;
+    first->setDefault(true), first->setFocus();      // (the one with the focus is what Return presses)
+    std::optional<bool> answer;
+    if (!away) answer = false;
+    QObject::connect(buttons, &QDialogButtonBox::clicked, &window, [&](QAbstractButton* b) {
+        if (b == go) answer = true;
+        else if (b == back) answer = false;
+        window.done(b == go);
+    });
+    window.exec();
+    return answer;
+}
+}  // namespace
+
+bool question(QWidget* owner, const QString& title, const QString& text, const QString& yes, Return presses, const QString& no) {
+    return *asked(owner, title, text, yes, presses, no, false);
+}
+
+std::optional<bool> question_or_cancel(QWidget* owner, const QString& title, const QString& text, const QString& yes, Return presses, const QString& no) {
+    return asked(owner, title, text, yes, presses, no, true);
+}
+
+void tell(QWidget* owner, const QString& title, const QString& text) { asked(owner, title, text, "OK", Return::yes, "", false); }
+
+QString ask_text(QWidget* owner, const QString& title, const QString& what, const QString& yes) {
+    QDialog window(owner);
+    window.setWindowTitle(title);
+    auto* col = new QVBoxLayout(&window);
+    col->setSizeConstraint(QLayout::SetFixedSize);
+    auto* text = new QLineEdit;
+    text->setMinimumWidth(320);
+    text->setAccessibleName(what);
+    col->addWidget(new QLabel(what));
+    col->addWidget(text);
+    col->addSpacing(sizes::kBetween - sizes::kRow);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    QPushButton* go = buttons->addButton(yes, QDialogButtonBox::AcceptRole);
+    go->setDefault(true), go->setEnabled(false);
+    col->addWidget(buttons);
+    QObject::connect(text, &QLineEdit::textChanged, go, [go](const QString& t) { go->setEnabled(!t.trimmed().isEmpty()); });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &window, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &window, &QDialog::reject);
+    return window.exec() == QDialog::Accepted ? text->text().trimmed() : QString();
 }
 
 QLayout* flush(QLayout* layout) {
@@ -82,7 +150,7 @@ GridRow grid_row(QWidget* parent, const std::function<void()>& changed, const QS
     GridRow r{new WrapRow, new QLineEdit, nullptr, {}};
     QLineEdit* size = r.size;
     size->setValidator(new QIntValidator(8, 4096, parent));
-    size->setMaximumWidth(size->fontMetrics().horizontalAdvance("00000000"));
+    size->setMaximumWidth(size->fontMetrics().horizontalAdvance("000000") + 2 * sizes::kField + 4);
     auto buttons = std::make_shared<std::vector<QToolButton*>>();
     auto b_sync = [buttons](const QString& text) {
         for (size_t i = 0; i < buttons->size(); i++)
@@ -225,7 +293,7 @@ void PageStack::setCurrentIndex(int i) {
 }
 
 void fit_rows(QListWidget* list, int least, int most) {
-    const int row = list->count() ? list->sizeHintForRow(0) : list->fontMetrics().height() + 4;
+    const int row = list->count() ? list->sizeHintForRow(0) : AppStyle::row_height(list->fontMetrics());
     int shown = 0;
     for (int i = 0; i < list->count(); i++) shown += !list->item(i)->isHidden();
     list->setFixedHeight(std::clamp(shown, least, most) * row + 2 * list->frameWidth() + 4);
@@ -262,8 +330,23 @@ QListWidget* checkable(QListWidget* view) {
     return view;
 }
 
+void line_up_right(QTableWidget* table, const std::vector<int>& columns) {
+    for (const int c : columns) table->horizontalHeaderItem(c)->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+}
+
 void checkable_view(QWidget* view) {
     if (auto* v = qobject_cast<QAbstractItemView*>(view)) v->setItemDelegate(new CheckDelegate(v));
+}
+
+void say_empty(QListWidget* list, const QString& text) {
+    auto* says = new QLabel(text);
+    says->setStyleSheet("color: gray");
+    says->setAlignment(Qt::AlignCenter);
+    says->setAttribute(Qt::WA_TransparentForMouseEvents);
+    flush(new QVBoxLayout(list->viewport()))->addWidget(says);
+    const auto sync = [list, says] { says->setVisible(!list->count()); };
+    for (const auto change : {&QAbstractItemModel::rowsInserted, &QAbstractItemModel::rowsRemoved}) QObject::connect(list->model(), change, says, sync);
+    QObject::connect(list->model(), &QAbstractItemModel::modelReset, says, sync);
 }
 
 std::string state_text(int64_t chunks, bool merged, int64_t of) {
@@ -362,7 +445,13 @@ ElidedLabel::ElidedLabel(const QString& text, Qt::TextElideMode where, bool grey
 
 void ElidedLabel::set_full_text(const QString& text) {
     full_ = text;
+    link_.clear();
     setToolTip("");
+    elide();
+}
+
+void ElidedLabel::set_link(const QString& to) {
+    link_ = to;
     elide();
 }
 
@@ -374,8 +463,9 @@ void ElidedLabel::resizeEvent(QResizeEvent* e) {
 // the whole text is the tooltip where it is cut, unless a tooltip was set since
 void ElidedLabel::elide() {
     const bool ours = toolTip().isEmpty() || toolTip() == full_;
-    setText(fontMetrics().elidedText(full_, where_, std::max(width(), 1)));
-    if (ours) setToolTip(text() == full_ ? QString() : full_);
+    const QString cut = fontMetrics().elidedText(full_, where_, std::max(width(), 1));
+    setText(link_.isEmpty() ? cut : "<a href=\"" + link_ + "\">" + cut.toHtmlEscaped() + "</a>");
+    if (ours) setToolTip(cut == full_ ? QString() : full_);
 }
 
 // ---------------------------------------------------------------- Collapsible
@@ -480,6 +570,29 @@ void CheckDelegate::initStyleOption(QStyleOptionViewItem* option, const QModelIn
     QStyledItemDelegate::initStyleOption(option, index);
     if (option->widget && !option->widget->isEnabled())
         option->palette.setBrush(QPalette::Text, option->widget->palette().brush(QPalette::Disabled, QPalette::Text));
+}
+
+void SnapRows::paint(QPainter* p, const QStyleOptionViewItem& option, const QModelIndex& ix) const {
+    QStyleOptionViewItem o = option;
+    initStyleOption(&o, ix);
+    o.text.clear();                                              // (the row's own look: ticked, selected, focused)
+    const QStyle* style = o.widget ? o.widget->style() : QApplication::style();
+    style->drawControl(QStyle::CE_ItemViewItem, &o, p, o.widget);
+    o.features |= QStyleOptionViewItem::HasDisplay;
+    const QStringList parts = ix.data(kParts).toStringList();
+    if (parts.size() != 3) return;
+    const QFontMetrics& fm = o.fontMetrics;
+    QRect r = style->subElementRect(QStyle::SE_ItemViewItemText, &o, o.widget).adjusted(AppStyle::cell_margin(), 0, -AppStyle::cell_margin(), 0);
+    const int gap = 2 * sizes::kBeside, z = fm.horizontalAdvance("z = "), number = fm.horizontalAdvance("00.00");
+    p->save();
+    p->setFont(o.font), p->setPen(AppStyle::row_text(o));
+    p->drawText(r, Qt::AlignLeft | Qt::AlignVCenter, parts[0]);
+    r.setLeft(r.left() + std::max(fm.horizontalAdvance("000"), fm.horizontalAdvance(parts[0])) + gap);
+    p->drawText(r, Qt::AlignLeft | Qt::AlignVCenter, "z = ");
+    p->drawText(QRect(r.left() + z, r.top(), number, r.height()), Qt::AlignRight | Qt::AlignVCenter, parts[1]);
+    r.setLeft(r.left() + z + number + gap);
+    p->drawText(r, Qt::AlignLeft | Qt::AlignVCenter, fm.elidedText(parts[2], Qt::ElideRight, r.width()));
+    p->restore();
 }
 
 // ================================================================ AutoRow

@@ -549,7 +549,7 @@ void GridPicture::share_ranges() {
     }
 }
 
-// the tiles: every panel coloured, resampled to one tile size (nearest), thin white gaps unless merged (a nested
+// the tiles: every panel coloured, resampled to one tile size (nearest), thin gaps unless merged (a nested
 // zoom's: room for its lines)
 void GridPicture::lay_tiles() {
     int64_t big = 0;
@@ -566,7 +566,8 @@ void GridPicture::lay_tiles() {
     gap = ex::grid_gap(z.has_value(), q.merged, T);
     W = q.cols * TW + gap * (q.cols - 1);
     const int H = q.rows * TH + gap * (q.rows - 1);
-    r.rgb.assign(size_t(W) * size_t(H) * 3, 255);
+    r.rgb.resize(size_t(W) * size_t(H) * 3);
+    for (size_t i = 0; i < r.rgb.size(); i++) r.rgb[i] = q.ground[i % 3];
     r.w = W, r.h = H, r.tile = TW, r.tile_h = TH, r.gap = gap;
     std::vector<std::optional<GridPanelSpec>> specs;
     for (const auto& it : items) specs.push_back(it ? std::optional<GridPanelSpec>(it->p) : std::nullopt);
@@ -582,9 +583,10 @@ void GridPicture::draw_panel(size_t k) {
         r.shown++;
     }
     if (!items[k] || !items[k]->pl) {
+        const auto shade = [white = q.ground[0] == 255](uint8_t c) { return uint8_t(white ? 238 : c + 17); };      // (just off the ground)
         for (int y = 0; y < TH; y++)
             for (int x = 0; x < TW; x++)
-                for (int c = 0; c < 3; c++) r.rgb[(size_t(y0 + y) * size_t(W) + size_t(x0 + x)) * 3 + size_t(c)] = 238;
+                for (int c = 0; c < 3; c++) r.rgb[(size_t(y0 + y) * size_t(W) + size_t(x0 + x)) * 3 + size_t(c)] = shade(q.ground[size_t(c)]);
         r.panels.emplace_back();
         r.save.emplace_back();
         return;

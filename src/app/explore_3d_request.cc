@@ -64,6 +64,11 @@ namespace {
 constexpr double kAheadBytes = 1e9, kAheadRead = 2.5e8, kAheadStep = 6e8;
 constexpr int kFieldsAhead = 6;
 
+// whose range and opacity a preset's volume has: the whole box's, or those of one void or cluster
+std::string look_name(const ps::Request& q, int cluster) {
+    return "preset|" + q.id + ((q.id == "flow" && q.row >= 0) || cluster > 0 ? "|one" : "");
+}
+
 }  // namespace
 
 void View3DPanel::follow() {
@@ -74,13 +79,20 @@ void View3DPanel::follow() {
     if (!out_ || out_->root != c->out->root || out_->n != c->out->n) {
         out_ = c->out;
         v3_->unit = out_->box ? "Mpc" : "cells";
-        close_.reset();
-        index_ = {c->out->n / 2, c->out->n / 2, c->out->n / 2};
+        // (the void chosen for a preset about one is looked for in the other output: preset_wanted)
+        const auto* p = ps::find(preset());
+        const bool stays = close_ && !chose_ && p && p->of == ps::Of::one_void && c->out->box && std::abs(c->out->length()[0] / close_->box - 1) < 1e-3 &&
+                           why_not(p->id, c->out).empty();
+        if (stays) close_->carried = true;
+        else close_.reset();
+        aside_.reset(), chose_.reset();
+        index_ = box_index_ = {c->out->n / 2, c->out->n / 2, c->out->n / 2};
         refit_ = true;
         if (restyled) restyled();
     }
     out_ = c->out;                               // (read again by a refresh: with the grids it has now)
     if (!close_) index_[size_t(c->axis)] = c->index;
+    else if (close_->carried) box_index_[size_t(c->axis)] = c->index;
     request();
 }
 
@@ -149,7 +161,6 @@ void View3DPanel::drop_request() {
 void View3DPanel::say_nothing(const std::string& why, const Request3D& q) {
     clear();
     v3_->message = qs(sentence(why));
-    form_->setRowVisible(cluster_, false);
     say("");
     if (const auto* p = ps::find(q.preset.id.empty() ? preset() : q.preset.id); p && q.c.out) {
         Ctx3D c = q.c;
@@ -172,7 +183,10 @@ void View3DPanel::request() {
     if (!shown_ || !context) return;
     const auto c = context();
     if (!c || !c->out || c->field.empty()) return;
-    if (close_ && finds()) close_.reset(), index_ = box_index_;
+    want();
+    const bool closed = close_.has_value();
+    keep_void();
+    if (closed != close_.has_value() && restyled) restyled();
     const lamina::LastAnswers last;              // (of a preset's files beside the grids)
     auto q = std::make_shared<Request3D>();
     q->c = *c;
@@ -185,7 +199,6 @@ void View3DPanel::request() {
     // what is there from before the map was shown stays only if it is what is asked for now
     const bool back = std::exchange(resumed_, false) && res_;
     const auto* p = ps::find(preset());
-    if (!p || !p->finds) form_->setRowVisible(cluster_, false);
     if (!(p ? preset_wanted(*p, *q, back) : q->style == "volume" ? volume_wanted(*q, back) : planes_wanted(*q))) return;
     if (back) clear();
     if (!res_ && q->style == "volume") {         // (no picture yet: the name of what is being made)
@@ -219,7 +232,13 @@ bool View3DPanel::preset_wanted(const ps::Preset& p, Request3D& q, bool back) {
     };
     q.preset = preset_request(c.out);
     list_presets(c.out);                         // (the run's other outputs are known by it)
-    if ((p.skeleton || p.finds || p.close_up || q.preset.id == "halos") && !files_there(c.out)) {      // (files_known asks again)
+    if (p.of == ps::Of::cluster && cluster_of_ != c.out->root) {
+        const bool here = res_ && res_->built && res_->req.preset.id == p.id && res_->req.c.out->root == c.out->root;
+        list_clusters(c.out->root, here ? res_->built->clusters : std::vector<std::string>());
+    }
+    const bool inside = p.of == ps::Of::inside;
+    if (((p.skeleton && (p.of != ps::Of::one_void || close_)) || p.of == ps::Of::cluster || inside || q.preset.id == "halos" || q.preset.id == "fates") &&
+        !files_there(c.out)) {                   // (files_known asks again)
         preset_why_ = "…";
         if (files_wanted) files_wanted();
         return cannot("looking for the preset's files…");
@@ -234,20 +253,22 @@ bool View3DPanel::preset_wanted(const ps::Preset& p, Request3D& q, bool back) {
         smoothing_->setValue(q.preset.smoothing > 0 ? q.preset.smoothing : range->value);
     }
     if (!why_not.empty()) return cannot(std::string(p.name) + ": " + why_not);
-    if (want_voids) want_voids(p.voids);
+    want();
     if (p.voids && !q.preset.voids) q.preset = preset_request(c.out);        // (kept: there at once)
     if (p.voids && !q.preset.voids) return cannot(void_words());        // voids_changed asks again
     if (*p.table && !table_there(q)) return false;       // voids_changed asks again
-    const bool inside = std::string(p.table) == "tree";
-    if (p.close_up) {                       // the void closed up on, else the one inspected, else the largest
+    if (own_window()) {
         const auto vs = voids();
+        if (close_ && close_->key != vs->key) {              // (of another catalogue: the void at that place, if there is one)
+            resumed_ = back;
+            const auto same = chose_ ? std::nullopt : ps::void_at(*vs->cat, close_->centre, close_->box);
+            if (!same || !go_to(*same)) whole_box();
+            return false;
+        }
         std::optional<int64_t> row;
-        if (close_ && close_->key == vs->key) {
-            if (!close_->one) row = close_->row;         // (in the preset's own window)
-        } else {
-            if (close_) index_ = box_index_, close_.reset();     // (of another catalogue)
+        if (inside && !close_) {             // the void inspected, else the one with the most voids inside
             row = vs->picked;
-            if (!row && inside) {            // (the one with the most voids inside)
+            if (!row) {
                 const auto* g = group_there(q.preset.table, c.out, vs->cat, -1);
                 if (!g) return cannot("finding the voids inside…");      // group_there asks again
                 if (g->row >= 0) row = g->row;
@@ -263,8 +284,8 @@ bool View3DPanel::preset_wanted(const ps::Preset& p, Request3D& q, bool back) {
         }
         if (row) {
             resumed_ = back;
-            if (!vs->picked) chose_ = row;
-            if (!close_up(row)) cannot("no voids here");         // (else it has asked again, with its window)
+            if (!close_) chose_ = Chose{*row, !vs->picked};
+            if (!go_to(*row)) cannot("no voids here");           // (else it has asked again, with its window)
             return false;
         }
     }
@@ -277,7 +298,7 @@ bool View3DPanel::preset_wanted(const ps::Preset& p, Request3D& q, bool back) {
         q.vkey = ps::key_of(q.preset);
         if (on_screen(q)) {
             if (busy_) drop_request();
-            if (back || !tf_ || tf_->of != "preset|" + q.preset.id) volume_shown();     // (back before the map's field was there)
+            if (back || !tf_ || tf_->of != look_name(q.preset, res_->built->cluster)) volume_shown();     // (back before the map's field was there)
             else apply_tf();
             return true;
         }
@@ -295,7 +316,7 @@ bool View3DPanel::preset_wanted(const ps::Preset& p, Request3D& q, bool back) {
             const bool yes = heavy_ok(owner_, "Caustic skeleton", need / gb::kMemory, nullptr);
             heavy_asked_ = {of, yes};
         }
-        if (!heavy_asked_.second && !p.close_up) return cannot(std::string(p.name) + ": not made beside the run");
+        if (!heavy_asked_.second && !ps::own_window(q.preset)) return cannot(std::string(p.name) + ": not made beside the run");
         q.preset.walls = heavy_asked_.second;
         if (!q.preset.walls && there()) return false;
     }
@@ -447,8 +468,6 @@ void View3DPanel::failed(uint64_t serial, const std::string& why, bool cancelled
     const auto* p = inflight_ ? ps::find(inflight_->preset.id) : nullptr;
     if (p) {
         say_nothing(std::string(p->name) + ": " + why, *inflight_);
-        if (p->finds && cluster_of_ == inflight_->c.out->root) form_->setRowVisible(cluster_, true);       // (another can be chosen)
-        else cluster_n_ = 0;
         return;
     }
     v3_->message = qs("Could not read the " + std::string(volume ? "volume" : "planes") + ": " + why);
@@ -552,20 +571,19 @@ void View3DPanel::volume_shown() {
     const auto& r = *res_;
     const auto& q = r.req;
     const ps::Built* b = r.built.get();
-    const bool moved = b && b->cluster >= 0 && (v3_->lo() != r.lo || v3_->hi() != r.hi);
+    // a cluster's window is known only now: flown to from the whole box, and back
+    const bool of_clusters = b && clusters(), moved = of_clusters && (v3_->lo() != r.lo || v3_->hi() != r.hi);
+    const auto whole = window(*q.c.out);
+    const bool near = (v3_->lo() == whole.first && v3_->hi() == whole.second) || (b && b->cluster == 0);
     v3_->set_shapes(b ? b->scene : nullptr);
     v3_->set_volume(r.prep, r.lo, r.hi);
-    if (b && b->cluster >= 0) {                  // (its window is known only now)
-        const QSignalBlocker quiet(cluster_);
-        cluster_->clear();
-        for (const auto& t : b->clusters) cluster_->addItem(qs(t));
-        cluster_->setCurrentIndex(b->cluster);
-        cluster_of_ = q.c.out->root;
-        form_->setRowVisible(cluster_, true);
-        if (moved && !refit_) v3_->fly_to(r.lo, r.hi, 0);       // (far from the last one: no flight)
+    if (of_clusters) {
+        cluster_n_ = b->cluster;
+        list_clusters(q.c.out->root, b->clusters);
+        if (moved && !refit_) v3_->fly_to(r.lo, r.hi, near ? View3D::kFlight : 0);
     }
     bool fresh = false;                          // (a range of its own: what is typed in the boxes was of another)
-    const std::string of = b ? "preset|" + q.preset.id : q.c.field + "|" + q.c.out->gradient_family(q.c.field, q.c.gradient) + "|" + q.c.component + "|" + (q.c.log ? "log" : "lin") + "|" + (q.c.symmetric ? "sym" : "");
+    const std::string of = b ? look_name(q.preset, b->cluster) : q.c.field + "|" + q.c.out->gradient_family(q.c.field, q.c.gradient) + "|" + q.c.component + "|" + (q.c.log ? "log" : "lin") + "|" + (q.c.symmetric ? "sym" : "");
     if (!tf_ || tf_->of != of) {
         const auto kept = ranges_.find(of);
         tf_ = Tf{of, 0, 1};

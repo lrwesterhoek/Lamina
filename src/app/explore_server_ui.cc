@@ -4,7 +4,6 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
 #include <QTimer>
@@ -69,7 +68,7 @@ std::string tail_of(const std::string& path, size_t n) {
 
 ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, std::function<std::string()> data_root)
     : QObject(owner), owner_(owner), repo_(std::move(repo)), data_root_(std::move(data_root)) {
-    group_ = new Collapsible("Tessellation", "", nullptr, [this] { return state_ ? state_text() : std::string(); });
+    group_ = new Collapsible("Tessellation", "", nullptr, [this] { return state_ ? state_text() : std::string(); }, true);
     auto* f = form_ = group_->form();
     auto* srow = beside();
     snapshot_ = new ElidedLabel("—");
@@ -86,12 +85,14 @@ ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, st
     irow->addWidget(ics_, 1);
     ics_btn_ = new QToolButton;
     ics_btn_->setText(kIcsText);
+    ics_btn_->setMinimumWidth(snap_btn->sizeHint().width());
     connect(ics_btn_, &QToolButton::clicked, this, [this] { choose_ics(); });
     irow->addWidget(ics_btn_);
     f->addRow("Initial conditions", ics_row_);
     auto* brow = new WrapRow;
     state_ = new QLabel;
     state_->setWordWrap(true);
+    state_->setStyleSheet("color: gray");                    // (as when it stands beside the title)
     brow->addWidget(state_, 1);
     brow->join();
     btn_ = new QPushButton(ex::kTessBuildText);

@@ -1202,6 +1202,15 @@ bool sim_before(const OutputSet& a, const OutputSet& b, bool& same) {
 }
 }  // namespace
 
+bool later_than(const OutputSet& a, const OutputSet& b) { return *a.redshift < *b.redshift - 1e-4; }
+
+std::string at_redshift(double z) {
+    char b[48];
+    if (z <= -0.005 && z > -1) std::snprintf(b, sizeof b, "a = %.3g", 1 / (1 + z));
+    else std::snprintf(b, sizeof b, "z = %.2f", std::abs(z) < 0.005 ? 0.0 : z);
+    return b;
+}
+
 std::string output_moment(const OutputSet& o) {
     char b[48];
     if (o.sim.empty()) return o.dir;

@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include <QApplication>
+#include <QEvent>
 #include <QLabel>
 #include <QPainter>
 #include <QStyledItemDelegate>
@@ -25,10 +26,19 @@ inline int sign_length(const QString& line) {
     while (n < line.size() && line[n] == ' ') n++;
     return n;
 }
-inline int sign_width(const QFontMetrics& fm) {
+inline int widest_sign(const QFontMetrics& fm) {
     int widest = 0;
     for (const QChar c : all_signs()) widest = std::max(widest, fm.horizontalAdvance(c));
-    return widest + sizes::kTickText;
+    return widest;
+}
+inline int sign_width(const QFontMetrics& fm) { return widest_sign(fm) + sizes::kTickText; }
+
+// a line's colour, as the Checks list has it
+inline QColor sign_colour(const QChar sign) {
+    const QString known = QString::fromUtf8("✖⚠✔");
+    const char* const colour[] = {colours::kWrong, colours::kLookOut, colours::kDone};
+    const auto at = known.indexOf(sign);
+    return at < 0 ? QColor("gray") : QColor(colour[at]);
 }
 
 class SignLabel : public QLabel {
@@ -49,13 +59,21 @@ public:
             if (n > 0 && !in) html += open;
             if (!n && in) html += "</table>";
             in = n > 0;
-            html += in ? QString("<tr><td width=\"%1\">%2</td><td>%3</td></tr>").arg(QString::number(sign_width(fontMetrics())), QString(l[0]), l.mid(n).toHtmlEscaped())
+            html += in ? QString("<tr style=\"color: %4\"><td width=\"%1\" align=\"center\">%2</td><td style=\"padding-left: %5px\">%3</td></tr>")
+                             .arg(QString::number(widest_sign(fontMetrics())), QString(l[0]), l.mid(n).toHtmlEscaped(), AppStyle::words(sign_colour(l[0]), QApplication::palette()).name(),
+                                  QString::number(sizes::kTickText))
                        : open + "<tr><td>" + l.toHtmlEscaped() + "</td></tr></table>";
         }
         setTextFormat(Qt::RichText);
         setText(html + (in ? "</table>" : ""));
     }
     const QString& said() const { return said_; }
+
+protected:
+    void changeEvent(QEvent* e) override {
+        QLabel::changeEvent(e);
+        if (e->type() == QEvent::PaletteChange && !said_.isEmpty()) say(QString(said_));      // (the window turned dark or light)
+    }
 
 private:
     QString said_;
@@ -115,8 +133,6 @@ public:
         const QString sign = o.text.left(l.sign ? 1 : 0);
         o.text.clear();                                          // (the row's own look: selected, focused)
         (o.widget ? o.widget->style() : QApplication::style())->drawControl(QStyle::CE_ItemViewItem, &o, p, o.widget);
-        // (as the row under it is painted)
-        const auto group = !(o.state & QStyle::State_Enabled) ? QPalette::Disabled : (o.state & QStyle::State_Active) ? QPalette::Normal : QPalette::Inactive;
         const bool chosen = o.state & QStyle::State_Selected;
         QList<QTextLayout::FormatRange> links;
         if (!ix.data(kLinkTo).toString().isEmpty()) {
@@ -129,8 +145,9 @@ public:
         }
         p->save();
         p->setFont(o.font);
-        p->setPen(chosen ? o.palette.color(group, QPalette::HighlightedText) : AppStyle::words(o.palette.color(group, QPalette::Text), o.palette));
-        if (l.sign && l.text.lineCount()) p->drawText(l.at + QPointF(-sign_width(o.fontMetrics), l.text.lineAt(0).ascent()), sign);
+        p->setPen(AppStyle::row_text(o));
+        if (l.sign && l.text.lineCount())                        // (the signs over each other's middle)
+            p->drawText(l.at + QPointF((widest_sign(o.fontMetrics) - o.fontMetrics.horizontalAdvance(sign)) / 2.0 - sign_width(o.fontMetrics), l.text.lineAt(0).ascent()), sign);
         l.text.draw(p, l.at, links);
         p->restore();
     }

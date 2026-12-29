@@ -15,6 +15,7 @@
 
 #include "../analysis/explore/explore_data.h"
 #include "../analysis/explore/explore_voids.h"
+#include "../analysis/explore/presets3d.h"
 #include "../analysis/base/json_get.h"
 #include "../analysis/base/util.h"
 #include "../gb_units.h"
@@ -53,19 +54,10 @@ double round_down(double x) {
     return (x >= 5 * p ? 5 : x >= 2 * p ? 2 : 1) * p;
 }
 // the smallest sphere shown with tides smoothed so much: large enough to stand in such a field; where voids are smaller
-// (early on, a small box) so large that a slice cuts kVoidsCut of them -- one of radius R lies across 2 R / L of the slices
+// (early on, a small box) so large that a slice cuts kVoidsCut of them
 double least_void(double smoothing, const ex::VoidCatalogue* c) {
     const double large = std::round(kVoidSize * smoothing);
-    std::vector<double> r;
-    if (c)
-        for (int64_t k : ex::void_rows(*c, "largest", 0, 0)) r.push_back(c->r_largest[size_t(k)]);
-    std::sort(r.begin(), r.end(), std::greater<>());
-    double cut = 0, least = large;
-    for (double x : r) {
-        if (cut >= kVoidsCut) break;
-        cut += 2 * x / c->box, least = std::floor(2 * x) / 2;
-    }
-    return std::min(large, least);
+    return c ? std::min(large, ex::presets::least_radius(*c, kVoidsCut)) : large;
 }
 }  // namespace
 

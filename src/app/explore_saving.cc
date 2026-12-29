@@ -570,6 +570,7 @@ json::object write_grid(const std::string& folder, const json::object& opts, con
         GridRequest q = g.req;
         q.max_tile = int64_t(1) << 30;
         q.enlarge = false;
+        q.ground = {255, 255, 255};
         q.geom = {};
         if (opts.at("kind").as_string() != "full") q.merged = true;
         const GridResult full = make_grid(q);

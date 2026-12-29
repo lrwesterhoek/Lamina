@@ -34,11 +34,13 @@ struct CanvasGeom {
 };
 struct CanvasLayout {                      // where a w x h picture goes on a canvas of that geometry
     QRectF t;                              // the shown part's place (logical pixels)
-    QRect src;                             // the shown part (picture pixels)
+    QRect src;                             // the picture pixels that it shows, those at its edges in part
+    QRectF on;                             // where these lie: t, and what of them reaches past it
     QRectF f;                              // where the whole picture would lie
-    QSize px;                              // the shown part's size on screen (device pixels)
+    QSize px;                              // the size of 'on' in device pixels
 };
 CanvasLayout canvas_layout(const CanvasGeom& g, int w, int h, double aspect);
+QSize device_size(const QRectF& place, double dpr);
 // the contour layer of these levels for a canvas of that geometry (its own picture of size * dpr device pixels), as
 // MapCanvas strokes it: drawn in tiles on several threads, the same pixels as one drawPath per level
 struct ContourKey {

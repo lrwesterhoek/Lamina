@@ -159,7 +159,7 @@ void ExploreControls::wire_view() {
         colours_->range_follow();
         presets_->phase_follow();
         if (contours_->isChecked()) lines_again();
-        if (flow_->mode() == "stream" && void_frame()) seen_timer_->start(150);
+        if (flow_->mode() == "stream" && (void_frame() || !void_frames().empty())) seen_timer_->start(150);
         if (marks_of_ && marks_->follows_view()) presets_->marks_redraw(*marks_of_);
     };
 }
@@ -259,6 +259,7 @@ void ExploreControls::wire_server() {
 void ExploreControls::wire_voids() {
     voids_->picked = [this] {
         answers_->show_void();
+        presets_->list_voids();
         frame_sync();
         if ((shown_ || previews_->map_preview()) && frame_->currentData().toString() == "void") schedule_render(0);
         if (const auto* p = presets_->preset(); p && !presets_->preset_applying() && voids_->picked_row() && (p->voids || p->follows)) presets_->preset_place();
@@ -266,9 +267,11 @@ void ExploreControls::wire_voids() {
     voids_->changed = [this] {
         ahead_->overlays_soon(2000);
         voids_redraw();
+        if ((shown_ || previews_->map_preview()) && vectors_->isChecked() && frame_->currentData().toString() == "voids") schedule_render(0);
         if (presets_->preset_waiting()) presets_->preset_place();
         else presets_->preset_soon();
         say_waits();
+        presets_->list_voids();
         v3d_->voids_changed();
         if (grid_->shown()) grid_->refresh();        // each panel's own voids (a catalogue arrived, or another look)
     };
@@ -374,6 +377,7 @@ void ExploreControls::wire_volume() {
         v.ellipsoids = voids_->ellipsoids();
         v.largest = voids_->largest();
         v.dashed = voids_->dashed();
+        v.ticked = voids_->ticked();
         v.picked = voids_->picked_row();
         return v;
     };
@@ -384,6 +388,10 @@ void ExploreControls::wire_volume() {
         return all;
     };
     v3d_->want_voids = [this](bool on) { voids_->want(on); };
+    v3d_->voids_wanted = [this] { return voids_->needed(VoidsPanel::solid); };
+    v3d_->voids_stopped = [this] { return voids_->stopped(); };
+    v3d_->find_voids = [this] { voids_->try_again(); };
+    voids_->about_one = [this] { return presets_->about_one(); };
     v3d_->ics = [this](const ex::OutputSet& o) {
         return std::pair{server_->chosen(o).second, ex::ic_search_roots(data_root_ ? data_root_() : std::string())};
     };
@@ -396,7 +404,10 @@ void ExploreControls::wire_volume() {
     };
     v3d_->void_text = [this](int64_t row, bool short_text) { return voids_->info(row, short_text); };
     v3d_->void_state = [this] { return voids_->state_text(); };
-    voids_->noted = [this] { v3d_->voids_noted(); };
+    voids_->noted = [this] {
+        presets_->list_voids();
+        v3d_->voids_noted();
+    };
     v3d_->save_options = [this] { return saver_->save_options(); };
     v3d_->map_left = [this] {
         answers_->answer_at("3d");

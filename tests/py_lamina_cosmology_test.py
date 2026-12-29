@@ -138,7 +138,7 @@ def flow(root, **more):
 def cluster(root):
     """the cluster preset: its picture's words, and the radius of the sphere drawn"""
     p = TMP / "shapes"
-    r = explored("volume", root, [{"op": "preset", "id": "cluster", "lo": [0, 0, 0], "hi": [BOX] * 3, "detail": 128, "voids": [], "shapes": str(p)}])
+    r = explored("volume", root, [{"op": "preset", "id": "cluster", "cluster": 1, "lo": [0, 0, 0], "hi": [BOX] * 3, "detail": 128, "voids": [], "shapes": str(p)}])
     if "window" not in r:
         return r, np.nan
     x = np.fromfile(f"{p}.corners", np.dtype([("x", "<f4", 3), ("n", "u1", 4), ("c", "u1", 4)]))["x"].astype(float)

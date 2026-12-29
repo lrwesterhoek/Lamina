@@ -272,7 +272,7 @@ std::string num(double v, int decimals) {
     return s;
 }
 
-std::string at_redshift(double z) { return "z = " + num(z); }
+std::string at_redshift(double z) { return ex::at_redshift(z); }
 
 std::array<std::string, 4> output_pieces(const ex::OutputSet& o) {
     std::string when;
@@ -741,16 +741,19 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     pad_->setSingleStep(0.05);
     pad_->setSuffix(" in");
     mrow->addWidget(pad_);
+    const int small = std::max(width_unit_->sizeHint().width(), pad_->sizeHint().width());      // (under each other)
+    width_unit_->setMinimumWidth(small), pad_->setMinimumWidth(small);
     form->addRow("Margins", mrow);
     font_scale_ = new QSpinBox;
     font_scale_->setRange(50, 300);
     font_scale_->setSingleStep(10);
     font_scale_->setSuffix(" %");
+    font_scale_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     form->addRow("Font size", font_scale_);
     serif_ = new QCheckBox("Serif text");
-    form->addRow(serif_);
+    form->addRow("", serif_);
     transparent_ = new QCheckBox("Transparent background");
-    form->addRow(transparent_);
+    form->addRow("", transparent_);
     left->addWidget(pic);
 
     // Colour bar and overlays
@@ -772,6 +775,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     flow_width_->setSingleStep(10);
     flow_width_->setSuffix(" %");
     flow_width_->setToolTip("Of the width on screen");
+    flow_width_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     ol->addRow("Flow line width", flow_width_);
     ol->addRow(voids_);
     ol->addRow(critical_);

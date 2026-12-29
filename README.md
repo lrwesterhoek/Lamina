@@ -101,6 +101,7 @@ and offers a demo run. [docs/launcher.md](docs/launcher.md) is its guide.
 | [docs/cluster.md](docs/cluster.md) | Slurm clusters (Snellius, Hábrók): setup with EESSI, job scripts, twins over several jobs |
 | [docs/launcher.md](docs/launcher.md) | The app: what each tab does, keys and mouse |
 | [docs/developing.md](docs/developing.md) | Tests, conventions, how to add a command, how Explore works and developer switches |
+| [docs/credits.md](docs/credits.md) | The people, programs, papers and data behind Lamina |
 | [CHANGES.md](CHANGES.md) | Which commit changed which results, and what to make again |
 
 ## Tests
@@ -115,7 +116,8 @@ tests/ci_suite.sh core        # every CPU suite, as CI runs it
 If you use Lamina, cite the methods you use: [Schaap & van de Weygaert (2000)][schaap2000] for DTFE,
 [Feldbrugge (2024)][feldbrugge2024] for PS-DTFE, [Powell & Abel (2015)][powell2015] for the exact cell averages,
 and the DTFE public software it builds on, [Cautun & van de Weygaert (2011)][cautun2011].
-[CITATION.cff](CITATION.cff) lists them with Lamina itself.
+[CITATION.cff](CITATION.cff) lists them with Lamina itself, and [docs/credits.md](docs/credits.md) names the work
+behind the other main methods.
 
 ## Contributors
 
@@ -124,6 +126,8 @@ and the DTFE public software it builds on, [Cautun & van de Weygaert (2011)][cau
 * **Rien van de Weygaert** (Kapteyn Astronomical Institute): discussions about the method and implementation.
 * **Luuk Westerhoek** (Kapteyn Astronomical Institute, University of Groningen): the phase-space DTFE, the exact
   and point evaluation methods, automatic memory management and the analysis pipeline.
+
+[docs/credits.md](docs/credits.md) names the main others whose ideas, programs and data Lamina uses.
 
 ## Licence
 

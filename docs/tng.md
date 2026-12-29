@@ -492,8 +492,8 @@ was stopped goes on from its restart file instead, see `--restart-minutes`):
 - Of the voids with the same heir, the one that brings it the most matter lives on (it grows or shrinks, by the comoving
   volume of the basin); the others merged into it. A void has collapsed (`crushed` in the table) when the density where its core went is no longer
   below the mean, or its core matter fills less volume than before.
-- The outputs are snapshot folders (`combined_NNN.hdf5` and a density grid of any size). TNG's own snapshots work as well
-  as a twin's: the particles are matched by ID, in any order in the files.
+- The outputs are snapshot folders with a density grid of any size, and `combined_NNN.hdf5` beside it or the snapshot the
+  grid was made from. TNG's own snapshots work as well as a twin's: the particles are matched by ID, in any order in the files.
 - `lamina fate` answers the same question for the void catalogue's spheres, which overlap at z = 0; the basins do not.
 - The table also has the age of the universe at each snapshot, the shares of the voids that merged or collapsed (all,
   and in bins of the void's size, of the density contrast around it at three smoothing lengths and of how much denser than

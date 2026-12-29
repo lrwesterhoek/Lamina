@@ -238,8 +238,8 @@ void MapPresets::add_grid_presets(std::vector<ViewPreset>& to) {
         for (size_t k = 0; k < c.size(); k++) {
             double d2 = 0;
             for (size_t a = 0; a < 3; a++) d2 += std::pow(from_to(at[a].to_number<double>(), c.centres[k][a], c.box, c.periodic), 2);
-            const double r = ex::presets::void_radius(c, int64_t(k));
-            if (d2 <= 0.25 * size * size && r > most) best = int64_t(k), most = r;
+            if (d2 > 0.25 * size * size) continue;
+            if (const double r = ex::presets::void_radius(c, int64_t(k)); r > most) best = int64_t(k), most = r;
         }
         return best;
     };
@@ -273,7 +273,7 @@ void MapPresets::add_grid_presets(std::vector<ViewPreset>& to) {
         const bool alone = run_of(c_.outputs_->list(), c_.current_).size() < 2;
         const auto other = [&](const auto& x) { return !c_.current_->sim.empty() && x.second->sim == c_.current_->sim && ex::output_moment(*x.second) != ex::output_moment(*c_.current_); };
         if (alone && std::none_of(c_.outputs_->list().begin(), c_.outputs_->list().end(), other)) return "needs another snapshot";
-        if (!tb::no_particles(c_.current_->file("density")->path).empty()) return "needs the particles beside the grids";
+        if (!tb::no_particles(c_.current_->file("density")->path).empty()) return "needs the snapshot's particles";
         return alone ? "needs another snapshot's particles" : "";
     };
     const auto time_rows = [this] {

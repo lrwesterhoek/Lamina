@@ -413,7 +413,7 @@ int dump_tabs(MainWindow& w, const std::string& path) {
             QThread::msleep(5);
         }
         RunPanel* p = w.panel();
-        check = json::object{{"status", p->status()->text().toStdString()},
+        check = json::object{{"status", p->status_text().toStdString()},
                              {"results", t->mem_results},
                              {"log", p->log()->toPlainText().toStdString()},
                              {"plan", t->pipe.plan},

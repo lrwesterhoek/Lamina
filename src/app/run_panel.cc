@@ -34,7 +34,6 @@
 #include <QTextCursor>
 #include <QTextBlock>
 #include <QTextDocument>
-#include <QTextDocumentFragment>
 #include <QThread>
 #include <QTimer>
 #include <QToolButton>
@@ -195,8 +194,7 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     mem_btn_->setToolTip("Predicts each snapshot's memory without running it");
     stop_btn_ = new QPushButton("Stop");
     stop_btn_->setEnabled(false);
-    status_ = new QLabel("Idle");
-    status_->setMinimumWidth(1);                                                      // (a long job's name does not widen the window)
+    status_ = new ElidedLabel("Idle", Qt::ElideRight, false);                         // (a long job's name does not widen the window)
     for (auto* b : {run_btn_, queue_btn_, mem_btn_, stop_btn_}) buttons->addWidget(b);
     buttons->addWidget(status_, 1);
     v->addLayout(buttons);
@@ -385,10 +383,7 @@ bool RunPanel::next_problem(bool first) {
     return true;
 }
 
-QString RunPanel::status_text() const {
-    const QString t = status_->text();
-    return Qt::mightBeRichText(t) ? QTextDocumentFragment::fromHtml(t).toPlainText() : t;
-}
+QString RunPanel::status_text() const { return status_->full_text(); }
 
 // beside the bar; without any it is as wide as the rest
 void RunPanel::show_words() {
@@ -401,7 +396,7 @@ void RunPanel::show_words() {
 void RunPanel::apply() {
     if (!run_) return;
     const auto& p = run_->panel();
-    status_->setText(qs(p.status));
+    status_->set_full_text(qs(p.status));
     show_words();
     const bool busy = running();
     run_btn_->setEnabled(!busy);
@@ -545,7 +540,7 @@ void RunPanel::finish_job() {
     const bool failed = !stopping && f.ok < f.steps;
     if (waiting() && !paused_ && (stopping || (failed && q_stop_on_fail_->isChecked()))) {
         pause_queue(false);
-        status_->setText(stopping ? "Stopped; the queue is paused" : qs("Queue paused: '" + title_ + "' failed"));
+        status_->set_full_text(stopping ? "Stopped; the queue is paused" : qs("Queue paused: '" + title_ + "' failed"));
         if (failed) notify("Queue paused", "'" + title_ + "' failed after " + f.took);
     } else {
         const bool goes_on = waiting() && !paused_;
@@ -558,8 +553,7 @@ void RunPanel::finish_job() {
             queue_ended("");
         }
     }
-    if (problems && status_->text() == qs(status))
-        status_->setText("<a href=\"problem\">" + qs(status).toHtmlEscaped() + "</a>");
+    if (problems && status_text() == qs(status)) status_->set_link("problem");
     run_btn_->setEnabled(true);
     stop_btn_->setEnabled(false);
     queue_buttons();
@@ -733,6 +727,7 @@ QWidget* RunPanel::build_queue_tab() {
     auto* v = new QVBoxLayout(w);
     q_list_ = new QListWidget;
     q_list_->setItemDelegate(new SignRows(q_list_));
+    say_empty(q_list_, "The queue is empty");
     connect(q_list_, &QListWidget::currentRowChanged, this, [this](int r) { show_queued(r); });
     v->addWidget(q_list_, 2);
     queue_timer_ = new QTimer(this);
@@ -843,7 +838,7 @@ int RunPanel::waiting() const {
 
 void RunPanel::say_paused() {
     const int n = waiting();
-    status_->setText("Queue paused" + (n ? QString(": %1 job%2 waiting").arg(n).arg(n == 1 ? "" : "s") : QString()));
+    status_->set_full_text("Queue paused" + (n ? QString(": %1 job%2 waiting").arg(n).arg(n == 1 ? "" : "s") : QString()));
 }
 
 void RunPanel::pause_queue(bool chosen) {
@@ -861,7 +856,7 @@ void RunPanel::resume_queue() {
     paused_ = false;
     queue_running_ = static_cast<bool>(current_job_);
     refresh_queue();
-    if (!running()) status_->setText("Idle");
+    if (!running()) status_->set_full_text("Idle");
     next_queued();
 }
 
@@ -871,10 +866,10 @@ void RunPanel::queue_ended(const std::string& single) {
         std::vector<jobqueue::QueuedJob> v;
         for (const auto& j : ran_) v.push_back(*j);
         const std::string counts = jobqueue::state_counts(v);
-        status_->setText(qs("Queue finished: " + counts));
+        status_->set_full_text(qs("Queue finished: " + counts));
         notify("Queue finished", counts);
     } else if (!single.empty()) {
-        status_->setText(qs(single));
+        status_->set_full_text(qs(single));
     }
     refresh_queue();
     if (on_state) on_state();
@@ -932,12 +927,12 @@ void RunPanel::take_turn(const QueuedPtr& q, const Turn& t) {
         std::string left;
         if (wait_eta)
             if (auto e = wait_eta(t.busy->pid); e && *e >= 0) left = ", ~" + times::duration(*e) + " left";
-        status_->setText(qs("Waiting for " + t.busy->name + " (pid " + std::to_string(t.busy->pid) + ")" + left));
+        status_->set_full_text(qs("Waiting for " + t.busy->name + " (pid " + std::to_string(t.busy->pid) + ")" + left));
         queue_timer_->start(wait_poll_ms);
         return;
     }
     if (t.counting) {
-        status_->setText(qs("Counting the snapshots of '" + q->title + "'…"));
+        status_->set_full_text(qs("Counting the snapshots of '" + q->title + "'…"));
         queue_timer_->start(100);
         return;
     }
@@ -961,7 +956,7 @@ void RunPanel::skip_queued(const QueuedPtr& q, const std::string& why, bool fail
         queue_ended(said);
     } else if (failed && q_stop_on_fail_->isChecked()) {
         pause_queue(false);
-        status_->setText(qs("Queue paused: " + said));
+        status_->set_full_text(qs("Queue paused: " + said));
         notify("Queue paused", said);
     } else {
         queue_timer_->start(0);
@@ -1004,7 +999,7 @@ void RunPanel::queue_buttons() {
 void RunPanel::show_queued(int row) {
     if (row < 0 || row >= int(queue_.size())) {
         looks_.drop("detail");
-        q_detail_->setPlainText(queue_.empty() ? "The queue is empty" : "");
+        q_detail_->setPlainText("");
         queue_buttons();
         return;
     }
@@ -1073,7 +1068,7 @@ void RunPanel::jobs_removed() {
     if (paused_ && !running()) {
         say_paused();
     } else if (!running() && (over || (queue_running_ && !waiting()))) {
-        status_->setText("Idle");
+        status_->set_full_text("Idle");
         next_queued();
     }
     if (over && on_state) on_state();

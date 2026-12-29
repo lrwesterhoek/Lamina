@@ -327,8 +327,7 @@ def t_app_windows():
     assert pr.returncode == 0, pr.stderr[-500:]
     tips = [tip for text, tip in json.loads(pr.stdout)[1]["status"] if text.endswith("ok, then failed")]
     assert len(tips) == 1 and re.match(r"A later run failed on .* \(Out of memory\)", tips[0]), tips
-    words.say("the Runs tab: the windows of its buttons",      # (a question's icon and Yes / No are the system's)
-              [x for d in json.loads(pr.stdout)[1:] for x in outline(d["dialog"]) if not re.match(r"text $|button &?(Yes|No)$", x)])
+    words.say("the Runs tab: the windows of its buttons", [x for d in json.loads(pr.stdout)[1:] for x in outline(d["dialog"])])
 
 
 def t_app_rows_again():

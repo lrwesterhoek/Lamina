@@ -47,11 +47,11 @@
   "density ρ/ρ̄ · run3d · z = 0.00 · 3D",
   "density ρ/ρ̄ · run3d · z = 0.00 · 3D · x = 25.78, y = 25.78, z = 25.78 Mpc"
  ],
- "3D view, the list of voids, its first line": [
-  "no voids: tick Voids under Overlays",
-  "finding the voids…",
-  "no voids of this size and depth",
-  "11 voids: choose one"
+ "3D view, the Void menu without a void": [
+  "Whole box / Find the voids",
+  "Whole box / Finding the voids…",
+  "Whole box / No voids of this size and depth",
+  "Whole box"
  ],
  "3D view, a first look": [
   "<b>velocity, norm</b> · 3D · <i>coarse preview</i> | Reading the grid: #%",
@@ -59,7 +59,7 @@
  ],
  "3D view, a preset's first picture": [
   "<b>Flow out of voids</b> · 3D | Reading the velocity…",
-  "<b>Flow out of voids</b> · 3D | The largest void"
+  "<b>Flow out of voids</b> · 3D | The 7 largest voids"
  ],
  "3D view, contour shells: the key's head": [
   "density: contours, ρ/ρ̄ =",

@@ -20,7 +20,6 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QMessageBox>
 #include <QPixmap>
 #include <QPointer>
 #include <QProcess>
@@ -55,6 +54,7 @@ FiguresTab::FiguresTab(QSettings* settings, QWidget* parent) : QWidget(parent), 
     connect(mode_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { reload(); });
     filter_ = new QLineEdit;
     filter_->setPlaceholderText("Filter");
+    filter_->setClearButtonEnabled(true);
     connect(filter_, &QLineEdit::textChanged, this, [this] { fill(std::move(figures_)); });
     top->addWidget(mode_);
     top->addWidget(filter_, 1);
@@ -68,6 +68,7 @@ FiguresTab::FiguresTab(QSettings* settings, QWidget* parent) : QWidget(parent), 
     connect(list_, &QListWidget::itemDoubleClicked, this, [this] { open_current(); });
     preview_ = new QLabel;
     preview_->setAlignment(Qt::AlignCenter);
+    preview_->setStyleSheet("color: gray");
     preview_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     preview_->setMinimumSize(200, 200);
     path_label_ = note();
@@ -88,6 +89,7 @@ FiguresTab::FiguresTab(QSettings* settings, QWidget* parent) : QWidget(parent), 
     export_all_btn_ = new QPushButton("Export all…");
     connect(export_all_btn_, &QPushButton::clicked, this, [this] { export_figures(true); });
     format_ = new QComboBox;
+    format_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);           // (not on to the end of its row, as a menu in a form)
     format_->addItems({"PNG", "PDF", "PNG and PDF"});
     btns->addWidget(export_btn_);
     btns->addWidget(export_all_btn_);
@@ -506,11 +508,10 @@ void FiguresTab::export_figures(bool all) {
                                                                                  : QString("Export %1 figures to a folder").arg(figs.size()), start);
     if (dir.isEmpty()) return;
     export_folder_.set(dir);
-    bool replace = false;
+    std::optional<bool> replace = false;
     if (!QDir(dir).isEmpty())
-        replace = QMessageBox::question(this, "Export figures", "Replace figures of the same name in this folder?",
-                                        QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
-    start_export(figs, dir.toStdString(), false, replace);
+        replace = question_or_cancel(this, "Export figures", "Replace figures of the same name in this folder?", "Replace", Return::no, "Leave them");
+    if (replace) start_export(figs, dir.toStdString(), false, *replace);
 }
 
 void FiguresTab::reveal_current() {

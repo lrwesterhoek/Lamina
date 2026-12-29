@@ -139,7 +139,7 @@ std::optional<MapRequest> MapsAhead::in_field(const MapRequest& q, const std::st
     g.contours = c_.contours_->isChecked() && ct::why_not(name, g.cmap, compared).empty();
     g.light = c_.colours_->lit(o, name, compared || c == ex::kVectors);
     const std::string of = g.arrows ? arrows_of(o, name) : "";
-    g.frame = of == "velocity" || of == "velocity_rho" ? c_.void_frame() : std::nullopt;
+    if (of == "velocity" || of == "velocity_rho") g.frame = c_.void_frame(), g.voids = c_.void_frames();
     class_look(g, compared);
     return g;
 }

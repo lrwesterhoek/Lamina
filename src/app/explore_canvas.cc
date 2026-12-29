@@ -143,17 +143,14 @@ int MapCanvas::fit_height() const {
     return std::max(minimumHeight(), int(std::ceil(t.height() + kMarginTop + g.bottom)));
 }
 
-QRect MapCanvas::source() const { return canvas_layout(geom(), w_, h_, axes_.aspect).src; }
-
 QRectF MapCanvas::target() const { return canvas_layout(geom(), w_, h_, axes_.aspect).t; }
 
 QRectF MapCanvas::full(const QRectF& t) const {
-    const QRect s = source();
-    const double sx = t.width() / s.width(), sy = t.height() / s.height();
-    return QRectF(t.left() - s.left() * sx, t.top() - s.top() * sy, w_ * sx, h_ * sy);
+    const double w = t.width() / (view_[2] - view_[0]), h = t.height() / (view_[3] - view_[1]);
+    return QRectF(t.left() - view_[0] * w, t.top() - view_[1] * h, w, h);
 }
 
-QSize MapCanvas::target_pixels() const { return canvas_layout(geom(), w_, h_, axes_.aspect).px; }
+QSize MapCanvas::target_pixels() const { return device_size(target(), devicePixelRatioF()); }
 
 std::optional<QPoint> MapCanvas::pixel(const QPointF& pos) const {
     if (w_ <= 0) return std::nullopt;
@@ -176,7 +173,7 @@ CanvasPlace MapCanvas::place() const {
     const CanvasLayout L = canvas_layout(geom(), w_, h_, axes_.aspect);
     CanvasPlace at;
     at.key = contour_key(geom(), w_, h_, axes_.aspect);
-    at.src = L.src, at.px = L.px;
+    at.src = L.src, at.on = L.on, at.px = L.px;
     at.over = ofull(L.t), at.ow = ow();
     at.view = view_;
     at.font = font();
@@ -227,7 +224,9 @@ void MapCanvas::paintEvent(QPaintEvent*) {
         lay(p, in_, at, made_, !many, lap);
     }
     if (on_target) on_target(t);
-    draw_arrow_key(p, t);                         // (over the flow lines and the voids)
+    // (the keys over the flow lines and the voids, and on the window itself: letters on a picture of the thread differ)
+    if (in_.flow && !made_.flow.pic.isNull()) paint_flow_key(p, *in_.flow, t);
+    draw_arrow_key(p, t);
     draw_mark_key(p, t);
     draw_void_mark(p, t);
     draw_links(p, t);
@@ -274,7 +273,7 @@ void MapCanvas::set_flow(std::shared_ptr<const FlowLayer> flow, bool own, const 
     // the same lines again (the slice moved: the last lines stay on screen while their own are made): the picture
     // already stroked is kept (65,536 particle paths take seconds to stroke)
     if (flow == in_.flow && own == in_.flow_own && part == in_.flow_in) return;
-    if (!flow || own != in_.flow_own) made_.flow = made_.flow_lines = Layer{};
+    if (!flow || own != in_.flow_own) made_.flow = Layer{};
     in_.flow = std::move(flow);
     in_.flow_own = own, in_.flow_in = part;
     flow_there_.reset();
@@ -370,9 +369,13 @@ QImage MapCanvas::picture() {
     return img;
 }
 
+std::array<double, 2> MapCanvas::view_sides(double w, double h) const {
+    const auto least = [this](int px) { return px > 0 ? std::min(1.0, double(kMinViewPx) / std::max(px, full_side_)) : 0.01; };
+    return {std::clamp(w, least(w_), 1.0), std::clamp(h, least(h_), 1.0)};
+}
+
 void MapCanvas::set_view(std::array<double, 4> v) {
-    const double w = std::clamp(v[2] - v[0], w_ > 0 ? std::min(1.0, double(kMinViewPx) / std::max(w_, full_side_)) : 0.01, 1.0);
-    const double h = std::clamp(v[3] - v[1], h_ > 0 ? std::min(1.0, double(kMinViewPx) / std::max(h_, full_side_)) : 0.01, 1.0);
+    const auto [w, h] = view_sides(v[2] - v[0], v[3] - v[1]);
     // (a narrower one is shown in the middle)
     const double x0 = std::clamp(v[0] - (w - (v[2] - v[0])) / 2, 0.0, 1.0 - w);
     const double y0 = std::clamp(v[1] - (h - (v[3] - v[1])) / 2, 0.0, 1.0 - h);
@@ -384,15 +387,22 @@ void MapCanvas::set_view(std::array<double, 4> v) {
 
 void MapCanvas::zoom_by(double factor, std::optional<QPointF> about) {
     if (w_ <= 0 || factor <= 0) return;
-    const QRectF t = target();
+    const QRectF t = target(), f = full(t);
     const QPointF c = about.value_or(t.center());
-    const QRectF f = full(t);
     const double fx = std::clamp((c.x() - f.left()) / f.width(), 0.0, 1.0);
     const double fy = std::clamp((c.y() - f.top()) / f.height(), 0.0, 1.0);
-    const double w = (view_[2] - view_[0]) / factor, h = (view_[3] - view_[1]) / factor;
-    // the point under 'about' stays put
-    const double ox = fx - (fx - view_[0]) / factor, oy = fy - (fy - view_[1]) / factor;
-    set_view({ox, oy, ox + w, oy + h});
+    // the part shown then, and its place on the canvas: another one than now where only one of its sides can still change
+    const auto [w, h] = view_sides((view_[2] - view_[0]) / factor, (view_[3] - view_[1]) / factor);
+    CanvasGeom g = geom();
+    g.view = {0, 0, w, h};
+    const QRectF then = canvas_layout(g, w_, h_, axes_.aspect).t;
+    const double x0 = fx - std::clamp((c.x() - then.left()) / then.width(), 0.0, 1.0) * w;
+    const double y0 = fy - std::clamp((c.y() - then.top()) / then.height(), 0.0, 1.0) * h;
+    set_view({x0, y0, x0 + w, y0 + h});
+}
+
+void MapCanvas::zoom_at(double factor, const QPointF& pointer) {
+    if (w_ > 0 && target().contains(pointer)) zoom_by(factor, pointer);
 }
 
 void MapCanvas::reset_view() { set_view({0, 0, 1, 1}); }
@@ -409,6 +419,15 @@ bool two_finger_scroll(const QWheelEvent& e) {      // (macOS gives a mouse's wh
            (e.phase() != Qt::NoScrollPhase || e.deviceType() == QInputDevice::DeviceType::TouchPad);
 }
 
+// (Qt hands a gesture to the widget under the pointer with its place in the WINDOW, unlike a mouse's events: only its place
+// on the screen can be used)
+std::optional<Pinch> pinch(const QEvent& e, const QWidget& on) {
+    if (e.type() != QEvent::NativeGesture) return std::nullopt;
+    const auto& g = static_cast<const QNativeGestureEvent&>(e);
+    if (g.gestureType() != Qt::ZoomNativeGesture) return std::nullopt;
+    return Pinch{1.0 + g.value(), on.mapFromGlobal(g.globalPosition())};
+}
+
 void MapCanvas::wheelEvent(QWheelEvent* e) {
     const QPoint px = e->pixelDelta(), ang = e->angleDelta();
     if (two_finger_scroll(*e)) {
@@ -416,18 +435,16 @@ void MapCanvas::wheelEvent(QWheelEvent* e) {
         const double dx = -px.x() / f.width(), dy = -px.y() / f.height();
         set_view({view_[0] + dx, view_[1] + dy, view_[2] + dx, view_[3] + dy});
     } else if (ang.y() != 0) {
-        zoom_by(std::pow(1.25, ang.y() / 120.0), e->position());
+        zoom_at(std::pow(1.25, ang.y() / 120.0), e->position());
     }
     e->accept();
 }
 
 bool MapCanvas::event(QEvent* e) {
-    if (e->type() == QEvent::NativeGesture) {
-        auto* g = static_cast<QNativeGestureEvent*>(e);
-        if (g->gestureType() == Qt::ZoomNativeGesture) {
-            zoom_by(1.0 + g->value(), g->position());
-            return true;
-        }
+    if (const auto p = pinch(*e, *this)) {
+        zoom_at(p->factor, p->at);
+        e->accept();
+        return true;
     }
     return QWidget::event(e);
 }

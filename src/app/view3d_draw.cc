@@ -235,6 +235,7 @@ void draw_void(QPainter& p, const Look3D& s, size_t k, const v3::Ellipse& e) {
     if (!(std::isfinite(hx) && std::isfinite(hy) && hx > 0) || x + hx < 0 || y + hy < 0 || x - hx > s.cam.width || y - hy > s.cam.height)
         return;
     const bool sel = s.selected && row == *s.selected, hov = s.hovered && row == *s.hovered;
+    if (v.quiet && !(sel || hov)) return;
     const bool dim = s.focus && !(sel || hov);
     const bool quiet = s.volume && !(sel || hov || dim);
     const QColor colour = sel ? kSelected3D : hov ? kHovered : dim ? kDim : quiet ? kQuiet : QColor("white");

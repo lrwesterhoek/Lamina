@@ -19,16 +19,45 @@ namespace lamina::explore::needs {
 
 namespace fs = std::filesystem;
 
+namespace {
+
+// another output of this one's run, whose voids can be followed once its particles are there
+bool same_run(const OutputSet& o, const Output& x) {
+    return o.redshift && o.box && !(o.sim.empty() && o.group.empty()) &&       // (files of one's own share a group, not a run)
+           x && x->root != o.root && output_group(*x) == output_group(o) && x->prefix == o.prefix && x->dim == 3 && x->wraps() && x->box &&
+           x->redshift && std::abs(x->length()[0] / o.length()[0] - 1) < 1e-5 && x->has("density");
+}
+bool has_particles(const OutputSet& o) { return tables::no_particles(o.file("density")->path).empty(); }
+
+}  // namespace
+
+std::string no_later(const Output& o, const std::vector<Output>& all) {
+    if (!o || !o->redshift) return "needs the redshift";
+    bool earlier = false, later = false;
+    for (const Output& x : all) {
+        if (!same_run(*o, x)) continue;
+        if (later_than(*x, *o)) {
+            if (has_particles(*x)) return "";
+            later = true;
+        } else if (later_than(*o, *x)) earlier = true;
+    }
+    return later ? "needs the later snapshot's particles" : earlier ? "last snapshot of the run, choose an earlier redshift"
+                 : *o->redshift < 0.005 ? "needs a future snapshot of this run" : "needs a later snapshot of this run";
+}
+
+std::string look_run(const Output& o, const std::vector<Output>& all) {
+    std::string there;
+    for (const Output& x : all)
+        if (o && same_run(*o, x) && has_particles(*x)) there += "|" + x->root;
+    return there;
+}
+
 std::vector<Output> run_of(const Output& o, const std::vector<Output>& all) {
     std::vector<Output> run;
     if (!o) return run;
     std::set<std::string> moments{output_moment(*o)};
-    if (o->redshift && o->box && !(o->sim.empty() && o->group.empty()))       // (files of one's own share a group, not a run)
-        for (const Output& x : all)
-            if (x && x->root != o->root && output_group(*x) == output_group(*o) && x->prefix == o->prefix && x->dim == 3 && x->wraps() && x->box &&
-                x->redshift && std::abs(x->length()[0] / o->length()[0] - 1) < 1e-5 && x->has("density") &&
-                tables::no_particles(x->file("density")->path).empty() && moments.insert(output_moment(*x)).second)
-                run.push_back(x);
+    for (const Output& x : all)
+        if (same_run(*o, x) && has_particles(*x) && moments.insert(output_moment(*x)).second) run.push_back(x);
     std::stable_sort(run.begin(), run.end(), [](const Output& a, const Output& b) { return *a->redshift < *b->redshift; });
     run.insert(run.begin(), o);
     return run;

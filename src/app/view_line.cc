@@ -49,7 +49,7 @@ protected:
     bool event(QEvent* e) override {
         if (e->type() == QEvent::ToolTip) {
             QTextDocument doc;
-            if (lay(doc)) QToolTip::showText(static_cast<QHelpEvent*>(e)->globalPos(), text(), this);
+            if (lay(doc)) QToolTip::showText(static_cast<QHelpEvent*>(e)->globalPos(), drawn(text()), this);
             else QToolTip::hideText();
             return true;
         }
@@ -60,7 +60,7 @@ private:
     bool lay(QTextDocument& doc) const {                   // true: cut
         doc.setDefaultFont(font());
         doc.setDocumentMargin(0);
-        doc.setHtml(text());
+        doc.setHtml(drawn(text()));
         doc.setTextWidth(width());
         const int lines = std::max(1, height() / fontMetrics().lineSpacing());
         const auto end_of_last = [&]() -> int {            // the last line's end (-1: all of it fits)

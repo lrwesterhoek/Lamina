@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <optional>
 #include <string>
 
 #include <QAbstractSpinBox>
@@ -78,11 +79,11 @@ bool in_sight(const QWidget* w, const QWidget* window) {
     return !r.isEmpty();
 }
 
-// a part of another control (a combo box's or a spin box's own field, a table's header, a scroll bar)
+// a part of another control (a combo box's or a spin box's own field, a field's clear button, a table's header, a scroll bar)
 bool part_of_another(const QWidget* w) {
     for (const QWidget* p = w->parentWidget(); p && !p->isWindow(); p = p->parentWidget())
         if (qobject_cast<const QComboBox*>(p) || qobject_cast<const QAbstractSpinBox*>(p) || qobject_cast<const QAbstractItemView*>(p) ||
-            qobject_cast<const QTabBar*>(p) || qobject_cast<const QPlainTextEdit*>(p))
+            qobject_cast<const QTabBar*>(p) || qobject_cast<const QPlainTextEdit*>(p) || qobject_cast<const QLineEdit*>(p))
             return true;
     return false;
 }
@@ -150,6 +151,18 @@ const QWidget* only_control(QLayoutItem* it) {          // a field: the control,
     return nullptr;
 }
 
+// whether a control of a form's row can be used; nothing: it has none
+std::optional<bool> usable(QLayoutItem* it) {
+    QWidget* w = it ? it->widget() : nullptr;
+    if (!it || (w && (w->isHidden() || qobject_cast<QLabel*>(w)))) return std::nullopt;
+    const QLayout* inside = w ? w->layout() : it->layout();
+    if (!inside) return w ? std::optional(w->isEnabled()) : std::nullopt;
+    std::optional<bool> any;
+    for (int i = 0; i < inside->count(); i++)
+        if (const auto one = usable(inside->itemAt(i))) any = any.value_or(false) || *one;
+    return any;
+}
+
 }  // namespace
 
 json::object widget_places(const QWidget* window) {
@@ -163,6 +176,16 @@ json::object widget_places(const QWidget* window) {
         if (const QString id = w->objectName(); !id.isEmpty() && !id.startsWith("qt_")) o["id"] = id.toStdString();
         if (!w->isEnabled()) o["off"] = true;
         if (cut(w)) o["cut"] = true;
+        if (auto* c = qobject_cast<const QComboBox*>(w); c && c->isEditable()) o["typed"] = true;
+        if (auto* b = qobject_cast<const QPushButton*>(w); b && (b->isDefault() || b->property(AppStyle::kMain).toBool())) o["main"] = true;
+        // ("menus": its cells hold some, which are higher than words)
+        if (auto* t = qobject_cast<const QTableView*>(w)) {
+            const bool any = t->model()->rowCount() > 0;
+            o["table"] = json::object{{"row", any ? t->rowHeight(0) : t->verticalHeader()->defaultSectionSize()}, {"striped", t->alternatingRowColors()},
+                                      {"menus", any && t->indexWidget(t->model()->index(0, 0))}};
+        } else if (auto* l = qobject_cast<const QListWidget*>(w); l && l->count() > 0) {
+            o["row"] = l->visualItemRect(l->item(0)).height();
+        }
         controls.push_back(o);
     }
     for (const QFormLayout* f : window->findChildren<QFormLayout*>()) {
@@ -174,10 +197,13 @@ json::object widget_places(const QWidget* window) {
             const QWidget *l = only_control(f->itemAt(i, QFormLayout::LabelRole)), *c = only_control(f->itemAt(i, QFormLayout::FieldRole));
             if (!l || !c) continue;
             const QRect a = placed(l, window), b = placed(c, window);
+            if (a.isEmpty()) continue;                                           // (left out: its text says nothing now)
             label = std::min(label, a.x()), right = std::max(right, b.right() + 1);
             const bool under = b.top() >= a.bottom();                            // (too wide to stand beside its label)
             if (!under) field = std::min(field, b.x());
             rows.push_back(json::object{{"text", text_of(l).toStdString()}, {"label", text_middle(l, a)}, {"field", text_middle(c, b)}, {"x", b.x()}, {"under", under}});
+            if (const auto can = usable(f->itemAt(i, QFormLayout::FieldRole)); can && qobject_cast<const QLabel*>(l))
+                rows.back().as_object()["off"] = json::array{!l->isEnabled(), !*can};       // (the label, its controls)
         }
         if (rows.empty()) continue;
         json::array in = around(home);

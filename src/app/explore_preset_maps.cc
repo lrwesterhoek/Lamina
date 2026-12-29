@@ -1,5 +1,5 @@
 // Explore's presets for the map (explore_presets_ui.h): two fields in one map (the colour one, the brightness the density's)
-// and the flow in and around one void.
+// and the flow out of the voids of a slice, or of one.
 #include "explore_presets_ui.h"
 
 #include <algorithm>
@@ -11,13 +11,16 @@
 #include <QComboBox>
 #include <QSpinBox>
 
+#include "../analysis/base/json_get.h"
 #include "../analysis/explore/explore_data.h"
 #include "../analysis/explore/explore_voids.h"
 #include "../analysis/explore/presets3d.h"
 #include "explore_answers.h"
+#include "explore_canvas.h"
 #include "explore_layers.h"
 #include "explore_tab.h"
 #include "explore_voids_ui.h"
+#include "explore_zoom_ui.h"
 
 namespace lamina::app {
 
@@ -25,8 +28,10 @@ namespace json = boost::json;
 namespace ex = lamina::explore;
 
 namespace {
-constexpr double kFlowReach = 2.0;               // the flow in a void: this many radii from its centre to the picture's edges
+constexpr double kFlowReach = 2.0;               // the flow out of one void: this many radii from its centre to the picture's edges
 constexpr int kFlowLines = 24;                   // ... the lines along a side of it
+constexpr int kSliceLines = 56;                  // ... of the whole slice
+constexpr double kSliceVoids = 24;               // the voids a slice cuts, about: the largest
 
 std::string without(const ex::OutputSet& o, const char* field, const char* why) {
     if (o.dim != 3) return "needs a 3D output";
@@ -36,7 +41,7 @@ std::string without(const ex::OutputSet& o, const char* field, const char* why) 
     return !has(field) ? why : !has("density") ? "needs the density" : "";
 }
 
-// the slice and the part of it shown before the flow in a void, and the slice it was shown in
+// the slice and the part of it shown before the flow out of a void, and the slice it was shown in
 struct Before {
     std::function<void(bool)> back;              // puts them back; with false the part alone
     bool placed = false;
@@ -45,20 +50,11 @@ struct Before {
 // a smoothing of one of the grid's cells, in Mpc as the box for it takes it
 double one_cell(const ex::OutputSet& o) { return std::max(0.01, std::round(100 * o.length()[0] / double(o.n)) / 100); }
 
-// the void whose flow is shown when none is chosen: the largest with the whole picture around it inside the box
-std::optional<int64_t> clear_void(const ex::OutputSet& o, const ex::VoidCatalogue& c, int axis) {
-    const auto rows = ex::presets::largest_voids(c, 24);
-    const auto lo = o.lo(), box = o.length();
-    for (const int64_t k : rows) {
-        const double reach = kFlowReach * ex::presets::void_radius(c, k);
-        const auto inside = [&](int a) {
-            const double at = c.centres[size_t(k)][size_t(a)] - lo[size_t(a)];
-            return at >= reach && at <= box[size_t(a)] - reach;
-        };
-        const auto rest = ex::rest_axes(axis);
-        if (inside(rest[0]) && inside(rest[1])) return k;
-    }
-    return rows.empty() ? std::nullopt : std::optional<int64_t>(rows.front());
+// the void here that the one kept in 'was' is, of another snapshot or the last session
+std::optional<int64_t> same_void(const ex::VoidCatalogue& c, const json::value* was) {
+    if (!was || !was->is_object()) return std::nullopt;
+    const json::array& at = was->as_object().at("at").as_array();
+    return ex::presets::void_at(c, {at[0].to_number<double>(), at[1].to_number<double>(), at[2].to_number<double>()}, jget::num(was->as_object(), "box", c.box));
 }
 
 // a sphere's circle in this slice, as the figure grid's pages draw their void on white: in fractions of the picture, on the
@@ -139,39 +135,56 @@ void MapPresets::add_map_presets(std::vector<ViewPreset>& all) {
         .leave = {},
     });
     auto before = std::make_shared<Before>();
-    // it was on when the last session ended: the void it showed then
-    const auto last = [this](const ex::VoidCatalogue& c) -> std::optional<int64_t> {
-        const json::value* v = preset_on_->restored ? preset_on_->set.if_contains("void") : nullptr;
-        if (!v || !v->is_object() || v->as_object().at("root") != json::value(c_.current_->root)) return std::nullopt;
-        const json::array& at = v->as_object().at("at").as_array();
-        for (size_t k = 0; k < c.size(); k++) {
-            double off = 0;
-            for (size_t a = 0; a < 3; a++) off = std::max(off, std::fabs(at[a].to_number<double>() - c.centres[k][a]));
-            if (off < 1e-6 * c.box) return int64_t(k);
-        }
-        return std::nullopt;
-    };
     all.push_back({
         .id = "void_flow",
-        .name = "Flow in a void",
+        .name = "Flow out of voids",
         .menu = "map",
         .voids = true,
+        .one_void = true,
         .needs = {"density", "velocity"},
         .why = [this] { return without(*c_.current_, "velocity", "needs the velocity"); },
         .settings = [this, before] {
             *before = {.back = c_.steps_->slice_kept()};
+            const bool one = c_.voids_->picked_row().has_value();
             return json::object{{"compare", ""}, {"~field", "density"}, {"~cmap", "gray_r"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.1},
-                                {"~smooth", one_cell(*c_.current_)}, {"~voids", false}, {"flow_mode", "stream"},
-                                {"~flow_colour", "speed"}, {"~flow_spread", "area"}, {"~flow_count", kFlowLines}, {"frame", "void"}};
+                                {"~smooth", one_cell(*c_.current_)}, {"~voids", !one}, {"flow_mode", "stream"},
+                                {"~flow_colour", "speed"}, {"~flow_spread", "area"}, {"~flow_count", one ? kFlowLines : kSliceLines},
+                                {"frame", one ? "void" : "voids"}};
         },
-        .place = [this, before, last]() -> ViewPreset::Placed {
+        .place = [this, before]() -> ViewPreset::Placed {
             const auto cat = c_.voids_->shown_catalogue();
-            const auto row = !cat ? std::nullopt : c_.voids_->picked_row() ? c_.voids_->picked_row() : last(*cat) ? last(*cat) : clear_void(*c_.current_, *cat, c_.axis_->currentIndex());
+            const bool whole = std::exchange(whole_slice_, false), one = preset_on_->set.contains("void");
+            const auto row = !cat || whole ? std::nullopt : c_.voids_->picked_row() ? c_.voids_->picked_row() : same_void(*cat, preset_on_->set.if_contains("void"));
             const double r = row ? ex::presets::void_radius(*cat, *row) : 0;
-            if (!(r > 0)) return "no voids here";
+            const auto frame = [this](const char* of, int lines) {
+                c_.set_value(c_.frame_, of);
+                preset_on_->set["frame"] = c_.value_of(c_.frame_);
+                preset_again("flow_count", lines);
+            };
+            if (!before->back) before->back = c_.steps_->slice_kept();           // (it was on when the last session ended)
+            if (!(r > 0)) {
+                c_.mark_sources_.erase("void_flow");
+                preset_on_->set.erase("void");
+                const double least = cat ? ex::presets::least_radius(*cat, kSliceVoids) : 0;
+                if (!std::isfinite(least)) return "no voids here";
+                preset_also("void_shape", "largest");
+                preset_also("void_rmin", least);
+                preset_also("void_rmax", 0.0);
+                preset_also("void_depth", 0.0);
+                preset_again("voids", true);
+                frame("voids", kSliceLines);
+                if (whole || one) {
+                    c_.steps_->map_whole();
+                    before->placed = true;
+                }
+                c_.voids_redraw();
+                return "";
+            }
             if (c_.voids_->picked_row() != row) c_.voids_->pick_row(*row);
             const auto& at = cat->centres[size_t(*row)];
-            preset_on_->set["void"] = json::object{{"at", json::array{at[0], at[1], at[2]}}, {"root", c_.current_->root}};
+            preset_on_->set["void"] = json::object{{"at", json::array{at[0], at[1], at[2]}}, {"box", cat->box}};
+            preset_again("voids", false);
+            frame("void", kFlowLines);
             c_.mark_sources_["void_flow"] = [this](const SliceGeom& g) -> std::optional<MarkLayer> {
                 const auto voids = c_.voids_->shown_catalogue();
                 const auto k = voids ? c_.voids_->picked_row() : std::nullopt;
@@ -185,7 +198,6 @@ void MapPresets::add_map_presets(std::vector<ViewPreset>& all) {
                 place_when_drawn_ = true;
                 return {"", true};
             }
-            if (!before->back) before->back = c_.steps_->slice_kept();           // (it was on when the last session ended)
             c_.answers_->void_window(from, to);
             before->placed = true;
             preset_on_->axis_set = c_.keep_axis_, preset_on_->as_set["axis"] = c_.axis_->currentIndex();      // (turned by hand: it goes along, and back)

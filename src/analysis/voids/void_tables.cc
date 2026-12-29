@@ -33,13 +33,6 @@ std::string file_of(const std::string& kind, const std::string& first, const std
            sha1_hex(key.data(), key.size()).substr(0, 16) + ".hdf5";
 }
 
-// the snapshot a grid's voids are followed with: tool_basins.cc's
-std::string particles_file(const std::string& density) {
-    const fs::path dir = fs::path(density).parent_path();
-    const std::string name = dir.filename().generic_string();
-    return name.rfind("snapdir_", 0) == 0 ? (dir / ("combined_" + name.substr(8) + ".hdf5")).generic_string() : "";
-}
-
 std::vector<std::array<double, 3>> points(const TableReader& t, const std::string& name) {
     const std::vector<double> x = t.f64(name);
     std::vector<std::array<double, 3>> p(x.size() / 3);
@@ -183,12 +176,21 @@ std::vector<std::string> fates_args(const std::vector<std::string>& densities, d
     return a;
 }
 
-std::string no_particles(const std::string& density) {
-    const std::string p = particles_file(density);
-    std::error_code ec;
-    if (!p.empty() && fs::is_regular_file(p, ec)) return "";
-    return "needs the particles beside the grids" + (p.empty() ? "" : " (" + fs::path(p).filename().generic_string() + ")");
+std::string particles_file(const std::string& density) {
+    return last_answer<std::string>("particles|" + density, [&]() -> std::string {
+        const fs::path dir = fs::path(density).parent_path();
+        const std::string name = dir.filename().generic_string();
+        if (name.rfind("snapdir_", 0) == 0)
+            if (const std::string beside = (dir / ("combined_" + name.substr(8) + ".hdf5")).generic_string(); file_stamp(beside).ok()) return beside;
+        const auto side = read_json_file(fs::path(density).replace_extension(".gui.json").generic_string());       // (a twin's or zoom's are in its output/ folder)
+        const auto* file = side && side->is_object() ? side->as_object().if_contains("input_file") : nullptr;
+        if (file && file->is_string())
+            if (const std::string made_from(file->as_string()); file_stamp(made_from).ok()) return made_from;
+        return "";
+    }, "");
 }
+
+std::string no_particles(const std::string& density) { return particles_file(density).empty() ? "needs the snapshot's particles" : ""; }
 
 std::shared_ptr<const Tree> read_tree(const std::string& file) { return through(g_trees, g_lock, file, tree_from); }
 std::shared_ptr<const Fates> read_fates(const std::string& file) { return through(g_fates, g_lock, file, fates_from); }

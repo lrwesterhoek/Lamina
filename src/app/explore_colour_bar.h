@@ -37,6 +37,7 @@ public:
     // the bar's ends in this widget's coordinates (the map's left and right edge below it); left > right: the
     // widget's own margins
     void set_span(double left, double right);
+    void set_whole(bool on) { whole_ = on, update(); }            // from edge to edge, whatever the span: under the 3D view
     QSize sizeHint() const override { return {400, 58}; }
 
 protected:
@@ -54,6 +55,7 @@ private:
     int64_t nodata_ = 0;
     std::vector<std::pair<double, QColor>> marks_;
     double span_l_ = 1, span_r_ = 0;
+    bool whole_ = false;
 };
 
 }  // namespace lamina::app

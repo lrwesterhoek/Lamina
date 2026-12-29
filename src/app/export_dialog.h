@@ -19,6 +19,7 @@
 #include <QSpinBox>
 
 #include "../analysis/base/util.h"
+#include "app_style.h"
 #include "job_tabs.h"
 #include "widgets.h"
 #include "wrap_row.h"
@@ -64,11 +65,12 @@ public:
         auto sync = [this, f, rows](int i) {
             for (const auto& row : rows) f->setRowVisible(row.second, i == 1);
             f->activate();                                   // (else the rows just hidden still hold the window's height)
-            resize(width(), sizeHint().height());
+            resize(width(), f->totalHeightForWidth(width()));
         };
         connect(as_, qOverload<int>(&QComboBox::currentIndexChanged), this, sync);
         sync(as_->currentIndex());
         auto* bb = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+        bb->setContentsMargins(0, sizes::kBetween - sizes::kRow, 0, 0);
         connect(bb, &QDialogButtonBox::accepted, this, &QDialog::accept);
         connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
         connect(this, &QDialog::accepted, this, [this] { remember(); });
@@ -78,7 +80,8 @@ public:
         name_->setObjectName("name");
         cpus_->setObjectName("cpus");
         grow_fields(this);
-        resize(520, sizeHint().height());
+        f->activate();
+        resize(520, f->totalHeightForWidth(520));
     }
 
     // export_script's options (nullopt: a bash script)

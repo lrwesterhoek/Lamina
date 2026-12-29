@@ -384,7 +384,8 @@ std::shared_ptr<FlowPanel::Job> FlowPanel::request() const {
     q.half_width = 0;                          // particles: half a cell of the output shown
     q.resolution = mode == "particles" || reso_->count() == 0 ? 0 : reso_->currentData().toLongLong();
     if (mode == "stream" && frame) q.frame = frame();
-    if (q.frame && geom_->seen)                // a void's own flow: the lines spread over the part of the slice on screen, and
+    if (mode == "stream" && voids) q.voids = voids();
+    if ((q.frame || !q.voids.empty()) && geom_->seen)      // a void's own flow: the lines spread over the part of the slice on screen, and
         for (size_t j = 0; j < 2; j++) {       // a little past its edges, where they would end just short of them
             const double from = geom_->seen->at(0)[j], to = geom_->seen->at(1)[j], past = 0.06 * (to - from);
             q.lo[j] = std::max(geom_->lo[j], from - past), q.hi[j] = std::min(geom_->hi[j], to + past);
@@ -406,7 +407,8 @@ std::shared_ptr<FlowPanel::Job> FlowPanel::request() const {
     j->place = fmt("%s|%s|%s|%d|%d,%d|%.9g,%.9g|%.9g,%.9g|%d|%lld", mode.c_str(), out_->root.c_str(), other.c_str(),
                    q.axis, q.rest[0], q.rest[1], q.lo[0], q.lo[1], q.hi[0], q.hi[1], q.count,
                    (long long)q.resolution);
-    const std::string in = !q.frame ? "" : fmt("|%.9g,%.9g,%.9g,%.9g", q.frame->centre[0], q.frame->centre[1], q.frame->centre[2], q.frame->radius);
+    std::string in = !q.frame ? "" : fmt("|%.9g,%.9g,%.9g,%.9g", q.frame->centre[0], q.frame->centre[1], q.frame->centre[2], q.frame->radius);
+    if (!q.voids.empty()) in += "|" + q.voids.key();
     j->place += "|" + q.seeding + in + files;
     j->key = j->place + fmt("|%.9f", q.position);
     j->kind = fmt("%s|%s|%s|%d|%d,%d|%d|%lld", mode.c_str(), out_->root.c_str(), other.c_str(), q.axis, q.rest[0],
@@ -578,12 +580,14 @@ std::string FlowPanel::title_words() const {
                     : r.mode == "streak"    ? "streaklines"
                     : r.mode == "particles" ? "particle paths"
                                             : r.mode;
-    if (r.mode != "stream" && r.z.size() == 2 && r.z[0] && r.z[1])
-        w += " " + save::at_redshift(*r.z[0]) + "–" + save::num(*r.z[1]);
+    if (r.mode != "stream" && r.z.size() == 2 && r.z[0] && r.z[1]) {
+        const std::string from = save::at_redshift(*r.z[0]), to = save::at_redshift(*r.z[1]);
+        w += " " + from + "–" + (to.starts_with("a") ? to : save::num(*r.z[1]));          // (after today by the scale factor)
+    }
     const int64_t at = res_job_ ? res_job_->req.resolution : 0;
     if (r.mode != "particles" && at > fl::settings().flow_n)
         w += fmt(" (%lld³ flow)", (long long)fl::flow_level(res_job_->req.output->n, at));
-    if (r.motion) w += " in the void's frame";
+    if (r.motion || r.own_frames) w += r.motion ? " in the void's frame" : " in each void's frame";
     return w;
 }
 
@@ -662,7 +666,7 @@ std::shared_ptr<const FlowLayer> flow_layer(const fl::Result& r, const fl::Reque
         }
     }
     if (lut) L.key_lut = *lut;
-    if (lut && r.motion) L.key_label += " in the void's frame";
+    if (lut && (r.motion || r.own_frames)) L.key_label += r.motion ? " in the void's frame" : " in each void's frame";
     if (r.motion) L.width = 1.6;                                // (one void's flow: few lines, on a map magnified)
     double a0 = 0.85, a1 = 0.85;
     if (when) a0 = a1 = 0.85;                                   // (the colour tells the time, not a fading line)
@@ -738,6 +742,7 @@ json::object FlowPanel::dump() const {
     d["spread_enabled"] = spread_->isEnabled();
     d["spread_shown"] = form_->isRowVisible(spread_row_);
     d["note"] = ss(note_->text());
+    if (res_) d["own_frames"] = res_->own_frames;
     if (res_ && res_->motion) d["motion"] = json::array{(*res_->motion)[0], (*res_->motion)[1], (*res_->motion)[2]};
     d["busy"] = busy();
     d["key"] = key_;

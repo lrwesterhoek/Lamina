@@ -184,6 +184,15 @@ void ZoomSteps::go_step(int k) {
     show_step();
 }
 
+void ZoomSteps::map_whole() {
+    if (picture() == Picture::map) return whole_slice();
+    drop_kept_zoom();
+    if (!c_.zoom_->carrying()) c_.zoom_->cancel();     // (it would bring its window back)
+    c_.zoom_->set_at(0), c_.zoom_->show(nullptr);
+    carry_view_ = std::array<double, 4>{0, 0, 1, 1};
+    sync_line();
+}
+
 bool ZoomSteps::can_step_zoom(int delta) const {
     if (picture() == Picture::grid) return on_grid_steps() && grid_steps_.at + delta >= 0 && grid_steps_.at + delta <= int(grid_steps_.steps.size());
     const int k = c_.zoom_->at() + delta;

@@ -35,6 +35,7 @@ class QToolButton;
 namespace lamina::app {
 
 namespace json = boost::json;
+class ElidedLabel;                                        // (widgets.h)
 
 std::vector<std::string> notify_command(const std::string& title, const std::string& text);
 std::vector<int64_t> process_tree(int64_t pid);            // pid and every process below it
@@ -101,8 +102,8 @@ public:
     QPlainTextEdit* log() const { return log_; }
     void show_log();
     void copy_log();
-    QLabel* status() const { return status_; }
-    QString status_text() const;                                      // (without its link)
+    ElidedLabel* status() const { return status_; }
+    QString status_text() const;                                      // (all of it)
     QLabel* snap_label() const { return snap_label_; }
     QProgressBar* bar() const { return bar_; }
     QLabel* clock() const { return clock_; }
@@ -185,7 +186,8 @@ private:
     QPlainTextEdit* cmd_view_;
     QPushButton *copy_btn_, *export_btn_;
     QToolButton* open_log_;
-    QLabel *estimate_, *status_, *snap_label_, *count_, *clock_, *find_count_;
+    QLabel *estimate_, *snap_label_, *count_, *clock_, *find_count_;
+    ElidedLabel* status_;
     QPushButton *run_btn_, *queue_btn_, *mem_btn_, *stop_btn_;
     QProgressBar* bar_;
     Banner failure_, next_;

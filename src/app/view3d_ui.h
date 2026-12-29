@@ -1,7 +1,7 @@
 // The Explore tab's 3D view: the box turned in 3D -- the map's field as a translucent volume
 // (ray-marched: on the GPU through volume_rhi, else volume3d's raymarch_cpu, the same picture) or on three orthogonal
 // planes, the voids at their true size, the box's edges, an axis triad and a scale bar. The mouse turns (left drag),
-// moves (right or middle drag, shift) and zooms (wheel) it. The pictures are drawn on another thread
+// moves (right or middle drag, shift) and zooms (wheel, pinch) it. The pictures are drawn on another thread
 // (view3d_painter.h): the widget shows the last one until the next is ready, and adds the texts.
 #pragma once
 
@@ -80,8 +80,10 @@ public:
     void fit();
     void fit(const v3::V3& lo, const v3::V3& hi);
     void reset_view();
-    void fly_to(const v3::V3& lo, const v3::V3& hi, int ms = 320);
+    static constexpr int kFlight = 320;      // ms
+    void fly_to(const v3::V3& lo, const v3::V3& hi, int ms = kFlight);
     std::optional<int> sphere_at(double x, double y) const;
+    const auto& outlines() const { return frame_.placed.outlines; }        // where the mouse finds them
     struct PlanePoint {
         int axis = 0;
         v3::V3 xyz{0, 0, 0};
@@ -118,6 +120,7 @@ private:
     void make_table();
     void moved();
     void interacting();
+    void zoom_at(double factor, const QPointF& pointer);     // what is under the pointer comes nearer; beside the box: nothing
     double ratio() const;
     double sharp_ratio() const;
     std::string view_key() const;

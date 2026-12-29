@@ -3,7 +3,6 @@
 
 #include <QFontMetrics>
 #include <QMouseEvent>
-#include <QNativeGestureEvent>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -14,6 +13,7 @@
 #include "../analysis/explore/explore_view.h"
 #include "explore_canvas.h"
 #include "quiet_work.h"
+#include "text.h"
 
 namespace lamina::app {
 
@@ -23,6 +23,7 @@ namespace {
 const QColor kAxis[3] = {QColor(235, 95, 85), QColor(110, 205, 105), QColor(95, 150, 245)};
 constexpr double kSharpCellPx = 3.0;         // the settled picture: no finer than this many device pixels a cell
 constexpr double kSharpSavePx = 4500;        // a saved preset: drawn at up to twice its pixels, no larger than this
+constexpr double kFarthest = 4;              // zooming out ends with the box this many times smaller than fitted: large enough to point at
 }  // namespace
 
 bool Transfer3D::operator==(const Transfer3D& o) const {
@@ -416,7 +417,7 @@ void View3D::Texts::shells(QPainter& p) const {
     double x = 14.0;
     const double y = 12.0;
     p.setPen(QColor(225, 225, 230));
-    p.drawText(QRectF(x, y, fm.horizontalAdvance(key->head) + 2, h), Qt::AlignLeft | Qt::AlignVCenter, key->head);
+    p.drawText(QRectF(x, y, fm.horizontalAdvance(key->head) + 2, h), Qt::AlignLeft | Qt::AlignVCenter, lamina::app::drawn(key->head));
     x += fm.horizontalAdvance(key->head) + 10;
     for (size_t i = 0; i < key->items.size(); i++) {
         const auto& [colour, text] = key->items[i];
@@ -527,24 +528,29 @@ void View3D::wheelEvent(QWheelEvent* e) {            // (the map's gestures)
         cam.pan(e->pixelDelta().x(), e->pixelDelta().y());
         interacting();
     } else if (steps != 0) {
-        sized();
-        cam.zoom(std::pow(2.0, steps / 4.0), e->position().x(), e->position().y());
-        interacting();
+        zoom_at(std::pow(2.0, steps / 4.0), e->position());
     }
     e->accept();
 }
 
+void View3D::zoom_at(double factor, const QPointF& pointer) {
+    sized();
+    if (factor <= 0 || !cam.on_bounds(pointer.x(), pointer.y())) return;
+    if (factor < 1 && has_window_) {
+        v3::Camera fitted = cam;
+        fitted.fit(lo_, hi_);
+        factor = std::max(factor, std::min(1.0, fitted.scale / kFarthest / cam.scale));
+    }
+    if (factor == 1) return;
+    cam.zoom(factor, pointer.x(), pointer.y());
+    interacting();
+}
+
 bool View3D::event(QEvent* e) {
-    if (e->type() == QEvent::NativeGesture) {
-        auto* g = static_cast<QNativeGestureEvent*>(e);
-        if (g->gestureType() == Qt::ZoomNativeGesture) {
-            if (const double factor = 1.0 + g->value(); factor > 0) {
-                sized();
-                cam.zoom(factor, g->position().x(), g->position().y());
-                interacting();
-            }
-            return true;
-        }
+    if (const auto p = pinch(*e, *this)) {
+        zoom_at(p->factor, p->at);
+        e->accept();
+        return true;
     }
     return QWidget::event(e);
 }

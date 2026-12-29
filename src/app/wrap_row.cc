@@ -7,6 +7,7 @@
 
 #include <QApplication>
 #include <QBoxLayout>
+#include <QComboBox>
 #include <QGroupBox>
 #include <QLabel>
 #include <QListWidget>
@@ -47,6 +48,41 @@ void grey_with(QWidget* w, QWidget* control) {
     with->follow();
 }
 
+namespace {
+// the controls that a row shows, without its texts
+void controls_of(const QLayoutItem* it, std::vector<QWidget*>& out) {
+    QWidget* w = it ? const_cast<QLayoutItem*>(it)->widget() : nullptr;
+    if (qobject_cast<QLabel*>(w) || (w && w->isHidden())) return;
+    const QLayout* inside = w ? w->layout() : it ? const_cast<QLayoutItem*>(it)->layout() : nullptr;
+    if (w && !inside) out.push_back(w);
+    for (int i = 0; inside && i < inside->count(); i++) controls_of(inside->itemAt(i), out);
+}
+
+// a form's label: greyed while no control of its row can be used (the whole page greyed is another matter)
+struct RowLabel : QObject {
+    QLabel* label;
+    std::vector<QPointer<QWidget>> controls;
+    explicit RowLabel(QLabel* l) : QObject(l), label(l) { l->installEventFilter(this); }
+    void of(const QLayoutItem* row) {
+        std::vector<QWidget*> now;
+        controls_of(row, now);
+        if (std::equal(now.begin(), now.end(), controls.begin(), controls.end())) return;
+        controls.assign(now.begin(), now.end());
+        for (QWidget* w : now) w->installEventFilter(this);
+        follow();
+    }
+    void follow() const {
+        const QWidget* page = label->parentWidget();
+        const auto can = [&](const QPointer<QWidget>& w) { return w && page && w->isEnabledTo(page); };
+        label->setEnabled(controls.empty() || std::any_of(controls.begin(), controls.end(), can));
+    }
+    bool eventFilter(QObject*, QEvent* e) override {
+        if (e->type() == QEvent::EnabledChange) follow();
+        return false;
+    }
+};
+}  // namespace
+
 // ---------------------------------------------------------------- WrapRow
 WrapRow::WrapRow(QWidget* parent) : QLayout(parent) { setContentsMargins(0, 0, 0, 0); }
 
@@ -79,6 +115,12 @@ QLayoutItem* WrapRow::takeAt(int i) {
 
 int WrapRow::gap(const Cell& next, Qt::Orientation o) const { return o == Qt::Horizontal ? sizes::kBeside + next.before : sizes::kRow; }
 
+// a menu goes on to the end of its line, as in the rows of one control (but for one of a fixed width, or to type a number into)
+bool WrapRow::fills(const Cell& c) {
+    const auto* menu = qobject_cast<const QComboBox*>(c.item->widget());
+    return menu && !menu->isEditable() && menu->sizePolicy().horizontalPolicy() != QSizePolicy::Fixed;
+}
+
 int WrapRow::wanted(const Cell& c) const {
     const int least = c.item->minimumSize().width();
     return c.stretch > 0 ? least : std::max(least, std::min(c.item->sizeHint().width(), c.item->maximumSize().width()));
@@ -88,36 +130,67 @@ int WrapRow::arrange(const QRect& rect, bool place, int* first) const {
     const QMargins m = contentsMargins();
     const QRect r = rect.marginsRemoved(m);
     std::vector<const Cell*> on;                     // the cells shown (a hidden control takes no room, nor does an empty text)
+    std::vector<bool> tied;                          // kept with the next one shown
     for (const Cell& c : cells_)
-        if (takes_room(c.item)) on.push_back(&c);
-        else if (place && says_nothing(c.item)) c.item->setGeometry(QRect(r.topLeft(), QSize(0, 0)));
+        if (takes_room(c.item)) {
+            on.push_back(&c), tied.push_back(c.joined);
+        } else {
+            if (!tied.empty()) tied.back() = tied.back() && c.joined;
+            if (place && says_nothing(c.item)) c.item->setGeometry(QRect(r.topLeft(), QSize(0, 0)));
+        }
+    // the lines: groups of joined cells while they fit (one group at least)
+    struct Line {
+        size_t from, end;
+        int used;
+    };
+    std::vector<Line> lines;
+    // the controls of lines that start with a label stand under each other, but for a line without the room for it: the longest label
+    // makes the lines anew
+    const auto named = [&](size_t i) { return tied[i] && qobject_cast<QLabel*>(on[i]->item->widget()); };
+    int first_label = 0;
+    for (bool again = true; again;) {
+        lines.clear();
+        for (size_t i = 0; i < on.size(); i = lines.back().end) {
+            Line l{i, i, 0};
+            int shift = named(i) ? std::max(0, first_label - wanted(*on[i])) : 0;
+            while (l.end < on.size()) {
+                size_t k = l.end;
+                int w = l.used;
+                for (bool more = true; more && k < on.size(); k++) {
+                    w += (k > i ? gap(*on[k], Qt::Horizontal) : 0) + wanted(*on[k]);
+                    more = tied[k];
+                }
+                if (l.end > i && w + shift > r.width()) break;
+                if (l.end == i && w + shift > r.width()) shift = 0;
+                l.used = w, l.end = k;
+            }
+            lines.push_back(l);
+        }
+        int longest = first_label;
+        for (const Line& l : lines)
+            if (named(l.from)) longest = std::max(longest, wanted(*on[l.from]));
+        again = longest > first_label, first_label = longest;
+    }
     int y = r.y();
-    for (size_t i = 0; i < on.size();) {
-        // a line: groups of joined cells while they fit (one group at least)
-        size_t end = i;
-        int used = 0;
-        while (end < on.size()) {
-            size_t k = end;
-            int w = used;
-            for (bool more = true; more && k < on.size(); k++) {
-                w += (k > i ? gap(*on[k], Qt::Horizontal) : 0) + wanted(*on[k]);
-                more = on[k]->joined;
-            }
-            if (end > i && w > r.width()) break;
-            used = w, end = k;
-        }
-        int stretch = 0;
-        for (size_t k = i; k < end; k++) stretch += on[k]->stretch;
-        int spare = r.width() - used;                // to the stretched cells; missing (one group too wide): off its cells
+    for (auto [i, end, used] : lines) {
+        const int own = wanted(*on[i]), label = named(i) && used + first_label - own <= r.width() ? first_label : own;
+        used += label - own;
+        int spare = r.width() - used;                // to the stretched cells, what they can't take to the menus; missing (one group too wide): off its cells
         std::vector<int> width(end - i);
-        for (size_t k = i; k < end; k++) {
-            int& w = width[k - i];
-            w = wanted(*on[k]);
-            if (spare > 0 && on[k]->stretch > 0) {
-                const int more = std::min(spare * on[k]->stretch / stretch, on[k]->item->maximumSize().width() - w);
-                w += std::max(0, more);
+        for (size_t k = i; k < end; k++) width[k - i] = k == i ? label : wanted(*on[k]);
+        const auto share = [&](auto part) {          // (up to the last point: the ends of lines are under each other)
+            int all = 0, seen = 0;
+            const int over = std::max(0, spare);
+            for (size_t k = i; k < end; k++) all += part(*on[k]);
+            for (size_t k = i; k < end; k++) {
+                const int from = seen, to = seen += part(*on[k]);
+                if (from == to) continue;
+                const int more = std::clamp(on[k]->item->maximumSize().width() - width[k - i], 0, over * to / all - over * from / all);
+                width[k - i] += more, spare -= more;
             }
-        }
+        };
+        share([](const Cell& c) { return c.stretch; });
+        share([](const Cell& c) { return int(c.stretch <= 0 && fills(c)); });
         for (size_t k = end; spare < 0 && k-- > i;) {
             const int less = std::min(-spare, std::max(0, width[k - i] - on[k]->item->minimumSize().width()));
             width[k - i] -= less, spare += less;
@@ -143,7 +216,6 @@ int WrapRow::arrange(const QRect& rect, bool place, int* first) const {
         }
         y += h;
         if (end < on.size()) y += gap(*on[end], Qt::Vertical);
-        i = end;
     }
     return y - r.y() + m.top() + m.bottom();
 }
@@ -178,14 +250,17 @@ QSize WrapRow::sizeHint() const {                    // all on one line
 QSize WrapRow::minimumSize() const {                 // the widest group of joined cells
     const QMargins m = contentsMargins();
     int widest = 0, w = 0, h = 0;
-    const Cell* last = nullptr;
+    bool tied = false;
     for (const Cell& c : cells_) {
-        if (!takes_room(c.item)) continue;
+        if (!takes_room(c.item)) {
+            tied = tied && c.joined;
+            continue;
+        }
         const QSize s = c.item->minimumSize();
-        w = last && last->joined ? w + gap(c, Qt::Horizontal) + s.width() : s.width();
+        w = tied ? w + gap(c, Qt::Horizontal) + s.width() : s.width();
         widest = std::max(widest, w);
         h = std::max(h, s.height());
-        last = &c;
+        tied = c.joined;
     }
     return QSize(widest + m.left() + m.right(), h + m.top() + m.bottom());
 }
@@ -195,7 +270,7 @@ int first_line(QLayoutItem* row, int width) {
     if (!row || row->isEmpty()) return 0;
     if (QWidget* w = row->widget()) {
         if (const auto* text = qobject_cast<const QLabel*>(w)) return text->wordWrap() ? text->fontMetrics().height() : text->sizeHint().height();
-        if (const auto* list = qobject_cast<const QListWidget*>(w); list && list->count() > 0) return 2 * list->frameWidth() + list->sizeHintForRow(0);
+        if (const auto* list = qobject_cast<const QListWidget*>(w)) return 2 * list->frameWidth() + (list->count() ? list->sizeHintForRow(0) : AppStyle::row_height(list->fontMetrics()));
         if (w->layout() && !qobject_cast<QGroupBox*>(w)) return w->layout()->contentsMargins().top() + first_line(w->layout(), width);
         return row->sizeHint().height();
     }
@@ -236,6 +311,12 @@ int FormLayout::column() const {
     return AppStyle::label_width(letters()) + sizes::kInside * (1 - boxes);
 }
 
+// a label beside a text that says nothing now, or a control that is hidden
+bool FormLayout::lone_label(int row) const {
+    const QLayoutItem *label = itemAt(row, LabelRole), *field = itemAt(row, FieldRole);
+    return label && field && !takes_room(field) && qobject_cast<QLabel*>(const_cast<QLayoutItem*>(label)->widget());
+}
+
 std::vector<FormLayout::Row> FormLayout::rows() const {
     std::vector<Row> out;
     for (int i = 0; i < rowCount(); i++) {
@@ -246,8 +327,15 @@ std::vector<FormLayout::Row> FormLayout::rows() const {
         };
         const bool whole = itemAt(i, SpanningRole);
         Row r{shown(LabelRole), shown(whole ? SpanningRole : FieldRole), whole};
-        if (!r.label && !r.field) continue;
-        if (auto* text = r.label ? qobject_cast<QLabel*>(r.label->widget()) : nullptr; text && !text->wordWrap()) text->setWordWrap(true);
+        if ((!r.label && !r.field) || lone_label(i)) continue;
+        if (auto* text = r.label ? qobject_cast<QLabel*>(r.label->widget()) : nullptr) {
+            if (!text->wordWrap()) text->setWordWrap(true);
+            if (r.field) {
+                auto* with = text->findChild<QObject*>("row_label", Qt::FindDirectChildrenOnly);
+                if (!with) with = new RowLabel(text), with->setObjectName("row_label");
+                static_cast<RowLabel*>(with)->of(r.field);
+            }
+        }
         out.push_back(r);
     }
     return out;
@@ -265,9 +353,11 @@ int FormLayout::arrange(const QRect& rect, bool place) const {
     const auto all = rows();
     const int bend = int(std::count_if(all.begin(), all.end(), [](const Row& row) { return bends(row.field); }));
     const int more = place && bend ? (rect.height() - heightForWidth(rect.width())) / bend : 0;      // for each of these
-    if (place)                                       // (a text that says nothing now takes no room: rows())
-        for (int i = 0; i < count(); i++)
-            if (says_nothing(itemAt(i))) itemAt(i)->setGeometry(QRect(r.topLeft(), QSize(0, 0)));
+    const auto away = [&](QLayoutItem* it) { it->setGeometry(QRect(r.topLeft(), QSize(0, 0))); };
+    for (int i = 0; place && i < count(); i++)       // (a text that says nothing now takes no room: rows())
+        if (says_nothing(itemAt(i))) away(itemAt(i));
+    for (int i = 0; place && i < rowCount(); i++)
+        if (isRowVisible(i) && lone_label(i)) away(itemAt(i, LabelRole));
     const auto put = [&](QLayoutItem* it, int x, int top, int width, bool grows, int taller = 0) {
         const int wide = std::min({width, it->maximumSize().width(), grows ? width : std::max(it->sizeHint().width(), it->minimumSize().width())});
         int high = it->hasHeightForWidth() ? it->heightForWidth(wide) : it->sizeHint().height();
@@ -277,13 +367,15 @@ int FormLayout::arrange(const QRect& rect, bool place) const {
     };
     for (size_t i = 0; i < all.size(); i++) {
         const Row& row = all[i];
-        if (i) y += gap;
+        const QWidget* w = row.field ? row.field->widget() : nullptr;
+        if (i) y += qobject_cast<const QGroupBox*>(w) && !dynamic_cast<const Collapsible*>(w) ? sizes::kBetween : gap;      // (a titled box in a form)
         int high = 0;
         const bool under = row.label && row.field && rowWrapPolicy() != DontWrapRows && beside + row.field->minimumSize().width() > r.width();
         if (row.label) {
-            // (as if a control stood beside it)
-            const int room = row.field && !under ? column : r.width(), of = first_line(row.label, room);
-            high = std::max(line, (line - of) / 2 + put(row.label, 0, y + (line - of) / 2, room, true));
+            // (as if a control stood beside it; a list's first row, in its frame, is a little higher than one)
+            const int room = row.field && !under ? column : r.width(), of = first_line(row.label, room), first = row.field && !under ? first_line(row.field, r.width() - beside) : 0;
+            const int down = ((first > line && first < line + sizes::kInside ? first : line) - of) / 2;
+            high = std::max(line, down + put(row.label, 0, y + down, room, true));
             if (under) y += high + gap / 2, high = 0;
         }
         if (row.field) {
@@ -291,7 +383,8 @@ int FormLayout::arrange(const QRect& rect, bool place) const {
             const auto growth = fieldGrowthPolicy();
             const bool grows = row.whole || (growth == AllNonFixedFieldsGrow && !(row.field->widget() && row.field->widget()->sizePolicy().horizontalPolicy() == QSizePolicy::Fixed)) ||
                                (growth == ExpandingFieldsGrow && (row.field->expandingDirections() & Qt::Horizontal));
-            const int down = row.label && !under ? std::max(0, (line - first_line(row.field, r.width() - x)) / 2) : 0;
+            const bool tick = !row.label && (qobject_cast<QCheckBox*>(row.field->widget()) || qobject_cast<QRadioButton*>(row.field->widget()));      // (as high as the other rows)
+            const int down = tick || (row.label && !under) ? std::max(0, (line - first_line(row.field, r.width() - x)) / 2) : 0;
             high = std::max(high, 2 * down + put(row.field, x, y + down, std::max(0, r.width() - x), grows, bends(row.field) ? more : 0));
         }
         y += high;
@@ -410,7 +503,7 @@ void WrapText<Button>::paintEvent(QPaintEvent* e) {
     box.rect = QRect(0, top, this->width(), line);
     p.drawControl(kIsRadio<Button> ? QStyle::CE_RadioButton : QStyle::CE_CheckBox, box);
     this->style()->drawItemText(&p, QRect(left, top + (line - first) / 2, this->width() - left, text), kTextFlags,
-                                box.palette, this->isEnabled(), this->text(), this->foregroundRole());
+                                AppStyle::letters(box.palette), this->isEnabled(), this->text(), QPalette::WindowText);
 }
 
 template class WrapText<QCheckBox>;

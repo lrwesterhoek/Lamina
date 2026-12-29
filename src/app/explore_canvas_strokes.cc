@@ -34,28 +34,37 @@ namespace lamina::app {
 
 namespace ex = lamina::explore;
 
+constexpr double kRounding = 1e-6;         // of a pixel: what a view of whole ones may be off by
+
+QSize device_size(const QRectF& place, double dpr) {
+    return QSize(std::max(1, int(place.width() * dpr + kRounding)), std::max(1, int(place.height() * dpr + kRounding)));
+}
+
 CanvasLayout canvas_layout(const CanvasGeom& g, int w, int h, double aspect) {
     CanvasLayout L;
     const QRectF area(kMarginLeft, kMarginTop, std::max(10.0, g.size.width() - kMarginLeft - kMarginRight),
                       std::max(10.0, g.size.height() - kMarginTop - g.bottom));
     if (w <= 0 || h <= 0) {
-        L.t = area;
-        L.px = QSize(std::max(1, int(area.width() * g.dpr)), std::max(1, int(area.height() * g.dpr)));
+        L.t = L.on = area;
+        L.px = device_size(area, g.dpr);
         return L;
     }
     const auto& v = g.view;
-    const int x0 = int(std::floor(v[0] * w)), y0 = int(std::floor(v[1] * h));
-    const int x1 = int(std::ceil(v[2] * w)), y1 = int(std::ceil(v[3] * h));
-    const QRect s(x0, y0, std::max(1, x1 - x0), std::max(1, y1 - y0));
-    const double sh = s.height() * (aspect > 0 ? aspect : 1.0);      // rectangular cells drawn as such
-    const double scale = std::min(area.width() / s.width(), area.height() / sh);
-    const double tw = s.width() * scale, th = sh * scale;
+    const double vw = (v[2] - v[0]) * w, vh = (v[3] - v[1]) * h;
+    const double high = vh * (aspect > 0 ? aspect : 1.0);            // rectangular cells drawn as such
+    const double scale = std::min(area.width() / vw, area.height() / high);
+    const double tw = vw * scale, th = high * scale;
     const QRectF t(area.left() + (area.width() - tw) / 2, area.top() + (area.height() - th) / 2, tw, th);
-    const double sx = t.width() / s.width(), sy = t.height() / s.height();
+    const double sx = t.width() / vw, sy = t.height() / vh;
+    const int x0 = int(std::floor(v[0] * w + kRounding)), y0 = int(std::floor(v[1] * h + kRounding));
+    const int x1 = std::max(x0 + 1, int(std::ceil(v[2] * w - kRounding))), y1 = std::max(y0 + 1, int(std::ceil(v[3] * h - kRounding)));
+    // (by whole pixels of the screen: a picture shrunk to them is drawn as it is)
+    const auto past = [&](double by) { return std::round(by * g.dpr) / g.dpr; };
     L.t = t;
-    L.src = s;
-    L.f = QRectF(t.left() - s.left() * sx, t.top() - s.top() * sy, w * sx, h * sy);
-    L.px = QSize(std::max(1, int(t.width() * g.dpr)), std::max(1, int(t.height() * g.dpr)));
+    L.src = QRect(x0, y0, x1 - x0, y1 - y0);
+    L.on = t.adjusted(-past((v[0] * w - x0) * sx), -past((v[1] * h - y0) * sy), past((x1 - v[2] * w) * sx), past((y1 - v[3] * h) * sy));
+    L.f = QRectF(t.left() - v[0] * w * sx, t.top() - v[1] * h * sy, w * sx, h * sy);
+    L.px = device_size(L.on, g.dpr);
     return L;
 }
 

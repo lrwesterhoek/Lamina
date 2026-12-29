@@ -4,6 +4,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QGridLayout>
+#include <QGroupBox>
 #include <QLabel>
 #include <QVBoxLayout>
 
@@ -102,15 +103,10 @@ void MissingPresets::open() {
     window_ = d;
     d->setAttribute(Qt::WA_DeleteOnClose);
     d->setWindowTitle("Missing for presets");
-    auto* col = new QVBoxLayout(d);
+    auto* col = boxes(d);
     auto* name = new QLabel(qs(title_of(*of_)));
     name->setFont(AppStyle::title_font());
     col->addWidget(name);
-    auto* grid = new QGridLayout;
-    grid->setColumnMinimumWidth(0, sizes::kTickText);        // (the ticks stand in under their preset)
-    grid->setColumnStretch(1, 1);
-    grid->setHorizontalSpacing(sizes::kBeside);
-    col->addLayout(grid);
     // (a file that two presets need has a tick under each, which go together)
     auto ticks = std::make_shared<std::map<std::string, std::vector<QCheckBox*>>>();
     auto what = std::make_shared<std::vector<needs::Missing>>();
@@ -134,11 +130,15 @@ void MissingPresets::open() {
         total->setText(qs(bytes > 0 ? gb::disk(bytes) + " (" + left + ")" : left));
     };
     std::string of;
+    QGridLayout* grid = nullptr;                             // (as "Make missing files" has them)
     int row = 0;
     for (const Item& i : items_) {
-        if (i.preset != of) {
-            if (row) grid->setRowMinimumHeight(row++, sizes::kRow);
-            grid->addWidget(new QLabel(qs(of = i.preset)), row++, 0, 1, 3);
+        if (!grid || i.preset != of) {
+            auto* box = new QGroupBox(qs(of = i.preset));
+            grid = new QGridLayout(box);
+            grid->setColumnStretch(0, 1);
+            col->addWidget(box);
+            row = 0;
         }
         const needs::Missing& m = i.what;
         auto* tick = new QCheckBox(qs(m.label));
@@ -155,13 +155,12 @@ void MissingPresets::open() {
             for (QCheckBox* t : ticks->at(key)) t->setChecked(on);
             sum();
         });
-        grid->addWidget(tick, row, 1);
+        grid->addWidget(tick, row, 0);
         const std::string run = std::string("runs the grids again") + (m.seconds > 0 ? ", about " + times::duration(m.seconds) : "");
         auto* note = new QLabel(qs(!m.why.empty() ? m.why : m.job == "grids" ? run : m.bytes > 0 ? gb::disk(m.bytes) : ""));
         note->setStyleSheet("color: gray");
-        grid->addWidget(note, row++, 2, Qt::AlignRight | Qt::AlignVCenter);
+        grid->addWidget(note, row++, 1, Qt::AlignRight | Qt::AlignVCenter);
     }
-    col->addSpacing(sizes::kBetween - sizes::kRow);
     col->addWidget(total);
     col->addWidget(bb);
     connect(bb, &QDialogButtonBox::accepted, d, &QDialog::accept);

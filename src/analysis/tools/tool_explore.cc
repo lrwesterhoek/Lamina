@@ -490,6 +490,10 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         q.half_width = num("half_width", 0);
         q.resolution = int64_t(num("resolution", 0));
         if (const auto f = nums_in(r.if_contains("frame")); f.size() == 4) q.frame = fl::Frame{{f[0], f[1], f[2]}, f[3]};
+        const auto v = nums_in(r.if_contains("voids"));              // (x, y, z, radius of each)
+        std::vector<fl::Sphere> of;
+        for (size_t i = 0; i + 3 < v.size(); i += 4) of.push_back({{v[i], v[i + 1], v[i + 2]}, v[i + 3]});
+        q.voids = fl::Spheres(std::move(of));
         if (op == "mass_seeds") {
             const auto g = fl::flow_grid(o);
             const auto sd = fl::mass_seed_points(*g, q.axis, q.position, q.rest, q.lo, q.hi, q.count,

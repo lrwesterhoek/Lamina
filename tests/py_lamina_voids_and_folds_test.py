@@ -474,7 +474,7 @@ def t_missing():
                              ["Potential", "fold_class", "tables", ""]],
                      "grid": [[WEB, "fold_class", "tables", ""], [WEB, "nexus_class", "tables", ""], ["Fates", "fates", "tables", ""], ["Fates", "tree", "tables", ""]], "zoom": [["Folds", "tessellation", "tables", ""]]}, lacks
     assert [x["ready"] for x in next(x["void_tables"] for x in got if "void_tables" in x)] == [False] * 3
-    said = [w["text"] for w in widgets(next(x["dialog"] for x in got if "dialog" in x)) if w.get("text")]
+    said = [w.get("title") or w["text"] for w in widgets(next(x["dialog"] for x in got if "dialog" in x)) if w.get("title") or w.get("text")]
     assert [x for x in said if x in ("Classes", "Potential", "Fold class", "NEXUS+ class")] == ["Classes", "Fold class", "NEXUS+ class", "Potential", "Potential", "Fold class"], said
     queue = got[-1]["queue"]
     assert [(q["kind"], q["spec"].get("tables"), q["spec"].get("extra"), q["spec"].get("tessellation")) for q in queue] == [
@@ -500,9 +500,9 @@ def t_again_with_more():
     velocity.rename(TMP / "a_vel")
     got = app("--explore-steps", {"steps": [{"tab": 5}, {"select": out}, {"set": {"view": "3d"}}, {"missing": "view3d", "dialog": str(TMP / "d.png")}]})
     (TMP / "a_vel").rename(velocity)
-    said = [w["text"] for w in widgets(got[-1]["dialog"]) if w["kind"] in ("label", "check")]
+    said = [w["title" if w["kind"] == "group" else "text"] for w in widgets(got[-1]["dialog"]) if w["kind"] in ("label", "check", "group")]
     note = "runs the grids again, about 2.1 h"
-    assert said[1:-1] == [x for name in ("Flow out of voids", "Inside one void", "Around one cluster") for x in (name, "Velocity", note)], said
+    assert said[1:-1] == [x for name in ("Flow out of voids", "Flow into clusters") for x in (name, "Velocity", note)], said
     # it asks before it replaces them; without a yes nothing is queued
     ask = {"missing": "map", "tick": ["Dispersion"], "make": True}
     got = app("--explore-steps", {"steps": [{"tab": 5}, {"select": out}, {"add_preset": preset}, ask, {**ask, "answer": True}]})

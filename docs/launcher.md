@@ -122,8 +122,8 @@ The presets:
 - **Expanding and collapsing**: the velocity divergence, red where the matter spreads and blue where it closes in, as bright
   as the matter is dense.
 - **Density and streams**: one colour for each stream count, as bright as the matter is dense.
-- **Flow in a void**: the slice through the chosen void, else the largest clear of the box's faces, with streamlines in its
-  own rest frame. The circle has the δ = −0.8 radius. A click on another void goes there.
+- **Flow out of voids**: streamlines inside the largest voids of the slice, each in that void's own rest frame. The circles
+  have the δ = −0.8 radius. *Void*, or a click on a circle, goes to one void, with the streamlines around it too.
 - **Tides around voids**: the density in greys with the largest voids, as circles, and the axes of tidal compression. The
   tides are smoothed twice as much as the voids. Both come from the same density, so part of the agreement is built in.
 
@@ -160,7 +160,7 @@ centre* shows the slice through it and *Close up* also magnifies the map around 
 *Flow colour* is white, or shows the velocity across the slice or the distance from it, the speed, the direction or the
 redshift. *Flow spread* draws more lines where there is more matter (*by mass*), or as many everywhere (*uniform*).
 *Velocity frame*: with *chosen void* the void's own motion, the mean within half its radius, is taken off the velocity of the
-streamlines and arrows.
+streamlines and arrows. With *each void* they are drawn only inside the voids shown, each in its own frame.
 
 **Caustic skeleton** draws the skeleton of the 3D view where the middle of the slice cuts it: walls are lines, filaments
 dots. It needs the initial conditions.
@@ -235,7 +235,7 @@ The presets set the zoom and the map:
 ### 3D
 
 The box is drawn as a *volume* or as *planes*. *Opacity*, *Range* and *Shading* set the look, *Detail* the
-number of cells. Choose a *Void* for a *Close up*.
+number of cells. *Void* goes to one void, *Whole box* back.
 
 A field that takes long to read is shown first from a coarse copy, as a *coarse preview*, and a preset first without its
 surfaces, lines or halos. Such a picture cannot be saved; the whole one follows by itself.
@@ -244,7 +244,8 @@ Below the low end of the *Range* the volume is transparent. Type its ends to giv
 outside the values there are, the slider then stays at its end. The grey line gives the share of the volume above the
 low end, and how many grid cells each cell of the volume averages. A saved picture names the simulation and the redshift.
 
-The presets show one thing instead of the map's field:
+The presets show one thing instead of the map's field. The menu under *Preset* chooses one void or cluster, as does a double click
+on one in *Folds in voids*, *Flow out of voids* and *Flow into clusters*:
 
 - **Caustic skeleton**: the walls (red) and filaments (blue and green), found in the smoothed initial density and moved
   with the particles to this snapshot.
@@ -253,18 +254,20 @@ The presets show one thing instead of the map's field:
 - **Voids**: the surfaces where the smoothed density is a fifth of the mean.
 - **Folds in voids**: the streams inside the δ = −0.8 radius of the largest voids.
 - **Halos**: the heaviest, coloured by their mass.
-- **Flow out of voids**: lines along the velocity from the largest voids, each in its own rest frame.
-- **Inside one void**: the chosen *Void*, else the largest, with its flow, skeleton and halos.
+- **Flow out of voids**: lines along the velocity from the largest voids, each in its own rest frame. One void is shown with
+  its skeleton and halos too.
+- **Flow into clusters**: lines along the velocity towards the heaviest halos, each in its own rest frame, coloured by the infall
+  speed (peculiar: without the Hubble flow). They end at R₂₀₀c, the clear sphere. Without a group catalogue the densest
+  peaks take the halos' place.
 - **Formation time of walls**: the skeleton's walls, coloured by the redshift at which their matter first folded in linear
   theory. The bright edge is folding now.
 - **Fate of voids**: the deep part of every void at this redshift, coloured by what it is at the *Later* one: lives on
-  (blue), merged with a larger void (amber) or collapsed (red); of very many voids the largest.
+  (blue), merged with a larger void (amber) or collapsed (red); of very many voids the largest. It needs a later snapshot of
+  the same run with a density grid, and the particles of both. At z = 0 that is a future one, which a twin can be
+  [run on to](tng.md#past-today-and-continuing-a-run).
 - **Voids inside a void**: a large void with the smaller ones inside it that stand out from the particles' noise. A
   ball marks the lowest point of each wall between them, darker the denser that is next to the void's centre. Shown is the
   chosen *Void*, else one with many inside.
-- **Around one cluster**: lines along the velocity in the rest frame of the heaviest halo, coloured by the infall speed
-  (peculiar: without the Hubble flow). They end at its R₂₀₀c, the clear sphere. *Cluster* chooses another; without a
-  group catalogue, one of the densest peaks.
 
 ## Run panel and queue
 
@@ -329,7 +332,7 @@ On a Mac, Ctrl is Cmd.
 |---|---|
 | Drag | Draw a rectangle to zoom |
 | Click | The streams at the point, and the void around it |
-| Wheel, pinch or Ctrl+scroll | Magnify |
+| Wheel, pinch or Ctrl+scroll | Magnify what the pointer is on |
 | Middle-button drag, or two-finger scroll | Move the magnified map |
 | Double click | One step back |
 | Left, Right | Previous and next slice (with Shift: ten slices) |
@@ -345,7 +348,7 @@ On a Mac, Ctrl is Cmd.
 |---|---|
 | Drag | Turn |
 | Two-finger scroll, or right-button, middle-button or Shift drag | Move |
-| Wheel, pinch or Ctrl+scroll | Zoom |
+| Wheel, pinch or Ctrl+scroll | Zoom in on what the pointer is on |
 | Click, double click | Choose a void, go to it |
 
 | Everywhere | |

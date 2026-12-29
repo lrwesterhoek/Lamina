@@ -12,6 +12,8 @@ Author of DTFE:
         9747 AD Groningen
         The Netherlands
 
+        with Erwin Platen (src/CGAL_triangulation/triangulation.cpp)
+
 
 Author of the phase-space DTFE (PS-DTFE, after Feldbrugge 2024) and the later work (Lamina):
 
@@ -27,3 +29,4 @@ Author of the phase-space DTFE (PS-DTFE, after Feldbrugge 2024) and the later wo
         management, the Metal GPU backend and the analysis pipeline.
 
 
+The main others whose ideas, programs and data are in Lamina: docs/credits.md

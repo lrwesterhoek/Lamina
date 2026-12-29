@@ -49,6 +49,7 @@ struct Voids3D {
     std::optional<std::vector<double>> r_eff;   // dashed spheres
     double box = 0;
     bool periodic = true;
+    bool quiet = false;                      // drawn only under the mouse
 };
 
 extern const QColor kBack3D, kSelected3D;    // the view's background, the void selected

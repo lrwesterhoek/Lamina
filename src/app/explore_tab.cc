@@ -352,7 +352,8 @@ void ExploreControls::build() {
     frame_ = new QComboBox;
     frame_->addItem("box", "box");
     frame_->addItem("chosen void", "void");
-    frame_->setToolTip("Chosen void: its own motion is taken off the streamlines and arrows");
+    frame_->addItem("each void", "voids");
+    frame_->setToolTip("A void's own motion is taken off; each void: only inside those shown");
     frame_note_ = new QLabel;
     frame_note_->setStyleSheet("color: gray");
     auto* frow = new WrapRow;
@@ -361,6 +362,7 @@ void ExploreControls::build() {
     ovf->addRow("Velocity frame", frow);
     frame_row_ = frow;
     flow_->frame = [this] { return void_frame(); };
+    flow_->voids = [this] { return void_frames(); };
     connect(vectors_, &QCheckBox::toggled, this, [this] { render(); });
     connect(frame_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         frame_sync();
@@ -645,6 +647,7 @@ void ExploreControls::grey_away() {
     if (volume && ct::shell_side(ss(field_->currentData().toString()), current_->scalar_dataset()).empty()) grey({"contours"}, ct::kNoShells);
     if (v3d_->preset_on()) grey({"field", "component", "ps_gradient", "cmap", "log", "contours"}, "set by the preset");
     grey({"thickness"}, volume ? "not in a volume" : "not on the planes");
+    slab_note_->clear();
     if (volume || v3d_->closed_up()) grey({"axis", "position", "index", "slider", "void_go"}, volume ? "not in a volume" : "not in a close-up");
 }
 
@@ -817,7 +820,8 @@ void ExploreControls::render() {
     if (q.other && !q.zoom) q.gradient = current_->shared_gradient(*q.other, q.field, q.gradient);
     q.vectors = component_->currentData().toString() == ex::kVectors && !(q.other && !q.zoom);      // (a comparison: of their length)
     if (q.vectors) q.arrows = false;
-    if (const std::string of = q.arrows ? arrows_of(*current_, q.field) : ""; of == "velocity" || of == "velocity_rho") q.frame = void_frame();
+    if (!compared) voids_->set_compared(false);          // (the arrows ask for them before the map is drawn)
+    if (const std::string of = q.arrows ? arrows_of(*current_, q.field) : ""; of == "velocity" || of == "velocity_rho") q.frame = void_frame(), q.voids = void_frames();
     colours_->ask_range(q, range_of);
     class_look(q, compared);
     ahead_->range_turns_to(q);
@@ -863,10 +867,27 @@ std::optional<ex::flow::Frame> ExploreControls::void_frame() const {
     return ex::flow::Frame{cat->centres[size_t(*row)], 0.5 * r};
 }
 
+// ... those shown (or those a preset has found), where each has its own
+ex::flow::Spheres ExploreControls::void_frames() const {
+    if (frame_->currentData().toString() != "voids" || !current_ || current_->dim != 3 || !current_->box) return {};
+    const auto cat = voids_->shown_catalogue();
+    if (!cat) return {};
+    const std::string as = voids_->drawn_as() + voids_->sizes();
+    if (cat != frames_of_.first || as != frames_of_.second) {        // (each map made ahead asks for them)
+        const auto& r = voids_->ellipsoids() ? cat->drawn.r : ex::sphere_radii(*cat, voids_->largest());
+        std::vector<ex::flow::Sphere> all;
+        for (const int64_t k : voids_->shown_rows())
+            if (r[size_t(k)] > 0) all.push_back({cat->centres[size_t(k)], r[size_t(k)]});
+        frames_of_ = {cat, as}, frames_ = ex::flow::Spheres(std::move(all));
+    }
+    return frames_;
+}
+
 void ExploreControls::frame_sync() {
     const bool on = flow_->mode() == "stream" || (vectors_->isEnabled() && vectors_->isChecked());
     overlay_form_->setRowVisible(frame_row_, on && current_ && current_->dim == 3);
-    frame_note_->setText(frame_->currentData().toString() == "void" && !void_frame() ? "no void chosen" : "");
+    const QString of = frame_->currentData().toString();
+    frame_note_->setText(of == "void" && !void_frame() ? "no void chosen" : of == "voids" && void_frames().empty() ? "no voids shown" : "");
 }
 
 void ExploreControls::voids_redraw() {
@@ -930,7 +951,7 @@ void ExploreControls::voids_redraw() {
         if (frame || r.req.index + k < 0 || r.req.index + k >= o.n) return std::nullopt;
         return slice_centre(r, r.req.index + k);
     };
-    const bool lines = !presets_->preset_waiting() || frame_->currentData().toString() != "void";       // (their void is yet to be found)
+    const bool lines = !presets_->preset_waiting() || frame_->currentData().toString() == "box";       // (their void is yet to be found)
     const auto seen = [this](const SliceGeom& s) -> decltype(s.seen) {
         if (!view_->canvas->view_zoomed()) return std::nullopt;
         const auto v = view_->canvas->view();
@@ -1193,9 +1214,9 @@ void ExploreControls::show_output(std::shared_ptr<ex::OutputSet> o) {
     const int64_t grid_now = prev ? grid_index() : index_->value();
     stacks_->left();
     current_ = o;
-    if (v3d_->preset_on() && !v3d_->fits(o)) voids_->want(false);
+    if ((v3d_->preset_on() && !v3d_->fits(o)) || (other && v3d_->shown() && !v3d_->needs_voids(o))) voids_->want(false);
     // (what these look for in the files does not hold the map up, unless the map or its preset asks them for a void)
-    const bool map_first = !v3d_->shown() && !presets_->preset_now() && frame_->currentData().toString() != "void";
+    const bool map_first = !v3d_->shown() && !presets_->preset_now() && frame_->currentData().toString() == "box";
     if (!map_first) output_panels();
     building_ = true;
     const QString keep_field = field_->currentData().toString();

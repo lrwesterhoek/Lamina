@@ -63,7 +63,7 @@ std::vector<std::pair<std::string, std::string>> file_filters();   // (format, t
 // ---- file names
 std::string piece(const std::string& text);
 std::string num(double v, int decimals = 2);
-std::string at_redshift(double z);                                 // "z = 0.50": a redshift wherever the app names one
+std::string at_redshift(double z);                                 // (explore_data.h)
 // (simulation, 'z0.00' | 'snap099' | '', prefix, 'grid1024')
 std::array<std::string, 4> output_pieces(const explore::OutputSet& o);
 std::string field_piece(const explore::OutputSet& o, const std::string& field, const std::string& component,

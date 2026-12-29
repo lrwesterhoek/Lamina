@@ -50,6 +50,7 @@ public:
     std::string mode() const;                                   // "" (off), "stream", "path", "streak", "particles"
     std::function<void()> changed;                             // new lines (or none): redraw
     std::function<std::optional<explore::flow::Frame>()> frame;      // the void in whose frame streamlines are (none: the box's)
+    std::function<explore::flow::Spheres()> voids;             // ... or those that have some, each in its own (none: that one)
     boost::json::object state() const;                         // what is remembered: the kind of lines, their options
     void restore_state(const boost::json::object& d, bool kind);      // 'kind': of the output remembered, so its lines too
     boost::json::object dump() const;                          // tests

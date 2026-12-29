@@ -68,7 +68,9 @@ bool kept(const std::string& file);
 // what 'lamina' is given to make them
 std::vector<std::string> tree_args(const std::string& density, double sigma, int m, const std::string& file);
 std::vector<std::string> fates_args(const std::vector<std::string>& densities, double sigma, int m, const std::string& file);
-// why there can be no fates of this output ('' where there can): the particles' file beside its grids
+// the snapshot whose particles follow the voids of these grids: the merged file beside them, else the one they were made from
+// ('' where neither is there), and why there can be no fates without
+std::string particles_file(const std::string& density);
 std::string no_particles(const std::string& density);
 // Read back (the last few stay in memory); throws std::runtime_error
 std::shared_ptr<const Tree> read_tree(const std::string& file);

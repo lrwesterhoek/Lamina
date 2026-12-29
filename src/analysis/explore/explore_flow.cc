@@ -2,13 +2,16 @@
 #include "explore_flow.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <list>
 #include <map>
@@ -27,6 +30,7 @@
 #include "../base/cancel.h"
 #include "coarse_preview.h"
 #include "cube_cache.h"
+#include "explore_slice.h"
 #include "grid_planes.h"
 #include "../base/h5util.h"
 #include "../base/npstats.h"
@@ -1117,7 +1121,7 @@ std::string series_gap(const std::shared_ptr<const OutputSet>& o, const Outputs&
         } else {
             r = "another box";
         }
-        const std::string where = b->redshift ? "z = " + fixed2(*b->redshift) : b->prefix;
+        const std::string where = b->redshift ? at_redshift(*b->redshift) : b->prefix;
         auto it = std::find_if(lacks.begin(), lacks.end(), [&](const auto& p) { return p.first == r; });
         if (it == lacks.end()) {
             lacks.push_back({r, {}});
@@ -1584,10 +1588,9 @@ private:
 // everywhere without a density
 class Spacing {
 public:
-    Spacing(const FlowGrid* g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi, int count)
+    Spacing(const FlowGrid* g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi, double dsep)
         : lo_(lo), hi_(hi) {
         if (!g || !g->has_rho()) return;
-        const double dsep = (hi[0] - lo[0]) / count;
         for (int q = 0; q < 2; q++) n_[q] = std::clamp<int64_t>(int64_t(std::ceil(4 * (hi[q] - lo[q]) / dsep)), 4, 1024);
         std::vector<Pt> cells;
         for (int64_t i = 0; i < n_[0]; i++)
@@ -1646,13 +1649,14 @@ private:
 }  // namespace
 
 Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
-                             int count, const FlowGrid* dense, const std::array<double, 3>& motion) {
+                             int count, const FlowGrid* dense, const std::array<double, 3>& motion,
+                             const std::function<bool(Pt)>& within, double apart) {
     Streamlines out;
     const SliceFlow fl{g, axis, position, rest, motion};
     const double W = hi[0] - lo[0], H = hi[1] - lo[1];
     if (!(W > 0 && H > 0) || count < 1) return out;
-    const Spacing spacing(dense, axis, position, rest, lo, hi, count);
-    const double mean_sep = W / count;
+    const double mean_sep = apart > 0 ? apart : W / count;
+    const Spacing spacing(dense, axis, position, rest, lo, hi, mean_sep);
     auto sep = [&](Pt p) { return mean_sep * spacing.at(p); };
     const double h = std::min(mean_sep * spacing.least / 10.0, 0.5 * std::min(g.h[rest[0]], g.h[rest[1]]));
     const int64_t max_steps = std::min<int64_t>(50000, int64_t(4.0 * (W + H) / h) + 10);
@@ -1667,7 +1671,7 @@ Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::
     const double vref = speeds[speeds.size() * 95 / 100];
     if (!(vref > 0)) return out;
     const double stall = 1e-3 * vref;
-    auto inside = [&](Pt p) { return p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1]; };
+    auto inside = [&](Pt p) { return p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1] && (!within || within(p)); };
     auto dir = [&](Pt p, bool& ok) -> Pt {
         const auto v = fl.at(p);
         const double s = std::hypot(v[0], v[1]);
@@ -2266,11 +2270,38 @@ std::string level_words(const std::shared_ptr<const OutputSet>& o, int64_t at_mo
 }
 // "z = 0.50 (2 of 4)"
 std::string at_snapshot(const OutputSet& b, size_t i, size_t n) {
-    return "z = " + fixed2(*b.redshift) + " (" + std::to_string(i) + " of " + std::to_string(n) + ")";
+    return at_redshift(*b.redshift) + " (" + std::to_string(i) + " of " + std::to_string(n) + ")";
 }
 }  // namespace
 
-std::array<double, 3> frame_motion(const std::shared_ptr<const OutputSet>& o, const Frame& f, Progress* prog) {
+namespace {
+// the voids' motions found last, by the velocity's file and the void
+class KeptMotions {
+public:
+    std::optional<std::array<double, 3>> get(const std::string& key) {
+        std::lock_guard<std::mutex> l(m_);
+        const auto it = of_.find(key);
+        return it == of_.end() ? std::nullopt : std::optional(it->second);
+    }
+    void put(const std::string& key, const std::array<double, 3>& v) {
+        std::lock_guard<std::mutex> l(m_);
+        if (of_.size() >= 20000) of_.clear();
+        of_[key] = v;
+    }
+
+private:
+    std::mutex m_;
+    std::map<std::string, std::array<double, 3>> of_;
+};
+KeptMotions& g_motions = *new KeptMotions;
+
+std::vector<std::array<double, 3>> motions_read(const std::shared_ptr<const OutputSet>& o, const std::vector<Frame>& of, Progress* prog) {
+    std::vector<std::array<double, 3>> all;
+    const auto read = [&](const FlowGrid& g) {
+        for (const Frame& f : of) check(prog), all.push_back(mean_motion(g, f.centre, f.radius));
+        check_lost(&g);
+        return all;
+    };
     if (flow_in_place(o, o->n)) {
         const Source s = flow_source(o, o->n);
         const std::string path = s.src->file("velocity")->path;
@@ -2279,16 +2310,109 @@ std::array<double, 3> frame_motion(const std::shared_ptr<const OutputSet>& o, co
         if (auto reader = grid ? BlockReader::open(path, bytes) : nullptr) {
             const FlowGrid g(std::move(grid), float(o->velocity_factor("velocity")), nullptr, o->dim, s.src->n, o->lo(), o->length(),
                              1.0, o->wraps(), o->redshift, s.words, std::move(reader), 0.0);
-            const auto v = mean_motion(g, f.centre, f.radius);
-            check_lost(&g);
-            return v;
+            return read(g);
         }
     }
-    const auto g = flow_grid(o, prog);
-    const auto v = mean_motion(*g, f.centre, f.radius);
-    check_lost(g);
-    return v;
+    return read(*flow_grid(o, prog));
 }
+}  // namespace
+
+std::vector<std::array<double, 3>> frame_motions(const std::shared_ptr<const OutputSet>& o, const std::vector<Frame>& of, Progress* prog) {
+    std::string file = o->root + "|" + std::to_string(o->n) + "|" + fmt_g(o->length()[0], 17) + "|" + fmt_g(o->velocity_factor("velocity"), 17);
+    for (const std::string& f : source_files(*o, "velocity")) file += "|" + file_identity(f).value_or("");
+    std::vector<std::string> keys;
+    std::vector<std::optional<std::array<double, 3>>> found;
+    std::vector<Frame> more;
+    for (const Frame& f : of) {
+        char b[120];
+        std::snprintf(b, sizeof b, "|%.17g,%.17g,%.17g,%.17g", f.centre[0], f.centre[1], f.centre[2], f.radius);
+        keys.push_back(file + b), found.push_back(g_motions.get(keys.back()));
+        if (!found.back()) more.push_back(f);
+    }
+    const auto read = more.empty() ? std::vector<std::array<double, 3>>() : motions_read(o, more, prog);
+    std::vector<std::array<double, 3>> all;
+    for (size_t i = 0, k = 0; i < of.size(); i++) {
+        all.push_back(found[i] ? *found[i] : read[k++]);
+        if (!found[i]) g_motions.put(keys[i], all.back());
+    }
+    return all;
+}
+
+std::array<double, 3> frame_motion(const std::shared_ptr<const OutputSet>& o, const Frame& f, Progress* prog) {
+    return frame_motions(o, {f}, prog).front();
+}
+
+Spheres::Spheres(std::vector<Sphere> of) {
+    if (of.empty()) return;
+    uint64_t h = 1469598103934665603ULL;             // (FNV-1a)
+    for (const Sphere& s : of)
+        for (const double v : {s.centre[0], s.centre[1], s.centre[2], s.radius}) h = (h ^ std::bit_cast<uint64_t>(v)) * 1099511628211ULL;
+    key_ = std::to_string(of.size()) + ":" + std::to_string(h);
+    of_ = std::make_shared<const std::vector<Sphere>>(std::move(of));
+}
+
+SliceVoids::SliceVoids(const Spheres& voids, const OutputSet& o, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi)
+    : voids_(voids) {
+    const auto box = o.length();
+    const bool wraps = o.wraps();
+    for (size_t k = 0; k < voids.size(); k++) {
+        const Sphere& s = voids[k];
+        double off = position - s.centre[size_t(axis)];
+        if (wraps) off -= box[size_t(axis)] * std::round(off / box[size_t(axis)]);
+        const double r2 = s.radius * s.radius;
+        if (!(off * off < r2)) continue;
+        const double reach = std::sqrt(r2 - off * off);
+        for (int i = wraps ? -1 : 0; i <= (wraps ? 1 : 0); i++)
+            for (int j = wraps ? -1 : 0; j <= (wraps ? 1 : 0); j++) {
+                const Pt at{s.centre[size_t(rest[0])] + i * box[size_t(rest[0])], s.centre[size_t(rest[1])] + j * box[size_t(rest[1])]};
+                if (at[0] + reach > lo[0] && at[0] - reach < hi[0] && at[1] + reach > lo[1] && at[1] - reach < hi[1])
+                    cuts_.push_back({k, at, off * off, r2, reach});
+            }
+    }
+}
+
+int SliceVoids::at(Pt p) const {
+    int in = -1;
+    double least = 1;
+    for (size_t k = 0; k < cuts_.size(); k++) {
+        const Cut& c = cuts_[k];
+        const double x = p[0] - c.at[0], y = p[1] - c.at[1], deep = (x * x + y * y + c.off2) / c.r2;
+        if (deep < least) least = deep, in = int(k);
+    }
+    return in;
+}
+
+std::vector<Frame> SliceVoids::frames() const {
+    std::vector<Frame> all;
+    for (const Cut& c : cuts_) all.push_back({voids_[c.of].centre, 0.5 * voids_[c.of].radius});
+    return all;
+}
+
+namespace {
+constexpr int kLinesAcross = 4;                      // the fewest lines a side over a void
+
+// the streamlines in each void the slice cuts, as far apart as over the whole window
+Streamlines void_streamlines(const FlowGrid& g, const Request& q, const FlowGrid* dense) {
+    const SliceVoids in(q.voids, *q.output, q.axis, q.position, q.rest, q.lo, q.hi);
+    const auto motions = frame_motions(q.output, in.frames(), q.progress);
+    const double apart = (q.hi[0] - q.lo[0]) / std::max(1, q.count);
+    Streamlines all;
+    for (size_t k = 0; k < in.cuts().size(); k++) {
+        check(q.progress);
+        const auto& c = in.cuts()[k];
+        Pt lo, hi;
+        for (size_t a = 0; a < 2; a++) lo[a] = std::max(q.lo[a], c.at[a] - c.reach), hi[a] = std::min(q.hi[a], c.at[a] + c.reach);
+        const double its = std::min(apart, 2 * c.reach / kLinesAcross);
+        const double wide = std::max(hi[0] - lo[0], hi[1] - lo[1]);       // (the window may leave a strip of it)
+        Streamlines one = even_streamlines(g, q.axis, q.position, q.rest, lo, hi, std::max(1, int(std::lround(wide / its))),
+                                           dense, motions[k], [&in, k](Pt p) { return in.at(p) == int(k); }, its);
+        std::move(one.lines.begin(), one.lines.end(), std::back_inserter(all.lines));
+        std::move(one.across.begin(), one.across.end(), std::back_inserter(all.across));
+        std::move(one.speed.begin(), one.speed.end(), std::back_inserter(all.speed));
+    }
+    return all;
+}
+}  // namespace
 
 std::string own_seeding(const std::string& mode) { return mode == "path" || mode == "particles" ? "mass" : "area"; }
 
@@ -2307,8 +2431,10 @@ Result compute(const Request& req) {
         const auto dense = !by_mass || g->has_rho() ? g : flow_grid(o, prog);
         if (!dense->has_rho()) res.seeding = "area";
         if (req.frame) res.motion = frame_motion(o, *req.frame, prog);
-        Streamlines sl = even_streamlines(*g, req.axis, req.position, req.rest, req.lo, req.hi, req.count,
-                                          by_mass ? dense.get() : nullptr, res.motion.value_or(std::array<double, 3>{}));
+        res.own_frames = !req.voids.empty();
+        Streamlines sl = res.own_frames ? void_streamlines(*g, req, by_mass ? dense.get() : nullptr)
+                                        : even_streamlines(*g, req.axis, req.position, req.rest, req.lo, req.hi, req.count,
+                                                           by_mass ? dense.get() : nullptr, res.motion.value_or(std::array<double, 3>{}));
         check_lost(g);
         check_lost(dense);
         res.lines = std::move(sl.lines);

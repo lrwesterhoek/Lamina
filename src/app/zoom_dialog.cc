@@ -66,11 +66,10 @@ ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std:
     table_ = new QTableWidget(0, 5);
     table_->setObjectName("clusters");
     table_->setHorizontalHeaderLabels({"M200c (M⊙)", "R200c (Mpc)", "FoF particles", "Position (Mpc)", "Nearest heavier (Mpc)"});
+    line_up_right(table_, {0, 1, 2, 3, 4});
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
-    table_->setAlternatingRowColors(true);
-    table_->setShowGrid(false);
     table_->horizontalHeader()->setHighlightSections(false);
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     for (int c : {3, 4}) table_->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);

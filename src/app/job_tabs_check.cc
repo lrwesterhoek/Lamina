@@ -111,7 +111,7 @@ void JobTabs::check_memory_of(const ShownJob& of_job, const std::vector<std::pai
         const std::optional<int64_t> nu = pipe.slice ? std::optional<int64_t>(pipe.nu) : std::nullopt;
         for (const auto& [sim, todo] : of) mc->passes.push_back({sim, nu, todo});
         if (mc->passes.empty()) {
-            panel_->status()->setText("Nothing to check: every snapshot is up to date");
+            panel_->status()->set_full_text("Nothing to check: every snapshot is up to date");
             return;
         }
         mc->spec = pipe.clone();
@@ -141,7 +141,7 @@ void JobTabs::next_check() {
     else step = static_cast<jobs::PipelineSpec&>(*mc->spec).check_step(pass.sim, pass.snaps, pass.nu.value_or(0));
     mc->buf.clear();
     const int64_t n = int64_t(pass.snaps.size());
-    panel_->status()->setText(qs("Checking memory: " + pass.sim + (pass.nu ? " at " + std::to_string(*pass.nu) + "²" : "") +
+    panel_->status()->set_full_text(qs("Checking memory: " + pass.sim + (pass.nu ? " at " + std::to_string(*pass.nu) + "²" : "") +
                                  ", " + std::to_string(n) + " snapshot" + plural_s(n, "", "s") + "…"));
     QProcessEnvironment penv = QProcessEnvironment::systemEnvironment();
     for (const auto& [k, v] : step.env.items()) penv.insert(qs(k), qs(v));
@@ -159,7 +159,7 @@ void JobTabs::next_check() {
         if (!mcheck_ || mcheck_->proc != proc || err != QProcess::FailedToStart) return;
         mcheck_.reset();
         machine::forget_processes();
-        panel_->status()->setText(qs("Memory check failed: could not start " + jobs::detail::name_of(program)));
+        panel_->status()->set_full_text(qs("Memory check failed: could not start " + jobs::detail::name_of(program)));
         proc->deleteLater();
         refresh();
     });
@@ -275,7 +275,7 @@ void JobTabs::finish_check() {
     if (mc->failed) parts.push_back(std::to_string(mc->failed) + " failed (see the log)");
     std::string text = "Memory check: ";
     for (size_t i = 0; i < parts.size(); i++) text += (i ? "; " : "") + parts[i];
-    panel_->status()->setText(qs(text));
+    panel_->status()->set_full_text(qs(text));
     refresh();
 }
 
@@ -286,7 +286,7 @@ void JobTabs::cancel_check() {
             const std::vector<int64_t> tree = process_tree(pid);
             for (auto it = tree.rbegin(); it != tree.rend(); ++it) ::kill(static_cast<pid_t>(*it), SIGTERM);
         }).detach();
-    panel_->status()->setText("Memory check cancelled");
+    panel_->status()->set_full_text("Memory check cancelled");
     refresh();
 }
 

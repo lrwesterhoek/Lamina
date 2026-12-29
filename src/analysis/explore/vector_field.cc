@@ -143,8 +143,9 @@ std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, i
                         }
                 }
             }
-            a.u[size_t(i * a.cols + j)] = bu - opt.motion[size_t(rest[0])];
-            a.v[size_t(i * a.cols + j)] = bv - opt.motion[size_t(rest[1])];
+            const auto own = !opt.motion_at ? std::optional(opt.motion) : opt.motion_at((double(i) + 0.5) * double(step), (double(j) + 0.5) * double(step));
+            a.u[size_t(i * a.cols + j)] = own ? bu - (*own)[size_t(rest[0])] : NAN;
+            a.v[size_t(i * a.cols + j)] = own ? bv - (*own)[size_t(rest[1])] : NAN;
         }
     for (int64_t i = 0; i < a.rows; i++) a.c0.push_back((double(i) + 0.5) * double(step));
     for (int64_t j = 0; j < a.cols; j++) a.c1.push_back((double(j) + 0.5) * double(step));
@@ -161,6 +162,7 @@ std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, i
     for (int64_t i = 0; i < a.rows; i++)
         for (int64_t j = 0; j < a.cols; j++) {
             double du = a.u[size_t(i * a.cols + j)] * scale, dv = -a.v[size_t(i * a.cols + j)] * scale;
+            if (opt.motion_at && !(std::isfinite(du) && std::isfinite(dv))) continue;
             if (opt.p95) {
                 const double len = std::hypot(du, dv);
                 if (len > kArrowCap) {

@@ -30,7 +30,6 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMenuBar>
-#include <QMessageBox>
 #include <QObject>
 #include <QPaintEvent>
 #include <QPlainTextEdit>
@@ -218,13 +217,7 @@ MainWindow::MainWindow(const WindowOptions& o, bool test) : opts_(o) {
         dispatch_resume(pressure_);
     }
 #endif
-    stop_and_quit = [this] {
-        QMessageBox box(QMessageBox::Question, "Lamina", "A job is running. Stop it and quit?", QMessageBox::Cancel, this);
-        const auto* yes = box.addButton("Stop and quit", QMessageBox::AcceptRole);
-        box.setDefaultButton(QMessageBox::Cancel);
-        box.exec();
-        return box.clickedButton() == yes;
-    };
+    stop_and_quit = [this] { return question(this, "Lamina", "A job is running. Stop it and quit?", "Stop and quit", Return::no); };
     auto* watch = new QTimer(this);
     connect(watch, &QTimer::timeout, this, [this] { watch_memory(); });
     watch->start(1500);
@@ -359,15 +352,18 @@ void MainWindow::build_menus() {
     build_explore_menu();
 
     QMenu* help = menuBar()->addMenu("Help");
-    item(help, "Lamina help", "", [this] {
-        if (!help_) help_ = new lamina::app::HelpWindow(this);
-        help_->show();
-        help_->raise();
-        help_->activateWindow();
-    })->setShortcut(QKeySequence::HelpContents);
-    item(help, "About Lamina", "", [this] {
-        tabs_->looks().ask("about", [this] {
-            return [this, programs = lamina::app::AboutDialog::programs()] { lamina::app::AboutDialog(version_text(), programs, this).exec(); };
+    const auto show_page = [this](lamina::app::HelpWindow*& window, const char* title, const char* page) {
+        if (!window) window = new lamina::app::HelpWindow(title, page, this);
+        window->show();
+        window->raise();
+        window->activateWindow();
+    };
+    item(help, "Lamina help", "", [this, show_page] { show_page(help_, "Lamina help", "launcher.md"); })->setShortcut(QKeySequence::HelpContents);
+    item(help, "About Lamina", "", [this, show_page] {
+        tabs_->looks().ask("about", [this, show_page] {
+            return [this, show_page, programs = lamina::app::AboutDialog::programs()] {
+                if (lamina::app::AboutDialog(version_text(), programs, this).exec() == QDialog::Accepted) show_page(credits_, "Credits", "credits.md");
+            };
         });
     })->setMenuRole(QAction::AboutRole);
 }

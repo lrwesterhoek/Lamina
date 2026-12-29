@@ -82,7 +82,7 @@ bool same_plane(const MapRequest& a, const MapRequest& b) {
     if (!a.hires.empty() && !ex::is_stack(a.hires)) return false;
     MapRequest c = b;
     c.cmap = a.cmap, c.range_mode = a.range_mode, c.clip = a.clip, c.log = a.log, c.symmetric = a.symmetric;
-    c.arrows = a.arrows, c.frame = a.frame, c.light = a.light, c.fixed = a.fixed, c.range_view = a.range_view, c.preview_range = a.preview_range;
+    c.arrows = a.arrows, c.frame = a.frame, c.voids = a.voids, c.light = a.light, c.fixed = a.fixed, c.range_view = a.range_view, c.preview_range = a.preview_range;
     return same_map(a, c);
 }
 
@@ -116,6 +116,8 @@ std::string key_text(const std::pair<double, double>& v) { return key_text(v.fir
 
 std::string key_text(const ex::flow::Frame& v) { return key_text(v.centre) + key_text(v.radius); }
 
+std::string key_text(const ex::flow::Spheres& v) { return v.key(); }
+
 std::string key_text(const CanvasGeom& v) {
     return key_text(v.size.width()) + ',' + key_text(v.size.height()) + ',' + key_text(v.dpr) + ',' + key_text(v.pt) + ',' + key_text(v.view) + key_text(v.bottom);
 }
@@ -127,13 +129,13 @@ std::string key_text(const std::optional<T>& v) { return v ? key_text(*v) : "-";
 
 std::string request_key(const MapRequest& q) {
     const auto& [serial, out, other, field, component, gradient, cmap, compare_mode, range_mode, axis, index, thickness, smooth_mpc,
-                 clip, smooth3d, log, symmetric, arrows, contours, vectors, light, light_now, frame, fixed, detail, target, view, zoom,
-                 range_view, hires, stack_index, hires_central, written, geom, preview, max_side, preview_range, late, preview_of,
+                 clip, smooth3d, log, symmetric, arrows, contours, vectors, light, light_now, frame, voids, fixed, detail, target, view,
+                 zoom, range_view, hires, stack_index, hires_central, written, geom, preview, max_side, preview_range, late, preview_of,
                  preview_other, preview_index, preview_thickness] = q;          // (one more in the struct: it does not compile)
     std::string s;
     const auto add = [&s](const auto&... v) { ((s += key_text(v), s += '|'), ...); };
     add(serial, out, other, field, component, gradient, cmap, compare_mode, range_mode, axis, index, thickness, smooth_mpc, clip,
-        smooth3d, log, symmetric, arrows, contours, vectors, light, light_now, frame, fixed, detail, target, view, zoom, range_view,
+        smooth3d, log, symmetric, arrows, contours, vectors, light, light_now, frame, voids, fixed, detail, target, view, zoom, range_view,
         hires, stack_index, hires_central, written, geom, preview, max_side, preview_range, late, preview_of, preview_other,
         preview_index, preview_thickness);
     return s;

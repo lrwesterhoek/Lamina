@@ -184,6 +184,28 @@ std::string repo_of_exe(const std::string& self) {
     return dir;
 }
 
+#ifdef __APPLE__
+// The bundle that scripts/install_gui_app.sh makes for this program, opened by itself: from an icon kept in the Dock, which stands for it
+// and not for Lamina in Applications. Its copy of lamina-app is then as old as the last start from there, and PATH, the settings and the
+// access to files are not the ones of the login shell and of that app. So Lamina in Applications is opened, which starts this one again
+// with all of it (launcher.sh and scripts/gui.sh, which sets LAMINA_REPO). False: there is none, and this one goes on.
+bool started_from_applications(const std::string& self) {
+    const std::string mac = "/Contents/MacOS/lamina-app";
+    if (Env::value("LAMINA_REPO") || self.size() <= mac.size() || self.compare(self.size() - mac.size(), mac.size(), mac) != 0) return false;
+    std::ifstream in(self.substr(0, self.size() - mac.size()) + "/Contents/Resources/repo-path");
+    std::string repo;
+    if (!std::getline(in, repo) || !lamina_is_abs(repo)) return false;                       // (the installer's own app is whole by itself)
+    try {
+        lamina::ChildSpec open;
+        open.argv = {"/usr/bin/open", "-b", "local.dtfe.launcher"};
+        open.stdout_devnull = open.stderr_devnull = true;
+        return lamina::Child(open).wait() == 0;
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+}
+#endif
+
 // A packaged app (scripts/package) carries <repo>/package.env: KEY=VALUE lines that set what a checkout finds in
 // itself but a read-only install cannot hold (the figure root, the analysis cache, the bundled Python). Each applies
 // only where the variable is unset or empty, so the user's own settings win; KEY+=VALUE instead puts VALUE in front
@@ -243,6 +265,9 @@ int run_app(int argc, char** argv) {
         std::cerr << kUsage << std::endl;
         return 2;
     }
+#ifdef __APPLE__
+    if (argc == 1 && started_from_applications(lamina::self_exe_path())) return 0;
+#endif
     lamina::fftw_shared();
     // spin boxes read and show '2.00', as every label does (not the system's '2,00'): before any widget exists
     QLocale::setDefault(QLocale::c());

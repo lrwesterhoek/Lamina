@@ -17,7 +17,6 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListView>
 #include <QObject>
 #include <QPushButton>
 #include <QSlider>
@@ -38,6 +37,7 @@
 #include "explore_3d_shells.h"
 #include "explore_3d_voids.h"
 #include "explore_canvas.h"
+#include "explore_colour_bar.h"
 #include "explore_missing.h"
 #include "explore_rows.h"
 #include "explore_save.h"
@@ -58,7 +58,7 @@ namespace ps = lamina::explore::presets;
 
 namespace {
 
-const char* kViewTip = "Drag turns, wheel or pinch zooms, two fingers move; double-click approaches a void";
+const char* kViewTip = "Drag turns, wheel or pinch zooms, two fingers move; double-click approaches a void or cluster";
 const char* kStyleTip = "Planes: the map's slice and two planes across it";
 const char* kRangeTip = "Transparent below the low end";
 const char* kResetTip = "Also resets the opacity";
@@ -71,10 +71,12 @@ View3DPanel::View3DPanel(QFormLayout* page, ExploreView* view, QWidget* owner)
     build();
     v3_->on_hover = [this](double x, double y) { hover(x, y); };
     v3_->on_click = [this](double x, double y) {
-        if (auto row = v3_->sphere_at(x, y)) select(*row);
+        if (auto row = row_at(x, y); row && !clusters()) select(*row);
     };
     v3_->on_double = [this](double x, double y) {
-        if (auto row = v3_->sphere_at(x, y)) close_up(*row);
+        const auto row = row_at(x, y);
+        if (row && clusters()) cluster_->setCurrentIndex(*row);
+        else if (row) close_up(*row);
     };
     v3_->on_drawn_by = [this] { buttons(); };
     v3_->cam.perspective = persp_->isChecked();
@@ -122,7 +124,39 @@ void View3DPanel::build() {
     missing_ = new MissingPresets("view3d", [this] { return missing_shown ? missing_shown() : MissingPresets::Shown{}; },
                                   [this] { return missing_queue ? missing_queue() : MissingPresets::Queue{}; });
     row->addWidget(missing_);
+    for (QPushButton* b : {reset_, static_cast<QPushButton*>(missing_)}) b->setMinimumWidth(std::max(reset_->sizeHint().width(), missing_->sizeHint().width()));
     form_->addRow("Preset", row);
+    void_ = VoidMenu::combo();
+    void_->setPlaceholderText("Close-up");       // (on a void of another catalogue than the menu's)
+    void_->installEventFilter(this);
+    connect(void_, qOverload<int>(&QComboBox::activated), this, [this](int j) {
+        const QVariant d = void_->itemData(j);
+        const int64_t k = d.toLongLong();
+        if (d.isValid() && k == VoidMenu::kWhole) {
+            whole_box();
+        } else if (d.isValid()) {
+            if (const auto c = context ? context() : std::nullopt; c && c->out) voids_of_ = c->out->root;       // (whatever the preset)
+            if (!shown_) show(true);
+            if (k == VoidMenu::kFind) {
+                if (voids_stopped && voids_stopped()) find_voids();
+                want();
+                voids_noted();
+            } else {
+                close_up(k);
+            }
+        }
+        fill_list();
+    });
+    form_->addRow("Void", void_);
+    cluster_ = new QComboBox;
+    cluster_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    cluster_->setMinimumContentsLength(18);
+    cluster_->addItem("Whole box");
+    connect(cluster_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int j) {
+        cluster_n_ = std::max(j, 0);
+        request();
+    });
+    form_->addRow("Cluster", cluster_);
     smoothing_ = new QDoubleSpinBox;
     smoothing_->setDecimals(1);
     smoothing_->setSingleStep(0.5);
@@ -139,14 +173,6 @@ void View3DPanel::build() {
     smooth_later_->setInterval(600);
     connect(smooth_later_, &QTimer::timeout, this, [this] { request(); });
     form_->addRow("Smoothing", smoothing_);
-    cluster_ = new QComboBox;
-    cluster_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    cluster_->setMinimumContentsLength(18);
-    connect(cluster_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int j) {
-        cluster_n_ = std::max(j, 0);
-        request();
-    });
-    form_->addRow("Cluster", cluster_);
     later_ = new QComboBox;
     connect(later_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int j) {
         later_of_ = j == 0 ? "" : ss(later_->currentData().toString());
@@ -210,7 +236,7 @@ void View3DPanel::build() {
     });
     opacity_text_ = new QLabel;
     opacity_text_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    opacity_text_->setMinimumWidth(QFontMetrics(opacity_text_->font()).horizontalAdvance("100%") + 4);
+    opacity_text_->setFixedWidth(lo_box_->width());              // (the three sliders end under each other)
     row->addWidget(opacity_, 1);
     row->join();
     row->addWidget(opacity_text_);
@@ -230,28 +256,6 @@ void View3DPanel::build() {
     seen_->setVisible(false);
     form_->addRow("", seen_);
 
-    row = new WrapRow;
-    void_ = new QComboBox;
-    void_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    void_->setMinimumContentsLength(18);
-    void_->setModel(new VoidMenu(void_));
-    void_->installEventFilter(this);
-    if (auto* v = qobject_cast<QListView*>(void_->view())) v->setUniformItemSizes(true);
-    connect(void_, qOverload<int>(&QComboBox::activated), this, [this](int j) {
-        const QVariant d = void_->itemData(j);
-        if (d.isValid()) select(d.toLongLong());
-    });
-    row->addWidget(void_, 1);
-    close_btn_ = new QPushButton("Close up");
-    connect(close_btn_, &QPushButton::clicked, this, [this] {
-        const QVariant d = void_->currentData();
-        close_up(d.isValid() ? std::optional<int64_t>(d.toLongLong()) : std::nullopt);
-    });
-    back_ = new QPushButton("Whole box");
-    connect(back_, &QPushButton::clicked, this, [this] { whole_box(); });
-    row->addWidget(close_btn_);
-    row->addWidget(back_);
-    form_->addRow("Void", row);
     state_ = new QLabel;
     state_->setWordWrap(true);
     state_->setVisible(false);
@@ -310,8 +314,6 @@ bool View3DPanel::volume_style() const { return style_->currentData().toString()
 const char* View3DPanel::tip() { return kViewTip; }
 
 void View3DPanel::buttons() {
-    close_btn_->setEnabled(shown_ && void_->currentData().isValid());
-    back_->setEnabled(shown_ && (close_.has_value() || finds()));
     reset_->setEnabled(shown_);
     if (const bool on = ranged(); lo_box_->isEnabled() != on) {
         for (QWidget* w : std::initializer_list<QWidget*>{lo_, hi_, lo_box_, hi_box_, default_}) w->setEnabled(on);
@@ -346,14 +348,16 @@ void View3DPanel::show(bool on) {
             refit_ = true;
             view_->canvas->setVisible(false);
             v3_->setVisible(true);
+            view_->colorbar->set_whole(true);
             view_->readout->setText(" ");
             v3_->message = volume_style() ? "Reading the grid…" : "Reading the planes…";
             if (map_left) map_left();
             follow();
+            pick_again();
             used_ = true;
         } else {
             shown_ = false;
-            if (want_voids) want_voids(false);
+            want();
             forget_table();
             drop_request();
             // (the picture stays, hidden, with its volume on the GPU: 3D again is there at once. Not one that is less than
@@ -362,6 +366,7 @@ void View3DPanel::show(bool on) {
             say("");
             v3_->setVisible(false);
             view_->canvas->setVisible(true);
+            view_->colorbar->set_whole(false);
             view_->readout->setText(" ");
             if (map_back) map_back();
         }
@@ -404,7 +409,7 @@ std::vector<std::string> View3DPanel::preset_drawn() const {
         const auto vs = voids ? voids() : std::nullopt;
         out.push_back(!vs || vs->key == c->second ? "void" + std::to_string(c->first) : "close-up");
     }
-    if (res_->built->cluster >= 0) out.push_back("cluster" + std::to_string(res_->built->cluster + 1));
+    if (res_->built->cluster > 0) out.push_back("cluster" + std::to_string(res_->built->cluster));
     return out;
 }
 

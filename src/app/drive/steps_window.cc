@@ -25,6 +25,7 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -94,6 +95,28 @@ void menu(ExploreDrive& app, const Ask& ask) {
             emit m->menu()->aboutToHide();
         }
     ask.note["menu"] = on, ask.note["marked"] = marked;
+}
+
+// {"item": of a menu, "picture": FILE.png}: the window that it opens
+void item(ExploreDrive& app, const Ask& ask) {
+    const QString png = QString::fromStdString(jget::str(ask.step, "picture"));
+    bool seen = false;
+    QTimer eyes;
+    QObject::connect(&eyes, &QTimer::timeout, &app.w, [&] {
+        for (QWidget* t : QApplication::topLevelWidgets()) {
+            auto* d = t->isVisible() ? qobject_cast<QDialog*>(t) : nullptr;
+            if (seen || !d) continue;
+            seen = take_picture(d, png);
+            d->close();
+        }
+    });
+    eyes.start(50);
+    for (QAction* m : app.w.menuBar()->actions())
+        for (QAction* a : m->menu()->actions())
+            if (a->text().toStdString() == ask.value.as_string()) a->trigger();
+    QElapsedTimer clock;
+    for (clock.start(); !seen && clock.elapsed() < 20000;) QApplication::processEvents(QEventLoop::AllEvents, 50);
+    ask.note["item"] = seen;
 }
 
 void queued(ExploreDrive& app, const Ask& ask) {
@@ -173,7 +196,8 @@ json::array cut_off(const QWidget* panel) {
         if (!qobject_cast<QAbstractButton*>(c) && !qobject_cast<QLabel*>(c) && !qobject_cast<QComboBox*>(c) && !qobject_cast<QLineEdit*>(c) &&
             !qobject_cast<QAbstractSpinBox*>(c))
             continue;
-        if (auto* l = qobject_cast<QLabel*>(c); l && l->text().isEmpty() && l->pixmap().isNull()) continue;      // (says nothing)
+        // (says nothing; left out by its form, beside controls that are hidden)
+        if (auto* l = qobject_cast<QLabel*>(c); l && ((l->text().isEmpty() && l->pixmap().isNull()) || (l->width() <= 0 && l->height() <= 0))) continue;
         const int need = c->hasHeightForWidth() ? c->heightForWidth(c->width()) : c->minimumSizeHint().height();
         if (c->height() < need)
             cut.push_back(json::array{c->metaObject()->className(), words_of(c).toStdString(), c->height(), need});
@@ -394,7 +418,7 @@ void export_to(ExploreDrive& app, const Ask& ask) {
             if (f->fileMode() != QFileDialog::Directory) f->selectFile(to + "/" + name);
         }
         if (d) QTimer::singleShot(0, d, [d] {       // (a question that it asks in turn: at the next tick)
-            auto* box = qobject_cast<QMessageBox*>(d);
+            auto* box = qobject_cast<QMessageBox*>(d);                  // (Qt's own file dialog: a file that is there)
             if (box && box->button(QMessageBox::Yes)) box->button(QMessageBox::Yes)->click();
             else d->accept();
         });
@@ -429,8 +453,18 @@ void open_groups(ExploreDrive& app, const Ask& ask) {
     QApplication::processEvents();
 }
 
+// {"figure_set": its options shown}, {"figure_set": [those ticked]}
 void figure_set(ExploreDrive& app, const Ask& ask) {
-    app.w.job_tabs()->show_figure_set(std::string(ask.value.as_string()));
+    const auto* list = app.w.job_tabs()->findChild<QListWidget*>("figure_sets");
+    const auto item = [list](const json::value& key) {
+        for (int i = 0; i < list->count(); i++)
+            if (list->item(i)->data(Qt::UserRole).toString().toStdString() == key.as_string()) return list->item(i);
+        throw StepFault("no figure set " + json::serialize(key));
+    };
+    if (ask.value.is_array())
+        for (const auto& key : ask.value.as_array()) item(key)->setCheckState(Qt::Checked);
+    else
+        item(ask.value), app.w.job_tabs()->show_figure_set(std::string(ask.value.as_string()));
     QApplication::processEvents();
 }
 
@@ -454,6 +488,7 @@ const std::vector<StepKind>& window_steps() {
         {"window", window},
         {"heavy", heavy, {"open"}},
         {"menu", menu},
+        {"item", item, {"picture"}},
         {"queued", queued},
         {"overflow", overflow},
         {"fields", fields},

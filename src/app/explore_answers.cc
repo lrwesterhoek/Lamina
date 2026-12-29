@@ -315,7 +315,7 @@ void MapAnswers::show_void() {
     const bool grid = c_.grid_->shown();
     c_.view_->canvas->set_void_mark(c_.shown_ && !grid && !c_.v3d_->shown() ? c_.voids_->mark() : std::nullopt);
     std::string line = grid ? "" : c_.voids_->line();
-    // (the circle of 'Flow in a void' has its own radius)
+    // (the circle of 'Flow out of voids' has its own radius)
     if (const auto cat = c_.voids_->shown_catalogue(); !line.empty() && !c_.v3d_->shown() && c_.mark_sources_.count("void_flow") && cat) {
         const int64_t k = *c_.voids_->picked_row();
         line = ex::void_line(*cat, k, {{ex::presets::radius_name(*cat, k), ex::presets::void_radius(*cat, k)}});

@@ -10,8 +10,8 @@ Preset menu), on a small box made here:
   * why a preset is not there: no streams, no classes, no group catalogue, no initial conditions;
   * the graphics card's picture of every preset is the CPU's (where there is one), from a second camera, with OpenGL too;
   * the app: each entry of the menu shows its preset, the sliders follow, the map's field comes back with its own look,
-    Inside one void closes up and Whole box leaves it, the state remembers the preset and brings it back, a run without
-    the data greys it, another run or void smoothing is followed, files written again are read again, each preset's saved
+    Void goes to one void and back to the whole box, the state remembers the preset and brings it back, a run without the data
+    greys it, another run or void smoothing is followed, files written again are read again, each preset's saved
     picture has a name of its own and is sharper than the screen's.
 Usage:  python3 tests/py_lamina_presets3d_test.py      (exit 0 = pass; needs ./lamina and ./lamina-app)"""
 import json
@@ -38,9 +38,9 @@ SIM = TMP / "data" / "Waves-Dark"
 ROOT = SIM / "snapdir_000" / "ps_output"
 BARE = TMP / "bare" / "ps_output"
 WAVES = TMP / "waves" / "snap.hdf5"
-IDS = ["skeleton", "classes", "streams", "voids", "folds", "halos", "flow", "one_void"]
+IDS = ["skeleton", "classes", "streams", "voids", "folds", "halos", "flow"]
 NAMES = ["Caustic skeleton", "Walls, filaments, nodes", "Multi-stream web", "Voids", "Folds in voids", "Halos",
-         "Flow out of voids", "Inside one void"]
+         "Flow out of voids"]
 CORNER = np.dtype([("x", "<f4", 3), ("n", "u1", 4), ("c", "u1", 4)])
 LINE = np.dtype([("a", "<f4", 3), ("b", "<f4", 3), ("ca", "u1", 4), ("cb", "u1", 4)])
 BALL = np.dtype([("x", "<f4", 3), ("r", "<f4"), ("c", "u1", 4)])
@@ -459,14 +459,11 @@ def t_folds_and_classes():
 
 
 def t_one_row():
-    """A void outside the largest, closed up on: its flow and its folds are there, beside the largest others."""
+    """A void outside the largest, chosen: its folds are there, beside the largest others; the flow is that of the one alone."""
     many = [[*map(float, v)] for v in VOIDS] + [[30.0, 30.0, 5.0, 2.0]]
-    for pid in ("flow", "folds"):
-        r, c, _, l, _ = shapes(pid, voids=many, row=4)
-        assert r["note"] == "void 4 and the 4 largest others", r
-        x = l["a"] if pid == "flow" else c["x"]
-        d = np.linalg.norm(near(x - np.array(many[4][:3])), axis=1)
-        assert (d < 2.4).any(), (pid, d.min())         # (little flows there)
+    r, c, _, _, _ = shapes("folds", voids=many, row=4)
+    assert r["note"] == "void 4 and the 4 largest others", r
+    assert (np.linalg.norm(near(c["x"] - np.array(many[4][:3])), axis=1) < 2.4).any(), r
     # one without the radius the others are picked by ("raw08"): its own, by the void's other radius
     known = [[*v, v[3]] for v in many]
     known[4][4] = None
@@ -474,9 +471,9 @@ def t_one_row():
     assert r["note"] == "void 4 and the 4 largest others", r
     d = np.linalg.norm(near(c["x"] - np.array(many[4][:3])), axis=1)
     assert np.abs(d - 2.0).min() < 0.05 and (np.abs(d - 2.0) < 0.05).sum() > 100, np.abs(d - 2.0).min()
-    r, _, _, l, _ = shapes("one_void", row=2)
+    r, _, _, l, _ = shapes("flow", row=2)
     d = np.linalg.norm(near(l["a"] - VOIDS[2][:3]), axis=1)
-    assert (d < 0.5 * VOIDS[2][3]).sum() > 100, (d.min(), r)
+    assert (d < 0.5 * VOIDS[2][3]).sum() > 100 and [k["text"] for k in r["key"]][::2] == ["Walls", "Halos"] and r["note"] == "", (d.min(), r["key"], r["note"])
 
 
 def t_nothing_there():
@@ -489,11 +486,11 @@ def t_nothing_there():
     try:
         with h5py.File(f, "a") as h:
             del h["Group/Group_R_Crit200"]
-        r = preset("one_void", row=0)
+        r = preset("flow", row=0)
         assert "no halos" in r["note"] and r["scene"]["lines"] > 100 and r["scene"]["triangles"] > 100, r
     finally:
         f.write_bytes(keep)
-    r = preset("one_void", row=0)
+    r = preset("flow", row=0)
     assert r["note"] == "" and r["scene"]["balls"] > 0, r
 
 
@@ -521,7 +518,7 @@ def t_why_not():
     for pid, word in want.items():
         r = preset(pid, root=BARE)
         assert word in r.get("why", ""), (pid, r)
-    for pid in ("voids", "flow", "one_void"):
+    for pid in ("voids", "flow"):
         assert "why" not in preset(pid, root=BARE), pid
 
 
@@ -543,10 +540,10 @@ def t_gpu():
     if env is None:
         raise Skip("no X display and no Xvfb")
     f = TMP / "scenes.json"
-    rs = [{"id": p, "root": str(ROOT.parent), "output": str(ROOT), "lo": [0, 0, 0], "hi": [BOX] * 3, "detail": 128, "voids": [[*map(float, v)] for v in VOIDS], "row": 0,
+    rs = [{"id": p, "root": str(ROOT.parent), "output": str(ROOT), "lo": [0, 0, 0], "hi": [BOX] * 3, "detail": 128, "voids": [[*map(float, v)] for v in VOIDS], "row": row,
            "cam_before": {"yaw": 50, "pitch": -20, "width": 360, "height": 300, "scale": 4.0, "target": [30, 30, 30]},
            "cam": {"yaw": -35, "pitch": 25, "width": 360, "height": 300}, "fit": 0.92, "width": 360, "height": 300,
-           "back": [0.1, 0.1, 0.12], "out": str(TMP / f"{p}.gpu"), "quick": quick} for p in IDS for quick in (False, True)]
+           "back": [0.1, 0.1, 0.12], "out": str(TMP / f"{p}{row}.gpu"), "quick": quick} for p, row in [*((p, 0) for p in IDS), ("flow", -1)] for quick in (False, True)]
     f.write_text(json.dumps({"scenes": rs}))
     first = ""
     for backend in ("", "opengl"):
@@ -583,30 +580,28 @@ def dumps(d):
 
 
 def t_menu():
-    """Each entry shows its preset; the map's field comes back as it was; Inside one void closes up, Whole box leaves it."""
+    """Each entry shows its preset, of the whole box; the map's field comes back as it was; Void goes to one void and back."""
     st = [{"set": {"view3d_toggle": True}}, {"wait3d": 60000, "dump": True}]
     for n in NAMES:
         st += [{"set": {"view3d_preset": n}}, {"wait3d": 120000, "dump": True}]
-    st += [{"press": "view3d_back"}, {"wait3d": 60000, "dump": True}]
+    st += [{"set": {"view3d_void": 1}}, {"wait3d": 120000, "dump": True}, {"set": {"view3d_void": 0}}, {"wait3d": 120000, "dump": True},
+           {"set": {"view3d_preset": "The map's field"}}, {"wait3d": 60000, "dump": True}]
     d = dumps(steps(*st, env={"LAMINA_RHI": "none"}))
-    assert d[0]["presets"][:9] == ["The map's field"] + NAMES, d[0]["presets"]               # (the later ones: tests of their own)
+    assert d[0]["presets"][:8] == ["The map's field"] + NAMES, d[0]["presets"]               # (the later ones: tests of their own)
     assert d[0]["preset"] == "" and "built" not in d[0], d[0]
-    for v, pid, name in zip(d[1:9], IDS, NAMES):
+    for v, pid, name in zip(d[1:8], IDS, NAMES):
         assert v["preset"] == pid and v["built"]["id"] == pid and v["settled"] and name in v["title"], (pid, v)
-        assert v["close"] == (pid == "one_void"), v
+        assert not v["close"], v
         assert all(len(b[0]) < 5 for b in v["range"]["boxes"]), (pid, v["range"])      # (short numbers: 1.74, not 1.7378)
     one = d[8]
     half = 0.5 * (one["hi"][0] - one["lo"][0])
     middle = [0.5 * (a + b) for a, b in zip(one["lo"], one["hi"])]
     big = VOIDS[0]
     assert np.abs(near(np.array(middle) - big[:3])).max() < 2.5 and 1.0 < half / big[3] < 2.0, (middle, half)
-    last = d[9]
+    assert one["close"] and one["built"]["key"] != d[7]["built"]["key"] and one["void"].startswith("void "), one
+    whole, last = d[9:]
+    assert whole["preset"] == "flow" and not whole["close"] and whole["void"] == "Whole box" and whole["built"] == d[7]["built"], whole
     assert last["preset"] == "" and not last["close"] and last["tf"] == d[0]["tf"], (last["tf"], d[0]["tf"])
-    # with Voids ticked: the void that it chose by itself is no longer chosen after it, one chosen before still is
-    one = [{"set": {"view3d_preset": "Inside one void"}}, {"wait3d": 120000, "dump": True}, {"press": "view3d_back"}, {"wait3d": 60000, "dump": True}]
-    d = steps({"set": {"voids": True, "view3d_toggle": True}}, {"wait3d": 60000, "dump": True}, *one, {"set": {"view3d_void": 1}}, *one, env={"LAMINA_RHI": "none"})
-    before, on, off, chosen, after = [x["void_chosen"]["line"].split("</b>")[0] for x in d if "outputs" in x]
-    assert before == off == "" and on == chosen == after != "", (before, on, off, chosen, after)
 
 
 def t_own_look_and_state():
@@ -634,10 +629,10 @@ def t_follows():
     """Another run and another smoothing of the voids while a preset needs them, Voids unticked; files written again."""
     show = [{"set": {"view3d_toggle": True}}, {"wait3d": 60000}, {"set": {"view3d_preset": "Flow out of voids"}}, {"wait3d": 120000, "dump": True}]
     d = dumps(steps(*show, {"select": str(BARE)}, {"wait3d": 120000, "dump": True}, {"set": {"void_sigma": 2.5}},
-                    {"wait3d": 120000, "dump": True}, {"set": {"view3d_preset": "Inside one void"}}, {"wait3d": 120000, "dump": True},
+                    {"wait3d": 120000, "dump": True}, {"set": {"view3d_void": 1}}, {"wait3d": 120000, "dump": True},
                     {"set": {"void_sigma": 1.5}}, {"wait3d": 120000, "dump": True}, env={"LAMINA_RHI": "none"}))
-    for v, name in zip(d, ["Flow out of voids"] * 3 + ["Inside one void"] * 2):
-        assert v["settled"] and v.get("built") and name in v["title"], v
+    for v in d:
+        assert v["settled"] and v.get("built") and "Flow out of voids" in v["title"], v
     assert d[0]["presets"] != d[1]["presets"] and d[1]["preset"] == "flow", d[1]["presets"]             # (the other run has no streams)
     for v in d[3:]:                              # the void named is the one the window is around, in the catalogue there now
         middle = 0.5 * (np.array(v["lo"]) + v["hi"])
@@ -668,6 +663,59 @@ def t_follows():
     assert d[0]["built"]["shapes"][0] > 500 and d[1]["built"]["shapes"][0] == 0, (d[0]["built"], d[1]["built"])
     assert "Multi-stream web (needs PS-DTFE's streams)" in d[0]["presets"] and "Multi-stream web" in d[1]["presets"], d[1]["presets"]
     assert d[2]["built"]["id"] == "streams" and d[2]["settled"], d[2]
+
+
+def t_void_kept():
+    """A void chosen for a preset stays chosen at another output, where it has another row, and when the view is closed and opened. A
+    preset that needs none finds none elsewhere. A search that failed is made again from the menu."""
+    show, flow, wait = [{"set": {"view3d_toggle": True}}, {"wait3d": 60000}], {"set": {"view3d_preset": "Flow out of voids"}}, {"wait3d": 120000, "dump": True}
+    sigma = [{"select": str(BARE)}, {"set": {"void_sigma": 2.5}}, {"select": str(ROOT)}]
+    whole = dumps(steps(*show, flow, wait, env={"LAMINA_RHI": "none"}))[0]
+    _, x, y = whole["void_outlines"][-1]
+    hit = {"gesture": {"on": "3d", "mouse": [[what, x, y] for what in ("move", "press", "release", "double", "release")]}}
+    closed, field = dumps(steps(*show, flow, {"wait3d": 120000}, hit, wait, {"set": {"view3d_void": 0}}, {"wait3d": 120000}, {"set": {"view3d_preset": "Voids"}}, hit, wait,
+                                env={"LAMINA_RHI": "none"}))
+    assert closed["close"] and closed["preset"] == "flow" and not field["close"] and "void_outlines" not in field, (closed, field)       # (the next preset has none)
+    d = steps(*sigma, *show, flow, {"wait3d": 120000}, {"set": {"view3d_void": 2}}, wait, {"set": {"view3d_toggle": False}}, {"sleep": 300}, *show, wait,
+              {"select": str(BARE)}, wait, {"set": {"view3d_preset": "Voids"}}, wait, {"select": str(ROOT)}, wait, env={"LAMINA_RHI": "none"})
+    one, again, there, other, back = [x for x in d if "outputs" in x]
+    at = lambda x: np.array(x["view3d"]["close_void"][1:])      # noqa: E731
+    assert one["view3d"]["close"] and again["view3d"]["close_void"] == one["view3d"]["close_void"], (one["view3d"], again["view3d"])
+    assert again["void_chosen"] == one["void_chosen"] and one["void_chosen"], (one["void_chosen"], again["void_chosen"])
+    assert there["view3d"]["preset"] == "flow" and there["view3d"]["close"] and np.abs(near(at(there) - at(one))).max() < 0.05 * BOX, (at(one), there["view3d"])
+    assert other["view3d"]["built"]["id"] == back["view3d"]["built"]["id"] == "voids" and not back["voids"]["searching"], back["voids"]
+    # to an output without the velocity: nothing is searched for, and its own field is shown whole; back in the box the map's slice is there
+    still = TMP / "still" / "Waves" / "snapdir_000" / "ps_output"
+    shutil.copytree(BARE.parent, still.parent, ignore=shutil.ignore_patterns("*.a_vel"))
+    d = steps(*show, flow, {"wait3d": 120000}, {"set": {"view3d_void": 2}}, {"wait3d": 120000}, {"select": str(still)}, wait, {"set": {"view3d_preset": "The map's field"}}, wait,
+              dirs=[still.parent], env={"LAMINA_RHI": "none"})
+    lacks, field = [x for x in d if "outputs" in x]
+    assert lacks["view3d"]["message"] == "Flow out of voids: needs the velocity" and not lacks["view3d"]["close"] and not lacks["voids"]["searching"], (lacks["view3d"], lacks["voids"])
+    assert field["view3d"]["lo"] == [0, 0, 0] and "built" not in field["view3d"] and field["view3d"]["settled"], field["view3d"]
+    d = dumps(steps({"set": {"index": 9}}, *show, flow, {"wait3d": 120000}, {"set": {"view3d_void": 2}}, {"wait3d": 120000}, {"select": str(BARE)}, {"wait3d": 120000},
+                    {"set": {"view3d_void": 0}}, {"wait3d": 120000}, {"set": {"view3d_style": "planes"}}, wait, {"set": {"index": 9}}, wait, env={"LAMINA_RHI": "none"}))
+    assert d[0]["title"] == d[1]["title"] and not d[0]["close"], (d[0]["title"], d[1]["title"])
+    den, go, over = BARE.with_name("ps_output.a_den"), TMP / "again", TMP / "again_now"
+    whole, at = den.read_bytes(), den.stat().st_mtime_ns
+
+    def put(what):                                # (the file as old as it was: the same search)
+        den.write_bytes(what)
+        os.utime(den, ns=(at, at))
+
+    def mend():
+        while not over.exists():
+            time.sleep(0.02)
+        put(whole)
+    go.write_text("")
+    put((10 * np.frombuffer(whole, np.float32)).tobytes())       # (no density in units of the mean)
+    threading.Thread(target=mend, daemon=True).start()
+    try:
+        no, yes = dumps(steps(*show, flow, wait, {"copy": [[str(go), str(over)]]}, {"sleep": 1000}, {"set": {"view3d_void": {"data": -2}}}, wait,
+                              root=BARE, env={"LAMINA_RHI": "none", "LAMINA_ANALYSIS_CACHE": str(TMP / "cache_again"), "LAMINA_CACHE_DIR": str(TMP / "kept_again")}))
+    finally:
+        over.write_text("")
+        put(whole)
+    assert "built" not in no and no["void_first"][1].startswith("No voids") and yes.get("built", {}).get("id") == "flow" and yes["voids"], (no, yes)
 
 
 def t_beside_the_map():
@@ -742,8 +790,8 @@ def t_beside_a_run():
             time.sleep(0.05)
     waiter = threading.Thread(target=end, daemon=True)
     waiter.start()
-    st = [{"set": {"view3d_toggle": True}}, {"wait3d": 60000, "dump": True}, {"set": {"view3d_preset": "Inside one void"}},
-          {"wait3d": 120000}, {"heavy": False}, {"set": {"view3d_smoothing": 3.4}}, {"wait3d": 120000, "dump": True},
+    st = [{"set": {"view3d_toggle": True}}, {"wait3d": 60000, "dump": True}, {"set": {"view3d_preset": "Flow out of voids"}}, {"wait3d": 120000},
+          {"set": {"view3d_void": 1}}, {"wait3d": 120000}, {"heavy": False}, {"set": {"view3d_smoothing": 3.4}}, {"wait3d": 120000, "dump": True},
           {"set": {"index": 5}}, {"wait3d": 120000, "dump": True},
           {"set": {"view3d_preset": "Caustic skeleton"}}, {"wait3d": 60000, "dump": True}, {"set": {"index": 7}}, {"wait3d": 60000, "dump": True},
           {"copy": [[str(TMP / "go"), str(over)]]}, {"sleep": 3000}, {"set": {"index": 9}}, {"wait3d": 120000, "dump": True}]
@@ -759,7 +807,7 @@ def t_beside_a_run():
     assert "no walls: not made beside the run" in v[1]["built"]["note"] and "Walls" not in v[1]["built"]["key"], v[1]
     assert "no walls" in v[2]["built"]["note"], v[2]
     assert v[3]["message"] == "Caustic skeleton: not made beside the run" == v[4]["message"] and "built" not in v[3], (v[3], v[4])
-    assert asked == [1, 1, 1], [(i, x["asked_heavy"]) for i, x in enumerate(d) if "asked_heavy" in x]              # (Inside one void: yes; at another smoothing: no; the skeleton chosen: no)
+    assert asked == [1, 1, 1], [(i, x["asked_heavy"]) for i, x in enumerate(d) if "asked_heavy" in x]              # (the flow of one void: yes; at another smoothing: no; the skeleton chosen: no)
     assert v[5]["built"]["id"] == "skeleton" and v[5]["built"]["shapes"][0] > 1000, v[5]
 
 
@@ -770,13 +818,13 @@ def t_saved():
     if env is None:
         raise Skip("no X display and no Xvfb")
     st = [{"set": {"view3d_toggle": True}}, {"wait3d": 60000}]
-    for n in ("Voids", "Halos", "Inside one void"):
-        st += [{"set": {"view3d_preset": n}}, {"wait3d": 120000}, {"save_info": True}, {"save_dialog": {"accept": False}}]
+    for n in ("Voids", "Halos", "Flow out of voids"):
+        st += [{"set": {"view3d_preset": n}}, {"wait3d": 120000}, *([{"set": {"view3d_void": 1}}, {"wait3d": 120000}] if "Flow" in n else []), {"save_info": True}, {"save_dialog": {"accept": False}}]
         if n == "Halos":
             st += [{"save3d": {"path": str(TMP / "big.png"), "side": 3000}}, {"wait3d": 120000, "dump": True}]
     d = steps(*st, env=env)
     stems = [x["stem"] for x in d if "stem" in x]
-    assert [w in s for w, s in zip(("_Voids_", "_Halos_", "_Inside-one-void_"), stems)] == [True] * 3 and "void" in stems[2].split("_")[-1], stems
+    assert [w in s for w, s in zip(("_Voids_", "_Halos_", "_Flow-out-of-voids_"), stems)] == [True] * 3 and "void" in stems[2].split("_")[-1], stems
     bars = [(x["dialog"]["enabled"]["colorbar"], x["dialog"]["enabled"]["colorbar_label"]) for x in d if "dialog" in x]
     assert bars == [(False, False), (True, True), (True, True)], bars
     v = dumps(d)[0]
@@ -794,13 +842,13 @@ def t_saved():
 def t_greyed():
     """A run without streams, classes, halos and initial conditions: what needs them is greyed, with the reason."""
     d = dumps(steps({"set": {"view3d_toggle": True}}, {"wait3d": 60000, "dump": True}, env={"LAMINA_RHI": "none"}, root=BARE))[0]
-    assert d["presets"][:9] == ["The map's field", "Caustic skeleton (needs the snapshot)", "Walls, filaments, nodes (needs PS-DTFE's caustic classes)",
+    assert d["presets"][:8] == ["The map's field", "Caustic skeleton (needs the snapshot)", "Walls, filaments, nodes (needs PS-DTFE's caustic classes)",
                                 "Multi-stream web (needs PS-DTFE's streams)", "Voids", "Folds in voids (needs PS-DTFE's streams)",
-                                "Halos (needs a group catalogue)", "Flow out of voids", "Inside one void"], d["presets"]
+                                "Halos (needs a group catalogue)", "Flow out of voids"], d["presets"]
 
 
 if __name__ == "__main__":
     for t in (t_waves, t_corner, t_swallowtail, t_threads_and_missing, t_refused, t_wide_smoothing, t_voids, t_halos, t_flow, t_folds_and_classes, t_one_row,
-              t_nothing_there, t_command, t_why_not, t_gpu, t_menu, t_own_look_and_state, t_follows, t_beside_the_map, t_ics_chosen, t_beside_a_run, t_saved, t_greyed):
+              t_nothing_there, t_command, t_why_not, t_gpu, t_menu, t_own_look_and_state, t_follows, t_void_kept, t_beside_the_map, t_ics_chosen, t_beside_a_run, t_saved, t_greyed):
         check(t.__name__, t)
     raise SystemExit(summary())

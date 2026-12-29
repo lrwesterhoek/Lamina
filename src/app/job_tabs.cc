@@ -17,12 +17,10 @@
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
-#include <QInputDialog>
 #include <QIntValidator>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -89,11 +87,7 @@ JobTabs::JobTabs(RunPanel* panel, QSettings* settings, QWidget* parent)
     : QWidget(parent), panel_(panel), settings_(settings) {
     remember = settings != nullptr;
     ask = [this](const QString& title, const QString& text, const QString& yes) {
-        QMessageBox box(QMessageBox::Question, title, text, QMessageBox::Cancel, this);
-        const auto* go = box.addButton(yes, QMessageBox::AcceptRole);
-        box.setDefaultButton(QMessageBox::Cancel);
-        box.exec();
-        return box.clickedButton() == go;
+        return question(this, title, text, yes, Return::no);
     };
     if (settings) no_ics_ = settings->value("no_initial_conditions").toStringList();
     pipe.slice = false;                                      // (the Grids page's start: no hi-res slice)
@@ -234,7 +228,7 @@ void JobTabs::start() {
         if (self) self->changed();
     });
     tab_view(tabs_->currentIndex());
-    checkable(snap_list_);
+    snap_list_->setItemDelegate(new SnapRows(snap_list_));
     checkable_view(d_table_);
     checkable(p_sims_);
     fit_forms(this);
@@ -519,6 +513,7 @@ void JobTabs::fill_snaps() {
         it->setText(qs(n3(s.n) + "  " + z + "  " + d.text));
         it->setData(Qt::UserRole, qlonglong(s.n));
         it->setData(Qt::UserRole + 1, d.there);
+        it->setData(SnapRows::kParts, QStringList{qs(n3(s.n)), s.z ? QString::number(*s.z, 'f', 2) : QString("?"), qs(d.text)});
         it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
         it->setCheckState(wanted.count(s.n) ? Qt::Checked : Qt::Unchecked);
         // (on Grids pale: nothing left to run at the size asked for)
@@ -1117,17 +1112,13 @@ void JobTabs::choose_preset(const std::string& target, const std::string& name) 
 }
 
 void JobTabs::save_preset(const std::string& target) {
-    bool ok = false;
-    const std::string name =
-        ss(QInputDialog::getText(this, "Save as preset", "Name for the current settings:", QLineEdit::Normal, "", &ok)
-               .trimmed());
-    if (ok) save_preset_as(target, name);
+    save_preset_as(target, ss(ask_text(this, "Save as preset", "Name for the current settings:", "Save")));
 }
 
 void JobTabs::save_preset_as(const std::string& target, const std::string& name) {
     if (name.empty()) return;
     if (tx::is_builtin(name)) {
-        QMessageBox::information(this, "Save as preset", qs("'" + name + "' is a built-in preset; choose another name"));
+        tell(this, "Save as preset", qs("'" + name + "' is a built-in preset; choose another name"));
         return;
     }
     if (user_presets.contains(name) && !ask("Save as preset", qs("Replace the preset '" + name + "'?"), "Replace")) return;

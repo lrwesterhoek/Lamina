@@ -51,6 +51,7 @@ struct ViewPreset {
     std::string menu;                                  // the tab whose menu lists it: "map", "zoom" or "grid"
     Picture view = Picture::map;                       // what it opens
     bool voids = false;                                // needs the void catalogue: place() waits for it, and follows the void clicked
+    bool one_void = false;                             // ... its own menu under the presets': the whole slice, or one of the voids
     bool follows = false;                              // follows the void clicked (also without a catalogue) and the voids' smoothing
     std::vector<std::string> needs;                    // what makes it grey when it is not there (preset_needs.h)
     std::function<std::string()> why;                  // why the output shown cannot have it ('': it can), a few words
@@ -88,6 +89,7 @@ public:
 
     // ---- the menus, one on each of the tabs
     void add_menu(QFormLayout* form, const std::string& menu);
+    void list_voids();                            // the Void menu, as the catalogue and the choice are now
     QWidget* widget(const std::string& name) const;
     void list_presets();
     void presets_listed();
@@ -103,6 +105,7 @@ public:
     const ViewPreset* preset() const { return preset_on_ ? preset(preset_on_->id) : nullptr; }      // (null: none)
     const ViewPreset* preset(const std::string& id) const;
     bool preset_waiting() const { return preset_on_ && preset_on_->waiting; }
+    bool about_one() const { return preset() && preset()->one_void && preset_on_->set.contains("void"); }        // (of its own menu)
     bool preset_applying() const { return preset_applying_ > 0; }
     bool busy() const;
     boost::json::object end_preset(bool back, bool next = false);       // what is remembered without it
@@ -166,6 +169,8 @@ private:
     void preset_follow();
     void preset_placed(const std::string& why, bool coming = false);          // ... or why it could not be, in the status bar
     void preset_again(const std::string& name, const boost::json::value& to);
+    void preset_also(const std::string& name, const boost::json::value& to);       // ... or set by it from here on
+    void choose_void(int64_t row);                // in the Void menu (VoidMenu::kWhole: the whole slice)
     [[nodiscard]] std::shared_ptr<void> by_preset();         // while it is held, what is set is the preset's doing, not the user's
     bool preset_shown() const;                    // the view is the one it opened
     bool preset_finding() const;
@@ -205,6 +210,10 @@ private:
     std::vector<ViewPreset> all_;
     std::map<std::string, QComboBox*> preset_menus_;
     std::map<std::string, MissingPresets*> missing_;          // beside each
+    QComboBox* void_menu_ = nullptr;              // under the map's
+    std::shared_ptr<struct VoidSource3D> all_voids_;        // ... those it lists
+    QFormLayout* map_form_ = nullptr;
+    bool whole_slice_ = false;                    // it was chosen there: no void is, and the view goes back to all of it
     std::optional<PresetOn> preset_on_;
     std::optional<PresetOn> preset_waits_;        // the one that was on in the last session, until the list of outputs is there
     int preset_applying_ = 0;                     // its controls are being set

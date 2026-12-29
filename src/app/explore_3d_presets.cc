@@ -49,8 +49,6 @@ std::string group_key(const std::string& table, const ex::VoidCatalogue& c, int6
     return k;
 }
 
-bool later_than(const ex::OutputSet& a, const ex::OutputSet& b) { return *a.redshift < *b.redshift - 1e-4; }
-
 }  // namespace
 
 std::string View3DPanel::preset() const { return ss(preset_->currentData().toString()); }
@@ -59,8 +57,8 @@ void View3DPanel::list_presets(const std::shared_ptr<const ex::OutputSet>& o) {
     const auto [chosen, roots] = o && ics ? ics(*o) : std::pair<std::string, std::vector<std::string>>{};
     if (presets_listed_ && o == presets_of_ && chosen == presets_ics_) return;     // (a refresh makes new outputs)
     presets_listed_ = true, presets_of_ = o, presets_ics_ = chosen;
-    find_run(o);
     const lamina::LastAnswers last;              // (the files beside the grids: as they were last found, a thread looks again)
+    find_run(o);
     auto* model = qobject_cast<QStandardItemModel*>(preset_->model());
     std::vector<MissingPresets::Grey> grey;
     for (int j = 1; j < preset_->count(); j++) {
@@ -81,20 +79,23 @@ void View3DPanel::outputs_listed() {
     list_presets(presets_of_);
     const auto* p = ps::find(preset());
     if (shown_ && p && std::string(p->table) == "fates" && run_.size() != had) request();
+    if (files_wanted) files_wanted();
 }
 
 bool View3DPanel::files_there(const std::shared_ptr<const ex::OutputSet>& o) const {
     const lamina::LastAnswers last;
     const auto [chosen, roots] = ics ? ics(*o) : std::pair<std::string, std::vector<std::string>>{};
     ps::look(*o, chosen, roots);
+    if (const auto* p = ps::find(preset()); p && std::string(p->table) == "fates" && outputs) ex::needs::look_run(o, outputs());
     return !last.missed();
 }
 
 void View3DPanel::files_known() {
     if (!presets_listed_) return;
+    const size_t had = run_.size();
     presets_listed_ = false;
     list_presets(presets_of_);
-    if (shown_ && !preset().empty() && presets_of_ && why_not(preset(), presets_of_) != preset_why_) request();
+    if (shown_ && !preset().empty() && presets_of_ && (why_not(preset(), presets_of_) != preset_why_ || run_.size() != had)) request();
 }
 
 bool View3DPanel::fits(const std::shared_ptr<const ex::OutputSet>& o) const {
@@ -107,8 +108,7 @@ std::string View3DPanel::why_not(const std::string& id, const std::shared_ptr<co
     if (std::string why = ps::why_not(id, o, chosen, roots); !why.empty()) return why;
     const auto* p = ps::find(id);
     if (std::string(p->table) != "fates") return "";
-    const auto run = o == presets_of_ ? run_ : run_of(o);
-    return run.size() > 1 && later_than(*run[1], *o) ? "" : "needs a later snapshot";
+    return ex::needs::no_later(o, outputs ? outputs() : std::vector<std::shared_ptr<const ex::OutputSet>>{});
 }
 
 std::vector<std::shared_ptr<const ex::OutputSet>> View3DPanel::run_of(const std::shared_ptr<const ex::OutputSet>& o) const {
@@ -121,7 +121,7 @@ void View3DPanel::find_run(const std::shared_ptr<const ex::OutputSet>& o) {
     later_->clear();
     auto z = [](const ex::OutputSet& x) { return save::at_redshift(*x.redshift); };
     for (const auto& x : run_)
-        if (later_than(*x, *o)) {
+        if (ex::later_than(*x, *o)) {
             const bool twice = std::count_if(run_.begin(), run_.end(), [&](const auto& y) { return z(*y) == z(*x); }) > 1;
             const QString number = twice && x->snap ? QString(" · snapshot %1").arg(qlonglong(*x->snap), 3, 10, QChar('0')) : QString();
             later_->addItem(qs(z(*x)) + number, qs(ex::output_moment(*x)));
@@ -195,24 +195,63 @@ void View3DPanel::own_look(bool keep) {
     if (!shown_) apply_tf();
 }
 
-bool View3DPanel::finds() const {
+bool View3DPanel::clusters() const {
     const auto* p = ps::find(preset());
-    return p && p->finds;
+    return p && p->of == ps::Of::cluster;
+}
+
+void View3DPanel::choice_rows() {
+    form_->setRowVisible(void_, !clusters()), form_->setRowVisible(cluster_, clusters());
+}
+
+void View3DPanel::list_clusters(const std::string& of, const std::vector<std::string>& lines) {
+    cluster_of_ = of;
+    const QSignalBlocker quiet(cluster_);
+    while (cluster_->count() > 1) cluster_->removeItem(1);
+    for (const auto& t : lines) cluster_->addItem(qs(t));
+    while (cluster_->count() <= cluster_n_) cluster_->addItem(QString::number(cluster_->count()));       // (chosen before they are known)
+    cluster_->setCurrentIndex(cluster_n_);
+}
+
+bool View3DPanel::needs_voids(const std::shared_ptr<const ex::OutputSet>& o) const {
+    const auto* p = ps::find(preset());
+    return shown_ && p && p->voids && why_not(p->id, o).empty();
+}
+
+// (once they are found for an output they are kept at hand: any preset can close up on one)
+void View3DPanel::want() {
+    if (!want_voids) return;
+    const auto* p = ps::find(preset());
+    const auto c = shown_ && context ? context() : std::nullopt;
+    if (!c || !c->out) {
+        want_voids(false);
+        return;
+    }
+    const std::string& of = c->out->root;
+    const bool now = (p && p->voids && why_not(p->id, c->out).empty()) || close_ || (aside_ && !clusters());
+    if (now) voids_of_ = of;
+    want_voids(now || voids_of_ == of);
+}
+
+// (only a preset about one void finds it in this output)
+void View3DPanel::drop_carried() {
+    if (close_ && close_->carried) close_.reset(), index_ = box_index_, refit_ = true;
 }
 
 void View3DPanel::leave_preset() {
     if (preset().empty()) return;
-    refit_ = refit_ || finds();
+    refit_ = refit_ || (clusters() && cluster_n_ > 0);
+    drop_carried();
     {
         const QSignalBlocker b(preset_);
         preset_->setCurrentIndex(0);
     }
-    preset_was_.clear(), chose_.reset();         // (its close-up stays, and so does its void)
+    preset_was_.clear(), chose_.reset(), aside_.reset();     // (its close-up stays, and so does its void)
     own_look(false);
-    form_->setRowVisible(smoothing_, false), form_->setRowVisible(cluster_, false);
-    form_->setRowVisible(later_, false);
+    choice_rows();
+    form_->setRowVisible(smoothing_, false), form_->setRowVisible(later_, false);
     forget_table();
-    if (want_voids) want_voids(false);
+    want();
     if (restyled) restyled();
 }
 
@@ -222,19 +261,23 @@ void View3DPanel::preset_changed() {
     changed_to_ = preset_->currentIndex();
     heavy_asked_.first.clear();
     own_look(p != nullptr);
+    if (!p || (p->of != ps::Of::one_void && p->of != ps::Of::inside)) drop_carried();
     if (!p) form_->setRowVisible(smoothing_, false);
     form_->setRowVisible(later_, false);
+    choice_rows();
     smooth_later_->stop();
     forget_table();
     if (tables) tables()->again();               // (one refused or failed: a preset chosen tries again)
     std::erase_if(groups_, [](const auto& g) { return g.second.row < 0; });
-    if (was && was->close_up && close_) {        // back from its close-up
-        close_.reset();
-        index_ = box_index_;
-        refit_ = true;
+    if (const auto its = std::exchange(chose_, std::nullopt)) {      // (one chosen by hand stays)
+        if (close_) close_.reset(), index_ = box_index_, refit_ = true;
+        if (its->picked && unpick_void) unpick_void(its->row);
     }
-    if (was && was->finds) refit_ = true;
-    if (const auto row = p ? std::nullopt : std::exchange(chose_, std::nullopt); row && unpick_void) unpick_void(*row);
+    if (was && was->of == ps::Of::cluster && cluster_n_ > 0) {
+        const QSignalBlocker quiet(cluster_);
+        cluster_->setCurrentIndex(cluster_n_ = 0), refit_ = true;
+    }
+    if (p && p->voids && voids_stopped && voids_stopped()) find_voids();         // (likewise)
     if (p && !volume_style()) {
         const QSignalBlocker b(style_);
         style_->setCurrentIndex(style_->findData("volume"));
@@ -244,7 +287,6 @@ void View3DPanel::preset_changed() {
         show(true);
         return;
     }
-    if (want_voids) want_voids(shown_ && p && p->voids);
     if (restyled) restyled();
     request();
 }
@@ -263,8 +305,10 @@ ps::Request View3DPanel::preset_request(const std::shared_ptr<const ex::OutputSe
             r.voids = vs->cat;
             if (close_ && close_->key == vs->key) r.row = close_->row;      // (a row of that catalogue)
         }
-    if (r.smoothing > 0)
-        if (const auto range = ps::smoothing_of(r)) r.smoothing = std::max(r.smoothing, range->least);
+    if (r.smoothing > 0) {
+        const auto range = ps::smoothing_of(r);
+        r.smoothing = range ? std::max(r.smoothing, range->least) : 0;
+    }
     return r;
 }
 
