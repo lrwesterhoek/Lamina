@@ -4,13 +4,13 @@ an error; and a sweep that is killed.
   S1  every option that keeps a run off the sweep, by its own reason, in both programs: with the switch the run ends with it and
       leaves no file
   S2  a run that gives the sweep up once it has read its particles
-  S3  a run that starts from a kept mean density, the second pass of '--interlace', and an estimate that CGAL makes before the choice
+  S3  a run that starts from a kept mean density
   S4  without the switch the run goes on: the log says the reason, and LAMINA_SWEEP_ONLY_LIST has one line for it, two for the two
       passes of '--interlace'
   S5  runs that the switch lets through, and that leave nothing in the list
   S6  a sweep killed in the middle (LAMINA_TEST_EXIT_AFTER_PLANES), its particles in memory or on disk: no file under its final name,
       the progress file stays; the next run takes the leftovers away and makes the same bytes
-  S7  LAMINA_VERBOSE=3 says how many exact signs the tessellations took, and how many of them CGAL gave; those of a tessellation
+  S7  LAMINA_VERBOSE=3 says how many exact signs the tessellations took, and how many of them longer numbers gave; those of a tessellation
       that is made again with a wider margin count too
   S8  tests/ci_suite.sh strict, in a tree of stand-ins: a run in another working folder is listed although STRICT_OUT is relative,
       and the stage after it runs without the switch
@@ -104,9 +104,7 @@ def main():
 
     grid_methods = [((*field("density_a"), "--" + m, *([20] if m == "sph" else [])), {}, f"'--{m}' puts the particles on the grid") for m in ("ngp", "cic", "tsc", "pcs", "sph")]
     shared = [*grid_methods,
-              ((*both, "--sample-points", points), {}, "'--sample-points' asks for values at points"),
               ((*both, "--serve"), {}, "'--serve' keeps the tessellation"),
-              (plain, {}, "without '_a'"),
               ((*both, "--sampled"), {}, "the averages are sampled: --sampled"),
               ((*both, "--subsamples", 8), {}, "the averages are sampled: "),
               (both, {"LAMINA_EXACT_AVERAGE": "0"}, "LAMINA_EXACT_AVERAGE=0"),
@@ -115,17 +113,17 @@ def main():
               ((*field("gradient_a"), "--per-tet-gradient"), {}, "tetrahedron by tetrahedron")]
     print("\n>> S1: PS-DTFE")
     for options, env, why in [*shared,
-                              ((*both, "--partition", 2, 2, 2), {}, "'--partition', or the first pass of '--interlace', splits the box"),
-                              ((*plain, "--sample-points", points), {}, "'--sample-points' asks for values at points"),
+                              ((*both, "--partition", 2, 2, 2), {}, "'--partition' splits the box"),
                               ((*both, "--ps-cell-streams", 4), {}, "'--ps-cell-streams' lists the streams of each cell"),
-                              (both, {"LAMINA_AUTO_PTS_N": "1000"}, "LAMINA_AUTO_PTS_N plans for sample points"),
                               (both, {"LAMINA_PS_SWEEP": "0"}, "LAMINA_PS_SWEEP=0"),
                               ((*both, "--max-concurrent", 2), {}, "'--max-concurrent' counts partitions"),
-                              ((*both, "--tessellation-cache", cache), {}, "it keeps no tessellation"),
-                              *[(field(f), {}, "the velocity's gradients alone") for f in ("dispersion_a", "momentum_a", "densityGradient_a", "scalar_a", "scalarGradient_a", "velocityRho_a")],
+                              ((*both, "--tessellation-cache", cache), {}, "'--tessellation-cache' keeps CGAL's tessellations"),
+                              ((*both, "--tessellation-cache", cache, "--flat-mesh"), {}, "'--flat-mesh' does not split fewer than 250,000 particles"),
                               ((*both, "--ps-flat-tets"), {}, "'--ps-flat-tets'"),
                               ((*both, "--ps-diagnostics"), {}, "the '.tetTouch' of '--ps-diagnostics'"),
-                              (field("density", "density_a"), {}, "a field without '_a' beside the averages"),
+                              ((*plain, "--partition", 2, 2, 2), {}, "'--partition' splits the box"),
+                              ((*field("density", "density_a"), "--sampled"), {}, "the averages are sampled: --sampled"),
+                              (field("density", "dispersion"), {}, "the values at the cell centres have no 'dispersion'"),
                               ((*both, "--ps-halo-release", 300), {}, "'--ps-halo-release' takes tetrahedra apart"),
                               ((*both, "--ps-caustics", "--ps-caustic-cusps"), {}, "'--ps-caustic-cusps' needs each tetrahedron's neighbours"),
                               ((*field("density_a"), "--ps-map"), {}, "'--ps-map' has a deposit of its own"),
@@ -134,6 +132,7 @@ def main():
         stopped(f"S1 {' '.join(map(str, [*options[2:], *(f'{k}={v}' for k, v in env.items())])).replace(TMP + os.sep, '')}", why, PS, few, *options, **env)
     print("\n>> S1: DTFE")
     for options, env, why in [*shared,
+                              ((*both, "--sample-points", points), {}, "'--sample-points' asks for values at points"),
                               ((*field("density_a"), "--voronoi"), {}, "'--voronoi' takes the volumes of Voronoi cells"),
                               ((*both, "--partition", 2, 2, 2), {}, "'--partition' splits the box"),
                               ((*both, "--partition", 2, 2, 2, "--partition-index", 1), {}, "'--partition-index' computes one partition"),
@@ -143,16 +142,13 @@ def main():
                               (both, {"LAMINA_STD_SWEEP": "0"}, "LAMINA_STD_SWEEP=0"),
                               ((*both, "--tessellation-cache", cache), {}, "'--tessellation-cache' keeps the tessellation"),
                               ((*field("scalar_a"), "--approx-phase-space-density"), {}, "'--approx-phase-space-density' tessellates the velocities too"),
-                              ((*both, "--particle-fraction", 0.5), {}, "'--particle-fraction' draws its particles after the choice of engine"),
-                              (field("scalarGradient_a"), {}, "it does not make 'scalarGradient_a'"),
-                              (field("density_a", "momentum_a", "densityGradient_a"), {}, "it does not make 'momentum_a' and 'densityGradient_a'"),
-                              (field("scalar_a", "velocity_a"), {}, "the scalar or the velocity")]:
+                              (field("density_a", "triangulation"), {}, "it makes the density, the velocity, the momentum, the scalars and their gradients alone")]:
         stopped(f"S1 {' '.join(map(str, [*options[2:], *(f'{k}={v}' for k, v in env.items())])).replace(TMP + os.sep, '')}", why, STD, few, *options, **env)
-    stopped("S1 --poisson 12", "'--poisson' draws its particles", STD, "none", "--poisson", 12, *field("density_a"))
 
     print("\n>> S2: the run gives the sweep up")
     tight = dict(LAMINA_RAM_GB="64", LAMINA_MEM_BUDGET_GB="0.01")
     stopped("S2 PS-DTFE over the memory budget", "it would take", PS, waves, "--grid", 40, *both[2:], **tight)
+    stopped("S2 PS-DTFE with sample points, whose streams are estimated twice before that", "it would take", PS, waves, *both, "--sample-points", points, LAMINA_AUTO_MINN="1000", **tight)
     stopped("S2 DTFE over the memory budget", "one sweep of the whole box would take at least", STD, waves, *both, **tight)
     stopped("S2 DTFE, fewer than 10000 particles", "too few particles", STD, few, *both)
     massless = os.path.join(TMP, "massless.hdf5")
@@ -173,16 +169,13 @@ def main():
     status, files, _ = program(PS, waves, "k", *window)
     check("S3 a window whose tessellations are kept", status == 0 and ".a_den" in files)
     stopped("S3 ... its next run, which reads no particles", "the particles are not read: the mean density is a kept one", PS, waves, *window)
-    stopped("S3 the second pass of '--interlace', in partitions after a first one in a sweep", "the first pass of '--interlace'", PS, waves, *both, "--interlace")
-    stopped("S3 the streams at the sample points, estimated for a particle store before the choice of engine", "the patches of the estimate are tessellated by CGAL", PS, waves,
-            *field("density_a"), "--sample-points", points, function="psEstimateMeanStreams", LAMINA_RAM_GB="1", LAMINA_AUTO_MINN="1000", LAMINA_MEM_BUDGET_GB="0.004")
 
     print("\n>> S4: the run goes on, and is listed")
     note = os.path.join(TMP, "list.tsv")
-    for name, options, why, times in ((PS, (*both, "--partition", 2, 2, 2), "'--partition', or the first pass of '--interlace', splits the box", 1),
+    for name, options, why, times in ((PS, (*both, "--partition", 2, 2, 2), "'--partition' splits the box", 1),
                                       (STD, (*both, "--partition", 2, 2, 2), "'--partition' splits the box", 1),
-                                      (PS, (*field("density_a", "dispersion_a"), "--interlace"), "it has the density, the velocity and the velocity's gradients alone", 2),
-                                      (STD, (*field("density_a", "momentum_a"), "--interlace"), "it does not make 'momentum_a'", 2), (STD, both, "too few particles", 1)):
+                                      (PS, (*both, "--sampled", "--interlace"), "the averages are sampled: --sampled", 2),
+                                      (STD, (*both, "--sampled", "--interlace"), "the averages are sampled: --sampled", 2), (STD, both, "too few particles", 1)):
         if os.path.exists(note):
             os.unlink(note)
         status, files, said = program(name, few, "l", *options, LAMINA_SWEEP_ONLY_LIST=note)
@@ -203,12 +196,14 @@ def main():
     store = os.path.join(TMP, "store")
     os.makedirs(store)
     for name, options in ((PS, both), (STD, both), (PS, (*both, "--particle-store", store)), (STD, (*both, "--particle-store", store)), (STD, (*both, "--interlace")),
-                          (PS, (*field("density_a", "gradient_a"), "--ps-caustics")), (STD, field("gradient_a", "shear_a")), (STD, field("density_a", "scalar_a")),
+                          (PS, (*field("density_a", "gradient_a"), "--ps-caustics")), (PS, field("dispersion_a", "momentum_a", "velocityStd_a", "densityGradient_a", "velocityRho_a", "shearRho_a", "scalar_a", "scalarGradient_a")), (PS, field("density", "gradient", "scalar")), (PS, field("density", "velocity", "density_a", "shear_a")), (STD, field("gradient_a", "shear_a")), (STD, field("density_a", "scalar_a")),
+                          (STD, field("density", "velocity", "gradient", "scalar")), (STD, (*field("density_a", "momentum_a", "densityGradient_a", "scalar_a", "scalarGradient_a", "density"), "--interlace")),
+                          (STD, (*both, "--particle-fraction", 0.9)), (STD, (*field("density_a"), "--poisson", 24)),
                           (PS, (*both, "--grid-window", 20, 70, 30, 60, 0, 40)), (PS, (*field("density", "velocity"), "--point-values")),
-                          (PS, (*both, "--ps-elements", "smooth")), (PS, ("--grid", 16, "--ps-annihilation"))):
+                          (PS, (*both, "--sample-points", points)), (PS, (*both, "--ps-elements", "smooth")), (PS, ("--grid", 16, "--ps-annihilation"))):
         if os.path.exists(note):
             os.unlink(note)
-        status, files, said = program(name, waves, "t", *options, LAMINA_SWEEP_ONLY="1", LAMINA_SWEEP_ONLY_LIST=note)
+        status, files, said = program(name, "none" if "--poisson" in options else waves, "t", *options, LAMINA_SWEEP_ONLY="1", LAMINA_SWEEP_ONLY_LIST=note)
         check(f"S5 {name} {' '.join(map(str, options[2:])).replace(TMP + os.sep, '')}", status == 0 and outputs(files) and OFF not in said and not os.path.exists(note), f"exit {status}")
 
     print("\n>> S6: a sweep killed in the middle")
@@ -230,13 +225,13 @@ def main():
         counts = []
         for snap, level in ((lattice, "3"), (waves, "3"), (lattice, "2")):
             _, _, said = program(name, snap, "e", *both, LAMINA_VERBOSE=level)
-            counts += re.findall(r"exact signs of the tessellations: (\d+) from whole numbers, (\d+) by CGAL", said)
+            counts += re.findall(r"exact signs of the tessellations: (\d+) from whole numbers of a fixed width, (\d+) from longer ones", said)
         check(f"S7 {name}: a lattice asks for many, waves for few; the log at level 2 has none", len(counts) == 2 and int(counts[0][0]) > 24 ** 3 > int(counts[1][0]), str(counts))
     # (a margin of one spacing is too small for every partition: each is tessellated some times, the last with less than the default's)
     asked = []
     for margin in ("3", "1"):
         _, _, said = program(PS, lattice, "e", *both, LAMINA_FLAT_PADDING=margin)
-        asked.append([int(n) for n in re.search(r"exact signs of the tessellations: (\d+) from whole numbers, (\d+) by CGAL", said).groups()])
+        asked.append([int(n) for n in re.search(r"exact signs of the tessellations: (\d+) from whole numbers of a fixed width, (\d+) from longer ones", said).groups()])
     check("S7 PS-DTFE: the tessellations with too small a margin count too", all(again > 1.5 * once for once, again in zip(*asked)), str(asked))
 
     print("\n>> S8: the stage 'strict' of tests/ci_suite.sh")

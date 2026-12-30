@@ -28,7 +28,7 @@ import numpy as np
 
 import _engine_boxes
 import _std_moments_ref
-from _grids import Stored, close, size_of
+from _grids import Stored, close, size_of, followers
 from ps_test_helpers import DOUBLE, binary, make_cmd, require
 
 TMP = os.path.join(os.environ.get("LAMINA_TEST_TMP") or os.path.join(os.environ.get("TMPDIR") or "/tmp", "dtfe-tests"), "dtfe_fields_test")
@@ -134,9 +134,14 @@ def main():
     boxes["lattice"]["x"] += np.float32(1.25)                      # (dtfe_sweep_test.py has one whose faces are the cells')
     for name, grid in grids.items():
         got = program(boxes[name], grid, fields=AVERAGES)
-        hold(f"A1 {name}, {len(boxes[name]['x'])} particles on {' x '.join(map(str, grid))} cells", name, boxes[name], got,
+        # (the lattice's density is 1 everywhere: what is stored of its gradient is one program's rounding)
+        some = [k for k in got if k != "a_denGrad" and k not in followers(got)] if got and name == "lattice" else None
+        hold(f"A1 {name}, {len(boxes[name]['x'])} particles on {' x '.join(map(str, grid))} cells", name, boxes[name], got, only=some,
              planes=(0, 11, 23) if name in ("clumps", "lattice") else None)
         mass("A1 ... the mass adds up", got, boxes[name])
+        if some:
+            off = np.abs(got["a_denGrad"]).max() * SIDE / 24
+            check("A1 ... the gradient of an even density is 0", off < 2e-6, f"{off:.1e} a cell")
 
     box, grid = boxes["poisson"], grids["poisson"]
     for field, (file, _) in AVERAGES.items():

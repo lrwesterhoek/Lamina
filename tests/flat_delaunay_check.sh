@@ -18,6 +18,7 @@ FAST=( -ffp-contract=fast -fno-rounding-math -fno-math-errno )      # (the Makef
 compile() { "$CXX" "${FLAGS[@]}" "$@" || { echo "FAIL: does not compile: $*"; exit 1; }; }
 compile "${FAST[@]}" -c src/CGAL_triangulation/flat_delaunay.cc -o "$TMP/flat_delaunay.o"
 compile "${FAST[@]}" -c src/CGAL_triangulation/std_sweep.cc -o "$TMP/std_sweep.o"
+compile "${FAST[@]}" -c src/CGAL_triangulation/point_raster.cc -o "$TMP/point_raster.o"
 compile -c src/CGAL_triangulation/flat_predicates.cc -o "$TMP/flat_predicates.o"
-compile tests/flat_delaunay_check.cpp "$TMP/flat_delaunay.o" "$TMP/std_sweep.o" "$TMP/flat_predicates.o" "${LIBS[@]}" -o "$TMP/check"
+compile tests/flat_delaunay_check.cpp "$TMP/flat_delaunay.o" "$TMP/std_sweep.o" "$TMP/point_raster.o" "$TMP/flat_predicates.o" "${LIBS[@]}" -o "$TMP/check"
 "$TMP/check"

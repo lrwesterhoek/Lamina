@@ -5,7 +5,7 @@ On a Zel'dovich pancake (tests/generate_ps_test_data.py, 16^3 particles, box 100
   * additivity: the 32^3 grids averaged over 2^3 blocks are the 16^3 grids (they are cell averages, exactly);
   * the bulk flow: velocities + c change the momentum by (rho/rho_bar) c cell by cell, the density not at all;
   * PS-DTFE's box mean of the momentum is the particles' mean velocity; on the unjittered pancake its density gradient
-    has no y or z part (exactly 0 in the single pair, to rounding in the double), and every x row of gx dx sums to
+    has no y or z part (to rounding), and every x row of gx dx sums to
     zero (a periodic gradient);
   * standard DTFE: the projected-face moments (exact_proj.h) give the r3d clip's bytes (LAMINA_TEST_EXACT_R3D=1), a
     2x2x2 split the single domain's bytes (the double pair: to 1e-11, as its density does); the other grids keep their
@@ -38,6 +38,7 @@ BINS = {"st": REPO / ("DTFE-double" if DOUBLE else "DTFE"), "ps": REPO / ("PS-DT
 BOX = 100.0
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_")) or k.startswith("LAMINA_SWEEP_ONLY")}
 ENV.update({"OMP_NUM_THREADS": "2", "LC_ALL": "C", "LAMINA_PRECISION": "double" if DOUBLE else "single"})
+ENV["LAMINA_CACHE_DIR"] = str(TMP / "cache")                              # (else the runs' times go to the user's own list)
 
 
 def need():
@@ -143,7 +144,7 @@ def t_ps_pancake():
         run("ps", flat, f"psf{n}", n)
         g = grid(f"psf{n}", "a_denGrad", n, 3).astype(np.float64)
         gx_rms = np.sqrt((g[..., 0] ** 2).mean())
-        assert np.abs(g[..., 1:]).max() <= (1e-11 if DOUBLE else 0.0) * gx_rms, (n, np.abs(g[..., 1:]).max())
+        assert np.abs(g[..., 1:]).max() <= (1e-11 if DOUBLE else 1e-7) * gx_rms, (n, np.abs(g[..., 1:]).max())     # (sums of whole numbers: a unit or two)
         rows = np.abs(g[..., 0].sum(axis=0) * BOX / n).max()
         assert gx_rms > 0.05 and rows < 1e-4 * gx_rms * n, (n, gx_rms, rows)
 

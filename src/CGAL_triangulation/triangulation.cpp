@@ -196,11 +196,10 @@ bool buildTessellation(vector<Particle_data> *p,
 #ifdef PHASE_SPACE
     // (a grid run with '--flat-mesh' keeps its partitions that way and no tessellation file: below)
     bool const flatOnly = userOptions.psServeFlat and not userOptions.psServe;
-    if ( flatOnly and not psKeepsFlatMesh( userOptions ) )
-    {
-        MESSAGE::Message message( userOptions.verboseLevel );
-        message << "PS-DTFE: this run is not in partitions: its tessellation is not kept ('--flat-mesh' keeps partitions).\n" << MESSAGE::Flush;
-    }
+    if ( flatOnly and not userOptions.psUseSubgrid and not userOptions.psWindowOn )
+        MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) ) << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset()
+                << " this run is one tessellation of the whole box, as those of fewer than 250,000 particles are: its tessellation is not kept "
+                   "('--flat-mesh' keeps partitions), and Explore makes it when it needs it.\n" << MESSAGE::Flush;
 #else
     bool const flatOnly = false;
 #endif

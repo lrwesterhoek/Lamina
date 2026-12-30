@@ -21,7 +21,7 @@ from _monofonic import stand_in
 
 TMP = Path(setup("lamina_short_log_", paths=("tests",)))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-ENV = {k: v for k, v in os.environ.items() if k != "LAMINA_VERBOSE"} | {"OMP_NUM_THREADS": "2"}
+ENV = {k: v for k, v in os.environ.items() if k != "LAMINA_VERBOSE"} | {"OMP_NUM_THREADS": "2", "LAMINA_CACHE_DIR": str(TMP / "cache")}
 # (what the user has set is said back: LAMINA_RUN_MODE, which tests/lib.sh sets for the whole CI list)
 INSIDES = re.compile(r">>>|memory model|before post-proc|canonical vertex|ns/tet|LAMINA_(?!RUN_MODE=)|\(internal")
 

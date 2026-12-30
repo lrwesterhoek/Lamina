@@ -191,6 +191,7 @@ line for it to FILE (function, reason, command, between tabs), also without the 
 with both and prints the runs by reason; with `LAMINA_SWEEP_ONLY=0` it lets them go on, so that the list holds them all,
 `STRICT_SUITES="name name"` takes these suites alone, and `STRICT_OUT` is the folder for the logs.
 `LAMINA_TEST_EXIT_AFTER_PLANES=K` kills a sweep once K planes of its grid have gone out.
+`LAMINA_TEST_LATE_TASK=K` holds the sweep's K-th task back until the other threads can do no more without it, before it adds to the grid.
 
 ## Upstream
 

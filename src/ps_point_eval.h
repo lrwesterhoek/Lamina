@@ -46,13 +46,14 @@ struct PSFlatPartition;
 bool psPointEvalActive();
 
 // Reads the --sample-points file, wraps the points into the periodic box, and builds the
-// point bucket index. Call once, after the run options (region, averageDensity, periodic)
-// are final and before any interpolation.
+// point bucket index. Call after the run options (region, averageDensity, periodic) are final and
+// before any interpolation; once more where a sweep gave up, which drops the streams it had found.
 void psPointEvalInit(User_options &userOptions);
 
 // PS-DTFE, 3D: the points in a flat partition's tetrahedra (ps_flat_partition.h: made with 'keep'), as a run that tessellates with
-// CGAL evaluates them from its tessellation. False, with why, when that partition must go to CGAL.
-bool psPointEvalFlat(PSFlatPartition const &partition, User_options &partitionOptions, std::string &why);
+// CGAL evaluates them from its tessellation, on 'threads' threads (0: the caller's share of the cores). False, with why, when that
+// partition must go to CGAL.
+bool psPointEvalFlat(PSFlatPartition const &partition, User_options &partitionOptions, std::string &why, int threads = 0);
 
 // Sorts each point's accumulated stream records (density descending) and reduces them to the
 // per-point outputs: total density, mean velocity over the streams, velocity dispersion tensor,

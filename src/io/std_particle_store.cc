@@ -28,6 +28,8 @@ void StdParticleStore::read(size_t const group, char *records) const
 static std::string stdStoreRefusal(User_options const &u)
 {
     if ( not u.sweepRefuses().empty() ) return "only an Exact run over a whole periodic box, in one sweep on the CPU, works on a part of them at a time";
+    if ( u.poisson != 0 ) return "the particles are drawn, not read";
+    if ( u.randomSample >= Real(0.) ) return "'--particle-fraction' draws from the list in memory";
     if ( u.inputFileType != 105 ) return "the input is no Gadget HDF5 snapshot";
     if ( u.interlace ) return "'--interlace' takes the particles twice";
     if ( not snapshotStraight( u ) ) return "it holds no scalar field";

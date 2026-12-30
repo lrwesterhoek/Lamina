@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -231,6 +232,16 @@ AutoTuneReport autoTunePartitioning(User_options &u,
    per vertex for the cell index. Picks the smallest n (2..8) leaving room for two partitions beside the particles,
    then as many concurrent builds as fit. A user-given --partition is never touched. */
 void autoTuneServe(User_options &u, size_t const nParticles);
+
+#ifdef PHASE_SPACE
+// The split whose flat meshes ('--flat-mesh') the tessellation cache holds, at least half of them, and how many (0: none)
+int autoTuneKeptSplit(User_options const &u, std::array<int, 3> &split);
+
+// What the points of '--sample-points' and their streams take in the sweep of the box: the streams a point estimated from the
+// 'particles' as for a run in partitions; without them (null) as they were estimated before the particles went to disk, else 4
+struct AutoTunePoints { double bytes = 0., estimate = 0., streams = 0.; std::string why; };     // (estimate 0: none)
+AutoTunePoints autoTunePoints(User_options &u, double N, std::vector<Particle_data> const *particles);
+#endif
 
 /* The partition MEMORY GATE: a partition waits (2 s steps) while the free memory minus the headroom is below what one
    partition adds (AutoTuneReport::perPartition) AND another is in flight; with none in flight it always starts, so

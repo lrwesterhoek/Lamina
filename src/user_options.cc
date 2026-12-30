@@ -345,8 +345,7 @@ void User_options::addOptions(po::options_description &allOptions,
             ("field,f", po::value<std::vector<std::string> >()->multitoken(),
                     "the fields, e.g. '--field density_a velocity_a'. With '_a' the average over each cell, without it "
 #ifdef PHASE_SPACE
-                    "one sample a cell of the same deposit, near the average ('--point-values' gives the values at the "
-                    "cell centres):\n"
+                    "the value at the cell centre (one near the average from a run that does not go in one sweep of the box: its log says so):\n"
 #else
                     "the value at the cell centre:\n"
 #endif
@@ -599,8 +598,8 @@ void User_options::addOptions(po::options_description &allOptions,
             ("ps-map", po::bool_switch(&(this->psMap)), "the exact density made faster where very many streams overlap: for a fine map of a small region "
                     "such as a cluster ('--grid-window'), quickest with few cells along z. 3D, "
                     "'density_a' alone. Implies '--exact' and '--ps-no-diagnostics'.")
-            ("point-values", po::bool_switch(&(this->psPointValues)), "the plain fields at the cell centres in one sweep of the box, far faster than '--sample-points': for maps, "
-                    "not averages, so the mass is not kept. 3D, '--periodic'.")
+            ("point-values", po::bool_switch(&(this->psPointValues)), "stop where the values at the cell centres (the fields without '_a') cannot be made in one sweep of the box, "
+                    "instead of taking one sample a cell of the deposit. 3D, '--periodic'.")
             ("ps-stack", po::value<std::string>(&(this->psStackFile)), "write planes of the '--grid' grid into the files that this file names, in one sweep of the box, "
                     "for 'lamina stack --method exact'. 3D, periodic, '--exact', 'density_a' alone, with or without "
                     "'--ps-caustics'. Exit status 4: not possible with these options or this memory; nothing was "
@@ -727,7 +726,7 @@ void User_options::shortHelp( char *progName )
     gridFieldOptions.add_options()
             ("grid,g", po::value<std::string>(), "cells per axis: one number, or one per axis")
 #ifdef PHASE_SPACE
-            ("field,f", po::value<std::string>(), "density_a (the default), velocity_a, dispersion_a, gradient_a, divergence_a, shear_a, vorticity_a; without _a: from one sample a cell")
+            ("field,f", po::value<std::string>(), "density_a (the default), velocity_a, dispersion_a, gradient_a, divergence_a, shear_a, vorticity_a; without _a: at the cell centres")
 #else
             ("field,f", po::value<std::string>(), "density_a (the default), velocity_a, gradient_a, divergence_a, shear_a, vorticity_a; without _a: at the cell centres")
 #endif
@@ -813,6 +812,16 @@ std::string User_options::runModeLine() const
 
 
 static char const *const noGridText = "No grid size: the run stops unless the input file names one. Give '--grid'.";
+
+#ifdef PHASE_SPACE
+std::string psPlainValues(User_options const &u, std::string why)
+{
+#if NO_DIM==3
+    if ( why.empty() and psPlainAtCentres( u, why ) ) return "at the cell centres";
+#endif
+    return ( u.psExactDeposit ? "the averages over the cells" : "one sample a cell of the deposit, near the average" ) + ( why.empty() ? why : " (" + why + ")" );
+}
+#endif
 
 // Print the options the program will use.
 void User_options::printOptions()
@@ -1038,6 +1047,8 @@ void User_options::printOptions()
                      : " not used: the unaveraged pass samples a tetrahedron too thin to clip at one point)\n" );
     else if ( this->aField.selected() and this->DTFE and not this->Voronoi and not this->averageModeSource.empty() )
         message << "\t grid deposit           : SAMPLED on nSub^" << NO_DIM << " sub-points (" << this->averageModeSource << ")\n";
+    if ( this->DTFE and this->uField.selected() and not this->psPointValues )
+        message << "\t plain fields           : " << psPlainValues( *this ) << "\n";
     // the velocity moments' weighting, in every PS-DTFE run: the readers of a run log (python/dtfelib/io.py
     // run_velocity_weighting, src/analysis/runs/runlog.cc) take this line as the record that its grids' velocity moments
     // are volume-weighted
@@ -1185,6 +1196,7 @@ void User_options::printShortOptions()
         if ( average ) line( "grid deposit", "SAMPLED" );
         if ( this->aField.selected() ) line( "avg sub-samples (nSub)", std::to_string( this->psAvgSubsamples ) );
     }
+    if ( this->DTFE and this->uField.selected() and not this->psPointValues ) line( "plain fields", psPlainValues( *this ) );
     line( "velocity moments", "volume-weighted" );
     if ( gradient )
         line( "velocity gradient", this->faceGradient ? "from EXACT FACE sums (of the mean velocity)" : "the average of each stream's own" );
@@ -1657,7 +1669,7 @@ std::string User_options::gridMethodOption() const
 
 
 // The sweep makes the exact averages of the density, the velocity and its face gradient, or of a scalar, over the whole periodic
-// box: nothing asked for may need the partitions or CGAL's tessellation. LAMINA_STD_SWEEP=0: never.
+// box, and their values at the cell centres: nothing asked for may need the partitions or CGAL's tessellation. LAMINA_STD_SWEEP=0: never.
 std::string User_options::sweepRefuses() const
 {
 #if NO_DIM==3 && !defined(PHASE_SPACE)
@@ -1671,8 +1683,7 @@ std::string User_options::sweepRefuses() const
     if ( not this->psSamplePointsFile.empty() ) return "'--sample-points' asks for values at points";
     if ( this->psServe ) return "'--serve' keeps the tessellation for the requests to come";
     if ( this->redshiftConeOn ) return "the cells of '--redshift-cone' are no boxes";
-    if ( u.selected() ) return "a field without '_a' is the value at the cell centre, not the average over the cell";
-    if ( this->method != 1 or not this->exactAverage )
+    if ( a.selected() and ( this->method != 1 or not this->exactAverage ) )
         return "the averages are sampled" + ( this->averageModeSource.empty() ? "" : ": " + this->averageModeSource );
     if ( not this->periodic ) return "the box is not periodic";
     if ( this->regionOn ) return "'--region' cuts a part out of the box";
@@ -1680,16 +1691,10 @@ std::string User_options::sweepRefuses() const
     if ( this->partitionGiven ) return "'--partition' splits the box";
     if ( this->psResume ) return "'--resume' continues a run in partitions";
     if ( not this->tessellationCacheDir.empty() ) return "'--tessellation-cache' keeps the tessellation";
-    if ( this->poisson != 0 ) return "'--poisson' draws its particles after the choice of engine";
-    if ( this->randomSample >= Real(0.) ) return "'--particle-fraction' draws its particles after the choice of engine";
-    if ( a.scalar_gradient ) return "it does not make 'scalarGradient_a'";
-    if ( a.selectedExactExtras() ) return "it does not make " + a.exactExtrasWords();
-    bool const gradient = a.velocity_gradient or a.selectedVelocityDerivatives();
-    if ( a.triangulation or a.velocity_std or a.velocity_dispersion or not ( a.density or a.velocity or gradient or a.scalar ) )
-        return "it makes the density, the velocity, the velocity's gradients and a scalar alone";
+    bool const gradient = a.velocity_gradient or a.selectedVelocityDerivatives(), velocity = a.velocity or gradient or a.momentum or u.selectedVelocity();
+    if ( a.triangulation or u.triangulation or a.velocity_std or a.velocity_dispersion or not ( a.density or a.density_gradient or a.selectedScalar() or u.density or u.selectedScalar() or velocity ) )
+        return "it makes the density, the velocity, the momentum, the scalars and their gradients alone";
     if ( gradient and not this->faceGradient ) return "the velocity gradient is added up tetrahedron by tetrahedron, not from the cells' faces";
-    if ( a.scalar and ( a.velocity or gradient ) ) return "it carries one field beside the density: the scalar or the velocity";
-    if ( a.scalar and noScalarComp > 3 ) return "the scalar has more than 3 components";
     return "";
 #else
     return "it is standard DTFE's, in three dimensions";
@@ -2056,9 +2061,10 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
             throwError( "'--point-values' needs the single-precision build (make without DOUBLE)." );
         Field others = this->uField;
         others.density = others.velocity = others.velocity_gradient = others.velocity_divergence = others.velocity_shear = others.velocity_vorticity = false;
+        if ( noScalarComp <= 3 and this->psElements == "delaunay" ) others.scalar = others.scalar_gradient = false;
         if ( not this->uField.selected() or others.selected() or others.triangulation or this->aField.selected() or this->aField.triangulation )
-            throwError( "'--point-values' makes 'density', 'velocity', 'gradient', 'divergence', 'shear' and 'vorticity' only: leave other "
-                        "fields and the averages ('density_a', ...) to another run." );
+            throwError( "'--point-values' makes 'density', 'velocity', 'gradient', 'divergence', 'shear', 'vorticity' and, without '--ps-elements', "
+                        "'scalar' and 'scalarGradient' only: leave other fields and the averages ('density_a', ...) to another run." );
         if ( not this->periodic )
             throwError( "'--point-values' needs a periodic box ('--periodic'); '--sample-points' takes any." );
         if ( vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi") )

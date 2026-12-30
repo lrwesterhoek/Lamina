@@ -371,12 +371,14 @@ try
             outputStageBegin( userOptions.outputFilename );
             writeOutputData( uQuantities, aQuantities, userOptions );
         }
+        else psPointEvalWriteOutputs( userOptions );
         writeExtent( userOptions );
         exitStatus = outputStageCommit();   // 3: the outputs are in the rescue folder
         if ( std::string const copies = gridCopies::place( exitStatus == 0 ); not copies.empty() )
             MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) ) << copies << "\n" << MESSAGE::Flush;
         if ( exitStatus == 0 )
         {
+            outputStageCleanStale( userOptions.outputFilename );   // (what a killed run had made whole of these: its sweep of the cell centres)
             dropExtent( userOptions );
             runProgressFinish();
         }

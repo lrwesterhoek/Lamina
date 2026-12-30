@@ -310,7 +310,8 @@ void psPointEvalInit(User_options &userOptions)
 {
     MESSAGE::Message message( userOptions.verboseLevel );
 
-    g_pe.ctx = Context();  // re-arm cleanly (defensive; DTFE() runs once per process)
+    bool const again = g_pe.ctx.active;     // (after a sweep that gave up: its records go)
+    g_pe.ctx = Context();
     g_pe.ctx.perStream    = userOptions.psPerStream;
     g_pe.ctx.perStreamIds = userOptions.psPerStreamIds;
     g_pe.ctx.ptsDenGrad   = userOptions.psPtsDenGrad;
@@ -366,6 +367,7 @@ void psPointEvalInit(User_options &userOptions)
     readSamplePoints( userOptions.psSamplePointsFile, pts );
     installPoints( std::move(pts) );
     needBuckets( 1 );
+    if ( again ) return;
 
     MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) )
             << "\n" << MESSAGE::cBold() << PTS_MSG_BINARY << MESSAGE::cReset()
@@ -817,7 +819,9 @@ inline void phaseSpaceCell(CellT &cell, User_options &userOptions, Box &boxCoord
         for (size_t j = 0; j < noVelComp; ++j)
             vel[v][j] = double( cell->vertex(v)->info().velocity(j) );
     }
-    // the 'dtfe' vertex densities with the grid's masses: rho_v c_v = M(star)/V_eul(star) (prepareVertexMass)
+    // the 'dtfe' vertex densities with the grid's masses: rho_v c_v (prepareVertexMass). It is M(star)/V_eul(star) where all of the
+    // star deposits; beside flat tetrahedra it is that times the star's Lagrangian volume over the part of it that deposits, for
+    // rho_v takes the volume of the whole star and c_v that of the part
     if ( vertexMass )
         for (int v = 0; v <= NO_DIM; ++v)
             rho[v] *= cell->vertex(v)->info().volumeAccumulator();
@@ -985,7 +989,7 @@ struct FoundPoints
 };
 #endif
 
-void interpolatePoints_phaseSpaceFlat(std::vector<FlatWork> const &work, int const bucketFloor)
+void interpolatePoints_phaseSpaceFlat(std::vector<FlatWork> const &work, int const bucketFloor, int const threads)
 {
     if ( not g_pe.ctx.active ) return;
     Context &C = g_pe.ctx;
@@ -993,22 +997,34 @@ void interpolatePoints_phaseSpaceFlat(std::vector<FlatWork> const &work, int con
 #if NO_DIM == 3
     // Loose points look for their cells together with those next to them, each cell then takes all of its own
     bool const loose = not C.lattice;
-    if ( loose )
-    {
-        static std::mutex once;                  // (a batch run's partitions come here side by side)
-        std::lock_guard<std::mutex> const lock( once );
-        double const boxHi[3] = { C.boxLo[0] + C.boxLen[0], C.boxLo[1] + C.boxLen[1], C.boxLo[2] + C.boxLen[2] };
-        if ( C.curve.size() != C.nPoints )
-            C.curve = alongCurve( C.nPoints, C.boxLo, boxHi, [&](size_t const p, double x[3]) { for (int d = 0; d < 3; ++d) x[d] = C.pos[3*p+size_t(d)]; } );
-    }
-    std::vector<uint32_t> const &order = C.curve;
-    (void)bucketFloor;
 #else
     bool const loose = false;
     needBuckets( bucketFloor );
 #endif
     // the work in shares, handed out in turn over all the partitions
     size_t const SHARE = loose ? 2048 : 1024;
+#if NO_DIM == 3
+    if ( loose )
+    {
+        static std::mutex once;                  // (a batch run's partitions come here side by side)
+        std::lock_guard<std::mutex> const lock( once );
+        double const boxHi[3] = { C.boxLo[0] + C.boxLen[0], C.boxLo[1] + C.boxLen[1], C.boxLo[2] + C.boxLen[2] };
+        if ( C.curve.size() != C.nPoints )
+        {
+            C.curve = alongCurve( C.nPoints, C.boxLo, boxHi, [&](size_t const p, double x[3]) { for (int d = 0; d < 3; ++d) x[d] = C.pos[3*p+size_t(d)]; } );
+            C.shareBox.resize( ( C.nPoints + SHARE - 1 ) / SHARE );
+            for (size_t s = 0; s < C.shareBox.size(); ++s)
+                for (size_t d = 0; d < 3; ++d)
+                {
+                    double lo = std::numeric_limits<double>::max(), hi = -lo;
+                    for (size_t i = s * SHARE; i < std::min( C.nPoints, ( s + 1 ) * SHARE ); ++i) { double const x = C.pos[3*size_t(C.curve[i])+d]; lo = std::min( lo, x ); hi = std::max( hi, x ); }
+                    C.shareBox[s][d] = lo; C.shareBox[s][3+d] = hi;
+                }
+        }
+    }
+    std::vector<uint32_t> const &order = C.curve;
+    (void)bucketFloor;
+#endif
     struct Range { size_t work, from, to; };
     std::vector<Range> ranges;
     std::vector<std::atomic<size_t>> left( work.size() );
@@ -1016,14 +1032,20 @@ void interpolatePoints_phaseSpaceFlat(std::vector<FlatWork> const &work, int con
     {
         size_t const n = work[w].mesh->nc == 0 ? 0 : loose ? C.nPoints : work[w].list ? work[w].list->size() : size_t( work[w].mesh->nc ),
                      first = ranges.size();
-        for (size_t i = 0; i < n; i += SHARE) ranges.push_back( Range{ w, i, std::min( i + SHARE, n ) } );
+        for (size_t i = 0; i < n; i += SHARE)
+        {
+#if NO_DIM == 3
+            if ( loose and work[w].tree and not work[w].tree->meets( C.shareBox[i / SHARE].data() ) ) continue;
+#endif
+            ranges.push_back( Range{ w, i, std::min( i + SHARE, n ) } );
+        }
         left[w] = ranges.size() - first;
-        if ( n == 0 and work[w].done ) work[w].done();
+        if ( ranges.size() == first and work[w].done ) work[w].done();
     }
     auto const onReach = []() {};
     int const part = g_curPartition;
     std::atomic<size_t> next{ 0 };
-    int const want = int( std::min<size_t>( size_t( std::max( 1, pointEvalThreads() ) ), ranges.size() ) );
+    int const want = int( std::min<size_t>( size_t( std::max( 1, threads > 0 ? threads : pointEvalThreads() ) ), ranges.size() ) );
     CorePool::Hold const hold( want - 1 );
     parallelRanges( size_t( want ), want, [&](size_t, size_t)
     {

@@ -112,7 +112,8 @@ struct PSLagrangianBins
         auto const grow = [&](size_t const n)
         {
             F.lag.resize( 3 * n ); F.pos.resize( 3 * n ); F.vel.resize( 3 * n ); F.weight.resize( n );
-            if ( F.keep ) { F.id.resize( n ); F.scalar.resize( size_t( noScalarComp ) * n ); }
+            if ( F.keep ) F.id.resize( n );
+            if ( F.keep or F.tracer ) F.scalar.resize( size_t( noScalarComp ) * n );
         };
         grow( room );
         // per axis: the cells that reach into the box, with the period they do it in
@@ -150,11 +151,8 @@ struct PSLagrangianBins
                 if ( not in ) continue;
                 for (size_t d = 0; d < 3; ++d) { F.lag[3*n+d] = q[d]; F.pos[3*n+d] = e[d]; F.vel[3*n+d] = float( const_cast<Particle_data &>( P ).velocity( int( d ) ) ); }
                 F.weight[n] = float( const_cast<Particle_data &>( P ).weight() );
-                if ( F.keep )
-                {
-                    F.id[n] = const_cast<Particle_data &>( P ).particleID();
-                    for (size_t j = 0; j < noScalarComp; ++j) F.scalar[noScalarComp*n+j] = float( const_cast<Particle_data &>( P ).scalar( int( j ) ) );
-                }
+                if ( F.keep ) F.id[n] = const_cast<Particle_data &>( P ).particleID();
+                for (size_t j = 0; ( F.keep or F.tracer ) and j < noScalarComp; ++j) F.scalar[noScalarComp*n+j] = float( const_cast<Particle_data &>( P ).scalar( int( j ) ) );
                 ++n;
             }
         }
@@ -180,6 +178,7 @@ static std::shared_ptr<PSFlatPartition> psFlatPartition(List const &p, PSLagrang
         auto const t0 = std::chrono::steady_clock::now();
         std::shared_ptr<PSFlatPartition> F( new PSFlatPartition );
         F->keep = keep;
+        F->tracer = ( opt.psPointValues ? opt.uField : opt.aField ).selectedScalar();
         double lo[3], hi[3];
         for (int d = 0; d < 3; ++d)
         {

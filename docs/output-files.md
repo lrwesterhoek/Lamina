@@ -1,13 +1,13 @@
 # Output files
 
 Each field goes to `<output root>.<suffix>`: the cell average under `a_<suffix>` (`.a_den`), under the plain suffix
-(`.den`) standard DTFE's value at the cell centre. PS-DTFE's plain field is one sample a cell of its deposit, near the
-average; `--point-values` gives its values at the centres. A grid file is raw float32 (float64 from the `-double`
-programs), N^3 cells in C order, a vector field's components side by side in each cell, with no header
-(`--output-format` selects text, whose numbers have the digits that read back exactly, or a binary format with a header
-instead). The density is rho/rho_bar. In a `--grid-window` run the text format with the grid index counts from the
-window's first cell, and the one with the position goes on past the box edge where the window does; that of a redshift
-cone gives the cell's x and y (and z).
+(`.den`) the value at the cell centre (in a PS-DTFE run that does not go in one sweep of the box, [one near the
+average](running.md#values-at-the-cell-centres)). A grid file is raw float32 (float64 from the `-double` programs),
+N^3 cells in C order, a vector field's components side by side in each cell, with no header (`--output-format` selects
+text, whose numbers have the digits that read back exactly, or a binary format with a header instead). The density is
+rho/rho_bar. In a `--grid-window` run the text format with the grid index counts from the window's first cell, and the
+one with the position goes on past the box edge where the window does; that of a redshift cone gives the cell's x and
+y (and z).
 
 | `--field` | file | components |
 |---|---|---|
@@ -388,8 +388,8 @@ Attributes `model` and `model_with` name the universes, `match` says what the tw
 `--sample-points FILE` writes one record per point (`.pts_den`, `.pts_vel`, ...) instead of grids; see
 [running.md](running.md#values-at-any-points).
 
-`--point-values` puts the values at the cell centres into the plain fields' grid files (`.den`, `.vel`, `.velGrad`, `.velDiv`,
-`.velShear`, `.velVort`, `.streams`, `.caustic`); see [running.md](running.md#values-at-the-cell-centres).
+The values at the cell centres are in the plain fields' grid files (`.den`, `.vel`, `.velGrad`, `.velDiv`, `.velShear`,
+`.velVort`, `.scalar`, `.scalarGrad`, `.streams`); see [running.md](running.md#values-at-the-cell-centres).
 
 ## Writing and progress
 

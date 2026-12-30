@@ -304,7 +304,7 @@ def main():
 
         def drive(**env):
             p = subprocess.run([os.path.join(repo, "scripts", "run_ps_dtfe.sh"), "-s", "SIM", "-g", str(GRID), "99"], capture_output=True, text=True,
-                               env={**knobs, "OMP_NUM_THREADS": "2", "LAMINA_DATA_ROOT": at("TNG"), "PS_ELEMENTS": "smooth", "KEEP_TESSELLATION": "1", "FIELDS": "density_a velocity_a", "VOIDS": "0", "MEAN_FIELD_GRIDS": "0",
+                               env={**knobs, "OMP_NUM_THREADS": "2", "LAMINA_DATA_ROOT": at("TNG"), "LAMINA_CACHE_DIR": at("cache"), "PS_ELEMENTS": "smooth", "KEEP_TESSELLATION": "1", "FIELDS": "density_a velocity_a", "VOIDS": "0", "MEAN_FIELD_GRIDS": "0",
                                     "LAMINA_LATTICE_CACHE_MIN_GB": "0", **env})
             return p.returncode, p.stdout + p.stderr
 

@@ -382,13 +382,13 @@ void dark_matter_fields(const TngColumns& dm, const std::vector<std::string>& na
     in.components = int(names.size());
     for (int d = 0; d < 3; d++) in.lo[d] = 0., in.length[d] = 1., in.grid[d] = long(n);
     in.meanDensity = 1e20 * double(particles);               // (the density is not used: this keeps it from filling its words)
-    in.withGradient = false;
+    in.cells.velocity = true;
     // (a plane's rows come one after the other, from one thread)
-    const auto row = [&](long i, long j, const float*, const float* value, const float*, bool more) {
+    const auto row = [&](long i, long j, const stdSweep::Rows& cells, const stdSweep::Rows&, bool more) {
         static thread_local std::vector<double> plane[3];
         for (size_t f = 0; f < out.size(); f++) {
             plane[f].resize(size_t(n * n));
-            for (int64_t k = 0; k < n; k++) plane[f][size_t(j * n + k)] = double(value[3 * k + int64_t(f)]);
+            for (int64_t k = 0; k < n; k++) plane[f][size_t(j * n + k)] = double(cells.velocity[3 * k + int64_t(f)]);
             if (j + 1 < n) continue;
             if (more) {
                 const std::vector<double> before = out[f]->read(i);

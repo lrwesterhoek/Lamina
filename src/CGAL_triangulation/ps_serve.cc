@@ -976,12 +976,11 @@ static inline void forEachBucketFrom(int const lo[NO_DIM], int const count[NO_DI
 }
 static inline int bucketWithin(int const k, int const n) { int const r = k % n; return r < 0 ? r + n : r; }
 
-// What a run's own files still need of the disk its flat meshes go to (psFlatMeshReserve; a server has none)
-static std::string g_flatReserveDir;
-static double g_flatReserve = 0.;
-// ... and the bytes of the meshes the partitions in flight are writing (the disk does not show them yet)
+// What a run's own files still need of the disk its flat meshes go to (psFlatMeshReserve; a server has none), and the bytes of the
+// meshes that the partitions in flight are writing (the disk does not show them yet)
 static std::mutex g_flatWritingMutex;
-static double g_flatWriting = 0.;
+static std::string g_flatReserveDir;
+static double g_flatReserve = 0., g_flatWriting = 0.;
 static double flatReserveOn(std::string const &cacheDir)
 {
     struct stat a, b;
@@ -2342,6 +2341,7 @@ void psFlatMeshesWritten(int &written, int &refused, std::string &why, bool cons
 
 void psFlatMeshReserve(std::string const &dir, double const bytes)
 {
+    std::lock_guard<std::mutex> const lock( psPointEvalDetail::g_flatWritingMutex );
     psPointEvalDetail::g_flatReserveDir = dir;
     psPointEvalDetail::g_flatReserve = bytes;
 }
@@ -2356,13 +2356,14 @@ bool psWriteFlatPartition(PSFlatPartition const &P, User_options &o, std::string
     return psFlatCount( psPointEvalDetail::writeFlatPartition( P, o, why ), why );
 }
 
-bool psPointEvalFlat(PSFlatPartition const &P, User_options &o, std::string &why)
+bool psPointEvalFlat(PSFlatPartition const &P, User_options &o, std::string &why, int const threads)
 {
+    using namespace psPointEvalDetail;
     std::vector<uint32_t> cells;
     psFlat::FlatMesh m;
-    if ( not psPointEvalDetail::viewFlatPartition( P, cells, m, why ) ) return false;
-    psPointEvalDetail::CellTree const tree( m );
-    interpolatePoints_phaseSpaceFlat( { FlatWork{ &m, &o, &tree, nullptr, nullptr } }, 0 );
+    if ( not viewFlatPartition( P, cells, m, why ) ) return false;
+    std::unique_ptr<CellTree const> const tree( g_pe.ctx.lattice ? nullptr : new CellTree( m ) );      // (the cells look for the points of a grid)
+    interpolatePoints_phaseSpaceFlat( { FlatWork{ &m, &o, tree.get(), nullptr, nullptr } }, 0, threads );
     return true;
 }
 #endif

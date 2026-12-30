@@ -1,8 +1,8 @@
 // Part of src/DTFE.cpp (inside its PHASE_SPACE block), included once by that file, never compiled alone: a grid of the Delaunay
 // tetrahedra in one sweep of the box along x (ps_plane_sweep.cc), its planes into the output files as they are done.
-//   '--point-values': the fields at the cell centres (point_raster.h), in the plain fields' files
-//   the exact averages of the density, the velocity and the velocity's gradients (psGridSweepTakes): the partitioned run
-//   (ps_partitioned_run.cc) keeps whole grids in memory, one more for every partition at work
+//   the fields without '_a', '--point-values': the values at the cell centres (point_raster.h)
+//   the exact averages (psGridSweepTakes): the partitioned run (ps_partitioned_run.cc) keeps whole grids in memory, one more for
+//   every partition at work. Of a scalar by a deposit of its own, with the scalar in the velocity's place
 
 #if NO_DIM==3
 
@@ -15,6 +15,8 @@ struct PSGridSweep : PSPlaneSweep
 {
     bool const points;
     bool velocity = false, gradient = false, caustics = false;
+    bool moving = false, spread = false;                      // the mass times the velocity, and times the velocity twice (exact averages)
+    bool slope = false, slopeRho = false;                     // the gradient of the density, and of the velocity weighted by it (exact averages)
     size_t cells = 0;                                         // of a plane that goes out ...
     size_t ringCells = 0;                                     // ... and of the ring's: with 'faces' a window's planes have one more cell along each axis
     long show[2] = { 0, 0 };                                  // the first's cells along y and z ('wide': the second's)
@@ -22,15 +24,19 @@ struct PSGridSweep : PSPlaneSweep
     psPlanes::PlaneOutput *out = nullptr;
 
     // the ring of the point values
-    std::unique_ptr< psPlanes::ZeroPages<double> > sum, vel, grad;
+    std::unique_ptr< psPlanes::ZeroPages<double> > sum, vel, grad, scalarSum, scalarGrad;
     std::unique_ptr< psPlanes::ZeroPages<uint32_t> > fold;
-    pointRaster::Planes planes;
+    pointRaster::Planes planes, scalarPlanes;
     pointRaster::Locks locks;
-    std::vector<pointRaster::Raster> raster;
+    std::vector<pointRaster::Raster> raster, scalarRaster;     // (a scalar's: in the velocity's place)
     double toGrid[3];                                         // the mesh's coordinates (cells of dx rounded to a Real) in cells
     // ... of the exact averages
-    std::unique_ptr< psPlanes::ZeroPages<int64_t> > mass, volume, flow;
-    double fastest = 0.;                                      // the largest velocity component, the unit of 'flow' and of the faces' sums
+    std::unique_ptr< psPlanes::ZeroPages<int64_t> > mass, volume, flow, momentum, second;
+    // (the dispersion is a small difference of these: with the mass once more all of them to 16 bits below their words, else a calm cell of
+    // the voids would have its rounding from the fastest particle of the box)
+    std::unique_ptr< psPlanes::ZeroPages<int64_t> > weight;
+    std::unique_ptr< psPlanes::ZeroPages<uint16_t> > weightLow, momentumLow, secondLow;
+    double fastest = 0.;                                      // the largest velocity component, the unit of these three and of the faces' sums
     std::unique_ptr< psPlanes::ZeroPages<uint16_t> > bits;
     double const scale = std::ldexp( 1., 36 );                // words per mean cell mass, and per cell volume (ps_stack_run.cc)
     // ... of the gradients, over each cell's lower faces (mesh_deposit.h Target): the velocity (9 words a cell), the area (3), the mass
@@ -38,11 +44,18 @@ struct PSGridSweep : PSPlaneSweep
     // streams' own gradient (9) or of its trace (1)
     std::unique_ptr< psPlanes::ZeroPages<int64_t> > through, area, flux, folds;
     double const fluxScale = std::ldexp( 1., 30 );
+    std::unique_ptr< psPlanes::ZeroPages<int64_t> > dense, carried;      // ... of the density's: itself (3), and times the velocity (9), as finely as the flux
     int foldWords = 0;                                        // 9, 1 or 0
     double perCell[3] = { 0., 0., 0. };                       // 1 / the cells' sides
+    // ... of the scalar, by the middle of its range in units of half of it: a constant one is itself, with gradient 0. Per cell its volume
+    // integral (3 words); for its gradient, over the lower faces, itself (9) and the open faces' share (9)
+    bool tracerSlope = false;
+    std::vector<double> least, most;                          // the range of each of the particle's scalars
+    std::unique_ptr< psPlanes::ZeroPages<int64_t> > scalar, scalarThrough, scalarFolds;
+    std::unique_ptr<meshDeposit::StackDeposit> scalars;
     std::vector< std::atomic<unsigned char> > readers;        // per plane: who is through with its faces (its own reader, and that of the plane below)
     std::unique_ptr<meshDeposit::StackDeposit> deposit;
-    struct Rows { std::vector<double> sum, flow, mean, streams, flux; std::vector<uint32_t> bits; };      // a thread's rows of them, as numbers
+    struct Rows { std::vector<double> sum, flow, weight, momentum, second, mean, streams, flux, slope, slopeRho, scalar, scalarSlope; std::vector<uint32_t> bits; };      // a thread's rows of them, as numbers
     std::vector<Rows> rows;
     std::function<void(long, long)> progress;                 // (planes written, of all)
 
@@ -51,6 +64,7 @@ struct PSGridSweep : PSPlaneSweep
     {
         User_options &u = state.options;
         stars = points;
+        least.assign( noScalarComp, 0. ); most.assign( noScalarComp, 0. );
         for (int k = 0; k < 2; ++k)
         {
             across[k] = 1 + k;
@@ -67,24 +81,36 @@ struct PSGridSweep : PSPlaneSweep
         }
     }
 
-    // the exact gradients too, with the twins and the mass flux of the run's options
+    // the exact gradients too; the velocity's with the twins and the mass flux of the run's options
     void withFaces(User_options const &u, unsigned const twins)
     {
         faces = true;
         for (int k = 0; k < 2; ++k) wide[k] = std::min( n[1+k], show[k] + 1 );
         ringCells = size_t( wide[0] ) * size_t( wide[1] );
         foldWords = twins & 7u ? 9 : twins ? 1 : 0;
-        withFlux = not u.psNoMassFlux;
+        withFlux = gradient and not u.psNoMassFlux;
     }
     bool withFlux = false;
 
     // bytes of a plane of the ring
     double planeBytes() const
     {
-        if ( points ) return double( cells ) * ( 16. + 24. * velocity + 72. * gradient + 4. * caustics );
-        return double( ringCells ) * ( 18. + 24. * velocity + ( faces ? 96. + 24. * withFlux + 8. * foldWords : 0. ) );
+        if ( points ) return double( cells ) * ( 16. + 24. * velocity + 72. * gradient + 4. * caustics + 24. * tracer + 72. * tracerSlope );
+        return double( ringCells ) * ( 18. + 24. * velocity + 24. * moving + 76. * spread + 24. * slope + 72. * slopeRho + ( gradient ? 96. + 24. * withFlux + 8. * foldWords : 0. )
+                                      + 24. * tracer + 144. * tracerSlope );
     }
-    // ... and of the rows each thread hands out at a time (exact averages)
+    // ... and of a cell of the rows each thread hands out at a time (exact averages)
+    double rowBytes() const
+    {
+        return 20. + 24. * velocity + 24. * moving + 56. * spread + 24. * slope + 72. * slopeRho + ( gradient ? 72. + 8. * foldWords + 8. * withFlux : 0. )
+               + 24. * tracer + 72. * tracerSlope;
+    }
+    // ... and of the blocks that it deposits
+    double blockBytes(double const cellsPerSpacing) const
+    {
+        return meshDeposit::blockBytes( cellsPerSpacing, velocity, faces and ( gradient or slope ), foldWords > 0, moving, spread, slope )
+               + ( tracer ? meshDeposit::blockBytes( cellsPerSpacing, true, tracerSlope, tracerSlope, false, false, false ) : 0. );
+    }
     static constexpr size_t ROWS = size_t( 1 ) << 15;         // (cells of them, at least one row)
     size_t rowsAtOnce() const { return std::max( size_t( 1 ), ROWS / size_t( show[1] ) ); }
 
@@ -97,16 +123,29 @@ struct PSGridSweep : PSPlaneSweep
             vel.reset( new psPlanes::ZeroPages<double>( velocity ? 3 * N : 0 ) );
             grad.reset( new psPlanes::ZeroPages<double>( gradient ? 9 * N : 0 ) );
             fold.reset( new psPlanes::ZeroPages<uint32_t>( caustics ? N : 0 ) );
+            scalarSum.reset( new psPlanes::ZeroPages<double>( tracer ? 3 * N : 0 ) );
+            scalarGrad.reset( new psPlanes::ZeroPages<double>( tracerSlope ? 9 * N : 0 ) );
             return;
         }
         mass.reset( new psPlanes::ZeroPages<int64_t>( N ) );
         volume.reset( new psPlanes::ZeroPages<int64_t>( N ) );
         flow.reset( new psPlanes::ZeroPages<int64_t>( velocity ? 3 * N : 0 ) );
+        momentum.reset( new psPlanes::ZeroPages<int64_t>( moving ? 3 * N : 0 ) );
+        second.reset( new psPlanes::ZeroPages<int64_t>( spread ? 6 * N : 0 ) );
+        weight.reset( new psPlanes::ZeroPages<int64_t>( spread ? N : 0 ) );
+        weightLow.reset( new psPlanes::ZeroPages<uint16_t>( spread ? N : 0 ) );
+        momentumLow.reset( new psPlanes::ZeroPages<uint16_t>( spread ? 3 * N : 0 ) );
+        secondLow.reset( new psPlanes::ZeroPages<uint16_t>( spread ? 6 * N : 0 ) );
         bits.reset( new psPlanes::ZeroPages<uint16_t>( N ) );
-        through.reset( new psPlanes::ZeroPages<int64_t>( faces ? 9 * N : 0 ) );
-        area.reset( new psPlanes::ZeroPages<int64_t>( faces ? 3 * N : 0 ) );
+        through.reset( new psPlanes::ZeroPages<int64_t>( gradient ? 9 * N : 0 ) );
+        area.reset( new psPlanes::ZeroPages<int64_t>( gradient ? 3 * N : 0 ) );
         flux.reset( new psPlanes::ZeroPages<int64_t>( withFlux ? 3 * N : 0 ) );
         folds.reset( new psPlanes::ZeroPages<int64_t>( size_t( foldWords ) * N ) );
+        dense.reset( new psPlanes::ZeroPages<int64_t>( slope ? 3 * N : 0 ) );
+        carried.reset( new psPlanes::ZeroPages<int64_t>( slopeRho ? 9 * N : 0 ) );
+        scalar.reset( new psPlanes::ZeroPages<int64_t>( tracer ? 3 * N : 0 ) );
+        scalarThrough.reset( new psPlanes::ZeroPages<int64_t>( tracerSlope ? 9 * N : 0 ) );
+        scalarFolds.reset( new psPlanes::ZeroPages<int64_t>( tracerSlope ? 9 * N : 0 ) );
         rows.resize( size_t( threads ) );
     }
 
@@ -118,20 +157,28 @@ struct PSGridSweep : PSPlaneSweep
             planes.stride[0] = cells; planes.stride[1] = size_t( wide[1] ); planes.stride[2] = 1;
             planes.ring = 0; planes.held = held; planes.lo = a; planes.hi = b;
             planes.sum = sum->data(); planes.velocity = vel->data(); planes.gradient = grad->data(); planes.bits = fold->data();
-            raster.clear();
-            for (int t = 0; t < threads; ++t) raster.emplace_back( planes, locks );
+            scalarPlanes = planes;
+            scalarPlanes.scalars = true;
+            scalarPlanes.sum = nullptr; scalarPlanes.velocity = scalarSum->data(); scalarPlanes.gradient = scalarGrad->data(); scalarPlanes.bits = nullptr;
+            raster.clear(); scalarRaster.clear();
+            for (int t = 0; t < threads; ++t) { raster.emplace_back( planes, locks ); scalarRaster.emplace_back( scalarPlanes, locks ); }
             return;
         }
         meshDeposit::Target target;
         target.mass.w = mass->data(); target.mass.scale = scale / meanMass;
         target.volume.w = volume->data(); target.volume.scale = scale;
         target.velocity.w = flow->data(); target.velocity.scale = scale / fastest;
+        target.momentum.w = momentum->data(); target.momentum.scale = scale / ( meanMass * fastest ); target.momentum.low = momentumLow->data();
+        target.momentumWeight.w = weight->data(); target.momentumWeight.scale = scale / meanMass; target.momentumWeight.low = weightLow->data();
+        target.second.w = second->data(); target.second.scale = scale / ( meanMass * fastest * fastest ); target.second.low = secondLow->data();
         target.bits = bits->data();
         for (int d = 0; faces and d < 3; ++d)
         {
             target.faceVelocity[d].w = through->data(); target.faceVelocity[d].scale = scale / fastest;
             target.faceArea[d].w = area->data(); target.faceArea[d].scale = scale;
             target.faceFlux[d].w = flux->data(); target.faceFlux[d].scale = fluxScale / ( meanMass * fastest );
+            target.faceDensity[d].w = dense->data(); target.faceDensity[d].scale = fluxScale / meanMass;
+            target.faceMomentum[d].w = carried->data(); target.faceMomentum[d].scale = fluxScale / ( meanMass * fastest );
             // (the trace: the axes' shares over the sides of their cells, in the first's)
             meshDeposit::Words &open = ( foldWords == 1 ? target.openTrace : target.openFaces )[d];
             open.w = folds->data(); open.scale = scale / fastest * ( foldWords == 1 ? perCell[d] / perCell[0] : 1. );
@@ -142,12 +189,35 @@ struct PSGridSweep : PSPlaneSweep
             readers.swap( fresh );
             readers[0] = 1;                                   // (nothing below it)
         }
-        deposit.reset( new meshDeposit::StackDeposit( this->PSPlaneSweep::cells(), target, axis, held, a, round ? std::numeric_limits<long>::max() : b, threads ) );   // ('round': all goes in)
+        auto const into = [&](meshDeposit::Target const &sums)
+        {   // ('round': all goes in)
+            long const upTo = round ? std::numeric_limits<long>::max() : b;
+            return std::unique_ptr<meshDeposit::StackDeposit>( new meshDeposit::StackDeposit( this->PSPlaneSweep::cells(), sums, axis, held, a, upTo, threads ) );
+        };
+        deposit = into( target );
+        if ( not tracer ) return;
+        meshDeposit::Target field;
+        field.scalars = true;
+        field.velocity.w = scalar->data(); field.velocity.scale = scale;
+        for (int d = 0; tracerSlope and d < 3; ++d)
+        {
+            field.faceVelocity[d].w = scalarThrough->data(); field.faceVelocity[d].scale = scale;
+            field.openFaces[d].w = scalarFolds->data(); field.openFaces[d].scale = scale;
+        }
+        scalars = into( field );
     }
 
     void take(PSFlatPartition &F) override
     {
-        if ( not ( velocity or gradient ) ) std::vector<float>().swap( F.mesh.v );
+        if ( not ( velocity or gradient or weighted ) ) std::vector<float>().swap( F.mesh.v );
+        if ( tracer )
+        {
+            size_t const nv = F.mesh.x.size() / 3, w = std::min( noScalarComp, size_t( 3 ) );
+            F.mesh.values = 3;
+            F.mesh.more.assign( 3 * nv, 0.f );
+            for (size_t i = 0; i < nv; ++i)
+                for (size_t m = 0; m < w; ++m) F.mesh.more[3*i+m] = float( ( double( F.scalar[noScalarComp*i+m] ) - middle( m ) ) / half( m ) );
+        }
         if ( not points ) return;
         // the density at the vertices in units of the mean, as the point search has it: from the volumes around each, times the
         // mass there with '--ps-vertex-mass'
@@ -160,9 +230,17 @@ struct PSGridSweep : PSPlaneSweep
 
     void add(int const thread, meshDeposit::Mesh const &M, meshDeposit::SweepBlock const &B, long const shift) override
     {
-        if ( points ) raster[size_t( thread )].mesh( M, B.at, B.n, toGrid, shift );
-        else deposit->block( thread, M, B, shift );
+        if ( points )
+        {
+            raster[size_t( thread )].mesh( M, B.at, B.n, toGrid, shift );
+            if ( tracer ) scalarRaster[size_t( thread )].mesh( M, B.at, B.n, toGrid, shift );
+            return;
+        }
+        deposit->block( thread, M, B, shift );
+        if ( tracer ) scalars->block( thread, M, B, shift );
     }
+    double middle(size_t const m) const { return 0.5 * ( least[m] + most[m] ); }
+    double half(size_t const m) const { return most[m] > least[m] ? 0.5 * ( most[m] - least[m] ) : 1.; }
 
     void give(int const thread, long const first, long const count) override
     {
@@ -173,11 +251,14 @@ struct PSGridSweep : PSPlaneSweep
             {
                 psPlanes::PlaneSums S;
                 S.sum = sum->data(); S.mv = vel->data(); S.grad = grad->data(); S.caus = fold->data();
+                S.scalar = scalarSum->data(); S.scalarSlope = scalarGrad->data();
                 out->plane( size_t( p - a ), S, c, thread );
                 std::memset( static_cast<void*>( S.sum + 2 * c ), 0, 2 * cells * sizeof( double ) );
                 if ( velocity ) std::memset( static_cast<void*>( S.mv + 3 * c ), 0, 3 * cells * sizeof( double ) );
                 if ( gradient ) std::memset( static_cast<void*>( S.grad + 9 * c ), 0, 9 * cells * sizeof( double ) );
                 if ( caustics ) std::memset( static_cast<void*>( S.caus + c ), 0, cells * sizeof( uint32_t ) );
+                if ( tracer ) std::memset( static_cast<void*>( S.scalar + 3 * c ), 0, 3 * cells * sizeof( double ) );
+                if ( tracerSlope ) std::memset( static_cast<void*>( S.scalarSlope + 9 * c ), 0, 9 * cells * sizeof( double ) );
                 continue;
             }
             if ( p < end )
@@ -186,7 +267,15 @@ struct PSGridSweep : PSPlaneSweep
             if ( round ) continue;                            // (no plane takes another's place)
             wipe( *mass, 1, c ); wipe( *volume, 1, c ); wipe( *bits, 1, c );
             if ( velocity ) wipe( *flow, 3, c );
+            if ( moving ) wipe( *momentum, 3, c );
+            if ( spread )
+            {
+                wipe( *second, 6, c ); wipe( *weight, 1, c );
+                wipe( *secondLow, 6, c ); wipe( *momentumLow, 3, c ); wipe( *weightLow, 1, c );
+            }
             if ( foldWords ) wipe( *folds, size_t( foldWords ), c );
+            if ( tracer ) wipe( *scalar, 3, c );
+            if ( tracerSlope ) wipe( *scalarFolds, 9, c );
             if ( faces ) { read( p ); if ( p + 1 < b ) read( p + 1 ); }
         }
         if ( out->failed() ) out->check();
@@ -200,10 +289,36 @@ struct PSGridSweep : PSPlaneSweep
     {
         if ( readers[size_t( p - a )].fetch_add( 1, std::memory_order_acq_rel ) == 0 ) return;
         size_t const c = size_t( p % held ) * ringCells;
-        wipe( *through, 9, c ); wipe( *area, 3, c );
+        if ( gradient ) { wipe( *through, 9, c ); wipe( *area, 3, c ); }
         if ( withFlux ) wipe( *flux, 3, c );
+        if ( slope ) wipe( *dense, 3, c );
+        if ( slopeRho ) wipe( *carried, 9, c );
+        if ( tracerSlope ) wipe( *scalarThrough, 9, c );
     }
 
+    // the gradient of the density in cell c, whose upper faces are the lower ones of the cells 'up', and that of the density-weighted
+    // velocity: of its means over the two faces (none where one of them holds no matter)
+    void slopes(size_t const c, size_t const (&up)[3], double *const density, double *const flow) const
+    {
+        for (size_t a = 0; a < 3; ++a)
+        {
+            double const lo = double( dense->data()[3*c+a] ), hi = double( dense->data()[3*up[a]+a] );
+            density[a] = ( hi - lo ) * perCell[a] / fluxScale;
+            if ( not flow ) continue;
+            int64_t const *const S0 = carried->data() + 9 * c + 3 * a, *const S1 = carried->data() + 9 * up[a] + 3 * a;
+            bool const both = lo > 0. and hi > 0.;
+            for (size_t m = 0; m < 3; ++m) flow[3*m+a] = both ? ( double( S1[m] ) / hi - double( S0[m] ) / lo ) * fastest * perCell[a] : 0.;
+        }
+    }
+    // that of the scalar, times the volume: the streams' own, Gauss over each stream's part of the cell
+    void scalarSlopes(size_t const c, size_t const (&up)[3], double *const out) const
+    {
+        for (size_t a = 0; a < 3; ++a)
+        {
+            int64_t const *const S0 = scalarThrough->data() + 9 * c + 3 * a, *const S1 = scalarThrough->data() + 9 * up[a] + 3 * a, *const O = scalarFolds->data() + 9 * c + a;
+            for (size_t m = 0; m < 3; ++m) out[3*m+a] = m < noScalarComp ? double( S1[m] - S0[m] + O[3*m] ) / scale * half( m ) * perCell[a] : 0.;
+        }
+    }
     // rows j0 .. j0 + many - 1 of plane p, from their words to the run's fields
     void handOut(Rows &R, int const thread, long const p, size_t const j0, size_t const many)
     {
@@ -212,7 +327,13 @@ struct PSGridSweep : PSPlaneSweep
         R.sum.resize( 2 * n );
         R.bits.resize( n );
         if ( velocity ) R.flow.resize( 3 * n );
-        if ( faces ) R.mean.resize( 9 * n );
+        if ( moving ) R.momentum.resize( 3 * n );
+        if ( spread ) { R.second.resize( 6 * n ); R.weight.resize( n ); }
+        if ( slope ) R.slope.resize( 3 * n );
+        if ( slopeRho ) R.slopeRho.resize( 9 * n );
+        if ( tracer ) R.scalar.resize( 3 * n );
+        if ( tracerSlope ) R.scalarSlope.resize( 9 * n );
+        if ( gradient ) R.mean.resize( 9 * n );
         if ( foldWords ) R.streams.resize( size_t( foldWords ) * n );
         if ( withFlux ) R.flux.resize( n );
         for (size_t j = 0; j < many; ++j)
@@ -232,12 +353,31 @@ struct PSGridSweep : PSPlaneSweep
                 int64_t const *const W = flow->data() + 3 * at;
                 for (size_t k = 0; k < 3 * nz; ++k) R.flow[3*i0+k] = double( W[k] ) * invFlow;
             }
+            if ( moving )
+            {
+                auto const number = [&](psPlanes::ZeroPages<int64_t> const &words, psPlanes::ZeroPages<uint16_t> const &low, size_t const i)
+                { return double( words.data()[i] ) + ( spread ? double( low.data()[i] ) / 65536. : 0. ); };
+                for (size_t k = 0; k < nz; ++k)
+                {
+                    bool const any = R.sum[2*(i0+k)] > 0.;
+                    for (size_t m = 0; m < 3; ++m) R.momentum[3*(i0+k)+m] = any ? number( *momentum, *momentumLow, 3*(at+k)+m ) * invFlow : 0.;
+                    if ( not spread ) continue;
+                    R.weight[i0+k] = any ? number( *weight, *weightLow, at + k ) * inv : 0.;
+                    for (size_t m = 0; m < 6; ++m) R.second[6*(i0+k)+m] = number( *second, *secondLow, 6*(at+k)+m ) * invFlow * fastest;
+                }
+            }
+            for (size_t k = 0; tracer and k < nz; ++k)
+                for (size_t m = 0; m < std::min( noScalarComp, size_t( 3 ) ); ++m)
+                    R.scalar[3*(i0+k)+m] = middle( m ) * R.sum[2*(i0+k)+1] + half( m ) * ( double( scalar->data()[3*(at+k)+m] ) * inv );
             if ( not faces ) continue;
             // the cells whose lower faces are these cells' upper ones
             size_t const next[2] = { size_t( ( p + 1 ) % held ) * ringCells + ( j0 + j ) * wz, plane + ( j0 + j + 1 < size_t( wide[0] ) ? j0 + j + 1 : 0 ) * wz };
             for (size_t k = 0; k < nz; ++k)
             {
                 size_t const c = at + k, i = i0 + k, up[3] = { next[0] + k, next[1] + k, k + 1 < wz ? c + 1 : at };
+                if ( slope ) slopes( c, up, &R.slope[3*i], slopeRho ? &R.slopeRho[9*i] : nullptr );
+                if ( tracerSlope ) scalarSlopes( c, up, &R.scalarSlope[9*i] );
+                if ( not gradient ) continue;
                 double const vol = R.sum[2*i+1], perVol = vol > 0. ? 1. / vol : 0.;
                 double *const mean = &R.mean[9*i], *const own = foldWords ? &R.streams[size_t( foldWords )*i] : nullptr;
                 if ( not ( vol > 0. ) )
@@ -273,7 +413,13 @@ struct PSGridSweep : PSPlaneSweep
         psPlanes::PlaneSums S;
         S.sum = R.sum.data(); S.caus = R.bits.data();
         if ( velocity ) S.mv = R.flow.data();
-        if ( faces ) S.mean = R.mean.data();
+        if ( moving ) S.dM = R.momentum.data();
+        if ( spread ) { S.dS = R.second.data(); S.dW = R.weight.data(); }
+        if ( gradient ) S.mean = R.mean.data();
+        if ( slope ) S.slope = R.slope.data();
+        if ( slopeRho ) S.slopeRho = R.slopeRho.data();
+        if ( tracer ) S.scalar = R.scalar.data();
+        if ( tracerSlope ) S.scalarSlope = R.scalarSlope.data();
         if ( foldWords ) ( foldWords == 9 ? S.streams : S.trace ) = R.streams.data();
         if ( withFlux ) S.flux = R.flux.data();
         out->plane( size_t( p - a ), S, 0, thread, j0 * nz, n );
@@ -299,38 +445,79 @@ static bool psPointValuesFit(User_options const &u, std::string &why)
 /* Whether a run of exact averages goes this way by itself: with the fields that the sweep has and nothing asked for that the
    partitions alone have. Its memory is another matter (psGridSweepRun). 'why': what keeps it off ("" for a run whose engine is one of
    its own). LAMINA_PS_SWEEP=1: whatever it takes; 0: never */
-static bool psGridSweepTakes(User_options &u, std::string &why)
+static bool psGridSweepTakes(User_options &u, size_t const N, std::string &why)
 {
     if ( u.psElements != "delaunay" or u.psAnnihilation or not u.psStackFile.empty() ) return false;
-    Field others = u.aField;
-    others.density = others.velocity = others.velocity_gradient = false;
-    others.deselectVelocityDerivatives();
+    // (the sweep of a window's planes needs no more than the whole box's; and it has fields that the partitions' tessellation has not)
     bool const window = u.psWindowOn;
-    u.psWindowOn = false;                                      // (the sweep of its planes needs no more than the whole box's)
+    Field asked = u.aField;
+    u.psWindowOn = false;
+    u.aField.velocity_std = false;
+    if ( noScalarComp <= 3 ) u.aField.scalar = u.aField.scalar_gradient = false;
+    u.aField.density = asked.density or asked.velocity_std or asked.selectedScalar();
     std::string const flat = psFlatRefuses( u );
     u.psWindowOn = window;
+    u.aField = asked;
     if ( not u.DTFE ) why = "'" + u.gridMethodOption() + "' puts the particles on the grid without a tessellation";
-    else if ( not u.psSamplePointsFile.empty() ) why = "'--sample-points' asks for values at points";
-    else if ( Env::real( "LAMINA_AUTO_PTS_N", -1. ) > 0. ) why = "LAMINA_AUTO_PTS_N plans for sample points";       // (that are not made yet)
     else if ( u.psCellStreams > 0 ) why = "'--ps-cell-streams' lists the streams of each cell";
     else if ( u.redshiftConeOn ) why = "the cells of '--redshift-cone' are no boxes";
     else if ( u.poisson != 0 ) why = "'--poisson' draws its particles after the choice of engine";
     else if ( not u.periodic or u.psServe or not u.aField.selected() or not u.psExactDeposit ) why = flat;
     else if ( u.psParticlesDeferred and not u.psParticleStore ) why = "the particles are not read: the mean density is a kept one";
-    else if ( u.partitionGiven or u.partitionOn or u.partNo >= 0 ) why = "'--partition', or the first pass of '--interlace', splits the box";
+    else if ( u.partitionGiven or u.partitionOn or u.partNo >= 0 ) why = "'--partition' splits the box";
     else if ( u.psResume ) why = "'--resume' continues a run in partitions";
     else if ( Env::tristate( "LAMINA_PS_SWEEP" ) == 0 ) why = "LAMINA_PS_SWEEP=0";
     else if ( u.maxConcurrent != 0 ) why = "'--max-concurrent' counts partitions";
-    else if ( not u.tessellationCacheDir.empty() ) why = "it keeps no tessellation";
-    else if ( others.selected() ) why = "it has the density, the velocity and the velocity's gradients alone";
+    else if ( flat.empty() and psSweepKeeps( u ) and double( N ) < memory_budget::kFlatMinN ) why = "'--flat-mesh' does not split fewer than 250,000 particles";
     else if ( u.psFlatTets ) why = "it has no place for the tetrahedra of '--ps-flat-tets'";
     else why = flat;
     return why.empty();
 }
 
+/* Whether the fields without '_a' are the values at the cell centres, from a sweep of their own: where the sweep takes the run with averages in
+   their place. Else they come from the partitions' deposit. 'why': what keeps them off */
+bool psPlainAtCentres(User_options const &given, std::string &why)
+{
+    Field left = given.uField;
+    if ( given.psPointValues or not left.selected() ) return false;
+    left.density = left.velocity = left.velocity_gradient = left.velocity_divergence = left.velocity_shear = left.velocity_vorticity = false;
+    if ( noScalarComp <= 3 ) left.scalar = left.scalar_gradient = false;
+    User_options u = given;
+    if ( left.selectedScalar() ) why = "the scalar has more than 3 components";
+    else if ( left.selected() ) why = "the values at the cell centres have no 'dispersion'";
+    else if ( psSweepKeeps( u ) ) why = "it keeps no tessellation beside the fields without '_a'";
+    else if ( not u.psExactDeposit and not u.averageModeSource.empty() ) why = "the averages are sampled: " + u.averageModeSource;
+    else
+    {
+        struct stat st;
+        u.uField = Field();
+        if ( u.aField.selected() or u.psCaustics )             // (a stopped run's checkpoint is the averages': this pass is made anew)
+            u.psResume = u.psResume and ::stat( ( PartitionCheckpoint::directoryFor( u ) + "/checkpoint" ).c_str(), &st ) != 0;
+        if ( not u.aField.selected() ) u.aField.density = u.psExactDeposit = true;
+        return psGridSweepTakes( u, 0, why );
+    }
+    return false;
+}
+
+// The passes of such a run: 'centres' the options of the first, 'averages' those of the second; false where there is no second
+static bool psPasses(User_options const &u, User_options &centres, User_options &averages)
+{
+    centres = averages = u;
+    bool const caustics = u.psCaustics and not averages.aField.selected(), both = caustics or averages.aField.selected();     // (the folds and the strata are the cells')
+    centres.psPointValues = centres.psCentresPass = true;
+    centres.psExactDeposit = centres.psCaustics = centres.psResume = false;
+    centres.aField = averages.uField = Field();
+    centres.psKeepsParticles = both;
+    if ( both ) centres.psSamplePointsFile.clear();            // (the averages' pass answers them)
+    if ( caustics ) averages.aField.density = averages.psExactDeposit = averages.psCausticsAlone = true;
+    if ( both )                                                // (the copies of both one's grids go into one record: psCentresFirst)
+        for (User_options *const pass : { &centres, &averages }) { pass->coarseCopies.clear(); pass->fastReadCopies.clear(); }
+    return both;
+}
+
 /* The run; false with 'why' when the sweep cannot make it (the particles are as they were). 'partitions': the options of the run in
    partitions, which takes over where it needs less memory (null: '--point-values', which has no other way). 'planOnly': only whether it
-   fits, and what it takes ('sample': some of its particles, or none) */
+   fits, and what it takes ('sample': its particles or some of them, or none) */
 static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantities &grids, Box &lagBoxGlobal, bool const periodicCopies, std::string &why,
                            User_options const *const partitions, double *const planOnly = nullptr, std::vector<Particle_data> const *const sample = nullptr)
 {
@@ -351,14 +538,25 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
 
     PSGridSweep S( state, points, plan, bins, message );
     if ( not ( S.meanMass > 0. ) or not ( S.spacing > 0. ) ) { why = "no mean density"; return false; }
+    std::vector<Particle_data> const *const ask = planned ? sample : &state.particles;      // (the streams at the points: all particles, or none)
+    AutoTunePoints const at = autoTunePoints( userOptions, S.particles, ask and double( ask->size() ) == S.particles ? ask : nullptr );
+    S.evaluates = planned or userOptions.autoTuneReport ? at.bytes > 0. : psPointEvalActive();
+    S.keeps = psSweepKeeps( userOptions );
     if ( store )                                               // (the disk holds each partition's surroundings: no more of them than it takes)
-        for (int d = 0; d < 3; ++d) plan.lagPadding[d] = std::min( plan.lagPadding[d], Real( 5. * S.spacing ) );
-    Field const &field = points ? userOptions.uField : userOptions.aField;
+        for (int d = 0; d < 3; ++d) plan.lagPadding[d] = std::min( plan.lagPadding[d], Real( ( S.evaluates or S.keeps ? 7. : 5. ) * S.spacing ) );
+    Field const field = points ? userOptions.uField : userOptions.psCausticsAlone ? Field() : userOptions.aField;
     Field f = field;
     S.gradient = f.velocity_gradient or f.selectedVelocityDerivatives();
     S.velocity = f.velocity or ( S.gradient and points );
     S.caustics = userOptions.psCaustics;
-    if ( S.gradient and not points ) S.withFaces( userOptions, psPlanes::PlaneOutput::twins( userOptions, field ) );
+    S.spread = f.velocity_dispersion or f.velocity_std;
+    S.moving = S.spread or f.momentum or f.velocity_rho;
+    S.slopeRho = f.selectedDensityWeightedDerivatives();
+    S.slope = f.density_gradient or S.slopeRho;
+    S.weighted = S.moving or S.slope;
+    S.tracer = f.selectedScalar();
+    S.tracerSlope = f.scalar_gradient;
+    if ( ( S.gradient or S.slope or S.tracerSlope ) and not points ) S.withFaces( userOptions, psPlanes::PlaneOutput::twins( userOptions, field ) );
     state.options.aField.deselectVelocity();                   // (of the partitions' tessellations: they need no bounds of a pass's sums)
     long const nx = userOptions.psWindowOn ? long( userOptions.psWindowDims[0] ) : S.n[0], x0 = userOptions.psWindowOn ? long( userOptions.psWindowLo[0] ) : 0;
 
@@ -383,8 +581,8 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
     psPlanes::PlaneOutput::Kind const kind = points ? psPlanes::PlaneOutput::CENTRES : psPlanes::PlaneOutput::DELAUNAY;
     double const a_cell = psPlanes::PlaneOutput::bytes( userOptions, field, kind, toFiles );
     double const atOnce = points ? double( S.cells ) : double( S.rowsAtOnce() ) * double( S.show[1] );     // (cells that a thread hands out)
-    S.beside = a_cell * ( toFiles ? atOnce * double( S.threads ) : inMemory )
-               + ( points ? 0. : 20. + 24. * S.velocity + ( S.faces ? 72. + 8. * S.foldWords + 8. * S.withFlux : 0. ) ) * atOnce * double( S.threads );
+    S.beside = at.bytes + userOptions.psGridsHeld + a_cell * ( toFiles ? atOnce * double( S.threads ) : inMemory )
+               + ( points ? 0. : S.rowBytes() * atOnce + S.blockBytes( cellsPerSpacing ) ) * double( S.threads );
     double need = S.planMemory( budget, planeBytes, std::min( ( most + G - 1 ) / G * G, std::max( whole, 32L ) ), asked ? asked : 32, asked ? 0 : whole,
                                 not points and not asked and nx == S.n[0] and x0 == 0 );
     double const copies = toFiles ? outputCopiesRoom( userOptions, S.threads, budget - need ) : 0.;
@@ -403,11 +601,12 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
     if ( S.round ) S.tall = span;
     else if ( not points ) S.tall = std::min( S.tall, span );
     bool const whatever = Env::tristate( "LAMINA_PS_SWEEP" ) == 1;
+    if ( userOptions.psKeepsParticles ) userOptions.psGridsHeld = inMemory * ( a_cell + psPlanes::PlaneOutput::derivedBytes( field ) );
     if ( planOnly ) { *planOnly = whatever ? std::min( need, budget ) : need; return need <= budget or whatever; }
-    if ( need > budget and partitions and not whatever )
+    if ( need > budget and not whatever )
     {
         PSMemoryPlan other;                                    // (with neither within the budget, the one that needs less)
-        if ( not psPartitionsPlan( *partitions, size_t( S.particles ), other, planned ? nullptr : &state.particles ) or other.predicted <= need )
+        if ( partitions and ( not psPartitionsPlan( *partitions, size_t( S.particles ), other, planned ? nullptr : &state.particles ) or other.predicted <= need ) )
         {
             std::ostringstream text;
             text << std::setprecision( 3 ) << "it would take " << need / gb::kMemory << " GB, more than the memory budget (" << budgetIs << ")";
@@ -415,15 +614,16 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
             return false;
         }
         MESSAGE::Warning warning( userOptions.verboseLevel );
-        warning << "The run needs about " << std::round( 10. * need / gb::kMemory ) / 10. << " GB, more than the memory budget (" << budgetIs << "): expect swapping. In partitions it would need "
-                << std::round( 10. * other.predicted / gb::kMemory ) / 10. << " GB." << MESSAGE::EndWarning;
+        warning << "The run needs about " << std::round( 10. * need / gb::kMemory ) / 10. << " GB, more than the memory budget (" << budgetIs << "): expect swapping.";
+        if ( partitions ) warning << " In partitions it would need " << std::round( 10. * other.predicted / gb::kMemory ) / 10. << " GB.";
+        warning << MESSAGE::EndWarning;
     }
     if ( userOptions.autoTuneReport )                          // (as AutoTuneReport::line; one sweep, not partitions one by one)
     {
         // (what it needs: what it keeps for the box's end where there is room only saves some tessellations)
-        double const list = store ? 0. : S.particles * sizeof( Particle_data );
-        std::printf( "AUTO-TUNE-REPORT partition=1 mc=1 predicted_gb=%.2f budget_gb=%.2f fixed_gb=%.2f pts_gb=%.3f planes_gb=%.3f waiting_gb=%.3f kept_gb=%.3f over_budget=%d\n",
-                     ( need - S.keepBytes ) / gb::kMemory, budget / gb::kMemory, list / gb::kMemory, list / gb::kMemory, planeBytes * double( S.held ) / gb::kMemory,
+        double const fixed = at.bytes + ( store ? 0. : S.particles * sizeof( Particle_data ) );
+        std::printf( "AUTO-TUNE-REPORT partition=1 mc=1 predicted_gb=%.2f budget_gb=%.2f fixed_gb=%.2f pts_gb=%.3f streams_est=%.3f streams_budget=%.3f planes_gb=%.3f waiting_gb=%.3f kept_gb=%.3f over_budget=%d\n",
+                     ( need - S.keepBytes ) / gb::kMemory, budget / gb::kMemory, fixed / gb::kMemory, at.bytes / gb::kMemory, at.estimate, at.streams, planeBytes * double( S.held ) / gb::kMemory,
                      ( S.roomBytes - S.keepBytes ) / gb::kMemory, S.keepBytes / gb::kMemory, need > budget ? 1 : 0 );
         std::fflush( stdout );
         std::exit( 0 );
@@ -433,10 +633,18 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
             << std::min( S.held, nx ) << " of " << nx << " x planes in memory at a time (" << planeBytes * double( S.held ) / gb::kMemory << " GB), " << plan.total << " partitions, "
             << S.threads << " threads; about " << need / gb::kMemory << " GB of " << budget / gb::kMemory << " GB, "
             << S.workBytes / gb::kMemory << " GB for tessellations in the making, " << ( S.roomBytes - S.keepBytes ) / gb::kMemory << " GB for what waits of them and "
-            << S.keepBytes / gb::kMemory << " GB for what the box's end needs of its beginning.\n" << MESSAGE::Flush;
+            << S.keepBytes / gb::kMemory << " GB for what the box's end needs of its beginning";
+    if ( at.bytes > 0. ) message << ", " << at.bytes / gb::kMemory << " GB for the sample points (" << at.why << ")";
+    message << ".\n" << MESSAGE::Flush;
     shortSplitLines( userOptions, userOptions.psWindowOn ? "the window in one sweep" : "the whole box in one sweep", need, budget );
     engineNote::deposit( points ? "cell centres" : "shared faces" );
 
+    double files = 0.;                                         // the run's own files, whose room its flat meshes leave
+    if ( S.keeps )
+    {
+        for (OutputPlanFile const &f : outputPlan( userOptions )) files += double( f.bytes );
+        psFlatMeshReserve( outputStageDirOf( userOptions.outputFilename ), files );
+    }
     if ( store )
     {
         std::vector<int> const order = S.loads();
@@ -458,6 +666,7 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
         store->split( lo, hi, plan.eulerLen );
         std::vector<PSParticleStore::Claim> claims;            // (the output files grow beside it)
         if ( toFiles ) claims.push_back( { outputStageDirOf( userOptions.outputFilename ), a_cell * all, true } );
+        if ( S.keeps ) claims.push_back( { userOptions.tessellationCacheDir, 300. * S.particles, false } );      // (bytes a particle)
         if ( not store->begin( order, claims, userOptions.verboseLevel, true ) )       // (the partitions write their files once it is gone)
         {
             why = "no folder has the room for the particles beside the output files" + ( store->refusal.empty() ? std::string() : " (" + store->refusal + ")" );
@@ -469,11 +678,14 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
     else if ( not points )                                     // what a tessellation would stumble over, before the first; the largest velocity
     {
         std::mutex one;
-        bool speeds = true, places = true, weights = true;
+        bool speeds = true, places = true, weights = true, tracers = true;
+        S.least.assign( noScalarComp, std::numeric_limits<double>::max() );
+        S.most.assign( noScalarComp, std::numeric_limits<double>::lowest() );
         parallelRanges( state.particles.size(), S.threads, [&](size_t const i0, size_t const i1)
         {
             double v = 0.;
-            bool speed = true, place = true, weight = true;
+            bool speed = true, place = true, weight = true, number = true;
+            std::vector<double> least( noScalarComp, std::numeric_limits<double>::max() ), most( noScalarComp, std::numeric_limits<double>::lowest() );
             for (size_t i = i0; i < i1; ++i)
             {
                 Particle_data &P = state.particles[i];
@@ -485,14 +697,23 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
                     place = place and std::isfinite( double( P.pos[d] ) ) and std::isfinite( double( P.lagPos[d] ) );
                 }
                 weight = weight and P.weight() > Real(0.) and std::isfinite( double( P.weight() ) );
+                for (size_t m = 0; S.tracer and m < noScalarComp; ++m)
+                {
+                    double const s = double( P.scalar( int( m ) ) );
+                    number = number and std::isfinite( s );
+                    least[m] = std::min( least[m], s );
+                    most[m] = std::max( most[m], s );
+                }
             }
             std::lock_guard<std::mutex> const turn( one );
             S.fastest = std::max( S.fastest, v );
-            speeds = speeds and speed; places = places and place; weights = weights and weight;
+            speeds = speeds and speed; places = places and place; weights = weights and weight; tracers = tracers and number;
+            for (size_t m = 0; m < noScalarComp; ++m) { S.least[m] = std::min( S.least[m], least[m] ); S.most[m] = std::max( S.most[m], most[m] ); }
         } );
-        if ( not ( speeds and places and weights ) )
+        if ( not ( speeds and places and weights and tracers ) )
         {
-            why = not speeds ? "a particle's velocity is no finite number" : not places ? "a particle's position is no finite number" : "a particle has no mass";
+            why = not speeds ? "a particle's velocity is no finite number" : not places ? "a particle's position is no finite number"
+                  : not weights ? "a particle has no mass" : "a particle's scalar is no finite number";
             return false;
         }
     }
@@ -506,6 +727,7 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
     runProgressPhase( "partitions", 0, plan.total );
     S.progress = [&](long const planes, long const of)         // (the partitions go by with the planes)
     {
+        if ( S.keeps ) psFlatMeshReserve( outputStageDirOf( userOptions.outputFilename ), files * ( 1. - double( S.planesGiven ) / double( nx ) ) );
         double const t = PSPlaneSweep::now(), f = double( planes ) / double( of );
         if ( planes < of and t - said < 5. ) return;
         said = t;
@@ -542,23 +764,22 @@ static bool psGridSweepRun(DTFE_State &state, User_options &userOptions, Quantit
         psFlatTetsLine( userOptions, 0, (long long)( S.nFlat ), 0. );
         psStreamLine( userOptions.verboseLevel, "the box in one sweep", seen.most, seen.multi, seen.covered, size_t( nx ) * S.cells );
     }
-    std::vector<Particle_data>().swap( state.particles );
+    if ( not userOptions.psKeepsParticles ) std::vector<Particle_data>().swap( state.particles );
     if ( store ) store->close();
+    if ( S.keeps ) psFlatMeshesTold( userOptions, plan.total );
     userOptions.outputsWritten = out.finish();
     // the checkpoint of an earlier run in partitions with these outputs goes once they are in place, as such a run's would
     struct stat st;
     std::string const old = PartitionCheckpoint::directoryFor( userOptions );
-    if ( not points and dtfeIsProgram() and ::stat( ( old + "/checkpoint" ).c_str(), &st ) == 0 ) PartitionCheckpoint::armRemovalOnSuccess( old );
+    if ( dtfeIsProgram() and ::stat( ( old + "/checkpoint" ).c_str(), &st ) == 0 ) PartitionCheckpoint::armRemovalOnSuccess( old );
     return true;
 }
 
-// Whether the run goes in one sweep with its N particles in memory, and what it takes then: from the headers, and with a sample of the
-// particles from what that tells of their displacements
-static bool psGridSweepFits(User_options const &userOptions, size_t const N, std::vector<Particle_data> const *const sample, double &need)
+// Whether this pass fits with its N particles in memory, and what it takes then: from the headers, and with a sample of the particles from what
+// that tells of their displacements
+static bool psPassFits(User_options &o, size_t const N, std::vector<Particle_data> const *const sample, double &need)
 {
-    User_options o = userOptions;
     std::string why;
-    if ( not psGridSweepTakes( o, why ) ) return false;
     o.verboseLevel = 0;
     o.tunePlanOnly = o.psGridSweep = true;
     o.autoTuneReport = false;
@@ -570,5 +791,96 @@ static bool psGridSweepFits(User_options const &userOptions, size_t const N, std
     DTFE_State state = DTFE_setup( &none, noSamples, o );
     Box box = state.options.boxCoordinates;
     return psGridSweepRun( state, o, noGrids, box, true, why, nullptr, &need, sample );
+}
+// ... whether the run goes in one sweep, or in two of them, and what the larger takes
+static bool psGridSweepFits(User_options const &userOptions, size_t const N, std::vector<Particle_data> const *const sample, double &need)
+{
+    User_options first = userOptions, second;
+    std::string why;
+    if ( not psPlainAtCentres( userOptions, why ) ) return psGridSweepTakes( first, N, why ) and psPassFits( first, N, sample, need );
+    bool const both = psPasses( userOptions, first, second );
+    double other = 0.;
+    if ( not psPassFits( first, N, sample, need ) ) return false;
+    second.psGridsHeld = first.psGridsHeld;
+    if ( both and ( second.psResume or not psPassFits( second, N, sample, other ) ) ) return false;
+    need = std::max( need, other );
+    return true;
+}
+
+// The particles of a run from the disk once more, for another pass: the store's files are split for the one before, or used up
+static void psStoreAgain(User_options &u, std::vector<Particle_data> &particles)
+{
+    std::string none;
+    u.psParticleStore->close();                                // (the sweep's own options hold it too: its files give the disk back now)
+    u.psParticleStore.reset();
+    u.psParticlesDeferred = u.psParticlesOnDisk = false;
+    u.boxCoordinates = u.psBoxAsGiven;
+    if ( not psOpenParticleStore( &u, autoTuneBudget( autoTunePhysicalRAM(), none ) ) )
+    {
+        User_options const late = psReadLate( u, particles );
+        u.boxCoordinates = late.boxCoordinates;
+    }
+}
+
+void DTFE(std::vector<Particle_data> *, std::vector<Sample_point> &, User_options &, Quantities *, Quantities *);     // (DTFE.cpp)
+
+/* A run whose fields without '_a' are the values at the cell centres: a sweep for them, then the averages' own. False with 'why' where the first
+   cannot be made: the particles are there for the partitions */
+static bool psCentresFirst(std::vector<Particle_data> *allParticles, std::vector<Sample_point> &samples, User_options &userOptions, Quantities *uQuantities,
+                           Quantities *aQuantities, std::string &why)
+{
+    User_options const given = userOptions;
+    User_options averages;
+    bool const both = psPasses( given, userOptions, averages );
+    bool first = true;
+    if ( given.autoTuneReport and both )                       // the pass that needs more says what it takes
+    {
+        PSParticleStore const *const store = given.psParticleStore.get();
+        std::vector<Particle_data> const *const sample = store ? &store->sample : allParticles;
+        size_t const N = given.tunePlanOnly or store ? given.psPresetN : allParticles->size();
+        User_options a = userOptions, b = averages;
+        double need = 0., other = 0.;
+        psPassFits( a, N, sample, need );
+        averages.psGridsHeld = b.psGridsHeld = a.psGridsHeld;
+        psPassFits( b, N, sample, other );
+        first = need >= other;
+    }
+    if ( first ) DTFE( allParticles, samples, userOptions, uQuantities, aQuantities );
+    bool const made = userOptions.psCentresRefused.empty(), written = userOptions.outputsWritten;
+    if ( made and both )
+    {
+        averages.psGridsHeld = std::max( averages.psGridsHeld, userOptions.psGridsHeld );
+        userOptions = averages;
+        if ( first and userOptions.psParticleStore ) psStoreAgain( userOptions, *allParticles );
+        userOptions.randomSample = Real(-1.);                  // (they are the '--particle-fraction' already)
+        shortSplitSaid = false;                                // (the memory is another)
+        Quantities none;                                       // (the first pass's grids are done)
+        DTFE( allParticles, samples, userOptions, &none, aQuantities );
+        if ( userOptions.psCausticsAlone ) { aQuantities->density.clear(); aQuantities->stream_count.clear(); aQuantities->hidden_streams.clear(); }
+    }
+    if ( not made ) why = userOptions.psCentresRefused;
+    // the options of the run in place of a pass's
+    userOptions.psPointValues = userOptions.psCentresPass = userOptions.psKeepsParticles = userOptions.psCausticsAlone = false;
+    userOptions.psCentresRefused.clear();
+    userOptions.psGridsHeld = 0.;
+    userOptions.psExactDeposit = given.psExactDeposit;
+    userOptions.psCaustics = given.psCaustics;
+    userOptions.psResume = given.psResume;
+    userOptions.randomSample = given.randomSample;
+    userOptions.uField = given.uField;
+    userOptions.aField = given.aField;
+    userOptions.coarseCopies = given.coarseCopies;
+    userOptions.fastReadCopies = given.fastReadCopies;
+    userOptions.psSamplePointsFile = given.psSamplePointsFile;
+    userOptions.partition = given.partition;
+    userOptions.partitionOn = given.partitionOn;
+    userOptions.partitionGiven = given.partitionGiven;
+    userOptions.partNo = given.partNo;
+    if ( made and both and written )
+    {
+        if ( userOptions.outputsWritten ) outputCopiesFromFiles( userOptions, dtfeOmpMax() );
+        else std::swap( userOptions.psPlainWritten, userOptions.uField );     // (the partitions' grids are still to be written, these are not)
+    }
+    return made;
 }
 #endif

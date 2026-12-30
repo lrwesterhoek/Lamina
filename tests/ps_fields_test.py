@@ -7,7 +7,14 @@ nothing with the program (_ps_moments_ref.py), on small boxes (_engine_boxes.py)
   A3  windows on the grid ('--grid-window'), across the box's edges, one cell thick at its last plane
   A4  other options of an average: masses by volume, '--particle-fraction', '--interlace'
   A5  a larger box in 4 x 4 x 4 tiles: the sums of all planes, and the box's first and last plane and one beside a tile's face whole
-  C1  values at the cells' centres: '--sample-points' there with all it writes, '--point-values'
+  E1  a cold even flow has no dispersion, and the standard deviation is the root of the dispersion
+  E2  a scalar of one value is that value, with gradient 0; one that is the first part of the velocity is that part, with its gradient
+  Z1  an exact zoom into a core far smaller than a cell, against the brute force: the dispersion alone and beside a gradient
+  Z2  a calm corner of a box with a fast clump elsewhere, on two fine grids: the dispersion of each cell against its own value, by the brute force
+  H1  sheets that are hard to cut: an even lattice and one folded along x alone against line pieces, walls a thousandth of a cell thick against
+      the brute force; the mean density with 4096 particles a cell
+  C1  values at the cells' centres: '--sample-points' there with all it writes, and the fields without '_a': alone, by '--point-values', beside
+      averages and the caustics' files, with the particles on disk and with the grids in memory
   S1  '--ps-stack': slices of density, streams and folds are the planes of the whole grid, along each axis, also beyond the box's end
   N1  '--ps-annihilation': its two grids (a sum over points: within its own accuracy), and the same ones with every column clipped
   O1  a box that is not periodic: every average, and all that '--sample-points' writes at the centres
@@ -42,8 +49,8 @@ SCALAR = {"scalar_a": {"a_scalar": 1}, "scalarGradient_a": {"a_scalarGrad": 3}}
 PER_STREAM = {"a_cellStreams": 1, "a_cellStreamsMajor": 1, "a_stream1Den": 1, "a_stream2Den": 1, "a_stream1Share": 1}
 FLAGS = {"a_hidden_streams": 1, "caustic": 1, "causticClass": 1}
 AT_POINTS = {"den": 1, "vel": 3, "velDisp": 6, "streams": 1, "denGrad": 3, "velGrad": 9, "scalar": 1}
-PARTS = {**{k: n for f in (*FILES.values(), *SCALAR.values()) for k, n in f.items()}, **PER_STREAM, **FLAGS, "a_annihilation": 1, "a_annihilationSame": 1,
-         **{k: n for k, n in AT_POINTS.items()}, "velDiv": 1, "velShear": 5, "velVort": 3}
+PARTS = {**{k: n for f in (*FILES.values(), *SCALAR.values()) for k, n in f.items()}, **PER_STREAM, **FLAGS, "a_annihilation": 1, "a_annihilationSame": 1, "a_velStd": 1,
+         **{k: n for k, n in AT_POINTS.items()}, "scalarGrad": 3, "velDiv": 1, "velShear": 5, "velVort": 3}
 EVERY = [k for f in FILES.values() for k in f] + [*FLAGS]
 OWN = ("a_den", "a_streams", "den", "a_annihilation", "a_annihilationSame", *FLAGS, "streams")
 FINE = ("a_vel", "a_velRho", "a_momentum", "a_scalar", "vel", "scalar")
@@ -103,7 +110,10 @@ def main():
     stored = Stored("ps_fields_test", args.write)
 
     def program(name, box, *options, shape, exact=True, periodic=True, **env):
-        """The run's grids by their files' endings, [x][y][z][part] of the shape given; None (and its last words) when it fails"""
+        """The run's grids by their files' endings, [x][y][z][part] of the shape given; None (and its last words) when it fails, or an exact
+        run of a periodic box leaves the sweep"""
+        if exact and periodic and not {"--interlace", "--ps-cell-streams", "--sample-points"} & set(options):
+            env["LAMINA_SWEEP_ONLY"] = "1"
         for file in os.listdir(TMP):
             if file.startswith("run."):
                 os.unlink(os.path.join(TMP, file))
@@ -130,7 +140,7 @@ def main():
         return n, n, n
 
     ALL = ("--field", *FILES, "--ps-vertex-mass", "--ps-caustics")
-    TRACER = ("--field", *SCALAR, "velocity_a", "--ps-vertex-mass", "--scalar-dataset", "Tracer")
+    TRACER = ("--ps-vertex-mass", "--scalar-dataset", "Tracer", "--field", *SCALAR, "velocity_a")
 
     def hold(label, key, box, got, only=None, block=None, planes=None, limits=limits, sums=1e-4):
         """A run's grids against the ones stored under a key (Stored.hold: 'only' these files, 'block': this part of the grid). A run with
@@ -152,6 +162,10 @@ def main():
     for name, box in boxes.items():
         some = dict(only=EVERY) if name == "folds" else dict(planes=(0, 11, 23))
         got = program(name, box, "--grid", n, *ALL, shape=cube(n))
+        if got and name == "clumps":                   # (the density of a face beside a clump hangs on the last digits of 32-bit places: off by 2e-3 of the rms)
+            steep = ["a_denGrad", "a_massFluxDiv"]
+            hold("A1 clumps, what comes from the density at the faces", name, box, got, only=steep, sums=5e-4, **some)
+            some["only"] = [k for k in sum(stored.files(name), []) if k not in steep]
         hold(f"A1 {name}, {len(box['q'])} particles on {n}^3 cells", name, box, got, **some)
         if got:
             mass = float(got["a_den"].mean(dtype=float))
@@ -190,6 +204,70 @@ def main():
     hold("A5 32768 particles on 32^3 cells", "large", large, program("folds", large, "--grid", 32, *ALL, shape=cube(32), **tiles), planes=planes)
     hold_scalar("A5 ... a scalar", "large", large, program("folds", large, "--grid", 32, *TRACER, shape=cube(32), **tiles), planes=planes)
 
+    cold = {**box, "v": np.broadcast_to(np.array([250, -120, 60], "f4"), box["v"].shape)}
+    spread = ("--field", "density_a", "dispersion_a", "momentum_a", "velocityStd_a", "gradient_a", "--ps-vertex-mass")
+    got = program("cold", cold, "--grid", 24, *spread, shape=cube(24))
+    most = np.abs(got["a_velDispTensor"]).max() / 250.0 ** 2 if got else np.inf
+    check("E1 a cold even flow: no dispersion", most < 1e-9, f"up to {most:.1e} of the velocity squared")
+    got = program("folds", box, "--grid", 24, *spread, shape=cube(24))
+    hold("E1 folds: the dispersion and the momentum of the sweep", "folds", box, got, only=["a_velDispTensor", "a_velDisp", "a_momentum"])
+    check("E1 ... the standard deviation is the root of the dispersion", *(close({"a_velStd": np.sqrt(got["a_velDisp"].astype(float))}, got, lambda _: ("own", 2e-7, 1e-7)) if got else (False, "the run failed")))
+
+    same = program("same", {**box, "s": np.full(len(box["q"]), 3.7e6, "f4")}, "--grid", 24, *TRACER, shape=cube(24))
+    check("E2 a scalar of one value: itself, with gradient 0", same is not None and np.array_equal(same["a_scalar"], np.where(same["a_streams"] > 0, np.float32(3.7e6), 0)) and not same["a_scalarGrad"].any())
+    got = program("first", {**box, "s": box["v"][:, 0]}, "--grid", 24, *TRACER, "gradient_a", shape=cube(24))
+    check("E2 the velocity's first part as a scalar", *(close({"a_scalar": got["a_vel"][..., :1], "a_scalarGrad": got["a_velGradStreams"][..., :3]}, got, lambda name: ("rms", 1e-5, 1e-6)) if got else (False, "the run failed")))
+
+    got = program("first", {**box, "s": box["v"][:, 0]}, "--grid", 24, *(f.replace("_a", "") for f in TRACER), "gradient", exact=False, shape=cube(24), LAMINA_SWEEP_ONLY="1")
+    check("E2 ... at the cells' centres", *(close({"scalar": got["vel"][..., :1], "scalarGrad": got["velGrad"][..., :3]}, got, lambda name: ("rms", 1e-5, 1e-6)) if got else (False, "the run failed")))
+
+    core = _engine_boxes.core()
+
+    def few(name):                               # (a cell of the core, where places of 32 bits are off by a hundredth of its size, among a few hundred)
+        measure, most, rms = limits(name)
+        return measure, max(most, 5e-4), max(rms, 5e-5)
+
+    first, cells = (28, 28, 30), (8, 8, 4)
+    truth = _ps_moments_ref.window(core["q"], core["x"], core["v"], SIDE, 64, first, cells, core["m"])
+    part = [w * SIDE / 64 for a, k in zip(first, cells) for w in (a, a + k)]
+    for more in ((), ("gradient_a", "densityGradient_a", "divergenceRho_a")):
+        got = program("core", core, "--grid", 64, "--grid-window", *part, "--field", "density_a", "momentum_a", "velocityRho_a", "dispersion_a", *more, "--ps-vertex-mass", shape=cells)
+        check(f"Z1 a zoom on a core of {truth['a_den'].max():.0f} times the mean density{', beside gradients' if more else ''}",
+              *(close({k: a for k, a in truth.items() if k in got}, got, few) if got else (False, "the run failed")))
+
+    quiet = _engine_boxes.calm()
+    for grid, first, cells in ((256, (50, 51, 52), (6, 6, 6)), (1024, (204, 206, 208), (16, 16, 16))):
+        truth = (_ps_moments_ref.window if grid == 256 else _ps_moments_ref.inside_one)(quiet["q"], quiet["x"], quiet["v"], SIDE, grid, first, cells)
+        truth = truth["a_velDisp"] if grid == 256 else truth
+        part = [w * SIDE / grid for a, k in zip(first, cells) for w in (a, a + k)]
+        got = program("calm", quiet, "--grid", grid, "--grid-window", *part, "--field", "density_a", "dispersion_a", "--ps-vertex-mass", shape=cells)
+        known, slow = np.isfinite(truth), np.sqrt(truth[np.isfinite(truth)])
+        check(f"Z2 {slow.min():.2f} to {slow.max():.2f} km/s in {known.sum()} cells of 1/{grid} of the box, {np.abs(quiet['v']).max():.0f} km/s elsewhere",
+              *(close({"a_velDisp": np.where(known, truth, got["a_velDisp"])}, got, lambda _: ("own", 1e-4, 1e-5)) if got and known.sum() > 200 else (False, "the run failed")))
+
+    # H1: sheets that are hard to cut
+    spread = ("--field", "density_a", "velocity_a", "gradient_a", "momentum_a", "velocityRho_a", "densityGradient_a", "dispersion_a", "--ps-vertex-mass")
+    fast = 250.0
+    for name, size in (("even lattice", 0.0), ("folded lattice", 0.3)):
+        b = _engine_boxes.walls(16, size)
+        for shape in ((16, 16, 16), (50, 48, 5)):
+            truth = {k: np.broadcast_to(a, (*shape, a.shape[3])) for k, a in _ps_moments_ref.along_x(b["q"], b["x"], b["v"], SIDE, shape[0]).items()}
+            units = {"a_den": 1.0, "a_streams": 1.0, "a_momentum": fast, "a_velDispTensor": fast ** 2, "a_denGrad": shape[0] / SIDE, "a_velGrad": fast * shape[0] / SIDE}
+            got = program(name.replace(" lattice", ""), b, "--grid", *shape, *spread, shape=shape)
+            check(f"H1 a{'n' if name[0] == 'e' else ''} {name} on {shape[0]} x {shape[1]} x {shape[2]} cells", *(close(truth, got, lambda _: ("rms", 5e-5, 1e-5), units) if got else (False, "the run failed")))
+    for along in (0, 1):                                       # (one pair of its walls is a thousandth of a cell thick)
+        b = _engine_boxes.walls(16, 1 / 6 * (1 - 3e-4), along, jitter=1e-4)
+        first, cells = [28, 29, 30], [8, 6, 4]
+        first[along], cells[along] = 30, 4
+        truth = _ps_moments_ref.window(b["q"], b["x"], b["v"], SIDE, 64, first, cells)
+        part = [w * SIDE / 64 for a, k in zip(first, cells) for w in (a, a + k)]
+        got = program("wall" + "xy"[along], b, "--grid", 64, "--grid-window", *part, *spread, shape=cells)
+        check(f"H1 thin walls across {'xy'[along]}, up to {truth['a_den'].max():.0f} times the mean density", *(close(truth, got, limits) if got else (False, "the run failed")))
+    many = _engine_boxes.walls(64, 0.3)
+    got = program("many", many, "--grid", 4, *spread, shape=cube(4))
+    mass = float(got["a_den"].mean(dtype=float)) - 1 if got else np.inf
+    check("H1 64^3 particles on 4^3 cells: the mean density is 1", abs(mass) < 1e-7, f"{mass:+.1e}")
+
     # C1: the points' files, in the order of the grids'
     def centres(name, n, *options, box=None, periodic=True):
         points = os.path.join(TMP, "points.f64")
@@ -204,10 +282,21 @@ def main():
                 out[k] = np.fromfile(os.path.join(TMP, "run.pts_" + k), kind).reshape(-1, parts, 1, 1)
         return out
 
+    plain, averages = ("--field", "density", "velocity", "gradient", "divergence", "scalar", "scalarGradient"), ("--field", "density_a", "shear_a", "scalar_a")
     for name in ("folds", "zoom", "clumps"):
         hold(f"C1 {name}, --sample-points at 12^3 centres", name + " centres", boxes[name], centres(name, 12, "--ps-vertex-mass"))
-        got = program(name, boxes[name], "--grid", 12, "--field", "density", "velocity", "gradient", "--ps-vertex-mass", "--point-values", exact=False, shape=cube(12))
-        hold("C1 ... --point-values", name + " centres", boxes[name], got, only=["den", "vel", "velGrad", "streams"])
+        run = [program(name, boxes[name], "--grid", 12, "--ps-vertex-mass", "--scalar-dataset", "Tracer", "--ps-caustics", *more, exact=False, shape=cube(12), LAMINA_SWEEP_ONLY="1", **env)
+               for more, env in (((*plain, "--ps-no-diagnostics"), {}), (plain, {}), (averages, {}), ((*plain, *averages[1:]), {}), ((*plain, *averages[1:], "--particle-store", TMP), {}),
+                                 ((*plain, *averages[1:]), {"LAMINA_SWEEP_WRITE": "0"}))]
+        named = program(name, boxes[name], "--grid", 12, "--ps-vertex-mass", "--scalar-dataset", "Tracer", *plain, "--point-values", exact=False, shape=cube(12))
+        hold("C1 ... the fields without '_a'", name + " centres", boxes[name], run[1], only=["den", "vel", "velGrad", "scalar", "streams"])
+        if None in (named, *run):
+            check("C1 ... in every way", False, "a run failed")
+            continue
+        folds = ("caustic", "causticClass")
+        same = [a.keys() == b.keys() and all(np.array_equal(a[k], b[k]) for k in a) for a, b in
+                ((run[0], {k: run[1][k] for k in run[1] if k != "caustic"}), (run[1], {**named, **{k: run[2][k] for k in folds}}), (run[3], {**run[1], **run[2]}), (run[4], run[3]), (run[5], run[3]))]
+        check("C1 ... with the folds and the strata of the averages, beside these, from the disk and with the grids in memory: the same bytes", all(same), str(same))
     hold("C1 folds, every stream at 6^3 centres", "folds streams", box, centres("folds", 6, "--ps-vertex-mass", "--ps-per-stream-ids", "--ps-per-stream-lagrangian"))
 
     # S1: nu pixels by nv, some slices, from one that lies round the box's end

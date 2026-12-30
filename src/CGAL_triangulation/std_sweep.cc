@@ -2,6 +2,7 @@
 
 #include "std_sweep.h"
 #include "flat_delaunay.h"
+#include "point_raster.h"
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "../gb_units.h"
+#include "../sweep_only.h"
 #include "../thread_count.h"
 
 namespace stdSweep
@@ -422,12 +424,13 @@ struct Shell
     std::vector<uint32_t> sub, inner;
     std::vector<uint32_t> key;
     std::vector<Particle> sorted;
+    std::vector<uint32_t> source, sources;            // (with scalars: the particles' numbers in the input)
     Window::Held held;                                // (particles on disk: the group of the layer looked at last)
 
     explicit Shell(Bins const &b) : B( b ) {}
     void clear(Task const &t)
     {
-        number.clear(); place.clear(); particle.clear(); taken.clear(); home.clear(); sub.clear(); inner.clear();
+        number.clear(); place.clear(); particle.clear(); taken.clear(); home.clear(); sub.clear(); inner.clear(); source.clear();
         for (int d = 0; d < 3; ++d) { corner[d] = t.lo[d] - 12; dim[d] = t.hi[d] - t.lo[d] + 24; }
         close.resize( size_t( dim[0] ) * size_t( dim[1] ) * size_t( dim[2] ) );
         Near *to = close.data();
@@ -505,6 +508,7 @@ struct Shell
                 if ( q + 8 < m ) __builtin_prefetch( R.at( a + q + 8 ) + B.in.position );
                 fetch( B, R.at( a + q ), shift, to[q] );
             }
+            if ( B.in.scalars ) source.insert( source.end(), B.index.begin() + long( a ), B.index.begin() + long( a + m ) );
         }
         place.push_back( P );
         if ( m > crowded ) split( its );
@@ -536,6 +540,12 @@ struct Shell
         sorted.assign( to, to + P.n );
         order.assign( first, first + s3 );
         for (size_t q = 0; q < P.n; ++q) to[order[key[q]]++] = sorted[q];
+        if ( B.in.scalars )
+        {
+            sources.assign( source.begin() + long( P.at ), source.begin() + long( P.at + P.n ) );
+            order.assign( first, first + s3 );
+            for (size_t q = 0; q < P.n; ++q) source[P.at + order[key[q]]++] = sources[q];
+        }
         // (not on and on: particles at one place cannot be told apart)
         if ( P.step[0] < 1e-4 * B.width[0] ) return;
         for (size_t h = 0; h < s3; ++h)
@@ -771,6 +781,7 @@ struct Maker : Counts
     flatDelaunay::Tessellation T;
     std::vector<double> x, more;            // the points, three doubles each, numbered as the tessellation does
     std::vector<float> v, w;
+    std::vector<uint32_t> source;           // (with scalars: the points' numbers in the input)
     std::vector<unsigned char> need;
     std::vector<uint32_t> stack;
     std::vector<int32_t> around;
@@ -780,7 +791,9 @@ struct Maker : Counts
     std::vector<uint32_t> again, later;     // cells that wait for new points; the first round's that hold none of the task's own
     std::vector<double> det;                // of the mesh's tetrahedra: six times the volume
     meshDeposit::Mesh mesh;
-    std::vector<float> rowDensity, rowVelocity, rowGradient;
+    size_t kept = 0;                        // ... behind so many of them those without a volume, for the centres alone
+    std::vector<uint32_t> flats;
+    struct RowRoom { std::vector<float> density, velocity, gradient, densityGradient, momentum, scalar, scalarGradient; } cellRow, centreRow;
 
     Maker(Bins const &b, double const s) : B( b ), spacing( s ), shell( b ) {}
 
@@ -804,7 +817,7 @@ struct Maker : Counts
         double t0 = now(), t1;
         // its own particles, then a shell of some of their mean spacings around the box
         shell.clear( t );
-        x.clear(); v.clear(); w.clear(); along.clear();
+        x.clear(); v.clear(); w.clear(); along.clear(); source.clear();
         x.reserve( 3 * t.n * 2 ); v.reserve( 3 * t.n * 2 ); w.reserve( t.n * 2 ); along.reserve( t.n * 2 );
         double const none[3] = { 0., 0., 0. };
         auto const push = [&](Particle const &p)
@@ -827,6 +840,7 @@ struct Maker : Counts
                     Shell::fetch( B, R.at( q ), none, p );
                     push( p );
                 }
+                if ( B.in.scalars ) source.insert( source.end(), B.index.begin() + long( a ), B.index.begin() + long( b ) );
             }
         }
         int32_t const own = int32_t( w.size() );
@@ -836,7 +850,8 @@ struct Maker : Counts
         double margin = 2.5 * local;
         // (a sparse task beside a crowd: a thinner shell to begin with, and the certificate asks for what it needs of the crowd)
         while ( margin > 0.01 * local && shellPoints( B, t, margin, true, shellMost( t ) ) > shellMost( t ) ) margin *= 0.7;
-        shell.around( t, margin, lo, hi, [&](size_t const q) { shell.take( q ); push( shell.particle[q] ); } );
+        auto const pushShell = [&](size_t const q) { push( shell.particle[q] ); if ( B.in.scalars ) source.push_back( shell.source[q] ); };
+        shell.around( t, margin, lo, hi, [&](size_t const q) { shell.take( q ); pushShell( q ); } );
         double const most = *std::max_element( B.in.length, B.in.length + 3 );
         double box[6];
         for (int d = 0; d < 3; ++d) { box[d] = lo[d] - most; box[3 + d] = hi[d] + most; }
@@ -845,7 +860,7 @@ struct Maker : Counts
         T.build( x.data(), w.size(), box );
         flatDelaunay::Tessellation::Walls const home = T.walls( lo, hi );
         // (the outer tetrahedron's four numbers)
-        for (int k = 0; k < 4; ++k) { x.insert( x.end(), none, none + 3 ); v.insert( v.end(), 3, 0.f ); w.push_back( 0.f ); along.push_back( 0.f ); }
+        for (int k = 0; k < 4; ++k) { x.insert( x.end(), none, none + 3 ); v.insert( v.end(), 3, 0.f ); w.push_back( 0.f ); along.push_back( 0.f ); if ( B.in.scalars ) source.push_back( 0 ); }
         t1 = now(); delaunaySec += t1 - t0; t0 = t1;
 
         /* THE CERTIFICATE. Of the tetrahedra around the wanted vertices each one's sphere must be free of particles. One whose sphere is
@@ -898,7 +913,7 @@ struct Maker : Counts
             shell.taken[q] = 2;
             waiting.push_back( q );
             more.insert( more.end(), shell.particle[q].x, shell.particle[q].x + 3 );
-            push( shell.particle[q] );
+            pushShell( q );
         };
         auto const check = [&](uint32_t const c)
         {
@@ -992,6 +1007,10 @@ struct Maker : Counts
         }
         t1 = now(); certifySec += t1 - t0; t0 = t1;
         shell.held.reset();
+        mesh.values = size_t( B.in.scalars );
+        mesh.more.resize( w.size() * mesh.values );
+        if ( B.in.scalars )
+            for (size_t i = 0; i < w.size(); ++i) std::copy_n( B.at( source[i], B.in.scalar ), mesh.values, &mesh.more[i * mesh.values] );
         if ( !T.left.empty() ) merge();
 
         // THE DENSITIES of the wanted vertices
@@ -1001,10 +1020,12 @@ struct Maker : Counts
         mesh.rho.resize( np );
         for (size_t i = 0; i < np; ++i) mesh.rho[i] = need[i] && star[i] > 0. ? factor * double( w[i] ) / star[i] : 0.;
         // the mass that its own tetrahedra carry: in the mean, a quarter of each vertex's per unit of its star.
-        // One without a volume that arithmetic can tell holds nothing, and its slopes are noise: it goes no further
+        // One without a volume that arithmetic can tell holds nothing, and its slopes are noise: it goes no further than to a centre
+        // that may lie in it
         mass = 0.;
         size_t const nTets = det.size();
-        size_t kept = 0;
+        kept = 0;
+        flats.clear();
         for (size_t k = 0; k < nTets; ++k)
         {
             uint32_t const *const q = &mesh.tet[4 * k];
@@ -1016,11 +1037,12 @@ struct Maker : Counts
                 for (size_t d = 0; d < 3; ++d) { double const l = x[3 * size_t( q[a] ) + d] - x[3 * size_t( q[0] ) + d]; s += l * l; }
                 l2 = std::max( l2, s );
             }
-            if ( !( det[k] > 1e-9 * l2 * std::sqrt( l2 ) ) ) { ++flat; continue; }
+            if ( !( det[k] > 1e-9 * l2 * std::sqrt( l2 ) ) ) { ++flat; if ( B.in.centres.any() ) flats.insert( flats.end(), q, q + 4 ); continue; }
             if ( kept < k ) std::copy( q, q + 4, &mesh.tet[4 * kept] );
             ++kept;
         }
         mesh.tet.resize( 4 * kept );
+        mesh.tet.insert( mesh.tet.end(), flats.begin(), flats.end() );
         mass *= B.in.meanDensity / 24.;
         mesh.x.resize( 3 * np );
         double const f[3] = { double( B.in.grid[0] ) / B.in.length[0], double( B.in.grid[1] ) / B.in.length[1], double( B.in.grid[2] ) / B.in.length[2] };
@@ -1045,9 +1067,12 @@ struct Maker : Counts
         if ( !std::isfinite( r ) || !std::isfinite( e ) ) { r = 1.; e = 1.; }
     }
 
-    // Particles at one place: one vertex, with their mass together and their mean velocity
+    // Particles at one place: one vertex, with their mass together and their mean velocity and scalars
     void merge()
     {
+        size_t const S = mesh.values;
+        std::vector<float> &s = mesh.more;
+        std::vector<double> mean;
         auto const hash = [&](size_t const i)
         {
             uint64_t h = 0;
@@ -1072,18 +1097,22 @@ struct Maker : Counts
             {
                 if ( w[a] != w[b] ) return w[a] < w[b];
                 for (size_t d = 0; d < 3; ++d) if ( v[3 * size_t( a ) + d] != v[3 * size_t( b ) + d] ) return v[3 * size_t( a ) + d] < v[3 * size_t( b ) + d];
+                for (size_t d = 0; d < S; ++d) if ( s[a * S + d] != s[b * S + d] ) return s[a * S + d] < s[b * S + d];
                 return a < b;
             } );
             double m = 0., p[3] = { 0., 0., 0. };
+            mean.assign( S, 0. );
             uint32_t keep = l[0];
             for (uint32_t const i : l)
             {
                 m += double( w[i] );
                 for (size_t d = 0; d < 3; ++d) p[d] += double( w[i] ) * double( v[3 * size_t( i ) + d] );
+                for (size_t d = 0; d < S; ++d) mean[d] += double( w[i] ) * double( s[i * S + d] );
                 if ( !isLeft[i] ) keep = i;
             }
             w[keep] = float( m );
             for (size_t d = 0; d < 3; ++d) v[3 * size_t( keep ) + d] = float( p[d] / m );
+            for (size_t d = 0; d < S; ++d) s[keep * S + d] = float( mean[d] / m );
             merged += l.size() - 1;
         }
     }
@@ -1142,7 +1171,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     Bins B( in );
 
     // what the particles add up to; a weight of zero or a number that is none is not for the sweep
-    double massSum = 0., vMost = 0.;
+    double massSum = 0., vMost = 0., sMost = 0.;     // (the largest velocity and scalars, as sums of their components' sizes)
     if ( in.source ) { massSum = in.source->mass; vMost = in.source->fastest; }     // (looked at when they were written)
     else
     {
@@ -1150,7 +1179,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         bool good = true;
         Bins::ranges( in.n, threads, [&](size_t const a, size_t const b)
         {
-            double top = 0.;
+            double top = 0., topScalar = 0.;
             bool ok = true;
             for (size_t i = a; i < b; ++i)
             {
@@ -1164,10 +1193,15 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 }
                 top = std::max( top, s );
                 ok = ok && q > 0.f && std::isfinite( q ) && std::isfinite( s );
+                double e = 0.;
+                for (int d = 0; d < in.scalars; ++d) e += std::fabs( double( B.at( i, in.scalar )[d] ) );
+                topScalar = std::max( topScalar, e );
+                ok = ok && std::isfinite( e );
             }
             std::lock_guard<std::mutex> const lock( m );
             good = good && ok;
             vMost = std::max( vMost, top );
+            sMost = std::max( sMost, topScalar );
         } );
         if ( !good ) { why = "a particle without weight, outside the box or with a value that is not a number"; return false; }
         for (size_t i = 0; i < in.n; ++i) massSum += double( in.weightOfAll > 0.f ? in.weightOfAll : *B.at( i, in.weight ) );
@@ -1209,10 +1243,17 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     // end of its word shows, but one of four times that is small again), unless the cell and the bins around it are more than twice as
     // many bins. Then it is at most all the mass there is. The velocities' sums are at most the largest velocity
     Store S;
-    S.planes.fields = in.withGradient ? 13 : in.withVelocity ? 4 : 1;
+    S.planes.fields = wordsOf( in.cells, in.scalars );
+    S.planes.faces = in.cells.gradient;
+    S.planes.velocity = in.cells.velocity || in.cells.gradient;
+    int const ofScalars = scalarNumbers( in.cells, in.scalars );
+    S.planes.momentum = in.cells.momentum ? S.planes.fields - ofScalars - 3 : 0;
+    S.planes.densityFaces = in.cells.densityGradient ? S.planes.fields - ofScalars - 3 * int( in.cells.momentum ) - 3 : 0;
+    int const doubles = doublesOf( in.centres, in.scalars );        // (behind the plane's words)
     long const nx = in.grid[0], ny = in.grid[1], nz = in.grid[2];
     for (int d = 0; d < 3; ++d) S.planes.n[d] = in.grid[d];
-    S.words = size_t( S.planes.fields ) * size_t( ny ) * size_t( nz );
+    size_t const cells = size_t( ny ) * size_t( nz ), words = size_t( S.planes.fields ) * cells;
+    S.words = words + size_t( doubles ) * cells;
     S.planes.at.assign( size_t( 2 * nx + 4 ), nullptr );
     S.uses.assign( S.planes.at.size(), 0 );
     {
@@ -1224,12 +1265,54 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         for (int d = 0; d < 3; ++d) bins *= std::ceil( double( B.n[d] ) / double( in.grid[d] ) ) + 3.;
         double const top = one * ( bins <= 512. ? 256. * double( crowd ) : std::max( 256. * double( crowd ), double( in.n ) ) );
         S.planes.densityScale = std::ldexp( 1., 61 - std::max( 0, int( std::ceil( std::log2( std::max( 1., top ) ) ) ) ) );
-        S.planes.velocityScale = std::ldexp( 1., 60 - int( std::ceil( std::log2( std::max( vMost, 1e-30 ) ) ) ) );
+        // (a face across the core of a halo has far more than the cell's mean)
+        S.planes.faceScale = std::ldexp( S.planes.densityScale, -10 );
+        auto const wide = [](double const most) { return std::ldexp( 1., 60 - int( std::ceil( std::log2( std::max( most, 1e-30 ) ) ) ) ); };
+        S.planes.velocityScale = wide( vMost );
+        S.planes.momentumScale = std::ldexp( S.planes.densityScale * S.planes.velocityScale, -60 );
+        size_t word = size_t( S.planes.fields - ofScalars );
+        for (size_t s = 0; ofScalars && s < size_t( in.scalars ); s += 3)     // (three at a time)
+        {
+            size_t const lanes = std::min<size_t>( 3, size_t( in.scalars ) - s );
+            S.planes.parts.push_back( meshDeposit::Part{ s, lanes, word, in.cells.scalarGradient, wide( sMost ) } );
+            word += lanes * ( in.cells.scalarGradient ? 4 : 1 );
+        }
     }
     R.planSec = wallNow() - t0;
     if ( progress ) progress( 0, tasks.size() );
 
     meshDeposit::LinearDeposit deposit( S.planes, threads );
+    double const dx[3] = { double( nx ) / in.length[0], double( ny ) / in.length[1], double( nz ) / in.length[2] };
+    pointRaster::Planes centres;
+    centres.at = S.planes.at.data();
+    centres.from = words;
+    centres.lanes = in.centres.velocity || in.centres.gradient ? 3 : 0;
+    centres.slopes = in.centres.gradient;
+    for (int d = 0; d < 3; ++d)
+    {
+        centres.n[d] = centres.cells[d] = d == 0 ? long( S.planes.at.size() ) : in.grid[d];
+        centres.first[d] = 0;
+        centres.stride[d] = d == 0 ? 0 : d == 1 ? size_t( nz ) : 1;
+        centres.perCell[d] = dx[d];
+        centres.moved[d] = meshDeposit::GENERIC[d];
+        centres.slack = std::max( centres.slack, 2e-15 * double( in.grid[d] ) );
+    }
+    // (the scalars three at a time, in the velocity's place)
+    std::vector<pointRaster::Planes> centreParts;
+    size_t const scalarCentres = words + size_t( doubles - scalarNumbers( in.centres, in.scalars ) ) * cells;
+    for (int s = 0; in.centres.scalars() && s < in.scalars; s += 3)
+    {
+        pointRaster::Planes P = centres;
+        P.counts = false;
+        P.lanes = std::min( 3, in.scalars - s );
+        P.slopes = in.centres.scalarGradient;
+        P.from = scalarCentres + size_t( s ) * ( P.slopes ? 4 : 1 ) * cells;
+        centreParts.push_back( P );
+    }
+    pointRaster::Locks locks;
+    std::vector<pointRaster::Raster> rasters( size_t( threads ), pointRaster::Raster( centres, locks ) );
+    std::vector<std::vector<unsigned char>> holes( size_t( doubles ? nx : 0 ) );      // the centres of a plane handed out that wait for the last tasks
+    std::atomic<size_t> missing{ 0 };                                                 // ... and those that nothing has reached
     std::vector<std::unique_ptr<Maker>> makers;
     for (int i = 0; i < threads; ++i) makers.emplace_back( new Maker( B, spacing ) );
     std::vector<double> taskVolume( tasks.size() ), taskMass( tasks.size() );
@@ -1241,7 +1324,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     std::mutex m;
     std::condition_variable cv;
     size_t next = 0, front = 0, finished = 0;
-    long out = early, gone = early;            // the next plane to hand out; ... when the last task was done
+    long out = early, gone = early;            // the next plane to hand out; ... before the last task's own
     size_t running = 0;                        // tasks being made
     std::vector<double> holds( size_t( threads ), 0. );      // the bytes of each thread's tessellation, which stay with it for the next one ...
     double inTasks = 0.;                       // ... and of all
@@ -1253,42 +1336,106 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     std::exception_ptr error;
     std::atomic<uint64_t> full{ 0 };
     enum { SWEEP, LAST, END } phase = SWEEP;
-    double const dx[3] = { double( nx ) / in.length[0], double( ny ) / in.length[1], double( nz ) / in.length[2] };
 
-    // plane u's rows, from the words of the planes 'at' and 'above'
-    auto const handOut = [&](Maker &M, long const u, int64_t const *const at, int64_t const *const above, bool const add)
+    // The rows of a plane at y = j, from the words of the planes 'at' and 'above'
+    auto const cellRows = [&](Maker::RowRoom &to, long const j, int64_t const *const at, int64_t const *const above) -> Rows
     {
-        int const F = S.planes.fields;
-        double const fR = 1. / S.planes.densityScale, fV = 1. / S.planes.velocityScale;
-        M.rowDensity.resize( size_t( nz ) );
-        M.rowVelocity.resize( size_t( F >= 4 ? 3 * nz : 0 ) );
-        M.rowGradient.resize( size_t( F == 13 ? 9 * nz : 0 ) );
+        int const F = S.planes.fields, D = S.planes.densityFaces;
+        bool const V = S.planes.velocity, G = S.planes.faces;
+        double const fR = 1. / S.planes.densityScale, fV = 1. / S.planes.velocityScale, fD = 1. / S.planes.faceScale;
+        to.density.resize( size_t( nz ) );
+        to.velocity.resize( size_t( V ? 3 * nz : 0 ) );
+        to.gradient.resize( size_t( G ? 9 * nz : 0 ) );
+        to.densityGradient.resize( size_t( D ? 3 * nz : 0 ) );
+        long const s = in.cells.scalars() ? in.scalars : 0, M = S.planes.momentum;
+        to.momentum.resize( size_t( M ? 3 * nz : 0 ) );
+        to.scalar.resize( size_t( s * nz ) );
+        to.scalarGradient.resize( size_t( in.cells.scalarGradient ? 3 * s * nz : 0 ) );
         uint64_t seen = 0;
         uint64_t const bias = uint64_t( 1 ) << 40;
-        for (long j = 0; j < ny; ++j)
+        int64_t const *const w = at + size_t( j ) * size_t( nz ) * size_t( F );
+        for (long k = 0; k < nz; ++k)
         {
-            int64_t const *const w = at + size_t( j ) * size_t( nz ) * size_t( F );
+            int64_t const d = w[k * F];
+            seen |= uint64_t( d ) + bias;
+            to.density[size_t( k )] = float( double( d ) * fR );
+            if ( V ) for (long a = 0; a < 3; ++a) to.velocity[size_t( 3 * k + a )] = float( double( w[k * F + 1 + a] ) * fV );
+            if ( M ) for (long a = 0; a < 3; ++a) to.momentum[size_t( 3 * k + a )] = float( double( w[k * F + M + a] ) / S.planes.momentumScale );
+        }
+        for (meshDeposit::Part const &part : S.planes.parts)
             for (long k = 0; k < nz; ++k)
-            {
-                int64_t const d = w[k * F];
-                seen |= uint64_t( d ) + bias;
-                M.rowDensity[size_t( k )] = float( double( d ) * fR );
-                if ( F >= 4 ) for (long a = 0; a < 3; ++a) M.rowVelocity[size_t( 3 * k + a )] = float( double( w[k * F + 1 + a] ) * fV );
-            }
-            if ( F == 13 )
-            {
-                int64_t const *const up[3] = { above + size_t( j ) * size_t( nz * F ), at + size_t( j + 1 < ny ? j + 1 : 0 ) * size_t( nz * F ), w };
-                for (long k = 0; k < nz; ++k)
-                    for (long b = 0; b < 3; ++b)
-                    {
-                        long const k1 = b < 2 ? k : k + 1 < nz ? k + 1 : 0;
+                for (size_t a = 0; a < part.lanes; ++a) to.scalar[size_t( k * s ) + part.first + a] = float( double( w[k * F + long( part.word + a )] ) / part.scale );
+        if ( G || D || in.cells.scalarGradient )
+        {
+            int64_t const *const up[3] = { above + size_t( j ) * size_t( nz * F ), at + size_t( j + 1 < ny ? j + 1 : 0 ) * size_t( nz * F ), w };
+            for (long k = 0; k < nz; ++k)
+                for (long b = 0; b < 3; ++b)
+                {
+                    long const k1 = b < 2 ? k : k + 1 < nz ? k + 1 : 0;
+                    if ( G )
                         for (long a = 0; a < 3; ++a)
-                            M.rowGradient[size_t( 9 * k + 3 * a + b )] = float( double( up[b][k1 * F + 4 + 3 * b + a] - w[k * F + 4 + 3 * b + a] ) * fV * dx[b] );
+                            to.gradient[size_t( 9 * k + 3 * a + b )] = float( double( up[b][k1 * F + 4 + 3 * b + a] - w[k * F + 4 + 3 * b + a] ) * fV * dx[b] );
+                    if ( D )
+                    {
+                        seen |= uint64_t( w[k * F + D + b] ) + bias;
+                        to.densityGradient[size_t( 3 * k + b )] = float( double( up[b][k1 * F + D + b] - w[k * F + D + b] ) * fD * dx[b] );
                     }
-            }
-            row( u, j, M.rowDensity.data(), F >= 4 ? M.rowVelocity.data() : nullptr, F == 13 ? M.rowGradient.data() : nullptr, add );
+                    if ( in.cells.scalarGradient )
+                        for (meshDeposit::Part const &part : S.planes.parts)
+                            for (size_t a = 0; a < part.lanes; ++a)
+                            {
+                                long const at = long( part.word + part.lanes * size_t( 1 + b ) + a );
+                                to.scalarGradient[3 * ( size_t( k * s ) + part.first + a ) + size_t( b )] = float( double( up[b][k1 * F + at] - w[k * F + at] ) / part.scale * dx[b] );
+                            }
+                }
         }
         full.fetch_or( seen );
+        return Rows{ to.density.data(), V ? to.velocity.data() : nullptr, G ? to.gradient.data() : nullptr, D ? to.densityGradient.data() : nullptr, M ? to.momentum.data() : nullptr,
+                     s ? to.scalar.data() : nullptr, in.cells.scalarGradient ? to.scalarGradient.data() : nullptr };
+    };
+    // ... and of the centres: the mean over the tetrahedra there, one but where it lies on their face to the last digits. 'late': what the
+    // last tasks give a plane that is handed out, for those of its centres that had none
+    auto const centreRows = [&](Maker::RowRoom &to, long const u, long const j, double const *const sums, bool const late) -> Rows
+    {
+        to.density.assign( size_t( nz ), 0.f );
+        bool const V = centres.lanes > 0, G = centres.slopes;
+        size_t const s = in.centres.scalars() ? size_t( in.scalars ) : 0;
+        to.velocity.assign( size_t( V ? 3 * nz : 0 ), 0.f );
+        to.gradient.assign( size_t( G ? 9 * nz : 0 ), 0.f );
+        to.scalar.assign( s * size_t( nz ), 0.f );
+        to.scalarGradient.assign( in.centres.scalarGradient ? 3 * s * size_t( nz ) : 0, 0.f );
+        std::vector<unsigned char> &holes1 = holes[size_t( u )];
+        for (long k = 0; k < nz; ++k)
+        {
+            size_t const c = size_t( j ) * size_t( nz ) + size_t( k );
+            if ( late && ( holes1.empty() || !holes1[c] ) ) continue;
+            double const *const own = sums + 2 * c, *const v = sums + 2 * cells + 3 * c, *const g = sums + 5 * cells + 9 * c;
+            if ( !( own[1] > 0. ) )
+            {
+                if ( late ) { ++missing; continue; }
+                if ( holes1.empty() ) holes1.assign( cells, 0 );
+                holes1[c] = 1;
+                continue;
+            }
+            to.density[size_t( k )] = float( own[0] / own[1] );
+            if ( V ) for (long a = 0; a < 3; ++a) to.velocity[size_t( 3 * k + a )] = float( v[a] / own[1] );
+            if ( G ) for (long a = 0; a < 9; ++a) to.gradient[size_t( 9 * k + a )] = float( g[a] / own[1] );
+            for (size_t p = 0; p < centreParts.size(); ++p)
+            {
+                size_t const n = size_t( centreParts[p].lanes );
+                double const *const f = sums + ( centreParts[p].from - words );
+                for (size_t a = 0; a < n; ++a) to.scalar[size_t( k ) * s + 3 * p + a] = float( f[n * c + a] / own[1] );
+                if ( centreParts[p].slopes ) for (size_t a = 0; a < 3 * n; ++a) to.scalarGradient[3 * ( size_t( k ) * s + 3 * p ) + a] = float( f[n * cells + 3 * n * c + a] / own[1] );
+            }
+        }
+        return Rows{ to.density.data(), V ? to.velocity.data() : nullptr, G ? to.gradient.data() : nullptr, nullptr, nullptr,
+                     s ? to.scalar.data() : nullptr, in.centres.scalarGradient ? to.scalarGradient.data() : nullptr };
+    };
+    auto const handOut = [&](Maker &M, long const u, int64_t const *const at, int64_t const *const above, bool const add)
+    {
+        for (long j = 0; j < ny; ++j)
+            row( u, j, words ? cellRows( M.cellRow, j, at, above ) : Rows(),
+                 doubles ? centreRows( M.centreRow, u, j, reinterpret_cast<double const*>( at + words ), add ) : Rows(), add );
     };
     auto const work = [&](int const id)
     {
@@ -1296,6 +1443,14 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         double &mine = holds[size_t( id )];
         std::unique_lock<std::mutex> lock( m );
         auto const besides = [&](size_t const t) { return room <= 0. || inTasks - mine + std::max( mine, taskBytes[t] ) <= room; };
+        // (no task of a further slab while the planes that wait for a slow one leave no room for that slab's, and none beside
+        // others that leave its tessellation no room: around a large halo's core fewer threads work, and those that wait keep nothing)
+        auto const mayStart = [&]()
+        {
+            return phase == SWEEP && next < tasks.size()
+                   && ( running == 0 || ( ( S.held + slabPlanes <= mostPlanes || slabAt( B, slabs, tasks[next].lo[0] ) == slabAt( B, slabs, tasks[front].lo[0] ) )
+                                          && besides( next ) ) );
+        };
         auto const afresh = [&]()              // the thread's memory given back; the lock is held
         {
             lock.unlock();
@@ -1334,11 +1489,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 cv.notify_all();
                 continue;
             }
-            // (no task of a further slab while the planes that wait for a slow one leave no room for that slab's, and none beside
-            // others that leave its tessellation no room: around a large halo's core fewer threads work, and those that wait keep nothing)
-            if ( phase == SWEEP && next < tasks.size()
-                 && ( running == 0 || ( ( S.held + slabPlanes <= mostPlanes || slabAt( B, slabs, tasks[next].lo[0] ) == slabAt( B, slabs, tasks[front].lo[0] ) )
-                                        && besides( next ) ) ) )
+            if ( mayStart() )
             {
                 size_t const t = next++;
                 ++running;
@@ -1349,6 +1500,8 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 try
                 {
                     M.make( tasks[t], taskVolume[t], taskMass[t] );
+                    sweepOnly::taskMade( long( t ) + 1, [&]()
+                    { std::lock_guard<std::mutex> const look( m ); return error || ( running == 1 && ready.empty() && inHand == 0 && !mayStart() ); } );
                     double const t1 = now();
                     double a = 1e300, b = -1e300;
                     for (uint32_t const p : M.mesh.tet) { double const y = M.mesh.x[3 * size_t( p )]; a = std::min( a, y ); b = std::max( b, y ); }
@@ -1360,7 +1513,17 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                         lock.lock();
                         for (long u = first; u <= last; ++u) S.make( u );
                         lock.unlock();
-                        deposit.mesh( id, M.mesh, first );
+                        double const asTheyAre[3] = { 1., 1., 1. };
+                        if ( doubles ) rasters[size_t( id )].mesh( M.mesh, 0, M.mesh.tets(), asTheyAre );
+                        for (size_t p = 0; p < centreParts.size(); ++p)
+                        {
+                            M.mesh.asVelocity( 3 * p, size_t( centreParts[p].lanes ), M.v );
+                            M.mesh.v.swap( M.v );
+                            pointRaster::Raster( centreParts[p], locks ).mesh( M.mesh, 0, M.mesh.tets(), asTheyAre );
+                            M.mesh.v.swap( M.v );
+                        }
+                        M.mesh.tet.resize( 4 * M.kept );
+                        if ( words ) deposit.mesh( id, M.mesh, first );
                     }
                     M.mesh.v.swap( M.v );
                     M.depositSec += now() - t1;
@@ -1379,27 +1542,23 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 --running;
                 while ( front < tasks.size() && done[front] ) ++front;
                 if ( progress ) progress( finished, tasks.size() );
-                if ( front < tasks.size() )
-                {
-                    long const floor = firstPlane( tasks, front, B, dx[0] ) - 1;
-                    for (; out < std::min( floor, nx - 1 ); ++out)
-                    {   // (planes that only tetrahedra from beyond the box's face reach have no words yet)
-                        try { S.make( out ); S.make( out + 1 ); }
-                        catch (...) { if ( !error ) error = std::current_exception(); break; }
-                        ready.push_back( out );
-                    }
+                // (up to the last task's, whichever ends last: which planes get the images' words in the file, and are rounded twice,
+                // does not depend on the clock)
+                long const floor = firstPlane( tasks, std::min( front, tasks.size() - 1 ), B, dx[0] ) - 1;
+                for (; out < std::min( floor, nx - 1 ); ++out)
+                {   // (planes that only tetrahedra from beyond the box's face reach have no words yet)
+                    try { S.make( out ); S.make( out + 1 ); }
+                    catch (...) { if ( !error ) error = std::current_exception(); break; }
+                    ready.push_back( out );
                 }
-                else
-                {   // the last one: the planes past the box's face onto those they are images of, and the rest is ready
-                    phase = LAST;
-                }
+                // the last one: the planes past the box's face onto those they are images of, and the rest is ready
+                if ( front == tasks.size() ) phase = LAST;
                 cv.notify_all();
                 continue;
             }
             if ( phase == LAST && ready.empty() && inHand == 0 )
             {
                 phase = END;
-                size_t const words = S.words;
                 gone = out;
                 try
                 {
@@ -1411,6 +1570,9 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                         {
                             int64_t *const to = S.planes.at[size_t( e )];
                             for (size_t k = 0; k < words; ++k) to[k] += from[k];
+                            double *const centre = reinterpret_cast<double*>( to + words );
+                            double const *const image = reinterpret_cast<double const*>( from + words );
+                            for (size_t k = 0; k < S.words - words; ++k) centre[k] += image[k];
                         }
                     }
                 }
@@ -1452,15 +1614,18 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         try { std::rethrow_exception( error ); }
         catch (std::runtime_error const &e) { why = e.what(); return false; }
     }
-    // what reaches the planes handed out before the last task was done
+    // what reaches the planes handed out before the last task's own
     std::vector<int64_t> const zero( gone > early ? S.words : 0, 0 );
     for (long e = early; e < gone; ++e)
     {
         int64_t const *const from = S.planes.at[size_t( nx + e )], *const above = S.planes.at[size_t( nx + e + 1 )];
-        try { if ( from || above ) handOut( *makers[0], e, from ? from : zero.data(), above ? above : zero.data(), true ); }
+        try { if ( from || above || ( doubles && !holes[size_t( e )].empty() ) ) handOut( *makers[0], e, from ? from : zero.data(), above ? above : zero.data(), true ); }
         catch (std::runtime_error const &x) { why = x.what(); return false; }
     }
     if ( full.load() >> 62 != 0 ) { why = "a density beyond the range of its word"; return false; }
+    for (long e = 0; e < long( holes.size() ); ++e)
+        if ( e < early || e >= gone ) missing += size_t( std::count( holes[size_t( e )].begin(), holes[size_t( e )].end(), 1 ) );
+    if ( missing > 0 ) { why = std::to_string( missing.load() ) + " cell centres in no tetrahedron"; return false; }
     double vol = 0., mass = 0.;
     for (size_t t = 0; t < tasks.size(); ++t) { vol += taskVolume[t]; mass += taskMass[t]; }
     R.volumeError = vol / volume - 1.;

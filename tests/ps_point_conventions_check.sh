@@ -89,10 +89,10 @@ run "${TMP}/c_linear_rand" "${TMP}/in_uni.hdf5" --field density_a "${VMW[@]}" \
 echo ">> D: the weights at the points (a pancake: single- and three-stream points, --ps-per-stream)"
 DF=(--field density_a --sample-points "${TMP}/in_plane.bin" "${PE[@]}")
 run "${TMP}/d_grid"      "${TMP}/in_pan.hdf5" "${DF[@]}"
-# (F's reference: the crossed waves with the vertex masses)
-run "${TMP}/d_both_grid" "${TMP}/in_crw.hdf5" "${DF[@]}" "${VMW[@]}"
+# (F's reference: the crossed waves with the vertex masses, added up in the order of the one tessellation that a server has)
+run "${TMP}/d_both_grid" "${TMP}/in_crw.hdf5" "${DF[@]}" "${VMW[@]}" --partition 1 1 1
 echo ">> E: --partition 2 2 2 vs one triangulation (--ps-vertex-mass)"
-run "${TMP}/e_single" "${TMP}/in_crw.hdf5" "${DF[@]}" "${VMW[@]}"
+run "${TMP}/e_single" "${TMP}/in_crw.hdf5" "${DF[@]}" "${VMW[@]}" --partition 1 1 1
 run "${TMP}/e_part"   "${TMP}/in_crw.hdf5" "${DF[@]}" "${VMW[@]}" --partition 2 2 2 --max-concurrent 2
 
 echo ">> checks"

@@ -619,7 +619,8 @@ void writeOutputData(Quantities &uQuantities,
                      User_options const &userOptions)
 {
     OutputData output( userOptions.outputFileType );
-    output.copy( userOptions );
+    Field there = userOptions.psPlainWritten;                     // (these have their files: the copies are made from all of them together, at the end)
+    if ( not there.selected() ) output.copy( userOptions );
 
     if ( userOptions.uField.density )
         output.write( uQuantities.density, userOptions.outputFilename + ".den", "density", userOptions );
@@ -794,6 +795,12 @@ void writeOutputData(Quantities &uQuantities,
 #endif
 
     if ( output.copies ) gridCopies::waitForGrids( std::move( output.copies ) );
+    if ( there.selected() )
+    {
+        User_options all = userOptions;
+        all.uField = there;
+        outputCopiesFromFiles( all, dtfeOmpMax() );
+    }
 
     // arbitrary-point evaluation outputs ('<root>.pts_*', both binaries; no-op unless
     // --sample-points was given)
@@ -1035,7 +1042,12 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
         // (dtfe/ps_lattice_run.cc) the stream count alone
         bool const uPass = u.selected(), aPass = a.selected(), lattice = userOptions.psElements != "delaunay";
         both( "streams", uPass, aPass );
-        if ( not userOptions.psNoDiagnostics and not lattice and not userOptions.psPointValues ) both( "hidden_streams", uPass, aPass );
+        bool centres = userOptions.psPointValues;            // (what is hidden, or lies in strata, is a cell's)
+#if NO_DIM==3
+        std::string why;
+        centres = centres or psPlainAtCentres( userOptions, why );
+#endif
+        if ( not userOptions.psNoDiagnostics and not lattice ) both( "hidden_streams", uPass and not centres, aPass );
 
         // the '_a' pass's face sums and what the normalization makes of them (Quantities::psFaceGradientBegin; the
         // twins: DTFE_setup's mask)

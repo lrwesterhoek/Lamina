@@ -38,6 +38,7 @@ struct PSFlatPartition
     // (vertexDensity's) and the mass ratio c_v (prepareVertexMass's), which psFlatTessellate forms
     bool keep = false;
     std::vector<uint64_t> id;
+    bool tracer = false;                 // (the scalars alone, of a run that grids them)
     std::vector<float> scalar;
     std::vector<Real> density;
     std::vector<double> massRatio;

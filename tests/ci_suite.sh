@@ -106,6 +106,7 @@ run_program_suites() {
         step "PS-DTFE: its own tessellation and shared faces == CGAL, tetrahedron by tetrahedron"; "$PY" tests/ps_flat_partition_test.py
         step "PS-DTFE: the fields at the cell centres (--point-values) == a search at each"; "$PY" tests/ps_point_values_test.py --no-build
         step "PS-DTFE: the exact averages in one sweep == partition by partition"; "$PY" tests/ps_grid_sweep_test.py --no-build
+        step "PS-DTFE: values at points and kept tessellations from the sweep == partition by partition"; "$PY" tests/ps_sweep_points_test.py --no-build
         step "what keeps a run off the sweep of the box, and a killed sweep"; "$PY" tests/sweep_only_test.py --no-build
     fi
     step "PS-DTFE --face-gradient (the mean flow: conservative, pancake folds, splits, window, dtfelib)"; tests/ps_face_gradient_check.sh --no-build

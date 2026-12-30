@@ -8,8 +8,8 @@
 
 // SETTINGS KEY: the build and binary, the command line less the options that cannot change a grid (--resume, --ps-merge,
 // --verbose, --max-concurrent, --run-mode, --scratch-dir, --particle-store, --tessellation-cache, --flat-mesh),
-// the inputs' size and mtime, the resolved average and gradient route, the fixed-point units, the split, the grid and the
-// sample-point file. '--resume' refuses on any difference, naming the lines: it over-refuses.
+// the inputs' size and mtime, the resolved average and gradient route, whether the fields without '_a' are among the grids, the
+// fixed-point units, the split, the grid and the sample-point file. '--resume' refuses on any difference, naming the lines: it over-refuses.
 
 // MERGE ORDER: the merged partitions are a set, so a completion-order run can resume; the resume merges in index order,
 // byte-identical to an uninterrupted ordered run at the same --max-concurrent and thread count.
@@ -199,6 +199,11 @@ inline std::string settingsKey(User_options const &u)
 #endif
     k << "gradient=" << ( u.faceGradient ? "face" : "per-tet" ) << '\n';
     k << "device=cpu\n";   // (the checkpoints of the removed GPU deposit had 'gpu')
+#ifdef PHASE_SPACE
+    // whether the partitions deposit the fields without '_a' too, or a sweep before them has made these (dtfe/ps_grid_sweep.cc)
+    Field plain = u.uField;
+    k << "plain-fields=" << ( plain.selected() ? "partitions" : "none" ) << '\n';
+#endif
     k << "partition=";
     for ( size_t p : u.partition ) k << p << ',';
     k << "\ngrid=";

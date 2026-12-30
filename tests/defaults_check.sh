@@ -180,19 +180,31 @@ for b in STD PS; do
     check "A9 $b: '--exact --sampled' is refused at option parsing, naming both (exit $r1)" $?
 done
 
-# ---- N: PS-DTFE's fields without '_a' are the deposit with one sample a cell (the help says so), not the values at the centres;
+# ---- N: PS-DTFE's fields without '_a' are the values at the cell centres, those of '--point-values' (the help says so), from the double program
+# the deposit with one sample a cell;
 # '--mean-density' is refused where the sheet's own mean cancels it, and divides the density where it does not
 M=(--input-format 105 --mpc-unit 1 --grid 24 --verbose 3)
 ga "$TMP/np" "$PS" -- "${M[@]}" --periodic --field density velocity; r1=$?
 ga "$TMP/ns" "$PS" -- "${M[@]}" --periodic --field density_a velocity_a --sampled --subsamples 1; r2=$?
-[ "$r1$r2" = 00 ] && cmp -s "$TMP/np.den" "$TMP/ns.a_den" && cmp -s "$TMP/np.vel" "$TMP/ns.a_vel"
-check "N1 PS: 'density velocity' is 'density_a velocity_a --sampled --subsamples 1' (exit $r1, $r2)" $?
+sampled() { [ "$r1$r2" = 00 ] && cmp -s "$TMP/np.den" "$TMP/ns.a_den" && cmp -s "$TMP/np.vel" "$TMP/ns.a_vel"; }
+if [ "$LAMINA_TEST_PRECISION" = double ]; then
+    sampled
+    check "N1 PS: 'density velocity' is 'density_a velocity_a --sampled --subsamples 1' (exit $r1, $r2)" $?
+else
+    ga "$TMP/nc" "$PS" -- "${M[@]}" --periodic --field density velocity --point-values; r3=$?
+    [ "$r1$r2$r3" = 000 ] && cmp -s "$TMP/np.den" "$TMP/nc.den" && cmp -s "$TMP/np.vel" "$TMP/nc.vel" && ! cmp -s "$TMP/np.den" "$TMP/ns.a_den" \
+        && has "$TMP/np.log" "plain fields           : at the cell centres"
+    check "N1 PS: 'density velocity' is '--point-values', and no sample of the deposit (exit $r1, $r2, $r3)" $?
+    ga "$TMP/np" "$PS" -- "${M[@]}" --periodic --field density velocity --partition 1; r1=$?
+    sampled && has "$TMP/np.log" "plain fields           : one sample a cell of the deposit, near the average ("
+    check "N1 PS: ... which is what a run in partitions gives, and says (exit $r1)" $?
+fi
 for h in -h --full-help; do   # (their words on one line)
     "$PS" "$h" 2>&1 | tr -s ' \n' ' ' > "$TMP/ps$h.txt"; "$STD" "$h" 2>&1 | tr -s ' \n' ' ' > "$TMP/std$h.txt"
 done
-grep -q "one sample a cell" "$TMP/ps-h.txt" && grep -q "one sample a cell" "$TMP/ps--full-help.txt" && grep -q "without _a: at the cell centres" "$TMP/std-h.txt" \
-    && ! grep -q "without _a: at the cell centres" "$TMP/ps-h.txt" && ! grep -q "one sample a cell" "$TMP/std--full-help.txt"
-check "N1 PS: both helps say so, and standard DTFE's still the values at the centres" $?
+grep -q "without _a: at the cell centres" "$TMP/ps-h.txt" && grep -q "without it the value at the cell centre" "$TMP/ps--full-help.txt" \
+    && grep -q "without _a: at the cell centres" "$TMP/std-h.txt" && grep -q "without it the value at the cell centre" "$TMP/std--full-help.txt"
+check "N1 both programs: both helps say so" $?
 for more in "--periodic" "--periodic --ps-vertex-mass --ps-elements quadratic" "--ps-vertex-mass" "--periodic --partition 2 2 2"; do
     read -r -a o <<< "$more"
     ga "$TMP/nm" "$PS" -- "${M[@]}" --field density_a "${o[@]}" --mean-density 2; r1=$?

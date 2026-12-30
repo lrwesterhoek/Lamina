@@ -63,6 +63,10 @@ struct PSPlaneSweep
     bool round = false;                       // the ring is the whole period: a block goes into it once, wherever it lies, and the planes go out at the end
     bool stars = false;                       // the density at the vertices too, which takes the whole tetrahedra around them
     bool faces = false;                       // the sums over the cells' lower faces too: a plane goes out once the one above it is whole as well
+    bool evaluates = false;                   // '--sample-points' (psPointEvalInit has been called): the points in every partition's tetrahedra
+    bool keeps = false;                       // '--flat-mesh': every partition's flat mesh into the tessellation cache
+    bool weighted = false;                    // the sums weighted by the density too
+    bool tracer = false;                      // the particles' scalar too: 12 bytes more for each (meshDeposit::Mesh::more)
 
     // shared, under 'm'
     std::mutex m;
@@ -303,7 +307,8 @@ struct PSPlaneSweep
         return out;
     }
 
-    // the tasks of the planes a .. b - 1, by their lowest one
+    // the tasks of the planes a .. b - 1, by their lowest one. 'evaluates': a partition that reaches none of them has one too, for the
+    // points among its tetrahedra
     void listTasks(std::vector< std::pair<double, double> > const &planes)
     {
         tasks.clear();
@@ -311,15 +316,16 @@ struct PSPlaneSweep
         long const N = n[axis];
         for (size_t pi = 0; pi < planes.size(); ++pi)
         {
-            if ( planes[pi].first > planes[pi].second ) continue;
-            if ( round ) { tasks.push_back( Task{ int( pi ), 0, a, b - 1 } ); left[pi] = 1; continue; }
-            long const lo = long( std::floor( planes[pi].first ) ) - 1, hi = long( std::floor( planes[pi].second ) ) + 1;
-            for (long k = -4; k <= 4; ++k)
+            bool const any = planes[pi].first <= planes[pi].second;
+            if ( any and round ) { tasks.push_back( Task{ int( pi ), 0, a, b - 1 } ); left[pi] = 1; continue; }
+            long const lo = any ? long( std::floor( planes[pi].first ) ) - 1 : 0, hi = any ? long( std::floor( planes[pi].second ) ) + 1 : 0;
+            for (long k = -4; any and k <= 4; ++k)
                 if ( hi + k * N >= a and lo + k * N < b )
                 {
                     tasks.push_back( Task{ int( pi ), k * N, lo + k * N, hi + k * N } );
                     ++left[pi];
                 }
+            if ( evaluates and left[pi] == 0 ) { tasks.push_back( Task{ int( pi ), 0, a, a } ); left[pi] = 1; }
         }
         std::sort( tasks.begin(), tasks.end(), [](Task const &x, Task const &y) { return x.lo != y.lo ? x.lo < y.lo : x.pi != y.pi ? x.pi < y.pi : x.shift < y.shift; } );
     }
@@ -350,12 +356,14 @@ struct PSPlaneSweep
         for (meshDeposit::SweepBlock const &B : P.blocks) { lo = std::min( lo, B.first[axis] ); hi = std::max( hi, B.first[axis] + B.cells[axis] ); }
         for (long k = -4; k <= 4; ++k)
             if ( hi + k * n[axis] > a and lo + k * n[axis] < b
-                 and std::none_of( tasks.begin(), tasks.end(), [&](Task const &t) { return t.pi == pi and t.shift == k * n[axis]; } ) ) return false;
+                 and std::none_of( tasks.begin(), tasks.end(), [&](Task const &t) { return t.pi == pi and t.shift == k * n[axis]; } )
+                 and std::any_of( P.blocks.begin(), P.blocks.end(), [&](meshDeposit::SweepBlock const &B) { return reaches( B, k * n[axis] ); } ) ) return false;
         return true;
     }
     static constexpr char const *HOLE = "a hole in the initial positions, some 4 mean spacings or more in radius";
 
-    // One partition tessellated and cut to blocks ('again': the second time). Null: refused
+    // One partition tessellated and cut to blocks; its points and its file on the way, while it is whole ('again': the second time, without
+    // them). Null: refused
     std::shared_ptr<Part> tessellate(int const pi, bool const again = false)
     {
         std::shared_ptr<Part> P( new Part );
@@ -365,6 +373,8 @@ struct PSPlaneSweep
         opt.lagrangianRegion = region;
         opt.psSuppressGridStats = opt.psDeferNormalization = opt.psUseSubgrid = true;
         opt.verboseLevel = 0;
+        bool const points = evaluates and not again, file = keeps and not again and not psFlatMeshPresent( opt );
+        bool const whole = stars or evaluates or keeps;       // (the same grid whether its file is there already or not)
         std::string why;
         int tries = 0;
         if ( store )                          // its share from the disk, in the order that all particles would have it
@@ -374,13 +384,15 @@ struct PSPlaneSweep
             psUnwrapEulerian( mine, opt );
             PSLagrangianBins own;
             own.build( mine, plan, 1, store->N );
-            if ( own.on ) P->F = psFlatPartition( mine, own, plan, pi, spacing, opt, why, tries, stars );
+            if ( own.on ) P->F = psFlatPartition( mine, own, plan, pi, spacing, opt, why, tries, whole );
             else why = "a partition without particles";
         }
-        else P->F = psFlatPartition( state.particles, bins, plan, pi, spacing, opt, why, tries, stars );
+        else P->F = psFlatPartition( state.particles, bins, plan, pi, spacing, opt, why, tries, whole );
         if ( not P->F ) { std::lock_guard<std::mutex> lock( m ); if ( refused.empty() ) refused = why; return nullptr; }
         PSFlatPartition &F = *P->F;
         if ( not F.left.empty() ) { std::lock_guard<std::mutex> lock( m ); if ( refused.empty() ) refused = "tetrahedra half a box long or without volume"; return nullptr; }
+        if ( points and not psPointEvalFlat( F, opt, why, 1 ) ) { std::lock_guard<std::mutex> lock( m ); if ( refused.empty() ) refused = why; return nullptr; }
+        if ( file ) psWriteFlatPartition( F, opt, why );      // (what was not written is told at the end)
         // of the partition only the mesh is needed from here on
         for (auto *const v : { &F.lag, &F.pos }) std::vector<double>().swap( *v );
         for (auto *const v : { &F.vel, &F.weight }) std::vector<float>().swap( *v );
@@ -392,11 +404,11 @@ struct PSPlaneSweep
         std::function<bool(meshDeposit::SweepBlock const &)> wanted;
         if ( b > a and windowed() )
             wanted = [&](meshDeposit::SweepBlock const &B) { for (long k = -4; k <= 4; ++k) if ( reaches( B, k * n[axis] ) ) return true; return false; };
-        meshDeposit::halveTall( F.mesh, axis, tall, wanted );
-        meshDeposit::sweepBlocks( F.mesh, grid, axis, tall, P->blocks, faces );
+        meshDeposit::halveTall( F.mesh, axis, tall, wanted, weighted );
+        meshDeposit::sweepBlocks( F.mesh, grid, axis, tall, P->blocks, faces, weighted );
         std::vector<float>().swap( F.mesh.q );
         meshDeposit::Mesh const &M = F.mesh;
-        P->bytes = double( M.x.capacity() + M.mass.capacity() + M.rho.capacity() ) * 8. + double( M.tet.capacity() + M.v.capacity() ) * 4. + double( M.bits.capacity() ) * 2.
+        P->bytes = double( M.x.capacity() + M.mass.capacity() + M.rho.capacity() ) * 8. + double( M.tet.capacity() + M.v.capacity() + M.more.capacity() ) * 4. + double( M.bits.capacity() ) * 2.
                    + double( P->blocks.capacity() * sizeof( meshDeposit::SweepBlock ) );
         return P;
     }
@@ -462,6 +474,8 @@ struct PSPlaneSweep
             for (uint32_t &v : m.tet) v = place[v];
             m.x.resize( 3 * vertices );
             if ( not M.v.empty() ) m.v.resize( 3 * vertices );
+            m.values = M.values;
+            m.more.resize( M.values * vertices );
             if ( not M.rho.empty() ) m.rho.resize( vertices );
             for (size_t v = 0; v < nv; ++v)
             {
@@ -469,9 +483,10 @@ struct PSPlaneSweep
                 size_t const w = place[v];
                 for (size_t d = 0; d < 3; ++d) m.x[3*w+d] = M.x[3*v+d];
                 if ( not M.v.empty() ) for (size_t d = 0; d < 3; ++d) m.v[3*w+d] = M.v[3*v+d];
+                for (size_t d = 0; d < M.values; ++d) m.more[M.values*w+d] = M.more[M.values*v+d];
                 if ( not M.rho.empty() ) m.rho[w] = M.rho[v];
             }
-            S->bytes = double( m.x.capacity() + m.mass.capacity() + m.rho.capacity() ) * 8. + double( m.tet.capacity() + m.v.capacity() ) * 4. + double( m.bits.capacity() ) * 2.
+            S->bytes = double( m.x.capacity() + m.mass.capacity() + m.rho.capacity() ) * 8. + double( m.tet.capacity() + m.v.capacity() + m.more.capacity() ) * 4. + double( m.bits.capacity() ) * 2.
                        + double( S->blocks.capacity() * sizeof( meshDeposit::SweepBlock ) );
             out.push_back( std::move( S ) );
         }
@@ -482,6 +497,7 @@ struct PSPlaneSweep
     void cutTask(std::unique_lock<std::mutex> &lock)
     {
         Task const T = tasks[nextTask++];
+        long const made = long( nextTask );
         ++cutting;
         making[size_t(T.pi)] = 1;
         Slices mine;
@@ -521,6 +537,11 @@ struct PSPlaneSweep
             }
         }
         double const t1 = now();
+        sweepOnly::taskMade( made, [this]()
+        {
+            std::lock_guard<std::mutex> look( m );
+            return failed or not refused.empty() or ( cutting == 1 and depositing + writing == 0 and not complete() and depositable() < 0 and not mayCut() );
+        } );
         lock.lock();
         tessSec += t1 - t0;
         --cutting;
@@ -581,6 +602,8 @@ struct PSPlaneSweep
     // whether the next task's partition is still in the making for an earlier one, which keeps it: with more threads than partitions
     // it would be tessellated twice, and the particle store has it once (loads)
     bool early() const { int const pi = tasks[nextTask].pi; return making[size_t(pi)] and keep[size_t(pi)]; }
+    // the next task, within the memory or where nothing else can go on
+    bool mayCut() const { return nextTask < tasks.size() and not early() and ( liveBytes + double( cutting + 1 ) * eachBytes <= roomBytes or cutting + depositing + writing == 0 ); }
     size_t firstTask(int const pi) const
     {
         for (size_t k = 0; k < tasks.size(); ++k) if ( tasks[k].pi == pi ) return k;
@@ -673,7 +696,7 @@ struct PSPlaneSweep
                 long g = -1;
                 if ( complete() and writing < ( round ? threads : std::max( 1, ( threads + 1 ) / 2 ) ) ) giveOut( lock, thread );
                 else if ( ( g = depositable() ) >= 0 ) depositSome( lock, thread, g );
-                else if ( nextTask < tasks.size() and not early() and ( liveBytes + double( cutting + 1 ) * eachBytes <= roomBytes or cutting + depositing + writing == 0 ) ) cutTask( lock );
+                else if ( mayCut() ) cutTask( lock );
                 else
                 {
                     double const t0 = now();
@@ -709,6 +732,7 @@ struct PSPlaneSweep
             advance();
         }
         std::vector<std::thread> team;
+        CorePool::Hold const hold( evaluates or keeps ? threads - 1 : 0 );      // (points and files take no cores beside these)
         for (int t = 1; t < threads; ++t) team.emplace_back( [this, t] { work( t ); } );
         work( 0 );
         for (std::thread &t : team) t.join();
@@ -758,17 +782,17 @@ struct PSPlaneSweep
     double planMemory(double const budget, double const planeBytes, long const most, long const least, long const top = 0, bool const mayRound = false)
     {
         double const N = particles, perPart = N / double( plan.total );
-        // (with the particles within 3 spacings of a partition; from the disk with its own list of particles, of a box padded by the plan's spacings)
+        // (with the particles within 3 spacings of a partition, 4 and more for whole stars; from the disk with its own list of particles, of a box padded by the plan's spacings)
         double grown = 1., share = store ? double( sizeof( Particle_data ) ) : 0.;
         for (int d = 0; d < 3; ++d)
         {
             double const side = double( plan.eulerLen[d] ) / spacing / double( plan.grid[d] );
-            grown *= 1. + 6. / side;
+            grown *= 1. + ( evaluates or keeps ? 9. : 6. ) / side;
             share *= 1. + 2. * double( plan.lagPadding[d] ) / spacing / side;
         }
-        workBytes = ( 800. * grown + share ) * perPart * double( threads );
+        workBytes = ( ( keeps ? 860. : 800. ) * grown + share ) * perPart * double( threads );
         double const fixed = ( store ? 0. : N * ( double( sizeof( Particle_data ) ) + 4. ) ) + workBytes + beside;
-        double const each = ( stars ? 260. : 220. ) * grown;  // (bytes per particle of a tessellation in waiting)
+        double const each = ( ( stars ? 260. : 220. ) + 12. * tracer ) * grown;  // (bytes per particle of a tessellation in waiting)
         eachBytes = each * perPart;
         double live = 0., between = 0., need = 0.;
         auto const with = [&](long const planes)
@@ -817,14 +841,21 @@ struct PSPlaneSweep
 };
 } // namespace
 
-// The partitions of a sweep over N particles: some 72 particles a side, a second or two of tessellation each ('stored': larger ones
-// where the disk holds them, each with the particles around it). 'thin', of a sweep along x: half as thick along it as they are wide,
-// with as many particles. Less of a tessellation then waits above the planes in memory, and less is kept for the box's end
-static std::vector<size_t> psSweepPartitions(size_t const N, bool const stored, bool const thin)
+// Whether a run leaves its partitions' flat meshes in the tessellation cache ('--flat-mesh'; the second grid of '--interlace': none)
+static bool psSweepKeeps(User_options const &u) { return u.psServeFlat and not u.tessellationCacheDir.empty(); }
+
+// The partitions of a sweep over N particles: some 72 particles a side, a second or two of tessellation each (larger ones where the disk
+// holds the particles, each with those around it). Of a sweep along x: half as thick along it as they are wide, with as many particles.
+// Less of a tessellation then waits above the planes in memory, and less is kept for the box's end.
+// Kept ones are found again by their cut: the one whose files the folder has, else the same cubes wherever the particles are
+static std::vector<size_t> psSweepPartitions(size_t const N, User_options const &u)
 {
     int const asked = Env::integer( "LAMINA_STACK_PARTITIONS", 0 );
     if ( asked > 0 ) return std::vector<size_t>( size_t(NO_DIM), size_t( asked ) );
-    double const side = std::cbrt( double( N ) ) / ( stored ? 84. : 72. );
+    bool const thin = u.psGridSweep and not u.psPointValues, kept = u.psGridSweep and psSweepKeeps( u );
+    if ( std::array<int, 3> split; kept and autoTuneKeptSplit( u, split ) > 0 ) return std::vector<size_t>( split.begin(), split.end() );
+    double const side = std::cbrt( double( N ) ) / ( u.psParticleStore or kept ? 84. : 72. );
+    if ( kept ) return std::vector<size_t>( size_t(NO_DIM), size_t( std::max( 2L, std::lround( side ) ) ) );
     std::vector<size_t> out;
     for (int d = 0; d < NO_DIM; ++d)
         out.push_back( size_t( std::max( 2L, std::lround( not thin ? side : d == 0 ? side * std::cbrt( 4. ) : side * std::cbrt( 0.5 ) ) ) ) );

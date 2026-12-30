@@ -62,7 +62,7 @@ for geo in pan crw; do
     echo ">> ${geo}: the same, --partition 2 2 2"
     run "${TMP}/pux_${geo}_par" "${snap}" --field density density_a --subsamples 3 --partition 2 2 2
     echo ">> ${geo}: exact deposit"
-    run "${TMP}/pux_${geo}_ex" "${snap}" --field density --exact
+    run "${TMP}/pux_${geo}_ex" "${snap}" --field density_a --exact
     echo ">> ${geo}: dense exact point evaluation"
     run "${TMP}/pux_${geo}_pts" "${snap}" --field density --sample-points "${PTS}"
 done
@@ -92,7 +92,7 @@ for geo, title in (("pan", "pancake"), ("crw", "crossed waves")):
     base = f"{tmp}/pux_{geo}"
     pts = np.fromfile(f"{base}_pts.pts_streams", dtype=np.int32).reshape(ncell, k ** 3)
     cell_multi = (pts > 1).any(axis=1)                       # some dense point is multi-stream
-    exact = load(f"{base}_ex", ".streams").astype(np.float64)  # (1/V) sum V(tet ^ cell)
+    exact = load(f"{base}_ex", ".a_streams").astype(np.float64)  # (1/V) sum V(tet ^ cell)
     for tag, sext, uext in (("nSub=1", ".streams", ".hidden_streams"), ("nSub=3", ".a_streams", ".a_hidden_streams")):
         s = load(base, sext)
         u = np.rint(load(base, uext)).astype(np.int32)

@@ -204,6 +204,85 @@ def averages(q, x, v, side, grid, m=None, s=None, by_volume=False):
     return {name: a.reshape(*shape, -1) for name, a in out.items()}
 
 
+def along_x(q, x, v, side, grid):
+    """averages() where places and velocities depend on q_x alone, for equal masses on a lattice: line pieces in place of tetrahedra, so the
+    choice among a lattice's equal ones is no matter. 'grid' cells along x of any width across: [x][1][1][part]"""
+    _, k = np.unique(q[:, 0], return_index=True)
+    a, b, u = (np.asarray(p, float) for p in (q[k, 0], x[k], v[k]))
+    unit = grid / side
+    start, end = a * unit, np.append(a[1:], a[0] + side) * unit
+    p = np.append(b[:, 0] + side * np.round((a - b[:, 0]) / side), 0.0) * unit
+    p[-1], u = p[0] + grid, np.append(u, u[:1], 0)
+    W, M, A, R = np.zeros((4, grid))                             # volume, mass; through the lower faces the streams and their density
+    WV, MV, AV, MM = np.zeros((grid, 3)), np.zeros((grid, 3)), np.zeros((grid, 3)), np.zeros((grid, 3, 3))
+    for i in range(len(a)):
+        lo, hi = sorted(p[i:i + 2])
+        rho = (end[i] - start[i]) / (hi - lo)
+        for c in range(int(np.floor(lo)), int(np.ceil(hi))):
+            ends = np.array([max(lo, c), min(hi, c + 1.0)])
+            there, wide, g = u[i] + (ends[:, None] - p[i]) / (p[i + 1] - p[i]) * (u[i + 1] - u[i]), ends[1] - ends[0], c % grid
+            mean, step = there.mean(0), there[1] - there[0]
+            W[g], M[g] = W[g] + wide, M[g] + rho * wide
+            WV[g] += wide * mean
+            MV[g] += rho * wide * mean
+            MM[g] += rho * wide * (np.outer(mean, mean) + np.outer(step, step) / 12)
+            if lo <= c:
+                A[g], R[g] = A[g] + 1, R[g] + rho
+                AV[g] += there[0]
+    mean, flow = MV / M[:, None], AV / A[:, None]
+    sigma = MM / M[:, None, None] - mean[:, :, None] * mean[:, None, :]
+    density, slope = np.zeros((grid, 3)), np.zeros((grid, 9))
+    density[:, 0] = (np.roll(R, -1) - R) * unit
+    slope[:, ::3] = (np.roll(flow, -1, 0) - flow) * unit
+    out = {"a_den": M, "a_streams": W, "a_vel": WV / W[:, None], "a_momentum": MV, "a_velRho": mean, "a_denGrad": density, "a_velGrad": slope,
+           "a_velDispTensor": np.stack([sigma[:, e, f] for e, f in PAIRS], 1)}
+    return {name: f.reshape(grid, 1, 1, -1) for name, f in out.items()}
+
+
+def window(q, x, v, side, grid, first, cells, m=None):
+    """The density and the sums weighted by it in the 'cells' (3) cells from 'first' (3) on alone of a grid of any size: the density, the
+    momentum, the density-weighted velocity and the dispersion of averages(), masses shared by the particles"""
+    q, m, x, v, _ = particles(q, x, v, side, m)
+    P, t, w, _ = tetrahedra(q, x, side, m)
+    P, t, w = P[w > 0] * grid / side, t[w > 0], w[w > 0]
+    here = [(P + (np.array(s) - 2) * grid - np.array(first), np.arange(len(P))) for s in np.ndindex(5, 5, 5)]
+    here = [(p[k], i[k]) for p, i in here for k in [((p.max(1) > 0) & (p.min(1) < cells)).all(1)]]
+    P, k, n = np.concatenate([p for p, _ in here]), np.concatenate([i for _, i in here]), int(np.prod(cells))
+    M, MV, MM = np.zeros(n), np.zeros((n, 3)), np.zeros((n, 6))
+    inside = [(u[i >= 0], w1[i >= 0], i[i >= 0]) for _, u, w1, _, _, i in pieces(P, v[t[k]], w[k], np.array(cells), wrap=False)]
+    for u, w1, i in inside:
+        M += np.bincount(i, w1, n)
+        MV += np.stack([np.bincount(i, w1 * u[:, :, j].mean(1), n) for j in range(3)], 1)
+    mean = MV / np.maximum(M, 1e-300)[:, None]
+    for u, w1, i in inside:
+        u = u - mean[i][:, None, :]
+        MM += np.stack([np.bincount(i, w1 / 20 * (u[:, :, e].sum(1) * u[:, :, f].sum(1) + (u[:, :, e] * u[:, :, f]).sum(1)), n) for e, f in PAIRS], 1)
+    sigma, unit = MM / np.maximum(M, 1e-300)[:, None], grid ** 3 / m.sum()
+    out = {"a_den": M * unit, "a_momentum": MV * unit, "a_velRho": mean, "a_velDispTensor": sigma, "a_velDisp": sigma[:, 0] + sigma[:, 3] + sigma[:, 5]}
+    return {name: a.reshape(*cells, -1) for name, a in out.items()}
+
+
+def inside_one(q, x, v, side, grid, first, cells):
+    """The dispersion (its trace) of the cells of window() that lie in one tetrahedron alone, where it is that of an even gradient,
+    sum (dv_j / dx_i)^2 / 12 of the cell's side; nan in the others. For cells far smaller than a tetrahedron"""
+    q, m, x, v, _ = particles(q, x, v, side)
+    P, t, _, _ = tetrahedra(q, x, side, m)
+    P = P * grid / side - np.array(first)
+    P -= grid * np.round((P[:, :1] - np.array(cells) / 2) / grid)
+    here = (P.max(1) > 0).all(1) & (P.min(1) < cells).all(1)
+    corners = np.stack(np.meshgrid(*[np.arange(k + 1) for k in cells], indexing="ij"), -1).reshape(-1, 3)
+    out, sheets = np.full(cells, np.nan), np.zeros(cells, int)
+    for p, u in zip(P[here], v[t[here]]):
+        back = np.linalg.inv(p[1:] - p[0])
+        b = (corners - p[0]) @ back                        # (its barycentric coordinates there, but the first's)
+        within = ((b >= 0).all(1) & (b.sum(1) <= 1)).reshape([k + 1 for k in cells])
+        for axis in range(3):
+            within = np.logical_and(*(np.take(within, np.arange(cells[axis]) + d, axis) for d in (0, 1)))
+        sheets += within
+        out[within] = ((back @ (u[1:] - u[0])) ** 2).sum() / 12
+    return np.where(sheets == 1, out, np.nan)[..., None]
+
+
 def middles(P, grid, wrap=True):
     """The middles of cells that lie in each tetrahedron (P in cells; without wrap, those of the box alone): whose each one is, its
     barycentric weights there, and the cell's number. One on a face comes with both its tetrahedra"""

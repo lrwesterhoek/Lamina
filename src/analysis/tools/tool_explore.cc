@@ -1290,7 +1290,7 @@ json::value hires_one(const std::vector<std::pair<std::string, std::shared_ptr<e
 // ---- 'keep-tessellation': a run's tessellation built ahead for Explore (KEEP_TESSELLATION), with a disk guard. The plan is
 // the one the app's tessellation server makes for the output (its cache folder, split and compact copies), so the app's
 // server finds it there and starts without building. Never fails the
-// run: a reason it is not kept is printed instead. A split run of 'lamina run ps' writes the compact copies itself
+// run: a reason it is not kept is printed instead. A run of 'lamina run ps' on 250,000 particles or more writes the compact copies itself
 // ('--flat-mesh'): this step then finds them. The guard leaves kKeepFreeBytes (util.h) of the disk free
 int keep_tessellation_tool(int argc, char** argv) {
     std::string root, data_root, cache;

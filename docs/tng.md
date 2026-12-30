@@ -216,7 +216,7 @@ The drivers read these environment variables; the command-line options win where
 | `COARSE_GRIDS` | both drivers: for a run of 512³ or more, the [coarse copies](output-files.md#copies-for-explore); `0` = not | 1 |
 | `BRICK_GRIDS` | both drivers: for a run of 512³ or more, the [fast-read copies](output-files.md#copies-for-explore) of the density and velocity grids, not where they would leave less than 100 GB of their disk free; `all` = every grid file, `0` = not | 1 |
 | `VOIDS` | after a run that wrote the density, its [void catalogue](output-files.md#the-void-catalogue); `0` = not | 1 |
-| `KEEP_TESSELLATION` | `1`: keep the tessellation Explore's point values load (the Grids tab's *Keep a tessellation for zooms*). A split PS-DTFE run writes it itself, `./lamina explore keep-tessellation` builds what is missing; not when that would leave less than 100 GB of its disk free | 0 |
+| `KEEP_TESSELLATION` | `1`: keep the tessellation Explore's point values load (the Grids tab's *Keep a tessellation for zooms*). A PS-DTFE run of 250,000 particles or more writes it itself, `./lamina explore keep-tessellation` builds what is missing; not when that would leave less than 100 GB of its disk free | 0 |
 | `TESSELLATION_FOLDER` | the folder for `KEEP_TESSELLATION`'s tessellations | a hidden folder beside the data |
 | `PS_MERGE` | PS-DTFE: `--ps-merge`, `index-order` or `completion-order`, always passed | `index-order` |
 | `PS_LAGRANGIAN_INPUT` | PS-DTFE: the initial-positions file, passed when it exists | `combined_ics.hdf5` of the sim |

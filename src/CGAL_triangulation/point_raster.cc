@@ -40,6 +40,12 @@ RASTER_INLINE Vec upwards(Vec const a)
 RASTER_INLINE long around(long i, long const n) { while ( i < 0 ) i += n; while ( i >= n ) i -= n; return i; }
 RASTER_INLINE long turned(long i, long const n) { while ( i >= n ) i -= n; return i; }
 RASTER_INLINE double sum(Vec const a) { return ( a[0] + a[1] ) + ( a[2] + a[3] ); }
+RASTER_INLINE void bounds(Vec const a, double (&b)[2])
+{
+    b[0] = std::min( std::min( a[0], a[1] ), std::min( a[2], a[3] ) );
+    b[1] = std::max( std::max( a[0], a[1] ), std::max( a[2], a[3] ) );
+}
+RASTER_INLINE double within(double const a, double const (&b)[2]) { return a < b[0] ? b[0] : a > b[1] ? b[1] : a; }
 
 struct Guard
 {
@@ -76,8 +82,8 @@ inline void Raster::add(Four const &t, uint32_t const bits)
     long a[3], b[3];
     for (int d = 0; d < 3; ++d)
     {
-        a[d] = long( std::ceil( lo[d] ) );
-        b[d] = long( std::floor( hi[d] ) );
+        a[d] = long( std::ceil( lo[d] - P.slack ) );
+        b[d] = long( std::floor( hi[d] + P.slack ) );
         if ( a[d] > b[d] ) return;
     }
     ++rep.tets;
@@ -99,20 +105,24 @@ inline void Raster::add(Four const &t, uint32_t const bits)
     Vec const bx = nx * down, by = ny * down;
     Index const lower = ( s > Vec{} ) == ( steep > Vec{} );                  // (the tetrahedron lies above this one)
     Vec const far = all( 1e18 );
+    bool const flat = !( std::fabs( s[0] ) > 1e-9 * cubed );
+    // (a flat one has no slack: what it says there of the fields is no better than their mean)
+    Vec const wider = all( flat ? 0. : P.slack ) * ( all( 1. ) + size( bx ) + size( by ) ), hz = pz + ( lower ? -wider : wider );
 
     // the fields, linear: at corner 0, and their slopes
     // (of a flat one, which only rounding lets have a centre, the mean of its corners and no slopes)
-    bool const flat = !( std::fabs( s[0] ) > 1e-9 * cubed );
     Vec const is = flat ? Vec{} : all( 1. ) / s;
     Vec const wx = nx * is, wy = ny * is, wz = nz * is;                       // d(barycentric coordinate i)/dx, dy, dz
     double const x0 = X[0] - OFF[0], y0 = Y[0] - OFF[1], z0 = Z[0] - OFF[2];   // (OFF decides on which side of a face a centre is, not what is there)
     double const r0 = flat ? 0.25 * sum( R ) : R[0], gx = sum( R * wx ), gy = sum( R * wy ), gz = sum( R * wz );
-    double v0[3], vx[3], vy[3], vz[3], grad[9];
+    double v0[3], vx[3], vy[3], vz[3], grad[9], rBounds[2] = {}, vBounds[3][2] = {};      // (the least and the largest at the corners)
+    if ( P.at ) bounds( R, rBounds );
     if ( VEL || GRA )
         for (int j = 0; j < 3; ++j)
         {
             Vec const V = t.vf[0] ? Vec{ double( t.vf[0][j] ), double( t.vf[1][j] ), double( t.vf[2][j] ), double( t.vf[3][j] ) }
                                   : Vec{ t.vd[0][j], t.vd[1][j], t.vd[2][j], t.vd[3][j] };
+            if ( P.at ) bounds( V, vBounds[j] );
             v0[j] = flat ? 0.25 * sum( V ) : V[0]; vx[j] = sum( V * wx ); vy[j] = sum( V * wy ); vz[j] = sum( V * wz );
             if ( GRA )
             {
@@ -152,7 +162,7 @@ inline void Raster::add(Four const &t, uint32_t const bits)
         if ( P.ring != 0 && pi >= P.cells[0] ) continue;
         long const px0 = P.slot ? long( P.slot[pi].load( std::memory_order_relaxed ) ) : pi;
         if ( px0 < 0 ) continue;
-        Vec const at = pz + bx * ( all( double( i ) ) - px );
+        Vec const at = hz + bx * ( all( double( i ) ) - px );
         Vec const a0 = PICK( at, 0, 0, 0, 0 ), a1 = PICK( at, 1, 1, 1, 1 ), a2 = PICK( at, 2, 2, 2, 2 ), a3 = PICK( at, 3, 3, 3, 3 );
         double const ri = r0 + gx * ( double( i ) - x0 );
         double wi[3];
@@ -186,14 +196,41 @@ inline void Raster::add(Four const &t, uint32_t const bits)
                     if ( pk >= deep ) { k0 += turn[2] - pk; pk = 0; continue; }
                     long const len = std::min( k1 - k0, deep - pk );
                     size_t const c = row + size_t( pk ) * P.stride[2];
-                    double *const sums = P.sum + 2 * c;
                     double const dz = double( k0 ) - z0;
                     rep.centres += size_t( len );
-                    for (long k = 0; k < len; ++k)
+                    if ( P.at )
                     {
-                        double const r = rj + gz * ( dz + double( k ) );
-                        sums[2*k] += double( float( r > 0. ? r : 0. ) );
-                        sums[2*k+1] += 1.;
+                        // (never beyond the corners' values: a centre that OFF or the slack takes into a sliver lies past its face, and far in units
+                        // of its height)
+                        double *own = reinterpret_cast<double*>( P.at[pi] ) + P.from;
+                        size_t const centres = size_t( P.n[1] ) * size_t( P.n[2] ), n = size_t( P.lanes );
+                        if ( P.counts )
+                        {
+                            for (size_t k = 0; k < size_t( len ); ++k)
+                            {
+                                own[2*(c+k)] += double( float( within( rj + gz * ( dz + double( k ) ), rBounds ) ) );
+                                own[2*(c+k)+1] += 1.;
+                            }
+                            own += 2 * centres;
+                        }
+                        if ( VEL )
+                            for (size_t k = 0; k < size_t( len ); ++k)
+                                for (size_t d = 0; d < n; ++d) own[n*(c+k)+d] += double( float( within( w[d] + vz[d] * ( dz + double( k ) ), vBounds[d] ) ) );
+                        if ( GRA )
+                            for (size_t k = 0; k < size_t( len ); ++k)
+                                for (size_t d = 0; d < 3 * n; ++d) own[n*centres+3*n*(c+k)+d] += grad[d];
+                        k0 += len; pk = turned( pk + len, turn[2] );
+                        continue;
+                    }
+                    if ( P.sum )
+                    {
+                        double *const sums = P.sum + 2 * c;
+                        for (long k = 0; k < len; ++k)
+                        {
+                            double const r = rj + gz * ( dz + double( k ) );
+                            sums[2*k] += double( float( r > 0. ? r : 0. ) );
+                            sums[2*k+1] += 1.;
+                        }
                     }
                     if ( VEL )
                     {
@@ -219,8 +256,9 @@ void Raster::mesh(meshDeposit::Mesh const &m, size_t const at, size_t const n, d
 {
     shift[0] = shift[1] = shift[2] = 0;
     if ( P.ring >= 0 ) shift[P.ring] = move;
-    Vec const mul = { scale[0], scale[1], scale[2], 0. }, plus = { OFF[0] - 0.5, OFF[1] - 0.5, OFF[2] - 0.5, 0. };
-    bool const vel = P.velocity != nullptr, gra = P.gradient != nullptr;
+    Vec const mul = { scale[0], scale[1], scale[2], 0. }, plus = { OFF[0] - 0.5 - P.moved[0], OFF[1] - 0.5 - P.moved[1], OFF[2] - 0.5 - P.moved[2], 0. };
+    bool const vel = P.at ? P.lanes > 0 : P.velocity != nullptr, gra = P.at ? P.slopes : P.gradient != nullptr;
+    float const *const field = ( P.scalars ? m.more : m.v ).data();
     Four t;
     for (size_t i = at; i < at + n; ++i)
     {
@@ -236,7 +274,7 @@ void Raster::mesh(meshDeposit::Mesh const &m, size_t const at, size_t const n, d
         {
             double const *const x = &m.x[3*size_t( v[k] )];
             t.c[k] = Vec{ x[0], x[1], x[2], 0. } * mul + plus + Vec{ 0., 0., 0., m.rho[v[k]] };
-            t.vf[k] = vel || gra ? &m.v[3*size_t( v[k] )] : nullptr;
+            t.vf[k] = vel || gra ? field + 3*size_t( v[k] ) : nullptr;
             t.vd[k] = nullptr;
         }
         uint32_t const bits = m.bits.empty() ? 0 : m.bits[i] & 3u;            // (the two orientations; no strata at a point)

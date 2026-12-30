@@ -2,33 +2,26 @@
    particles before any triangulation of the run exists. Only auto_tune.h uses it. */
 
 #include "../define.h"
-
+#include "../particle_data.h"
 #include "../ps_point_eval.h"
-#include "../sweep_only.h"
 
-#include "triangulation_common.h"
+#include "flat_delaunay.h"
 // up to 256 random Lagrangian patches of 20 mean spacings a side: Delaunay-triangulate each patch, keep the tets whose Lagrangian
 // centroid lies 3 spacings inside it (hull tets are artefacts of the cut), sum both volumes. A real plane's '.pts_streams' can
 // differ (its own count differs from the box mean), so the tuner books a margin.
 #if NO_DIM == 3 && defined(PHASE_SPACE)      // Lagrangian positions exist only in the PS build
-#include <CGAL/Exact_predicates_inexact_constructions_kernel.h>
-#include <CGAL/Delaunay_triangulation_3.h>
-#include <CGAL/Triangulation_vertex_base_with_info_3.h>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <random>
 
 double psEstimateMeanStreams(std::vector<Particle_data> const &particles, double const boxLoIn[3],
                              double const boxLenIn[3], bool const periodic, int *patchesUsed,
                              double const *regionLo, double const *regionHi)
 {
-    typedef CGAL::Exact_predicates_inexact_constructions_kernel EK;
-    typedef CGAL::Triangulation_vertex_base_with_info_3<uint32_t, EK> EVb;
-    typedef CGAL::Triangulation_data_structure_3<EVb> ETds;
-    typedef CGAL::Delaunay_triangulation_3<EK, ETds> EDT;
-
     if ( patchesUsed ) *patchesUsed = 0;
     size_t const N = particles.size();
     if ( N < 2000 or N > size_t(4294967295u) ) return -1.;
-    sweepOnly::left( __func__, "the patches of the estimate are tessellated by CGAL" );
     // The Lagrangian domain the patches tile. Periodic: the box. Non-periodic: the particles' OWN Lagrangian bounding box (the
     // output region '--box' can be smaller than the cloud, and wrapping into it would fold far-apart particles into one patch
     // whose tets would span the whole cloud in Eulerian space).
@@ -197,21 +190,26 @@ double psEstimateMeanStreams(std::vector<Particle_data> const &particles, double
             }
             return qv;
         };
-        std::vector< std::pair<EK::Point_3, uint32_t> > pts;
-        pts.reserve( idx.size() );
+        std::vector<double> pts;
+        pts.reserve( 3 * idx.size() );
         for (uint32_t i : idx)
-            pts.emplace_back( EK::Point_3( lagAt(i, 0), lagAt(i, 1), lagAt(i, 2) ), i );
-        EDT dt( pts.begin(), pts.end() );
-        for (auto c = dt.finite_cells_begin(); c != dt.finite_cells_end(); ++c)
+            for (int d=0; d<3; ++d) pts.push_back( lagAt(i, d) );
+        flatDelaunay::Tessellation dt;
+        dt.build( pts.data(), idx.size() );
+        for (size_t c=0; c<dt.cells(); ++c)
         {
+            int32_t const *const corner = dt.at(c).v;
+            if ( corner[0] < 0 or std::any_of( corner, corner + 4, [&](int32_t const v) { return dt.isOuter( v ); } ) ) continue;
             double q[4][3], x[4][3];
             bool inside = true;
             for (int v=0; v<4; ++v)
             {
-                EK::Point_3 const &p = c->vertex(v)->point();
-                q[v][0] = p.x(); q[v][1] = p.y(); q[v][2] = p.z();
-                Particle_data const &part = particles[ c->vertex(v)->info() ];
-                for (int d=0; d<3; ++d) x[v][d] = double( part.pos[d] );
+                Particle_data const &part = particles[ idx[size_t(corner[v])] ];
+                for (int d=0; d<3; ++d)
+                {
+                    q[v][d] = pts[3*size_t(corner[v])+size_t(d)];
+                    x[v][d] = double( part.pos[d] );
+                }
             }
             for (int d=0; d<3 and inside; ++d)
             {

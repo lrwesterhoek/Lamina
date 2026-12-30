@@ -112,14 +112,21 @@ AT=(env OMP_NUM_THREADS=4 LAMINA_RAM_GB=0.05 LAMINA_AUTO_MINN=1000)
 "${AT[@]}" LAMINA_TEST_EXIT_AFTER_PARTITIONS=50 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" > "$TMP/a1.log" 2>&1; rc1=$?
 splitof() { grep -a -m1 'Lagrangian-space partitioning with' "$1" | sed 's/.*partitions \[//; s/\].*//'; }
 split="$(splitof "$TMP/aref.log")"
+# (the fields without '_a' came from a sweep of their own before the averages' partitions, whose checkpoint holds none of them: a run whose
+# partitions make both would add up the missing partitions alone. Double precision has no sweep)
+if ! precision_double; then
+    "${AT[@]}" LAMINA_PS_SWEEP=0 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" --resume > "$TMP/a0.log" 2>&1; rc=$?
+    [ "$rc" != 0 ] && grep -q "'--resume' refused" "$TMP/a0.log" && grep -q "plain-fields=" "$TMP/a0.log" && [ -s "$TMP/a.runlog.checkpoint/checkpoint" ]
+    check "C10 a resume whose partitions would make the fields without '_a' as well is refused" $?
+fi
 # the resume sees a big machine (LAMINA_RAM_GB=64): left alone the auto-tuner would pick 2 2 2 there and the key
 # would refuse; adopting the checkpoint's split, it only tunes --max-concurrent
 env OMP_NUM_THREADS=4 LAMINA_RAM_GB=64 LAMINA_AUTO_MINN=1000 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" --resume > "$TMP/a2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$rc2" = 0 ] && [ -n "$split" ] && grep -q "AUTO-TUNE: .* -> --partition" "$TMP/aref.log" \
     && grep -q -- "--resume: the partition split \[.*\] is the checkpoint's" "$TMP/a2.log" \
     && [ "$(splitof "$TMP/a2.log")" = "$split" ] \
-    && grep -q -- "--resume: 50 of " "$TMP/a2.log" && [ ! -e "$TMP/a.runlog.checkpoint" ]
-check "C10 the auto-tuner's split [${split}] was adopted from the checkpoint, the resume finished and removed it" $?
+    && grep -q -- "--resume: 50 of " "$TMP/a2.log" && [ ! -e "$TMP/a.runlog.checkpoint" ] && [ -z "$(ls "$TMP" | grep '^a\..*\.part\.')" ]
+check "C10 the auto-tuner's split [${split}] was adopted from the checkpoint, the resume finished and removed it, and the killed run's whole files" $?
 mcof() { grep -a -m1 'partition triangulation(s) concurrently' "$1" | sed 's/.*building up to *//; s/ .*//'; }
 # the memory-driven split merges in index order at --max-concurrent 1 (the killed run too): byte-identical then
 if [ "$(mcof "$TMP/aref.log")" = 1 ] && [ "$(mcof "$TMP/a1.log")" = 1 ] && [ "$(mcof "$TMP/a2.log")" = 1 ]; then

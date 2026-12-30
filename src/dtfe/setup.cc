@@ -116,7 +116,7 @@ static bool psPartitionsPlan(User_options const &userOptions, size_t const N, PS
 }
 
 #if NO_DIM==3
-static bool psGridSweepTakes(User_options &u, std::string &why);
+static bool psGridSweepTakes(User_options &u, size_t const N, std::string &why);
 static bool psGridSweepFits(User_options const &userOptions, size_t const N, std::vector<Particle_data> const *const sample, double &need);   // (dtfe/ps_grid_sweep.cc)
 #endif
 
@@ -140,7 +140,7 @@ bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPla
 #if NO_DIM==3
     std::string why;
     User_options o = userOptions;
-    if ( named and psGridSweepTakes( o, why ) ) plan.partitions = std::max( plan.partitions, 8 );     // (it takes them from the store)
+    if ( named and ( psPlainAtCentres( o, why ) or psGridSweepTakes( o, N, why ) ) ) plan.partitions = std::max( plan.partitions, 8 );     // (it takes them from the store)
 #endif
     return known;
 }
@@ -148,8 +148,20 @@ bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPla
 
 
 #if defined(PHASE_SPACE) && NO_DIM==3
-static std::vector<size_t> psSweepPartitions(size_t const N, bool const stored, bool const thin);   // (dtfe/ps_plane_sweep.cc)
+static std::vector<size_t> psSweepPartitions(size_t const N, User_options const &u);   // (dtfe/ps_plane_sweep.cc)
 #endif
+
+// '--poisson': the particles of a caller that has read none. '--particle-fraction': a random part of them in their place, true
+static bool drawParticles(vector<Particle_data> *allParticles, User_options &userOptions)
+{
+    if ( userOptions.tunePlanOnly ) return false;
+    if ( userOptions.poisson != 0 and allParticles->empty() ) randomParticles( allParticles, &userOptions );
+    if ( userOptions.randomSample < Real(0.) ) return false;
+    vector<Particle_data> part;
+    randomSample( *allParticles, &part, userOptions );
+    allParticles->swap( part );
+    return true;
+}
 
 // Common DTFE setup: optional random/subsampled particles, consistency checks, velocity-derivative
 // selection, and region/partition extraction. Mutates userOptions (averageDensity, region).
@@ -159,27 +171,16 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 {
     DTFE_State state;
 
-    if ( userOptions.poisson!=0 and allParticles->empty() )      // (the program's readInputData has made them)
-        randomParticles( allParticles, &userOptions );
-
-    // optionally replace the data with a random subsample of it
-    vector<Particle_data> *particlePointer = allParticles;
-    vector<Particle_data> particlesRandomSubsample;
-    if (userOptions.randomSample>=Real(0.) )
-    {
-        randomSample( *particlePointer, &particlesRandomSubsample, userOptions );
-        particlePointer->clear();
-        particlePointer = &particlesRandomSubsample;
-    }
+    drawParticles( allParticles, userOptions );
 
     // run consistency checks and finalize derived options; default the density normalization to the box average
     // (a run that started without its particles takes their count and mean density from the globals record)
-    size_t const nParticles = userOptions.psParticlesDeferred or userOptions.tunePlanOnly ? userOptions.psPresetN : particlePointer->size();
+    size_t const nParticles = userOptions.psParticlesDeferred or userOptions.tunePlanOnly ? userOptions.psPresetN : allParticles->size();
     userOptions.updateEntries( nParticles, not samples.empty() );
 #if NO_DIM==3 && !defined(PHASE_SPACE)
-    ParticleFacts const facts = userOptions.stdParticleStore ? userOptions.stdParticleStore->facts : ParticleFacts::of( *particlePointer, dtfeOmpMax() );
+    ParticleFacts const facts = userOptions.stdParticleStore ? userOptions.stdParticleStore->facts : ParticleFacts::of( *allParticles, dtfeOmpMax() );
 #else
-    ParticleFacts const facts = ParticleFacts::of( *particlePointer, dtfeOmpMax() );   // (every pass over the whole list, in one)
+    ParticleFacts const facts = ParticleFacts::of( *allParticles, dtfeOmpMax() );   // (every pass over the whole list, in one)
 #endif
     if ( userOptions.averageDensity<0. )
     {
@@ -267,7 +268,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         tuneOptions.region.validSubBox( tuneOptions.boxCoordinates, tuneOptions.periodic );
         tuneOptions.paddedBox = tuneOptions.region;
         tuneOptions.paddedBox.addPadding( tuneOptions.paddingLength );
-        findParticlesInBox( *particlePointer, &particlesRegion, tuneOptions );   // periodic images as the crop takes them
+        findParticlesInBox( *allParticles, &particlesRegion, tuneOptions );   // periodic images as the crop takes them
         regionCropped = true;
         // the selected copies sit in the padded box's frame (images shifted in), so the unpadded region is a
         // plain box test here, periodic or not
@@ -301,7 +302,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     bool const stackRun = not userOptions.psStackFile.empty() or userOptions.psGridSweep or userOptions.psAnnihilation;
     if ( stackRun and not latticeRun )   // (it plans its own memory: dtfe/ps_plane_sweep.cc, dtfe/ps_annihilation_run.cc)
     {
-        userOptions.partition = psSweepPartitions( nParticles, userOptions.psParticleStore != nullptr, userOptions.psGridSweep and not userOptions.psPointValues );
+        userOptions.partition = psSweepPartitions( nParticles, userOptions );
         userOptions.partitionOn = userOptions.partitionGiven = true;
         userOptions.partNo = -1;
     }
@@ -320,7 +321,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     {
         // the particles the run triangulates: a region run's padded crop (in the region's frame, periodic images
         // shifted in), whose counts the standard tuner replays its split on (auto_tune.h StdTuneDensity)
-        std::vector<Particle_data> const *tuneParticles = regionCropped ? &particlesRegion : particlePointer;
+        std::vector<Particle_data> const *tuneParticles = regionCropped ? &particlesRegion : allParticles;
 #ifdef PHASE_SPACE
         if ( userOptions.psParticleStore ) tuneParticles = &userOptions.psParticleStore->sample;   // (no list: a sample of it)
 #endif
@@ -398,7 +399,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " particle store: not used, the run is one "
                 << "triangulation of every particle, which are read into memory now.\n" << MESSAGE::Flush;
         userOptions.psParticleStore.reset();
-        psReadLate( userOptions, *particlePointer );
+        psReadLate( userOptions, *allParticles );
         userOptions.psParticlesDeferred = userOptions.psParticlesOnDisk = false;
     }
 #endif
@@ -444,15 +445,15 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         state.options.paddedBox.addPadding( state.options.paddingLength );
 
         if ( not regionCropped )   // (the standard build selected them before the auto-tuner, above)
-            findParticlesInBox( *particlePointer, &particlesRegion, state.options );
+            findParticlesInBox( *allParticles, &particlesRegion, state.options );
         state.options.periodic = false;
         state.options.updateFullBox( state.options.region );
 
         // FREE the snapshot's particles, not just clear() them: clear() keeps the array's capacity for the rest of the run, which the
         // auto-tuner (planning the region) does not count. Callers get the vector back empty either way; main's '--interlace' keeps its own copy.
-        std::vector<Particle_data>().swap( *particlePointer );
+        std::vector<Particle_data>().swap( *allParticles );
         state.particles = std::move(particlesRegion);
-        particlePointer = &state.particles;
+        allParticles = &state.particles;
     }
 
     // single-partition mode (--partition-index): keep only this partition's particles and grid sub-box
@@ -463,7 +464,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 
         std::vector< std::vector<size_t> > subgridList;
         std::vector< Box > subgridCoords;
-        optimalPartitionSplit( *particlePointer, state.options, state.options.partition, &subgridList, &subgridCoords );
+        optimalPartitionSplit( *allParticles, state.options, state.options.partition, &subgridList, &subgridCoords );
         copySubgridInformation( &state.options, subgridList, subgridCoords );
         userOptions.region = state.options.region;
         for (int d=0; d<NO_DIM; ++d)            // the cells the output files hold (User_options::outputGridSize)
@@ -476,20 +477,20 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         state.options.paddedBox.addPadding( state.options.paddingLength );
 
         vector<Particle_data> particlesPartition;
-        findParticlesInBox( *particlePointer, &particlesPartition, state.options );
+        findParticlesInBox( *allParticles, &particlesPartition, state.options );
         state.options.periodic = false;
 
-        particlePointer->clear();
+        allParticles->clear();
         state.particles = std::move(particlesPartition);
-        particlePointer = &state.particles;
+        allParticles = &state.particles;
 
         subgrid( userOptions, subgridList );
     }
 
     // ensure state.particles owns the data when no region/partition move already populated it
-    if ( particlePointer != &state.particles )
+    if ( allParticles != &state.particles )
     {
-        state.particles = std::move(*particlePointer);
+        state.particles = std::move(*allParticles);
         state.facts = facts;
     }
 

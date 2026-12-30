@@ -34,15 +34,43 @@ the results as they were, but for the last digits of single precision. New comma
 - **`lamina merge` of Gadget-4 snapshots** whose h is in `/Parameters` alone took h = 0.6774 without a word: box, positions and
   masses over the wrong h where the run has another. *Redo* such merged snapshots and their grids.
 - **DTFE and PS-DTFE grids**: faster deposits, other last digits. In units of a field's rms: DTFE 1e-11 to 1e-10 (rms), 6e-7
-  (one cell); PS-DTFE 1e-9, and 5e-8 (rms), 1e-4 (one cell) where a run took partitions before and goes in one sweep now. *Redo*
-  nothing.
+  (one cell); PS-DTFE 1e-9, and 5e-8 (rms), 1e-4 (one cell) where a run took partitions before and goes in one sweep now, also
+  with `--interlace`, `--sample-points` or `--flat-mesh` (the values at points are the same bits; in boxes of fewer
+  than 250,000 particles they move by up to 1e-12 of the rms, and streams that are equal at a point can change places).
+  *Redo* nothing.
 - **Standard DTFE's sweep** and the dark matter of `lamina tng-fields` take the particles in groups of 50,000 in every run. The
   free memory chose 50,000 to 200,000 before, so that one command could give two sets of last digits (a quarter of the
   gradient's values and 0.003% of the density's, by at most 4e-8 of the rms). *Redo* nothing.
+- **Standard DTFE's sweep of a box with a large empty part** across its edge: which of its tasks ended last could decide 0.4% of the
+  density's last digits (by at most 3e-8 of the largest density) and 1% of the gradient's; on many threads one run in some
+  hundred. One command gives one set of bytes now. *Redo* nothing.
+- **More grids of standard DTFE in one sweep** where partitions made them before: the values at the cell centres (`--field
+  density velocity gradient ...`), `momentum_a`, `densityGradient_a`, scalars beside a velocity and their gradients, and the
+  runs with `--poisson` and `--particle-fraction`. Other last digits, in units of a field's rms: the averages 1e-7 (rms) in
+  even boxes; in a TNG box the momentum 4e-6 and the density's gradient 1e-5 (rms), 9e-3 and 0.03 in one cell, a halo's at
+  the edge of the box (partitions round the positions of its images); the density and the velocity at the centres 1e-7 (rms).
+  Of a gradient at the centres, which jumps from tetrahedron to tetrahedron, one cell in 100,000 to a million has the
+  neighbouring tetrahedron's value: its centre lies on a face to seven digits. The new ones are nearer to a brute force in
+  double precision. *Redo* nothing.
 - **PS-DTFE with `--grid-window`** goes in one sweep as the whole box does, more than twice as fast: other last digits (the
   density by 4e-8 of itself (rms) and 4e-6 (one cell), the velocity by at most 3e-6 of the rms, its gradient by 2e-5 (rms) and
   2e-4 (one cell)). Its `.tetTouch` is written only with `--ps-diagnostics`. In windows on grids of 65,536 cells a side and more
   the density came in steps (2e-4 of the mean there, half of it at a million cells); it no longer does. *Redo* only such windows.
+- **PS-DTFE's fields without `_a`** (`density`, `velocity`, `gradient`, `divergence`, `shear`, `vorticity`, `scalar`,
+  `scalarGradient`) are the values at the cell centres, as standard DTFE's are and as `--point-values` made them. They were
+  the averages over the cells beside Exact averages, and one sample a cell of the deposit without these: on a 128³ grid of a
+  42 Mpc box at z = 0 with as many particles half of the cells change by more than 18% from the averages, 43% from the
+  samples. *Redo* those that go into one figure or table with new ones. Runs that do not go in one sweep of the box
+  ([running.md](docs/running.md#values-at-the-cell-centres)) and the plain `dispersion` still give the old kind.
+- **PS-DTFE's dispersion in a `--grid-window` that was asked for together with a gradient**: in a collapsed halo, with
+  tetrahedra far smaller than a cell, single cells were off: by 2% of the window's rms in a box of crossed waves, by many
+  times that rms where the halo was a thousandth of a cell wide. Now they are right to 1e-4. Without a gradient, and in grids
+  of the whole box, it was right. *Redo* such windows of haloes (`dispersion_a` with `gradient_a`, `divergence_a`, `shear_a`
+  or `vorticity_a`).
+- **PS-DTFE's dispersion, momentum, density gradient, density-weighted velocity and scalars** go in one sweep of the box:
+  other last digits (3e-5 of the rms, 5e-4 in one cell of a halo). *Redo* nothing but the dispersion of voids in windows on very fine
+  grids: in the calm cells of a 42 Mpc box (0.1 to 2 km/s) σ² was off by 0.005% of itself (median) on 1024³ cells, 0.05% on 2048³ and
+  5% on 4096³ (44% in one cell), and beside a gradient by 0.5%, 2% and 6%. Now it is right to 1e-5 of itself.
 - **Standard DTFE on a very coarse grid** with most of millions of particles spread evenly in one cell: that cell's density wrapped
   round (2.5 instead of 34.5 for half of two million particles in one cell of 4³). *Redo* such grids; no simulation's are.
 - **Text output** (`--output-format 111` to `114`): 9 digits (17 from the `-double` programs), which read back exactly, no longer

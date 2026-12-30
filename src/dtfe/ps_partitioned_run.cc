@@ -113,6 +113,21 @@ static void psAggregateReport(Quantities *uQuantities, Quantities *aQuantities, 
     }
 }
 
+// What '--flat-mesh' left in the tessellation cache, of 'partitions' partitions
+static void psFlatMeshesTold(User_options const &userOptions, int const partitions)
+{
+    int written = 0, refused = 0;
+    std::string why;
+    psFlatMeshesWritten( written, refused, why, true );
+    MESSAGE::Message message( userOptions.verboseLevel );
+    message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " partitions kept as compact copies: " << written << " written, "
+            << partitions - written - refused << " there already, in '" << userOptions.tessellationCacheDir << "'.\n" << MESSAGE::Flush;
+    if ( refused == 0 ) return;
+    MESSAGE::Warning warning( userOptions.verboseLevel );
+    warning << refused << " of the " << partitions << " partitions were not kept: " << why
+            << ". The grids are complete; Explore builds these partitions when it needs them." << MESSAGE::EndWarning;
+}
+
 // PS-DTFE --partition: the Lagrangian partitions deposited, merged in order, normalized, reported.
 static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, User_options &userOptions,
                              Quantities *uQuantities, Quantities *aQuantities, Box &lagBoxGlobal,
@@ -667,21 +682,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
                                      * state.options.psPartitionBytes );
     }
     psReportLoopEnd( loop );
-    if ( keepsMeshes )
-    {   // what '--flat-mesh' left in the tessellation cache
-        int written = 0, refused = 0;
-        std::string why;
-        psFlatMeshesWritten( written, refused, why, true );
-        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " partitions kept as compact copies: " << written << " written, "
-                << totalPartitions - nSkipped - written - refused << " there already, in '" << state.options.tessellationCacheDir << "'.\n"
-                << MESSAGE::Flush;
-        if ( refused > 0 )
-        {
-            MESSAGE::Warning warning( userOptions.verboseLevel );
-            warning << refused << " of the " << totalPartitions << " partitions were not kept: " << why
-                    << ". The grids are complete; Explore builds these partitions when it needs them." << MESSAGE::EndWarning;
-        }
-    }
+    if ( keepsMeshes ) psFlatMeshesTold( userOptions, totalPartitions - nSkipped );
 #if NO_DIM==3
     if ( nFlat + nFlatRefused > 0 )
     {

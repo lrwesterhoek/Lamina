@@ -45,7 +45,9 @@ enum { SUM_VELOCITY = 1,   // the volume integral of the velocity
        SUM_FACE_MOMENTUM = 64,   // ... and over each cell's lower faces the integral of density times (velocity, 1) (with SUM_FACES)
        SUM_GRADIENT = 128,       // ... and the volume integral of each tetrahedron's own velocity gradient (with SUM_VELOCITY)
        NO_BITS = 256,            // the caustic bits are not kept
-       SUM_OPEN = 512 };         // ... and the open faces' share of the streams' own gradient (OpenFace; with SUM_FLUX)
+       SUM_OPEN = 512,           // ... and the open faces' share of the streams' own gradient (OpenFace; with SUM_FLUX)
+       SUM_PRODUCT = 1024 };     // a fourth number goes with the velocity, linear as it is: SUM_SECOND's integrals are those of density
+                                 // times it times the velocity, and SUM_MOMENTUM's 4th of density times it
 
 // Four doubles (NEON: two registers). gcc keeps its 32-byte stack slots aligned on every system but Windows: unaligned moves there, and
 // they cost nothing. clang drops 'aligned' from the type on its way through a template: the natural alignment, which Block's scratch has
@@ -81,8 +83,19 @@ struct Pair
     Vec on, off;
     MESH_INLINE void add(double const f, Pair const &p) { on += f * p.on; off += f * p.off; }
 };
-MESH_INLINE Pair both(Vec const a, Vec const b) { return Pair{ 2. * a * b, a * next( b ) + next( a ) * b }; }
-MESH_INLINE Pair square(Vec const a) { return Pair{ a * a, a * next( a ) }; }
+// ... or with SUM_PRODUCT the products with the fourth number alone, in 'on'
+template <int S> MESH_INLINE Pair both(Vec const a, Vec const b)
+{
+    if constexpr ( ( S & SUM_PRODUCT ) != 0 ) return Pair{ a[3] * b + b[3] * a, Vec{} };
+    else return Pair{ 2. * a * b, a * next( b ) + next( a ) * b };
+}
+template <int S> MESH_INLINE Pair square(Vec const a)
+{
+    if constexpr ( ( S & SUM_PRODUCT ) != 0 ) return Pair{ a[3] * a, Vec{} };
+    else return Pair{ a * a, a * next( a ) };
+}
+// The velocity that the sums weighted by the density are taken from: a velocity less it has a 1 behind, or the fourth number
+template <int S> MESH_INLINE Vec origin(double const (&base)[4]) { return Vec{ base[0], base[1], base[2], S & SUM_PRODUCT ? 0. : -1. }; }
 
 /* A cell's scratch, in doubles. 'own' holds what a face piece gives the cell it lies in, 'run' what it gives EVERY cell below:
    a piece in layer K adds R0 + k R1 to the cell in layer k < K.
@@ -129,7 +142,7 @@ struct WeightedSums
 {
     double momentum[4];   // the 4th: the mass
     double face[3][4];    // the planes x and y above the cell, and z below it; the 4th: the density's integral
-    double second[2][4];  // (xx, yy, zz, -) and (xy, yz, zx, -)
+    double second[2][4];  // (xx, yy, zz, -) and (xy, yz, zx, -); SUM_PRODUCT: density times the fourth number times the velocity (1 .. 3)
 };
 
 /* WEIGHTED: density rho, constant in a tetrahedron, times (v, 1) and times v v. The density jumps at every face, and the velocity
@@ -157,7 +170,7 @@ struct GradientSums { double d[3][4]; };
 struct Block
 {
     int dim[3] = { 0, 0, 0 };           // the cells of the block's box
-    double base[4] = { 0., 0., 0., 0. };   // the velocity that the sums weighted by the density are taken from
+    double base[4] = { 0., 0., 0., 0. };   // the velocity that the sums weighted by the density are taken from (origin)
     int from[2] = { 0, 0 }, to[2] = { 0, 0 };   // the wanted columns, from .. to - 1 along x and y: those of the others are left out, whole ...
     bool narrow = false;                // ... or in part, where they are fewer than all
     int S = 0;
@@ -315,8 +328,12 @@ struct Block
                             Pair const *const w = reinterpret_cast<Pair const*>( c + secondAt( SS ) );
                             Pair a = w[0];
                             a.add( 1., q0 ); a.add( -0.5, q1 ); a.add( 0.25, q2 );
-                            a.on += from * ( near + mom );
-                            a.off += from * next( mom ) + near * next( from );
+                            if constexpr ( ( SS & SUM_PRODUCT ) != 0 ) a.on += near[3] * from;
+                            else
+                            {
+                                a.on += from * ( near + mom );
+                                a.off += from * next( mom ) + near * next( from );
+                            }
                             std::memcpy( t.second, &a, sizeof( a ) );
                             // the run seen from this layer, and this layer's own pieces
                             q0.add( -1., q1 ); q0.add( 1., q2 ); q0.add( 1., w[1] );
@@ -603,6 +620,31 @@ struct Cut
                                       { S2 * T1, S2 * T2, 0.5 * W2 }, { S2 * T2, S2 * T1, 0.5 * W2 } };
         Pair *const q = reinterpret_cast<Pair*>( c + secondAt( S ) );
         Vec e = p[1] - p[0];
+        if constexpr ( ( S & SUM_PRODUCT ) != 0 )
+        {   // the points' sums, then the moments once: of a grid with thin cells half the faces come here, and each has a great many pieces
+            double A = 0., U = 0., UU = 0., UUU = 0.;                  // of the weights times the powers of u
+            Vec V = {}, VU = {}, VUU = {}, VV = {}, VVU = {};          // ... and v, and v times its fourth number
+            for (int i = 2; i < n; ++i)
+            {
+                Vec const f = p[i] - p[0];
+                double const a = turn * ( e[0] * f[1] - e[1] * f[0] );
+                for (int g = 0; g < 4; ++g)
+                {
+                    Vec const x = p[0] + at[g][0] * e + at[g][1] * f, v = speedAt( x ), vv = v[3] * v;
+                    double const u = x[2] - K, w = a * at[g][2], wu = w * u, wuu = wu * u;
+                    A += w; U += wu; UU += wuu; UUU += wuu * u;
+                    V += w * v; VU += wu * v; VUU += wuu * v;
+                    VV += w * vv; VVU += wu * vv;
+                }
+                e = f;
+            }
+            Vec const h = Q->h.on;
+            q[0].on += Q->r * VVU - 0.5 * both<S>( Q->p, VUU ).on + ( UUU * ( 1. / 3. ) ) * h;
+            q[1].on += Q->r * VV - both<S>( Q->p, VU ).on + ( UU + A * ( 1. / 12. ) ) * h;
+            q[2].on += both<S>( Q->p, V ).on - ( 2. * U ) * h;
+            q[3].on += A * h;
+            return;
+        }
         for (int i = 2; i < n; ++i)
         {
             Vec const f = p[i] - p[0];
@@ -611,7 +653,7 @@ struct Cut
             {
                 Vec const x = p[0] + at[g][0] * e + at[g][1] * f, v = speedAt( x );
                 double const u = x[2] - K, w = a * at[g][2];
-                Pair const vv = square( v ), pv = both( Q->p, v );
+                Pair const vv = square<S>( v ), pv = both<S>( Q->p, v );
                 q[0].add( w * u * Q->r, vv ); q[0].add( -0.5 * w * u * u, pv ); q[0].add( w * u * u * u * ( 1. / 3. ), Q->h );
                 q[1].add( w * Q->r, vv ); q[1].add( -w * u, pv ); q[1].add( w * ( u * u + 1. / 12. ), Q->h );
                 q[2].add( w, pv ); q[2].add( -2. * w * u, Q->h );
@@ -727,7 +769,7 @@ struct Cut
         Vec const v0 = v[0], d1 = v[1] - v0, d2 = v[2] - v0;
         ref = P[0];
         if constexpr ( VAL ) for (int a = FAC ? 0 : 2; a < 3; ++a) value[a] = w * v0 + Vec{ 0., 0., 0., FLX ? r * v0[a] : 0. };
-        if constexpr ( MOM ) speed = v0 - Vec{ base[0], base[1], base[2], -1. };
+        if constexpr ( MOM ) speed = v0 - origin<S>( base );
         for (int d = 0; d < 3; ++d)
         {
             Vec const t = h[d] * d1 + k[d] * d2, s = w * t;
@@ -943,7 +985,7 @@ MESH_INLINE void weigh(Weighted &W, double const a, Vec const b)
     W.c2 = ( 2. * W.ra ) * b - ( a * a ) * W.p;
     if constexpr ( ( S & SUM_SECOND ) != 0 )
     {
-        Pair const pb = both( W.p, b ), bb = square( b );
+        Pair const pb = both<S>( W.p, b ), bb = square<S>( b );
         W.t1 = Pair{ 0.25 * pb.on, 0.25 * pb.off };
         W.t1.add( -0.5 * a, W.h );
         double const third = 1. / 3.;
@@ -987,7 +1029,7 @@ struct Strip
             xxuu += w2u * u; xxxu += w3 * u; xxxx += w3 * X;
             vxxu += w2u * v; vxxx += w3 * v;
             if constexpr ( ALL ) { xuuu += wuu * u; vxuu += wuu * v; }
-            Pair const vv = square( v );
+            Pair const vv = square<S>( v );
             low.add( ( ALL ? E.r * wu : 0. ) - 0.5 * E.ra * w2, vv );
             if constexpr ( ALL ) run.add( E.r * w, vv );
         }
@@ -1008,14 +1050,14 @@ struct Strip
         if constexpr ( SEC )
         {
             Pair *const q = reinterpret_cast<Pair*>( c + secondAt( S ) );
-            low.add( 0.5, both( E.c1, vxxu ) ); low.add( 1. / 6., both( E.c2, vxxx ) );
+            low.add( 0.5, both<S>( E.c1, vxxu ) ); low.add( 1. / 6., both<S>( E.c2, vxxx ) );
             low.add( xxuu, E.t1 ); low.add( xxxu, E.t2 ); low.add( xxxx, E.t3 );
-            run.add( 0.5, both( E.c1, vxx ) ); run.add( 2. * xxu, E.t1 ); run.add( xxx, E.t2 );
+            run.add( 0.5, both<S>( E.c1, vxx ) ); run.add( 2. * xxu, E.t1 ); run.add( xxx, E.t2 );
             if constexpr ( ALL )
             {
-                low.add( -0.5, both( E.p, vxuu ) ); low.add( xuuu * ( 1. / 3. ), E.h );
-                run.add( -1., both( E.p, vxu ) ); run.add( xuu + x * ( 1. / 12. ), E.h );
-                q[2].add( 1., both( E.p, vx ) ); q[2].add( -2. * xu, E.h );
+                low.add( -0.5, both<S>( E.p, vxuu ) ); low.add( xuuu * ( 1. / 3. ), E.h );
+                run.add( -1., both<S>( E.p, vxu ) ); run.add( xuu + x * ( 1. / 12. ), E.h );
+                q[2].add( 1., both<S>( E.p, vx ) ); q[2].add( -2. * xu, E.h );
                 q[3].add( x, E.h );
             }
             q[0].add( 1., low );
@@ -1040,11 +1082,11 @@ struct Sweep
     uint16_t *bits;
     int32_t *ends;
     long ny, nz;
-    Vec base;                        // (the block's velocity, -1: what a velocity less it is, with a 1 behind)
+    Vec base;                        // (origin)
 
     // (after Block::start)
     explicit Sweep(Block &B) : cells( B.cells() ), bits( B.mask.data() ), ends( B.ends.data() ), ny( B.dim[1] ), nz( B.dim[2] ),
-                               base{ B.base[0], B.base[1], B.base[2], -1. } {}
+                               base( origin<S>( B.base ) ) {}
 
     MESH_INLINE void touch(long const col, int const a, int const b) { reach( ends, col, a, b ); }
     MESH_INLINE void mark(long const cell, uint16_t const mask, double const length)
@@ -1286,7 +1328,7 @@ struct Sweep
             Vec const v = w0 + t * dw;
             xxx += w3;
             vxx += w2 * v;
-            if constexpr ( SEC ) { xxxx += w3 * x; vxxx += w3 * v; low.add( w2, square( v ) ); }
+            if constexpr ( SEC ) { xxxx += w3 * x; vxxx += w3 * v; low.add( w2, square<S>( v ) ); }
         }
         Vec const own = ( xxx * ( 1. / 6. ) ) * Q.c2 - ( 0.5 * Q.ra ) * vxx;
         m[0] += own;
@@ -1294,7 +1336,7 @@ struct Sweep
         if constexpr ( SEC )
         {
             Pair *const q = reinterpret_cast<Pair*>( c + secondAt( S ) ), *const qAbove = reinterpret_cast<Pair*>( c + N + secondAt( S ) );
-            Pair s = both( Q.c2, ( 1. / 6. ) * vxxx );
+            Pair s = both<S>( Q.c2, ( 1. / 6. ) * vxxx );
             s.add( -0.5 * Q.ra, low ); s.add( xxxx, Q.t3 );
             q[0].add( 1., s ); qAbove[0].add( -1., s );
         }
@@ -1480,8 +1522,8 @@ struct Whole
         reinterpret_cast<Vec*>( c + momentumAt( S ) )[0] += ( 0.25 * mass ) * sum;
         if constexpr ( SEC )
         {
-            Pair all = square( sum );
-            for (int i = 0; i < 4; ++i) all.add( 1., square( v[i] ) );
+            Pair all = square<S>( sum );
+            for (int i = 0; i < 4; ++i) all.add( 1., square<S>( v[i] ) );
             reinterpret_cast<Pair*>( c + secondAt( S ) )[0].add( mass * ( 1. / 20. ), all );
         }
     }

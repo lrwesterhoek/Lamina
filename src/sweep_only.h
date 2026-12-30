@@ -2,14 +2,17 @@
    LAMINA_SWEEP_ONLY=1: a run that leaves the sweep, for partitions or a tessellation by CGAL, ends with an error that names the
    function where it does and the reason. LAMINA_SWEEP_ONLY_LIST=FILE adds a line for each such run to FILE, with that variable or
    without it: the function, the reason and the command, between tabs.
-   LAMINA_TEST_EXIT_AFTER_PLANES=K: a sweep dies, as if killed, once K planes of the grid have gone out. */
+   LAMINA_TEST_EXIT_AFTER_PLANES=K: a sweep dies, as if killed, once K planes of the grid have gone out.
+   LAMINA_TEST_LATE_TASK=K: the sweep's K-th task ends last: it waits until the other threads can do no more without it. */
 #ifndef SWEEP_ONLY_HEADER
 #define SWEEP_ONLY_HEADER
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 
 #include "env_knobs.h"
 #include "message.h"
@@ -72,6 +75,16 @@ inline void planesOut(long const planes)
 {
     static long const last = Env::integer( "LAMINA_TEST_EXIT_AFTER_PLANES", 0 );
     if ( last > 0 and planes >= last ) dieAsKilled();
+}
+
+// The sweep's 'task'-th task (1, 2, ...) is made, and what it adds to the planes is to come. othersThrough(): whether the other threads can do
+// no more without it (a thread alone waits for no one: a minute at most)
+template <class Through> void taskMade(long const task, Through const &othersThrough)
+{
+    static long const late = Env::integer( "LAMINA_TEST_LATE_TASK", 0 );
+    if ( task != late ) return;
+    auto const end = std::chrono::steady_clock::now() + std::chrono::minutes( 1 );
+    while ( not othersThrough() and std::chrono::steady_clock::now() < end ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
 }
 }
 

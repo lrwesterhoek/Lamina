@@ -48,14 +48,16 @@ GEN_OUT="$("${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" \
 printf '%s\n' "${GEN_OUT}"
 EXPECTED_MEAN="$(printf '%s\n' "${GEN_OUT}" | awk -F': ' '/expected mean density/ {print $2}' | awk '{print $1}')"
 
-# Run PS-DTFE (density + stream count; coordinates already in Mpc).
+# Run PS-DTFE (the density averaged over the cells, and the stream count at their centres, which the double program takes from samples;
+# coordinates already in Mpc).
 echo ">> [3/4] Running PS-DTFE ..."
-rm -f "${OUT_ROOT}.den" "${OUT_ROOT}.streams"
+rm -f "${OUT_ROOT}.a_den" "${OUT_ROOT}.streams"
+SAMPLES=(); precision_double && SAMPLES=(--sampled --subsamples 1)
 "${BIN}" "${INPUT_H5}" "${OUT_ROOT}" \
-    --grid "${GRID}" --periodic --field density --input-format 105 --mpc-unit 1 --verbose 2
+    --grid "${GRID}" --periodic --field density_a density --input-format 105 --mpc-unit 1 --verbose 2 ${SAMPLES[@]+"${SAMPLES[@]}"}
 
 echo ">> [4/4] Checking outputs ..."
-"${PY}" - "${OUT_ROOT}.den" "${OUT_ROOT}.streams" "${GRID}" "${EXPECTED_MEAN}" <<'PY'
+"${PY}" - "${OUT_ROOT}.a_den" "${OUT_ROOT}.streams" "${GRID}" "${EXPECTED_MEAN}" <<'PY'
 import sys
 import numpy as np
 
@@ -77,7 +79,7 @@ def load(path):
              f"expected {ncells*4} (f32) or {ncells*8} (f64) for {grid}^3.")
 
 
-# Density: '.den' is mean-normalized (rho/rho_bar), so the mass-conserving deposit must give a grid mean of ~1
+# Density: '.a_den' is mean-normalized (rho/rho_bar), so the mass-conserving deposit must give a grid mean of ~1
 # whatever the input's physical units.
 den = load(den_file)
 n_finite = np.isfinite(den).sum()
@@ -126,5 +128,5 @@ PY
 
 echo "============================================================"
 echo " PS-DTFE smoke test PASSED"
-echo "   outputs: ${OUT_ROOT}.den , ${OUT_ROOT}.streams"
+echo "   outputs: ${OUT_ROOT}.a_den , ${OUT_ROOT}.streams"
 echo "============================================================"

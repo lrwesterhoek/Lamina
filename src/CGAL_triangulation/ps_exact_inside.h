@@ -9,7 +9,11 @@
 #include <cmath>
 #include <limits>
 
+#include "whole_numbers.h"
+
 namespace psExactInside {
+
+using wholeNumbers::orientation;
 
 // The canonical-image frame. canonHi/canonL are Real and computed exactly like the
 // periodic-copy generators' box length, so canonicalCoord replays the very additions (in PosReal,
@@ -100,17 +104,15 @@ inline void canonicalQuery(Frame const &F, double const pos[NO_DIM], double pc[N
 // takes the sign of -n_x, else -n_y, else -n_z (each the exact 2D orientation of the projected triangle).
 inline int orient0Sos(double const a[NO_DIM], double const b[NO_DIM], double const c[NO_DIM])
 {
-    typedef K::Point_3 P3;
-    typedef K::Point_2 P2;
-    CGAL::Orientation const o = CGAL::orientation( P3(0., 0., 0.), P3(a[0], a[1], a[2]),
-                                                   P3(b[0], b[1], b[2]), P3(c[0], c[1], c[2]) );
-    if ( o != CGAL::COPLANAR ) return (o == CGAL::POSITIVE) ? 1 : -1;
+    double const zero[NO_DIM] = { 0., 0., 0. };
+    int const o = orientation( zero, a, b, c );
+    if ( o != 0 ) return o;
     static int const proj[NO_DIM][2] = { {1, 2}, {2, 0}, {0, 1} };   // n_x, n_y, n_z
-    for (int k = 0; k < NO_DIM; ++k)
+    for (auto const &p : proj)
     {
-        int const i = proj[k][0], j = proj[k][1];
-        CGAL::Orientation const o2 = CGAL::orientation( P2(a[i], a[j]), P2(b[i], b[j]), P2(c[i], c[j]) );
-        if ( o2 != CGAL::COLLINEAR ) return (o2 == CGAL::POSITIVE) ? -1 : 1;
+        double const pa[2] = { a[p[0]], a[p[1]] }, pb[2] = { b[p[0]], b[p[1]] }, pc[2] = { c[p[0]], c[p[1]] };
+        int const n = orientation( pa, pb, pc );
+        if ( n != 0 ) return -n;
     }
     return 1;   // collinear face: only a zero-volume tetrahedron has one, and none is ever kept
 }
@@ -121,18 +123,13 @@ inline int orient0Sos(double const a[NO_DIM], double const b[NO_DIM], double con
 // tetrahedron's own orientation. Folded (negatively oriented) streams work unchanged.
 inline bool exactInside(Frame const &F, PosReal const cv[NO_DIM+1][NO_DIM], double const pc[NO_DIM])
 {
-    typedef K::Point_3 P3;
     double dv[NO_DIM+1][NO_DIM];
     for (int v = 0; v <= NO_DIM; ++v)
         for (int d = 0; d < NO_DIM; ++d)
             dv[v][d] = wrapRel( F, double(cv[v][d]) - pc[d], d );
 
-    CGAL::Orientation const ot = CGAL::orientation( P3(dv[0][0], dv[0][1], dv[0][2]),
-                                                    P3(dv[1][0], dv[1][1], dv[1][2]),
-                                                    P3(dv[2][0], dv[2][1], dv[2][2]),
-                                                    P3(dv[3][0], dv[3][1], dv[3][2]) );
-    if ( ot == CGAL::COPLANAR ) return false;   // flat in the canonical frame: holds no volume
-    int const o = (ot == CGAL::POSITIVE) ? 1 : -1;
+    int const o = orientation( dv[0], dv[1], dv[2], dv[3] );
+    if ( o == 0 ) return false;                 // flat in the canonical frame: holds no volume
 
     static int const face[NO_DIM+1][NO_DIM] = { {1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2} };
     for (int i = 0; i <= NO_DIM; ++i)
@@ -150,9 +147,9 @@ inline bool exactInside(Frame const &F, PosReal const cv[NO_DIM+1][NO_DIM], doub
 // so a zero determinant takes the sign of a_y - b_y, else of b_x - a_x: exact comparisons of doubles.
 inline int orient0Sos(double const a[NO_DIM], double const b[NO_DIM])
 {
-    typedef K::Point_2 P2;
-    CGAL::Orientation const o = CGAL::orientation( P2(0., 0.), P2(a[0], a[1]), P2(b[0], b[1]) );
-    if ( o != CGAL::COLLINEAR ) return (o == CGAL::POSITIVE) ? 1 : -1;
+    double const zero[NO_DIM] = { 0., 0. };
+    int const o = orientation( zero, a, b );
+    if ( o != 0 ) return o;
     if ( a[1] != b[1] ) return ( a[1] > b[1] ) ? 1 : -1;
     if ( a[0] != b[0] ) return ( b[0] > a[0] ) ? 1 : -1;
     return 1;   // a zero-length edge: only a zero-area triangle has one, and none is ever kept
@@ -164,15 +161,12 @@ inline int orient0Sos(double const a[NO_DIM], double const b[NO_DIM])
 // goes to exactly one of them. Folded (negatively oriented) streams work unchanged.
 inline bool exactInside(Frame const &F, PosReal const cv[NO_DIM+1][NO_DIM], double const pc[NO_DIM])
 {
-    typedef K::Point_2 P2;
     double dv[NO_DIM+1][NO_DIM];
     for (int v = 0; v <= NO_DIM; ++v)
         for (int d = 0; d < NO_DIM; ++d)
             dv[v][d] = wrapRel( F, double(cv[v][d]) - pc[d], d );
-    CGAL::Orientation const ot = CGAL::orientation( P2(dv[0][0], dv[0][1]), P2(dv[1][0], dv[1][1]),
-                                                    P2(dv[2][0], dv[2][1]) );
-    if ( ot == CGAL::COLLINEAR ) return false;   // flat in the canonical frame: holds no area
-    int const o = (ot == CGAL::POSITIVE) ? 1 : -1;
+    int const o = orientation( dv[0], dv[1], dv[2] );
+    if ( o == 0 ) return false;                  // flat in the canonical frame: holds no area
     static int const edge[NO_DIM+1][2] = { {1, 2}, {2, 0}, {0, 1} };
     for (int i = 0; i <= NO_DIM; ++i)
         if ( orient0Sos( dv[edge[i][0]], dv[edge[i][1]] ) != o ) return false;

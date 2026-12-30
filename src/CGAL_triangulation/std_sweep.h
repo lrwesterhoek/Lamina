@@ -1,6 +1,7 @@
 /* STANDARD DTFE IN ONE SWEEP: the density and the velocity, linear in every Delaunay tetrahedron of the particles, averaged exactly
-   over the cells of a grid of the whole periodic box, and the velocity's gradient from the cells' faces (Gauss). The same numbers as
-   the partitioned run's (triangulation.cpp, averaged_interpolation_1.cc) up to rounding, without its padding and its waiting.
+   over the cells of a grid of the whole periodic box, and the velocity's gradient from the cells' faces (Gauss); or their values at
+   the cells' centres, with the gradient of the tetrahedron there (point_raster.h). The same numbers as the partitioned run's
+   (triangulation.cpp, averaged_interpolation_1.cc) up to rounding, without its padding and its waiting.
 
    The box is cut into TASKS of about as many particles each, in slabs along x. One thread makes a task from beginning to end:
      - the task's own particles and a thin shell around them (of a crowd beside them only the rim) are tessellated
@@ -17,7 +18,8 @@
    The tasks run in the order of x, so the planes of the grid come to an end one after the other: a plane is handed out and its words
    go back to the pool once no task that is left can reach it. The words are integers, so no byte depends on the number of threads.
 
-   Two sums tell that every tetrahedron was made once: the volumes add up to the box, the deposited mass to the particles' (check). */
+   Two sums tell that every tetrahedron was made once: the volumes add up to the box, the deposited mass to the particles' (check). The
+   centres tell it too: each has a tetrahedron. */
 
 #ifndef STD_SWEEP_HEADER
 #define STD_SWEEP_HEADER
@@ -88,6 +90,25 @@ inline double sourceMemory(double const n, double const record, Cells const &c, 
     return sourceBytes( n, record, c.n[0], from ) + ( record + 4. ) * ( from ? std::max( even, double( from->most( 1 ) ) ) : even ) + 4. * double( c.count() );
 }
 
+// What is made of the tetrahedra: the averages over the cells, or the values at their centres
+struct Fields
+{
+    bool density = false, velocity = false, gradient = false;
+    bool densityGradient = false, momentum = false;  // (of the averages)
+    bool scalar = false, scalarGradient = false;     // (Input::scalars)
+    bool scalars() const { return scalar or scalarGradient; }
+    bool any() const { return density or velocity or gradient or densityGradient or momentum or scalars(); }
+};
+// ... and the eight-byte numbers to a cell that a plane in the making holds for it: fixed-point words (meshDeposit::Planes), doubles (pointRaster::Planes)
+inline int scalarNumbers(Fields const &f, int const scalars) { return scalars * ( not f.scalars() ? 0 : f.scalarGradient ? 4 : 1 ); }
+inline int wordsOf(Fields const &cells, int const scalars)
+{
+    return not cells.any() ? 0 : 1 + 3 * int( cells.velocity or cells.gradient ) + 9 * int( cells.gradient ) + 3 * int( cells.densityGradient ) + 3 * int( cells.momentum )
+                                 + scalarNumbers( cells, scalars );
+}
+inline int doublesOf(Fields const &centres, int const scalars)
+{ return not centres.any() ? 0 : ( centres.gradient ? 14 : centres.velocity ? 5 : 2 ) + scalarNumbers( centres, scalars ); }
+
 struct Input
 {
     // the particles: records of 'stride' bytes with three floats at the offset position, one at weight, and 'components' (1 .. 3) at
@@ -95,13 +116,15 @@ struct Input
     char const *first = nullptr;
     size_t n = 0, stride = 0, position = 0, velocity = 0, weight = 0;
     int components = 3;
+    size_t scalar = 0;                   // ... and 'scalars' of them at scalar, linear in between too (not of a source)
+    int scalars = 0;
     float weightOfAll = 0.f;             // (above zero: every particle's, and the records have none)
     Source const *source = nullptr;      // the particles are here, not at 'first' ...
     double sourceBytes = 0.;             // ... and the memory for those that are read
     double lo[3], length[3];             // the periodic box
     long grid[3];
     double meanDensity = 1.;             // the unit of the densities
-    bool withVelocity = true, withGradient = true;
+    Fields cells, centres;
     int threads = 1;
     size_t taskPoints = 0;               // particles to a task (0: stdSweep::taskPoints)
     size_t mostPlanes = 0;               // the planes of the grid in memory: no task of a further slab starts that would pass it (0: no limit)
@@ -112,9 +135,11 @@ struct Input
     bool onlyWay = false;                // ... unless nothing else can make the grids: it makes the largest one alone, then
 };
 
-// One row (all z) of the plane x = i at y = j, any thread: the mean density, the velocity (3 to a cell; null when not asked for) and
-// its gradient in the input's units (9: [3 a + b] = d v_a / d x_b). 'add': on top of what the row was given before
-using Row = std::function<void(long i, long j, float const *density, float const *velocity, float const *gradient, bool add)>;
+// One row (all z) of a plane, null what is not asked for: the density, the velocity (3 to a cell), its gradient in the input's
+// units (9: [3 a + b] = d v_a / d x_b) and the density's (3), the density times the velocity (3), the scalars and their gradients (as the velocity's)
+struct Rows { float const *density = nullptr, *velocity = nullptr, *gradient = nullptr, *densityGradient = nullptr, *momentum = nullptr, *scalar = nullptr, *scalarGradient = nullptr; };
+// The rows of the plane x = i at y = j, any thread. 'add': on top of what they were given before
+using Row = std::function<void(long i, long j, Rows const &cells, Rows const &centres, bool add)>;
 // tasks done, of how many (one call at a time)
 using Progress = std::function<void(size_t done, size_t of)>;
 
@@ -136,9 +161,14 @@ struct Report
 // The particles of a task, and a thread's memory for one. The same in every run, as the last digits depend on it
 constexpr size_t taskPoints = 50000;
 constexpr double taskBytes = 105e6;
-/* How many threads fit into 'left' bytes, of at most 'most'. The planes that wait: about 85 mean spacings of them when no thread
-   ever waits, 50 when the box's slabs (26 spacings) are made one after the other, at some 15% more time. Of what fits the fastest;
-   where nothing does (fits: false), the least there is. */
+// The planes in the making at once, of a grid of nx with the particles' mean spacing in cells along x: about 85 spacings of them when no
+// thread ever waits, 50 when the box's slabs (26 spacings) are made one after the other. At most the grid's, and those past the box's
+// face that the last tasks' tetrahedra reach (some 3 spacings)
+inline double wholeBox(double const nx, double const spacing) { return nx + 4. * spacing + 2.; }
+inline double planesFreely(double const nx, double const spacing) { return std::min( wholeBox( nx, spacing ), 85. * spacing + 10. ); }
+inline double planesAtLeast(double const nx, double const spacing) { return std::min( wholeBox( nx, spacing ), 50. * spacing + 12. ); }
+/* How many threads fit into 'left' bytes, of at most 'most': with fewer planes than they freely take they need some 15% more time.
+   Of what fits the fastest; where nothing does (fits: false), the least there is. */
 struct Share
 {
     int threads = 1;
@@ -150,7 +180,7 @@ struct Share
 inline Share share(double const left, double const nx, double const spacing, double const plane, int const most)
 {
     Share P;
-    double const all = std::min( nx, 85. * spacing + 10. ) * plane, least = std::min( nx, 50. * spacing + 12. ) * plane;
+    double const all = planesFreely( nx, spacing ) * plane, least = planesAtLeast( nx, spacing ) * plane;
     P.tasks = taskBytes;
     P.planes = least;
     for (int t = most; t >= 1; --t)

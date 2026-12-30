@@ -33,12 +33,12 @@ exist.
 | `LAMINA_PARTICLE_STORE_KEEP_GB` | the free space the particle store (`--particle-store`) leaves on its disk, in GB | 20 |
 | `LAMINA_CHECKPOINT`, `LAMINA_PROGRESS` | `0` writes no partition checkpoints; no progress file | on |
 | `LAMINA_CHECKPOINT_EVERY` | seconds between two partition checkpoints at least, and before the first one | 300 |
-| `LAMINA_STD_SWEEP` | standard DTFE's Exact grids of a whole periodic box in one sweep ([running.md](running.md#standard-dtfe-in-one-sweep)): `0` never, `1` also where the memory plan says it does not fit | where it fits |
-| `LAMINA_PS_SWEEP` | PS-DTFE's Exact density, velocity and velocity gradients in one sweep of the box ([running.md](running.md#phase-space-dtfe-in-one-sweep)): `0` never, `1` also where it does not fit the memory budget | where it fits |
+| `LAMINA_STD_SWEEP` | standard DTFE's grids of a whole periodic box in one sweep ([running.md](running.md#standard-dtfe-in-one-sweep)): `0` never, `1` also where the memory plan says it does not fit | where it fits |
+| `LAMINA_PS_SWEEP` | PS-DTFE's Exact grids in one sweep of the box ([running.md](running.md#phase-space-dtfe-in-one-sweep)): `0` never, `1` also where it does not fit the memory budget | where it fits |
 | `LAMINA_FLAT_PARTITION`, `LAMINA_MESH_DEPOSIT` | `0`: PS-DTFE's Exact runs tessellate with CGAL and cut every tetrahedron by itself (the same grids to float rounding, several times slower) | on |
-| `LAMINA_FLAT_PADDING` | PS-DTFE: the particles its own tessellation copies around a partition at first, in mean spacings; a partition that needs more gets more | 3, with `--flat-mesh` 4 |
+| `LAMINA_FLAT_PADDING` | PS-DTFE: the particles its own tessellation copies around a partition at first, in mean spacings; a partition that needs more gets more | 3, with `--flat-mesh` or `--sample-points` 4 |
 | `LAMINA_STACK_SWEEP` | `0`: `lamina stack --method exact` makes its slices in runs of a few each, as with `--window-runs` | on |
-| `LAMINA_STACK_PLANES`, `LAMINA_STACK_PARTITIONS` | the planes a sweep of PS-DTFE holds (a stack, a whole grid), and its partitions per axis. A grid's sweep takes at least 16 planes, 24 with the velocity's gradients | what the memory holds, about 96, or all of a small grid; about 72 particles a side, for a grid's sweep about 45 along x and 90 across |
+| `LAMINA_STACK_PLANES`, `LAMINA_STACK_PARTITIONS` | the planes a sweep of PS-DTFE holds (a stack, a whole grid), and its partitions per axis. A grid's sweep takes at least 16 planes, 24 with the velocity's gradients | what the memory holds, about 96, or all of a small grid; about 72 particles a side, for a grid's sweep about 45 along x and 90 across, with `--flat-mesh` those of the kept copies or about 84 |
 | `LAMINA_OUTPUT_WAIT` | seconds to wait for a missing output folder before the rescue copy | 300 |
 | `LAMINA_SERVE_BUDGET_GB` | composite `--serve`: the memory for the resident partitions, in GB | the auto-tuner's |
 | `OMP_NUM_THREADS` | the thread count, which the run mode keeps | the run mode's |

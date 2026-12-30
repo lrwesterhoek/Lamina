@@ -271,4 +271,29 @@ struct OutputPlanes
     }
 };
 
+// The coarse and the fast-read copies of a run that has written its files in more than one sweep: from the files
+inline void outputCopiesFromFiles(User_options const &u, int const threads)
+{
+    size_t const n = gridCopies::wantOf( u ).any() ? outputCopiesCells( u ) : 0;
+    OutputPlanes files;
+    files.plane = n * n;
+    files.planes = n;
+    for (gridCopies::Grid const &g : outputCopiesGrids( u ))
+    {
+        std::string const name = u.outputFilename + "." + g.suffix;
+        int const fd = n > 0 ? ::open( outputStagePartOf( name ).c_str(), O_RDONLY ) : -1;
+        if ( fd < 0 ) continue;                    // (one that only might have been written)
+        files.add( name, "", g.values * sizeof( Real ) );
+        files.file.back().fd = fd;
+    }
+    if ( files.file.empty() ) return;
+    files.copy( u, threads, 0. );
+    if ( files.copies )
+    {
+        files.copies->finish( [&](std::string const &suffix, size_t const p, size_t const some, void *const to) { return files.read( suffix, p, some, to ); } );
+        gridCopies::waitForGrids( std::move( files.copies ) );
+    }
+    for (OutputPlanes::File &f : files.file) { ::close( f.fd ); f.fd = -1; }
+}
+
 #endif

@@ -44,7 +44,8 @@
 #   F29 small grids of points in a halo of many streams: bit-identical, and in less time than as single points
 #   F30 the stored answers: folded waves with a scalar, with and without --ps-vertex-mass, from flat meshes
 #   F31 ... the snapshot with haloes, in them and elsewhere: from a grid run's meshes, from meshes in memory, and at the points of a grid run
-#   F32 ... an exact zoom on the meshes alone, on a halo inside the box and across the box's corner; the dispersion without a gradient too
+#   F32 ... an exact zoom on the meshes alone, on a halo inside the box and across the box's corner; the dispersion without a gradient too,
+#       and in one sweep of the window without and beside one
 #   F33 ... a box that a server splits by itself
 # Usage: tests/ps_flat_mesh_check.sh [--no-build] [--write [KEY ...]]   (needs numpy and h5py; --write: with a program that has CGAL's way)
 set -euo pipefail
@@ -115,7 +116,7 @@ def limits(name):       # (the program's numbers are 64 bits, a stored one is of
     if "density" in name and "gradient" not in name or name in ("a_den", "a_streams"):
         return "own", 1e-5, 2e-6
     return "rms", 2e-5, 1e-5
-def zoomed(name):       # (beside a gradient the dispersion of a zoom is up to 3e-2 off the brute force in a cell, another number from each compiler; alone 1e-5)
+def zoomed(name):       # (on kept tessellations and meshes the dispersion of a zoom beside a gradient is up to 3e-2 off the brute force in a cell, another number from each compiler; alone, and in one sweep, 1e-5)
     if "Disp" in name:
         return "rms", 1e-1, 5e-3
     return ("rms", 2e-2, 3e-3) if name == "a_massFluxDiv" else ("rms", 1e-4, 2e-5) if limits(name)[0] == "rms" else limits(name)
@@ -302,7 +303,7 @@ ZOOM = ["--periodic", "--mpc-unit", "1", "--grid", "64", "--exact", "--field", "
         "--ps-caustics", "--partition", "2", "2", "2"]
 def zoom(name, source, d, window, *more, options=ZOOM, env=None, fail=False):
     out = f"{work}/{name}"
-    p = subprocess.run([psbin, source, out, *options, "--tessellation-cache", d, "--grid-window", *map(str, window), *more],
+    p = subprocess.run([psbin, source, out, *options, *(["--tessellation-cache", d] if d else []), "--grid-window", *map(str, window), *more],
                        capture_output=True, text=True,
                        env=dict(os.environ, OMP_NUM_THREADS="2", LAMINA_WINDOW_LOAD_PROFILE="1", **(env or {})))
     if (p.returncode != 0) != fail:
@@ -663,13 +664,15 @@ if single:
     check("F31", all(ok for ok, _ in told31), "the stored answers, haloes and elsewhere, from a run's meshes, in memory, at a run's points: " + "; ".join([line for ok, line in told31 if not ok] or [told31[0][1]]))
     told32 = []
     for i, window in enumerate(((44, 56, 44, 56, 48, 52), (96, 104, 95, 105, 25, 35))):
-        def cells(d, *more, options=ZOOM, only=""):
-            made, _ = zoom(f"zs{i}", halo, d, window, "--ps-vertex-mass", *more, options=options)
+        def cells(d, *more, options=ZOOM, only="", env=None):
+            made, _ = zoom(f"zs{i}", halo, d, window, "--ps-vertex-mass", *more, options=options, env=env)
             n32 = len(made[".a_den"]) // 4
             return {s[1:]: np.frombuffer(b, "<f4").reshape(n32, -1) for s, b in made.items() if len(b) % (4 * n32) == 0 and not s.endswith(".json") and only in s}
         told32.append(as_stored(f"zoom {i}", cells(kept, "--face-gradient"), lambda: cells(ref, "--face-gradient"), zoomed))
         single32 = dict(options=[a for a in ZOOM if a != "gradient_a"], only="Disp")
         told32.append(as_stored(f"zoom {i} dispersion", cells(kept, **single32), lambda: cells(ref, **single32)))
+        for left32 in ("gradient_a", ""):       # (without '--partition' the window goes in one sweep)
+            told32.append(as_stored(f"zoom {i} dispersion", cells(None, options=[a for a in ZOOM[:-4] if a != left32], only="Disp", env={"LAMINA_SWEEP_ONLY": "1"}), lambda: cells(ref, **single32)))
     check("F32", all(ok for ok, _ in told32), "the stored grids of zooms: " + "; ".join(line for _, line in told32))
     def alone33():
         with setenv(LAMINA_FLAT_PARTITION="0"):

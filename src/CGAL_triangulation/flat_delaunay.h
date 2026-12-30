@@ -31,13 +31,13 @@ struct alignas(64) Cell
     uint32_t mark, spare[2];
 };
 
-// How many signs the exact predicates gave: from whole numbers of a fixed width, and from CGAL
+// How many signs the exact predicates gave: from whole numbers of a fixed width, and from longer ones
 struct Signs
 {
-    size_t own = 0, cgal = 0;
-    Signs &operator+=(Signs const &s) { own += s.own; cgal += s.cgal; return *this; }
+    size_t narrow = 0, wide = 0;
+    Signs &operator+=(Signs const &s) { narrow += s.narrow; wide += s.wide; return *this; }
     std::string line() const     // (of the whole log)
-    { return "  exact signs of the tessellations: " + std::to_string( own ) + " from whole numbers, " + std::to_string( cgal ) + " by CGAL\n"; }
+    { return "  exact signs of the tessellations: " + std::to_string( narrow ) + " from whole numbers of a fixed width, " + std::to_string( wide ) + " from longer ones\n"; }
 };
 // The exact predicates (flat_predicates.cc), on points of three doubles; 'asked' counts them
 int exactOrientation(double const *a, double const *b, double const *c, double const *d, Signs &asked);

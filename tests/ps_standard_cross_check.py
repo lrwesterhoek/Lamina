@@ -72,9 +72,9 @@ def main():
     sv = load(std_root + ".vel", GRID, 3)
     pv = load(ps_root + ".vel", GRID, 3)
     st = load(ps_root + ".streams", GRID)
-    # a cell holding a sub-sample tet's centroid deposit reads streams==1 but mixes in that
-    # tet's velocity; single-stream means one sampled stream AND no hidden-stream flag (either bit)
-    ur = load(ps_root + ".hidden_streams", GRID)
+    # the double program samples its deposit: a cell holding a sub-sample tet's centroid deposit reads streams==1 but mixes in
+    # that tet's velocity, so single-stream there means one sampled stream AND no hidden-stream flag (either bit)
+    ur = load(ps_root + ".hidden_streams", GRID) if DOUBLE else np.zeros_like(st)
 
     print(f"\n  density normalization: standard/PS mean ratio = {sd.mean()/pd.mean():.2f} "
           f"(std mean={sd.mean():.3f} ~1; PS mean={pd.mean():.4f}=N*m/L^3)")

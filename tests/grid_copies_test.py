@@ -176,6 +176,11 @@ def main():
     both("K1 DTFE's sweep with its grids in memory", STD, waves, 64, (32, 16), "--field", *two, "divergence_a", *std, LAMINA_SWEEP_WRITE=0)
     both("K1 DTFE in partitions", STD, waves, 64, (32, 16), "--field", *two, "gradient_a", *std, "--partition", 2, 2, 2, LAMINA_STD_SWEEP=0)
     both("K1 DTFE's samples, averaged and at the cells' centres", STD, waves, 64, (32, 16), "--field", "density", "velocity", "density_a", "velocity_a", "--sampled")
+    both("K1 PS-DTFE's values at the cell centres beside averages", PS, waves, 64, (32, 16), "--field", *two, "density", "gradient", *ps, LAMINA_PS_SWEEP=1)
+    said = both("K1 PS-DTFE's values at the cell centres, the averages in partitions", PS, waves, 64, (32, 16), "--field", *two, "density", "gradient", *ps,
+                LAMINA_MEM_BUDGET_GB=0.01, LAMINA_AUTO_MINN=1000)
+    check("K1 ... which they are", "the fields at the cell centres in one sweep" in said and "in partitions instead" in said, said[-3000:])
+    both("K1 PS-DTFE's values at the cell centres", PS, waves, 64, (32, 16), "--field", "density", "velocity", LAMINA_PS_SWEEP=1)
     both("K1 PS-DTFE's lattice", PS, lattice, 64, (32, 16), "--field", *two, "dispersion_a", "--exact", "--ps-elements", "lattice-linear", "--ps-caustics",
          but=("out.a_velDisp", "out.a_velDispTensor"))      # (whose last digits are not the same in every run)
 

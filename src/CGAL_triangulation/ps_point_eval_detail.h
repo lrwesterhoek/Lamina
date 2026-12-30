@@ -28,6 +28,7 @@ typedef DT::Finite_cells_iterator PSFiniteCellIterator;
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -200,6 +201,7 @@ struct Context
     size_t nPoints = 0;
     std::vector<double> pos;        // 3*nPoints, wrapped into the box when periodic (once 'wrapped': needBuckets)
     std::vector<uint32_t> curve;     // the points' numbers in their order along a curve through the box (flat meshes)
+    std::vector<std::array<double, 6>> shareBox;      // ... and the boxes of its shares (interpolatePoints_phaseSpaceFlat): lower corner, upper corner
     bool   wrapped = false;
     // points that make a grid (an image plane, a box of cells), in any order that runs along its axes: point
     // step_0[i] + step_1[j] + step_2[k] is at (at_0[i], at_1[j], at_2[k]). Looked for when the points come (installPoints)
@@ -475,7 +477,7 @@ struct FlatWork
     std::vector<uint32_t> const *list;
     std::function<void()> done;
 };
-void interpolatePoints_phaseSpaceFlat(std::vector<FlatWork> const &work, int const bucketFloor);
+void interpolatePoints_phaseSpaceFlat(std::vector<FlatWork> const &work, int const bucketFloor, int const threads = 0);     // (0: pointEvalThreads)
 #else
 void interpolatePoints_standardOwn(DT &dt, User_options &userOptions, psPointEvalDetail::OwnBox const &own);
 #endif

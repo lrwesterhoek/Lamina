@@ -82,6 +82,37 @@ def sheet(name, n=20, size=0.27):
     return clean(dict(q=q, x=x, v=v, s=s, m=m))
 
 
+def core(n=20):
+    """Gentle folds with a ball of 13 on a side of the box's middle pressed into a hot core of 5e-4 around it: next to no volume, and
+    needles from there to the particles outside, across which the velocity changes as much as in the core"""
+    rng = np.random.Generator(np.random.PCG64([5, n]))
+    q = lattice(n, jitter=0.3, rng=rng)
+    move = folds(q, 0.05)
+    x, v = q + move, 9.0 * move + 30 * bell(rng, q.shape)
+    inside = length2(q - SIDE / 2) < 13.0 ** 2
+    x = np.where(inside[:, None], SIDE / 2 + 3e-4 * bell(rng, q.shape), x)
+    return clean(dict(q=q, x=x, v=v, s=np.ones(len(q)), m=None))
+
+
+def calm(n=20):
+    """Folds with a clump of 9 across around the box's middle that moves at up to some 4000: a corner far from it is a calm single sheet"""
+    rng = np.random.Generator(np.random.PCG64([6, n]))
+    q = lattice(n, jitter=0.3, rng=rng)
+    move = folds(q, 0.06)
+    hot = length2(q - SIDE / 2) < 9.0 ** 2
+    return clean(dict(q=q, x=q + move, v=9.0 * move + np.where(hot[:, None], 1200 * bell(rng, q.shape), 0.0), s=np.ones(len(q)), m=None))
+
+
+def walls(n, size, along=0, jitter=0.0):
+    """Lattice starts moved along one axis alone, by a wave of 'size' of the box: a sheet folded into flat walls, whose fields change along
+    that axis alone where nothing is jittered (_ps_moments_ref.along_x)"""
+    q = lattice(n, jitter=jitter, rng=np.random.Generator(np.random.PCG64([9, n])))
+    move = np.zeros_like(q)
+    move[:, along] = SIDE * size * wave(q[:, along])
+    v = np.array([250.0, -120.0, 60.0]) + move[:, [along]] * np.array([9.0, 4.5, -3.0])
+    return clean(dict(q=q, x=q + move, v=v, s=np.ones(len(q)), m=None))
+
+
 # ---------------------------------------------------------------- standard DTFE's: no starts
 def points(name, n=None):
     """'poisson': points thrown at random, of unequal mass. 'clumps': three in four of them in dense clumps in an almost empty box.

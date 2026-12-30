@@ -79,6 +79,8 @@ echo ">> run 1: uniform box, --ps-vertex-mass"
 run "${TMP}/pvm_uni_vm" "${SNAP_UNI}" --ps-vertex-mass
 echo ">> run 2: pancake, --ps-vertex-mass"
 run "${TMP}/pvm_pan_vm" "${SNAP_PAN}" --ps-vertex-mass
+echo ">> run 2, in partitions: the fields with and without '_a' from one tessellation"
+run "${TMP}/pvm_pan_part" "${SNAP_PAN}" --ps-vertex-mass --partition 1 1 1
 echo ">> run 3: single-stream pancake, true ICs, default masses"
 run "${TMP}/pvm_lin_true" "${SNAP_LIN}"
 echo ">> run 4: single-stream pancake, perturbed ICs, default masses (the bias)"
@@ -116,11 +118,11 @@ for root, tag in (("pvm_uni_vm", "uniform"), ("pvm_pan_vm", "pancake")):
           f"mean rho/rho_bar = {d.mean():.6f}")
 
 # ---------- (B) degree-pass idempotency across the shared u/a triangulation ----------
-du = load(f"{tmp}/pvm_pan_vm", ".den")
-da = load(f"{tmp}/pvm_pan_vm", ".a_den")
+du = load(f"{tmp}/pvm_pan_part", ".den")
+da = load(f"{tmp}/pvm_pan_part", ".a_den")
 check("B a-pass mass conserved too", abs(da.mean() - 1.0) < 1e-4,
       f"mean = {da.mean():.6f} (a non-reset degree pass would double every degree -> halve it)")
-# (in an exact run '.den' is the same average)
+# (in an exact run in partitions '.den' is the same average)
 check("B .den == .a_den", np.array_equal(du, da),
       "both passes recount degrees on the SHARED dt; any leak between them breaks this")
 

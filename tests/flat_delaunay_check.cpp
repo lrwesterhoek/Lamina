@@ -6,8 +6,10 @@
 //      their pairs
 //   T2 its links: each one's partner leads back over the same three vertices
 //   T3 a sphere's bound holds the cell's four points, and within() speaks of no sphere that leaves the box
-//   T4 the exact sign of an in-sphere test, where the kernel forms it itself, against CGAL's: lattices, points all but on one sphere,
-//      numbers of the full width, and ties undone by less than such a number holds
+//   T4 the exact signs, the in-sphere test's and the orientation's in space and in the plane, against CGAL's: lattices, points all but
+//      on one sphere, numbers of the full width, ties undone by less than such a number holds, some of the points far around the
+//      others, numbers of single precision from 1e-38 to 1e38, doubles of any size, boxes whose sides differ by up to 2^140 (ties,
+//      which CGAL's perturbation answers), equal points
 //   S1 the sweep's tetrahedra close up: every face of the periodic box belongs to two of them, their spheres are free of particles;
 //      evenly spread and crowded particles, a lattice, particles at one place, an empty box but for a slab; 1 and 2 threads give the same
 //   S2 beside a bin that holds many times a task's particles its searches look at few of them
@@ -32,6 +34,7 @@
 
 #include "flat_delaunay.h"
 #include "std_sweep.h"
+#include "whole_numbers.h"
 
 typedef CGAL::Exact_predicates_inexact_constructions_kernel K;
 typedef CGAL::Triangulation_data_structure_3<CGAL::Triangulation_vertex_base_with_info_3<uint32_t, K>, CGAL::Delaunay_triangulation_cell_base_3<K>> Tds;
@@ -289,15 +292,21 @@ static void tessellations()
     }
 }
 
+// (its in-sphere test with the ties perturbed is for its heirs)
+struct Perturbed : Reference { using Reference::side_of_oriented_sphere; };
 static void signs()
 {
-    char const *const what[4] = { "lattice points", "points all but on a sphere", "numbers of the full width", "a box's corners, one moved by next to nothing" };
+    int const KINDS = 9;
+    char const *const what[KINDS] = { "lattice points", "points all but on a sphere", "numbers of the full width", "a box's corners, one moved by next to nothing",
+                                      "points with some of them far away", "numbers of single precision, 1e-38 to 1e38", "doubles of any size", "corners of a box, its sides 2^-70 to 2^70", "equal points" };
     int const corner[5] = { 1, 2, 4, 7, 0 };
-    size_t asked[4] = { 0, 0, 0, 0 }, wrong[4] = { 0, 0, 0, 0 };
-    flatDelaunay::Signs signs[4];
-    for (int k = 0; k < 400000; ++k)
+    size_t asked[KINDS] = {}, wrong[KINDS] = {}, ties[KINDS] = {}, turned[KINDS] = {}, flats[KINDS] = {};
+    flatDelaunay::Signs signs[KINDS];
+    Perturbed const cgal;
+    auto const size = [](int const from, int const to) { return std::ldexp( 1., from + int( uniform() * ( to - from + 1 ) ) ); };
+    for (int k = 0; k < 900000; ++k)
     {
-        int const kind = k % 4, moved = int( 3. * uniform() );
+        int const kind = k % KINDS, moved = int( 3. * uniform() );
         double p[5][3], centre[3], r = 0.;
         double const h = 0.4505 * std::pow( 10., 6. * uniform() - 3. );
         for (double &c : centre) { c = normal(); r += c * c; }
@@ -310,15 +319,45 @@ static void signs()
                         : kind == 3 ? ( corner[i] >> d & 1 ? h : i == moved && d != i ? h * std::ldexp( uniform() - 0.5, -50 - int( 50. * uniform() ) ) : 0. )
                         : i == 4    ? 0.
                         : kind == 1 ? centre[d] + u[d] * std::sqrt( r / s )
-                                    : ( u[d] < 0. ? -1. : 1. ) * ( 1. - ( k & 64 ? 0. : std::ldexp( std::floor( 4. * uniform() ), -52 ) ) );
+                        : kind == 2 ? ( u[d] < 0. ? -1. : 1. ) * ( 1. - ( k & 64 ? 0. : std::ldexp( std::floor( 4. * uniform() ), -52 ) ) )
+                        : kind == 4 ? ( uniform() < 0.3 ? 1e3 * h : 1. ) * u[d]
+                        : kind == 5 ? double( float( u[d] * size( -128, 124 ) ) )
+                        : kind == 6 ? u[d] * size( -1060, 1000 )
+                                    : 0.;
+        }
+        if ( kind == 7 )                                 // (five of the eight corners)
+        {
+            double const side[3] = { ( 1. + uniform() ) * size( -70, 69 ), ( 1. + uniform() ) * size( -70, 69 ), ( 1. + uniform() ) * size( -70, 69 ) };
+            int order[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+            std::shuffle( order, order + 8, rng );
+            for (int i = 0; i < 5; ++i) for (int d = 0; d < 3; ++d) p[i][d] = order[i] >> d & 1 ? side[d] : -side[d];
+        }
+        if ( kind == 8 )
+        {
+            for (int i = 0; i < 5; ++i) for (int d = 0; d < 3; ++d) p[i][d] = normal() * size( -40, 40 );
+            std::copy_n( p[k / KINDS % 4], 3, p[4] );
         }
         auto const at = [&](int const i) { return K::Point_3( p[i][0], p[i][1], p[i][2] ); };
-        int const want = int( CGAL::side_of_oriented_sphere( at( 0 ), at( 1 ), at( 2 ), at( 3 ), at( 4 ) ) );
-        // (a tie is the perturbation's to answer, which T1 looks at)
-        if ( want != 0 ) { ++asked[kind]; wrong[kind] += flatDelaunay::exactInSphere( p[0], p[1], p[2], p[3], p[4], signs[kind] ) != want; }
+        int const turn = int( CGAL::orientation( at( 0 ), at( 1 ), at( 2 ), at( 3 ) ) );
+        turned[kind] += flatDelaunay::exactOrientation( p[0], p[1], p[2], p[3], signs[kind] ) != turn;
+        auto const in = [&](int const i) { return K::Point_2( p[i][0], p[i][1] ); };
+        turned[kind] += wholeNumbers::orientation( p[0], p[1], p[2] ) != int( CGAL::orientation( in( 0 ), in( 1 ), in( 2 ) ) );
+        flats[kind] += turn == 0;
+        if ( turn < 0 ) for (int d = 0; d < 3; ++d) std::swap( p[0][d], p[1][d] );
+        int const side = int( CGAL::side_of_oriented_sphere( at( 0 ), at( 1 ), at( 2 ), at( 3 ), at( 4 ) ) );
+        if ( side == 0 && turn == 0 ) continue;          // (all on one circle: no cell of a tessellation)
+        ++asked[kind];
+        ties[kind] += side == 0;
+        bool equal = false;                              // (some of the lattice's too)
+        for (int i = 0; i < 4; ++i) equal = equal || std::equal( p[4], p[4] + 3, p[i] );
+        int const want = side != 0 || equal ? side : int( cgal.side_of_oriented_sphere( at( 0 ), at( 1 ), at( 2 ), at( 3 ), at( 4 ), true ) );
+        wrong[kind] += flatDelaunay::exactInSphere( p[0], p[1], p[2], p[3], p[4], signs[kind] ) != want;
     }
-    for (int kind = 0; kind < 4; ++kind)
-        check( asked[kind] > 5000 && wrong[kind] == 0 && signs[kind].own + signs[kind].cgal >= asked[kind], std::string( "T4 the signs of " ) + what[kind] + " (" + std::to_string( asked[kind] ) + ", " + std::to_string( signs[kind].cgal ) + " by CGAL)" );
+    for (int kind = 0; kind < KINDS; ++kind)
+    {
+        check( asked[kind] > 5000 && wrong[kind] == 0, std::string( "T4 the signs of " ) + what[kind] + " (" + std::to_string( asked[kind] ) + ", " + std::to_string( ties[kind] ) + " of them ties)" );
+        check( turned[kind] == 0, "T4 ... and their orientations (" + std::to_string( flats[kind] ) + " flat; " + std::to_string( signs[kind].wide ) + " signs from longer numbers)" );
+    }
 }
 
 // THE SWEEP, its deposit a stand-in that keeps the meshes
@@ -356,6 +395,7 @@ static stdSweep::Report sweep(std::string const &name, Points x, bool const doub
     for (int d = 0; d < 3; ++d) { in.lo[d] = 0.; in.length[d] = side; in.grid[d] = grid; }
     in.meanDensity = double( n ) / ( side * side * side );
     in.taskPoints = 1500;
+    in.cells.density = in.cells.velocity = in.cells.gradient = true;
     // a vertex by its place in the box, in steps of 2^-30 of it (grid cells are its units: the deposit's places, less GENERIC)
     auto const place = [&](double const *const p)
     {
@@ -372,7 +412,7 @@ static stdSweep::Report sweep(std::string const &name, Points x, bool const doub
         taken.clear();
         stdSweep::Report R;
         std::string why;
-        bool const ok = stdSweep::run( in, [](long, long, float const *, float const *, float const *, bool) {}, nullptr, R, why );
+        bool const ok = stdSweep::run( in, [](long, long, stdSweep::Rows const &, stdSweep::Rows const &, bool) {}, nullptr, R, why );
         check( ok && taken.size() > 3, "S1 " + name + ", " + std::to_string( threads ) + " thread(s): " + std::to_string( taken.size() ) + " tasks, "
                + std::to_string( double( R.points ) / double( n ) ).substr( 0, 4 ) + " times the particles tessellated " + why );
         made = 0;

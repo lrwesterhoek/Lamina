@@ -30,10 +30,29 @@ struct StdSweepPlan
 // The grids that the run writes, whole
 static double stdGridBytes(User_options const &u)
 {
-    Field const &a = u.aField;
-    double const values = double( a.density ) + 3. * double( a.velocity ) + 9. * double( a.velocity_gradient ) + double( a.velocity_divergence )
-                          + 5. * double( a.velocity_shear ) + 3. * double( a.velocity_vorticity ) + double( noScalarComp ) * double( a.scalar );
+    double values = 0.;
+    for (Field const &f : { u.aField, u.uField })
+        values += double( f.density ) + 3. * double( f.velocity ) + 9. * double( f.velocity_gradient ) + double( f.velocity_divergence )
+                  + 5. * double( f.velocity_shear ) + 3. * double( f.velocity_vorticity ) + double( noScalarComp ) * ( double( f.scalar ) + 3. * double( f.scalar_gradient ) )
+                  + 3. * ( double( f.density_gradient ) + double( f.momentum ) );
     return values * sizeof( Real ) * double( u.gridSize[0] ) * double( u.gridSize[1] ) * double( u.gridSize[2] );
+}
+// Without a velocity up to three scalars go in its place, and need no pass of their own
+static bool stdScalarsAsVelocity(User_options &u) { return noScalarComp <= 3 and not u.aField.selectedVelocity() and not u.uField.selectedVelocity(); }
+// What the sweep makes for the run's averages, or for its values at the centres
+static stdSweep::Fields stdSweepFields(User_options &u, bool const average)
+{
+    Field &f = average ? u.aField : u.uField;
+    bool const instead = stdScalarsAsVelocity( u );
+    stdSweep::Fields s;
+    s.density = f.density;
+    s.gradient = f.velocity_gradient or f.selectedVelocityDerivatives() or ( instead and f.scalar_gradient );
+    s.velocity = f.velocity or s.gradient or ( instead and f.scalar );
+    s.densityGradient = f.density_gradient;
+    s.momentum = f.momentum;
+    s.scalar = f.scalar and not instead;
+    s.scalarGradient = f.scalar_gradient and not instead;
+    return s;
 }
 // The box in the cells by which the sweep finds its n particles
 static stdSweep::Cells stdSweepCells(User_options const &u, size_t const n)
@@ -50,11 +69,9 @@ static stdSweep::Cells stdSweepCells(User_options const &u, size_t const n)
 static StdSweepPlan stdSweepPlan(User_options &u, size_t const n, size_t const record)
 {
     StdSweepPlan P;
-    Field &a = u.aField;
     int const most = dtfeParallelThreads( u );
     P.budget = autoTuneBudget( autoTunePhysicalRAM(), P.why );
     double const plane = double( u.gridSize[1] ) * double( u.gridSize[2] );
-    bool const gradient = a.velocity_gradient or a.selectedVelocityDerivatives();
     StdParticleStore const *const store = record > 0 ? u.stdParticleStore.get() : nullptr;
     P.particles = record > 0 ? stdSweep::sourceMemory( double( n ), double( record ), stdSweepCells( u, n ), store and not store->start.empty() ? store : nullptr )
                              : double( n ) * ( sizeof( Particle_data ) + 5. );   // (and their bins)
@@ -62,13 +79,13 @@ static StdSweepPlan stdSweepPlan(User_options &u, size_t const n, size_t const r
     double side[3];                       // the box, and the particles' mean spacing in cells along x
     for (int d = 0; d < 3; ++d) side[d] = double( u.boxCoordinates.coords[2*d+1] ) - double( u.boxCoordinates.coords[2*d] );
     double const spacing = double( u.gridSize[0] ) * std::cbrt( side[1] / side[0] * ( side[2] / side[0] ) / double( std::max<size_t>( n, 1 ) ) );
-    P.plane = plane * 8. * ( gradient ? 13. : a.velocity or a.scalar ? 4. : 1. );
+    P.plane = plane * 8. * double( stdSweep::wordsOf( stdSweepFields( u, true ), noScalarComp ) + stdSweep::doublesOf( stdSweepFields( u, false ), noScalarComp ) );
     stdSweep::Share const s = stdSweep::share( P.budget - P.particles - P.grids, double( u.gridSize[0] ), spacing, P.plane, most );
     P.threads = s.threads; P.tasks = s.tasks; P.planes = s.planes; P.speed = s.speed;
     if ( not s.fits and Env::integer( "LAMINA_STD_SWEEP", -1 ) == 1 )
     {
         P.threads = most; P.tasks = stdSweep::taskBytes * double( most );
-        P.planes = std::min( double( u.gridSize[0] ), 85. * spacing + 10. ) * P.plane;
+        P.planes = stdSweep::planesFreely( double( u.gridSize[0] ), spacing ) * P.plane;
     }
     if ( outputPlanesWanted( u ) ) P.copies = outputCopiesRoom( u, P.threads, P.budget - P.peak() );
     return P;
@@ -119,11 +136,10 @@ static bool stdSweepFits(User_options &u, size_t const n, std::string &why)
 }
 
 // The sweep: true when the run's grids are made; false, with 'why' and the particles as they were, when it does not take them
-static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities *aQuantities, std::string &why)
+static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities *uQuantities, Quantities *aQuantities, std::string &why)
 {
     User_options &o = state.options;
-    Field &want = userOptions.aField;
-    bool const gradient = want.velocity_gradient or want.selectedVelocityDerivatives(), scalar = want.scalar;
+    bool const scalars = userOptions.aField.selectedScalar() or userOptions.uField.selectedScalar(), instead = stdScalarsAsVelocity( userOptions );
     vector<Particle_data> &p = state.particles;
     MESSAGE::Message message( userOptions.verboseLevel );
     StdParticleStore const *const store = userOptions.stdParticleStore.get();       // (the particles are there, not in the list)
@@ -131,7 +147,8 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     StdSweepPlan const plan = stdSweepPlan( userOptions, N );
     runProgressSetPredicted( plan.peak() );
     message << "\n" << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " the whole box in one sweep along x" << ( store ? ", its particles from the disk" : "" )
-            << " on " << plan.threads << " thread(s), exact averages and face gradients from the tetrahedra's shared faces; about "
+            << " on " << plan.threads << " thread(s), " << ( userOptions.aField.selected() ? "exact averages and face gradients from the tetrahedra's shared faces" : "" )
+            << ( userOptions.aField.selected() and userOptions.uField.selected() ? ", and " : "" ) << ( userOptions.uField.selected() ? "the values at the cell centres" : "" ) << "; about "
             << std::round( 10. * plan.peak() / gb::kMemory ) / 10. << " GB at the peak (LAMINA_STD_SWEEP=0: in partitions).\n" << MESSAGE::Flush;
 
     stdSweep::Input in;
@@ -142,9 +159,10 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     in.stride = sizeof( Particle_data );
     in.position = size_t( reinterpret_cast<char const*>( &probe.pos[0] ) - base );
     in.weight = size_t( reinterpret_cast<char const*>( &probe.weight() ) - base );
-    if ( scalar ) { in.velocity = size_t( reinterpret_cast<char const*>( &probe.scalar( 0 ) ) - base ); in.components = int( std::min<size_t>( 3, noScalarComp ) ); }
-    else
-    in.velocity = size_t( reinterpret_cast<char const*>( &probe.velocity( 0 ) ) - base );
+    size_t const scalarAt = size_t( reinterpret_cast<char const*>( &probe.scalar( 0 ) ) - base );
+    if ( scalars and instead ) { in.velocity = scalarAt; in.components = int( noScalarComp ); }
+    else in.velocity = size_t( reinterpret_cast<char const*>( &probe.velocity( 0 ) ) - base );
+    if ( scalars and not instead ) { in.scalar = scalarAt; in.scalars = int( noScalarComp ); }
     if ( store )
     {
         in.source = store;
@@ -165,8 +183,8 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
         in.grid[d] = long( o.gridSize[size_t(d)] );
     }
     in.meanDensity = o.rhoBar();
-    in.withVelocity = want.velocity or gradient or scalar;
-    in.withGradient = gradient;
+    in.cells = stdSweepFields( userOptions, true );
+    in.centres = stdSweepFields( userOptions, false );
     in.threads = plan.threads;
     if ( Env::integer( "LAMINA_STD_SWEEP", -1 ) != 1 )     // (what the budget leaves; the plan's own at least)
     {
@@ -179,24 +197,30 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     in.taskPoints = usual;
 
     // the rows go straight into the output files, a plane at a time, or into the run's grids
-    Quantities &q = *aQuantities;
     bool const direct = outputPlanesWanted( userOptions );
     long const ny = in.grid[1], nz = in.grid[2];
     size_t const plane = size_t( ny ) * size_t( nz );
     OutputPlanes files;
     files.plane = plane;
     files.planes = size_t( in.grid[0] );
-    enum { K_DEN, K_VEL, K_GRAD, K_DIV, K_SHR, K_VORT, K_SCAL, KINDS };
-    size_t const parts[KINDS] = { 1, 3, noGradComp, 1, noShearComp, noVortComp, noScalarComp };
-    bool const wants[KINDS] = { want.density, want.velocity, want.velocity_gradient, want.velocity_divergence, want.velocity_shear, want.velocity_vorticity, scalar };
-    char const *const names[KINDS][2] = { { ".a_den", "volume averaged density" }, { ".a_vel", "volume averaged velocity" },
-        { ".a_velGrad", "volume averaged velocity gradient" }, { ".a_velDiv", "volume averaged velocity divergence" },
-        { ".a_velShear", "volume averaged velocity shear" }, { ".a_velVort", "volume averaged velocity vorticity" }, { ".a_scalar", "volume averaged scalar" } };   // (writeOutputData's)
-    size_t fileOf[KINDS] = {};
+    enum Kind { DENSITY, VELOCITY, GRADIENT, DIVERGENCE, SHEAR, VORTICITY, SCALAR, SCALAR_GRADIENT, MOMENTUM, DENSITY_GRADIENT };
+    struct Grid { Kind kind; bool average; size_t parts; Real *values; };
+    std::vector<Grid> grids;
+    for (int k = DENSITY; k <= DENSITY_GRADIENT; ++k)
+        for (bool const average : { false, true })
+        {
+            Field const &f = average ? userOptions.aField : userOptions.uField;
+            bool const wants[] = { f.density, f.velocity, f.velocity_gradient, f.velocity_divergence, f.velocity_shear, f.velocity_vorticity, f.scalar, f.scalar_gradient, f.momentum, f.density_gradient };
+            size_t const parts[] = { 1, noVelComp, noGradComp, 1, noShearComp, noVortComp, noScalarComp, noScalarGradComp, NO_DIM, NO_DIM };
+            char const *const names[][2] = { { "den", "density" }, { "vel", "velocity" }, { "velGrad", "velocity gradient" }, { "velDiv", "velocity divergence" },
+                                             { "velShear", "velocity shear" }, { "velVort", "velocity vorticity" }, { "scalar", "scalar" }, { "scalarGrad", "scalar gradient" },
+                                             { "momentum", "momentum (rho/rho_bar) v" }, { "denGrad", "gradient of the density rho/rho_bar" } };   // (writeOutputData's)
+            if ( not wants[k] ) continue;
+            grids.push_back( Grid{ Kind( k ), average, parts[k], nullptr } );
+            files.add( userOptions.outputFilename + ( average ? ".a_" : "." ) + names[k][0], std::string( average ? "volume averaged " : "" ) + names[k][1], parts[k] * sizeof( Real ) );
+        }
     if ( direct )
     {
-        for (int k = 0; k < KINDS; ++k)
-            if ( wants[k] ) { fileOf[k] = files.file.size(); files.add( userOptions.outputFilename + names[k][0], names[k][1], parts[k] * sizeof( Real ) ); }
         if ( not files.open() ) throwError( "The output files '", userOptions.outputFilename, ".*' could not be opened for writing: ", std::strerror( errno ), "." );
         files.copy( userOptions, plan.threads, plan.copies );
         if ( files.copies and in.taskBytes > 0. )              // (they can be made from the files as well)
@@ -205,58 +229,72 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     else
     {
         double const peakBefore = runProgressPeak();
-        q.reserveMemory( &( o.gridSize[0] ), want );
+        if ( userOptions.aField.selected() ) aQuantities->reserveMemory( &( o.gridSize[0] ), userOptions.aField );
+        if ( userOptions.uField.selected() ) uQuantities->reserveMemory( &( o.gridSize[0] ), userOptions.uField );
         runProgressNoteStartPeak( peakBefore );
-    }
-    auto const grid = [&](int const k) -> Real*      // the grid of field k
-    {
-        switch ( k )
+        for (Grid &g : grids)
         {
-            case K_DEN: return q.density.data();
-            case K_VEL: return reinterpret_cast<Real*>( q.velocity.data() );
-            case K_GRAD: return reinterpret_cast<Real*>( q.velocity_gradient.data() );
-            case K_DIV: return q.velocity_divergence.data();
-            case K_SHR: return reinterpret_cast<Real*>( q.velocity_shear.data() );
-            case K_VORT: return reinterpret_cast<Real*>( q.velocity_vorticity.data() );
-            default: return reinterpret_cast<Real*>( q.scalar.data() );
+            Quantities &q = g.average ? *aQuantities : *uQuantities;
+            switch ( g.kind )
+            {
+                case DENSITY: g.values = q.density.data(); break;
+                case VELOCITY: g.values = reinterpret_cast<Real*>( q.velocity.data() ); break;
+                case GRADIENT: g.values = reinterpret_cast<Real*>( q.velocity_gradient.data() ); break;
+                case DIVERGENCE: g.values = q.velocity_divergence.data(); break;
+                case SHEAR: g.values = reinterpret_cast<Real*>( q.velocity_shear.data() ); break;
+                case VORTICITY: g.values = reinterpret_cast<Real*>( q.velocity_vorticity.data() ); break;
+                case SCALAR: g.values = reinterpret_cast<Real*>( q.scalar.data() ); break;
+                case SCALAR_GRADIENT: g.values = reinterpret_cast<Real*>( q.scalar_gradient.data() ); break;
+                case MOMENTUM: g.values = reinterpret_cast<Real*>( q.momentum.data() ); break;
+                case DENSITY_GRADIENT: g.values = reinterpret_cast<Real*>( q.density_gradient.data() ); break;
+            }
         }
-    };
+    }
     std::atomic<long> planesDone{ 0 };
-    // a thread's plane in the making: one row after the other, z fastest
-    stdSweep::Row const row = [&](long const i, long const j, float const *const density, float const *const velocity, float const *const grad, bool const add)
+    // a thread's rows of a plane, one after the other (z fastest): some at a time, or many threads' whole planes would add up
+    long const together = std::max( 1L, 65536 / nz );
+    stdSweep::Row const row = [&](long const i, long const j, stdSweep::Rows const &cells, stdSweep::Rows const &centres, bool const add)
     {
-        static thread_local std::vector<float> buffer[KINDS];
-        size_t const n = size_t( nz ), at = size_t( j ) * n;
-        for (int k = 0; k < KINDS; ++k)
+        static thread_local std::vector<std::vector<float>> buffer;
+        buffer.resize( std::max( buffer.size(), grids.size() ) );
+        size_t const n = size_t( nz ), at = size_t( j % together ) * n;
+        for (size_t k = 0; k < grids.size(); ++k)
         {
-            if ( not wants[k] ) continue;
-            size_t const c = parts[k];
-            buffer[k].resize( plane * c );
+            Grid const &g = grids[k];
+            stdSweep::Rows const &from = g.average ? cells : centres;
+            size_t const c = g.parts;
+            buffer[k].resize( size_t( together ) * n * c );
             float *const to = buffer[k].data() + at * c;
-            if ( k == K_DEN ) std::copy( density, density + n, to );
-            else if ( k == K_VEL ) std::copy( velocity, velocity + 3 * n, to );
-            else if ( k == K_SCAL ) for (size_t z = 0; z < n; ++z) for (size_t d = 0; d < c; ++d) to[c * z + d] = velocity[3 * z + d];
-            else if ( k == K_GRAD ) std::copy( grad, grad + 9 * n, to );
+            if ( g.kind == DENSITY ) std::copy( from.density, from.density + n, to );
+            else if ( g.kind == VELOCITY ) std::copy( from.velocity, from.velocity + 3 * n, to );
+            else if ( g.kind == SCALAR and instead ) for (size_t z = 0; z < n; ++z) for (size_t d = 0; d < c; ++d) to[c * z + d] = from.velocity[3 * z + d];
+            else if ( g.kind == SCALAR ) std::copy( from.scalar, from.scalar + c * n, to );
+            else if ( g.kind == SCALAR_GRADIENT and instead ) for (size_t z = 0; z < n; ++z) for (size_t d = 0; d < c; ++d) to[c * z + d] = from.gradient[9 * z + d];
+            else if ( g.kind == SCALAR_GRADIENT ) std::copy( from.scalarGradient, from.scalarGradient + c * n, to );
+            else if ( g.kind == GRADIENT ) std::copy( from.gradient, from.gradient + 9 * n, to );
+            else if ( g.kind == MOMENTUM ) std::copy( from.momentum, from.momentum + 3 * n, to );
+            else if ( g.kind == DENSITY_GRADIENT ) std::copy( from.densityGradient, from.densityGradient + 3 * n, to );
             else
                 for (size_t z = 0; z < n; ++z)
                 {
-                    Pvector<Real, noGradComp> g;
-                    for (size_t d = 0; d < noGradComp; ++d) g[d] = Real( grad[noGradComp * z + d] );
-                    if ( k == K_DIV ) to[z] = float( velocityDivergence( g ) );
-                    else if ( k == K_SHR ) { auto const s = velocityShear( g ); for (size_t d = 0; d < c; ++d) to[c * z + d] = float( s[d] ); }
-                    else { auto const w = velocityVorticity( g ); for (size_t d = 0; d < c; ++d) to[c * z + d] = float( w[d] ); }
+                    Pvector<Real, noGradComp> v;
+                    for (size_t d = 0; d < noGradComp; ++d) v[d] = Real( from.gradient[noGradComp * z + d] );
+                    if ( g.kind == DIVERGENCE ) to[z] = float( velocityDivergence( v ) );
+                    else if ( g.kind == SHEAR ) { auto const s = velocityShear( v ); for (size_t d = 0; d < c; ++d) to[c * z + d] = float( s[d] ); }
+                    else { auto const w = velocityVorticity( v ); for (size_t d = 0; d < c; ++d) to[c * z + d] = float( w[d] ); }
                 }
-            if ( j + 1 < ny ) continue;
+            if ( j + 1 < ny and ( j + 1 ) % together != 0 ) continue;
             float const *const all = buffer[k].data();
+            size_t const first = size_t( j ) * n - at, some = at + n;
             if ( direct )
             {
-                if ( add ) files.addTo( fileOf[k], size_t( i ), 0, plane, all );
-                else files.write( fileOf[k], size_t( i ), 0, plane, all );
+                if ( add ) files.addTo( k, size_t( i ), first, some, all );
+                else files.write( k, size_t( i ), first, some, all );
                 if ( files.failed ) throw std::runtime_error( "an output file could not be written" );   // (no use in going on)
                 continue;
             }
-            Real *const g = grid( k ) + size_t( i ) * plane * c;
-            for (size_t z = 0; z < plane * c; ++z) g[z] = add ? Real( g[z] + all[z] ) : Real( all[z] );
+            Real *const values = g.values + ( size_t( i ) * plane + first ) * c;
+            for (size_t z = 0; z < some * c; ++z) values[z] = add ? Real( values[z] + all[z] ) : Real( all[z] );
         }
         if ( j + 1 == ny ) sweepOnly::planesOut( ++planesDone );
     };
@@ -295,12 +333,13 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     {
         MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) ) << "\nThe sweep does not take this run (" << why << "): the partitioned way instead.\n" << MESSAGE::Flush;
         shortSplitSaid = false;            // (the split and the memory are others)
-        q = Quantities();
+        *aQuantities = Quantities();
+        *uQuantities = Quantities();
         files.stopOnError();
         return false;
     }
     engineNote::tessellation( "flat Delaunay" );
-    engineNote::deposit( "shared faces" );
+    engineNote::deposit( userOptions.aField.selected() ? "shared faces" : "cell centres" );
     PhaseTotals::add( "sweep: tessellation", R.delaunaySec );
     PhaseTotals::add( "sweep: particles and their certificate", R.selectSec + R.certifySec );
     PhaseTotals::add( "sweep: vertex densities", R.densitySec );

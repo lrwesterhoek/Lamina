@@ -545,13 +545,13 @@ point_raster.deps             = CGAL_triangulation/point_raster.cc CGAL_triangul
 # the annihilation signal's sums over pairs of streams (no CGAL)
 pair_sums.deps                = CGAL_triangulation/pair_sums.cc CGAL_triangulation/pair_sums.h CGAL_triangulation/exact_proj.h
 # standard DTFE in one sweep
-std_sweep.deps                = CGAL_triangulation/std_sweep.cc CGAL_triangulation/std_sweep.h CGAL_triangulation/mesh_deposit.h CGAL_triangulation/flat_delaunay.h gb_units.h thread_count.h
+std_sweep.deps                = CGAL_triangulation/std_sweep.cc CGAL_triangulation/std_sweep.h CGAL_triangulation/mesh_deposit.h CGAL_triangulation/point_raster.h CGAL_triangulation/flat_delaunay.h gb_units.h sweep_only.h env_knobs.h message.h thread_count.h
 # the flat Delaunay tessellation, and its exact predicates
 flat_delaunay.deps            = CGAL_triangulation/flat_delaunay.cc CGAL_triangulation/flat_delaunay.h CGAL_triangulation/flat_vectors.h
-flat_predicates.deps          = CGAL_triangulation/flat_predicates.cc CGAL_triangulation/flat_delaunay.h
+flat_predicates.deps          = CGAL_triangulation/flat_predicates.cc CGAL_triangulation/flat_delaunay.h CGAL_triangulation/whole_numbers.h
 ps_point_eval.deps            = CGAL_triangulation/ps_point_eval.cc CGAL_triangulation/ps_point_eval_detail.h CGAL_triangulation/ps_point_flat.h $(TRIANG_HEADERS)
 ps_serve.deps                 = CGAL_triangulation/ps_serve.cc CGAL_triangulation/ps_point_eval_detail.h CGAL_triangulation/ps_point_flat.h $(TRIANG_HEADERS)
-ps_mean_streams.deps          = CGAL_triangulation/ps_mean_streams.cc $(TRIANG_HEADERS)
+ps_mean_streams.deps          = CGAL_triangulation/ps_mean_streams.cc CGAL_triangulation/flat_delaunay.h ps_point_eval.h define.h particle_data.h Pvector.h
 # '--ps-elements smooth': the smooth sheet through the particles (it includes lamina's batched Fourier transform)
 smooth_sheet.deps             = smooth_sheet.cc smooth_sheet.h env_knobs.h analysis/base/batch_fft.cc analysis/base/batch_fft.h
 
@@ -576,7 +576,7 @@ $(foreach n,DTFE triangulation main $(PROGRAM_TAIL),$(eval $(call cxx_rule,$(OBJ
 $(foreach n,DTFE triangulation scratch_alloc_stub $(CC_STEMS) auto_tune input_output $(TRIANG_STEMS),$(eval $(call cxx_rule,$(OBJ_DIR)/$(n)_l,$(n),COMPILE_FLAGS)))
 
 # the shared-face kernel may fuse its products (its sums are checked against the exact values, not against their bits); so may the
-# flat tessellation, whose every doubtful sign goes to flat_predicates (which keeps CGAL's flags)
+# flat tessellation, whose every doubtful sign goes to flat_predicates (whose own bounds are of products rounded one by one)
 FAST_FLOAT = -ffp-contract=fast -fno-rounding-math -fno-math-errno
 # (Windows keeps the stack to 16 bytes and gcc still spills 32-byte registers there with aligned moves: 16-byte ones instead)
 FAST_FLOAT += $(if $(filter windows,$(PLATFORM)),-mno-avx)
@@ -648,7 +648,7 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) Ma
 LAMINA_OBJ_DIR = ./o_lamina
 LAMINA_NAMES = lamina_main cli run_times voids extrema spectral smooth3d spectrum3d catalogue_io grid_input json_impl util fieldset pointstack tool_coarse copy_kernels bricks tool_bricks disk_plan run_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate watershed tool_basins tool_voidtree void_tables void_bodies void_scene void_shapes slice_marks void_targets phase_line tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice work_turns disk_speed grid_reads cube_bytes field_values gauss3d running_loads cube_cache cache_memory whole_loads grid_planes derivative_planes smoothed_cube coarse_preview vector_field explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton tool_skeleton_mesh scene3d presets3d tool_view3d tess_cache tool_explore preset_tables preset_needs tool_tables tool_dmo tool_box_set box_set_pairs set_model expansion growth_match dmo_files dmo_pm pm_force batch_fft derived_cube line_sums half_smooth block_reader particle_rows fof tool_antihalos tool_streams tool_stream_velocities nearest_grid tool_foldclass void_shares sheet_count tool_multistream quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so point_env tool_zoom nexus_scales nexus tool_nexus tng_columns tool_tngfields $(LAMINA_SWEEP)
 # (DTFE's sweep over the whole box, for the values at the particles: lamina tng-fields)
-LAMINA_SWEEP = std_sweep mesh_deposit flat_delaunay flat_predicates
+LAMINA_SWEEP = std_sweep mesh_deposit point_raster flat_delaunay flat_predicates
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
 LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
 LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
@@ -680,7 +680,7 @@ $(foreach f,base runs grids voids halos sim explore jobs tools,$(eval $(call LAM
 # (dependency files written while every source lay in src/analysis itself name it there: gone, so its object is made anew)
 $(LAMINA_NAMES:%=$(SRC)/analysis/%.cc):
 
-# the sweep's objects with DTFE's own flags: CGAL's rounding for the exact predicates, FAST_FLOAT for the rest
+# the sweep's objects with DTFE's own flags: plain rounding for the exact predicates, FAST_FLOAT for the rest
 LAMINA_SWEEP_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++17 -DOPEN_MP $(LAMINA_OPENMP) -Wno-psabi -Wno-cpp -Wno-deprecated-declarations \
                      -frounding-math -MMD -MP $(ARCH_FLAGS) $(DEBUG_FLAGS) $(EXTRA_FLAGS) $(MACOS_ISYSROOT) $(WIN_DEFS)
 $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_SWEEP))): $(LAMINA_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/CGAL_triangulation/%.cc Makefile | $(LAMINA_OBJ_DIR)

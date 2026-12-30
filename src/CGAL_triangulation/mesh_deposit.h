@@ -29,7 +29,15 @@ struct Mesh
     std::vector<double> mass;     // 1 per tetrahedron
     std::vector<uint16_t> bits;   // 1 per tetrahedron: its caustic bits (empty: none asked for)
     std::vector<double> rho;      // 1 per vertex: the density there, linear in between (LinearDeposit; then no 'mass')
+    std::vector<float> more;      // 'values' per vertex: whatever else is linear in between
+    size_t values = 0;
     size_t tets() const { return tet.size() / 4; }
+    // up to three of these, from 'first' on, as a velocity
+    void asVelocity(size_t const first, size_t const lanes, std::vector<float> &to) const
+    {
+        to.assign( x.size(), 0.f );
+        for (size_t i = 0; i < x.size() / 3; ++i) for (size_t d = 0; d < lanes; ++d) to[3 * i + d] = more[i * values + first + d];
+    }
     void offGrid() { for (size_t i = 0; i < x.size(); ++i) x[i] += GENERIC[i % 3]; }
 };
 
@@ -43,11 +51,13 @@ struct Grid
     double mean = 0.;   // the mass per cell at the mean density
 };
 
-// A sum's words: value times 'scale' to the nearest integer. Null: not summed
+// A sum's words: value times 'scale' to the nearest integer, or (Target's momentum, momentumWeight and second) to 2^-16 of one: 'low', where
+// it is not null, holds the 16 bits below each word. Null: not summed
 struct Words
 {
     int64_t *w = nullptr;
     double scale = 0.;
+    uint16_t *low = nullptr;
 };
 
 /* What the pass sums (cells in the sub-box's order, z fastest). The mass in the input's unit; every volume and area in CELL
@@ -72,6 +82,7 @@ struct Target
     unsigned char *flipped = nullptr;    // 1 where a tetrahedron with 'flippedBit' does
     uint16_t flippedBit = 0;
     int *covered = nullptr;              // 1 where any does
+    bool scalars = false;                // (StackDeposit) the velocity's sums are those of the mesh's three further values, and there are no others
 };
 
 struct Report
@@ -101,11 +112,17 @@ struct SweepBlock
 };
 // Halves, in place, the tetrahedra that reach over more than 'tall' planes along 'axis' or whose box is too large for a block: the
 // same linear field on both halves, half the mass each. 'wanted': whether any of a box's cells are (those of a window). Of a
-// tetrahedron to be halved the parts without one are left out: in a deep zoom it spans thousands of cells a side, the window a few
-void halveTall(Mesh &mesh, int axis, long tall, std::function<bool(SweepBlock const &)> const &wanted = nullptr);
+// tetrahedron to be halved the parts without one are left out: in a deep zoom it spans thousands of cells a side, the window a few.
+// 'weighted': for the sums weighted by the density too, whose blocks are smaller
+void halveTall(Mesh &mesh, int axis, long tall, std::function<bool(SweepBlock const &)> const &wanted = nullptr, bool weighted = false);
 
-// The mesh in blocks of at most 'tall' planes, its tetrahedra put in their order; 'faces': of the size that the sums over faces take
-void sweepBlocks(Mesh &mesh, Grid const &grid, int axis, long tall, std::vector<SweepBlock> &blocks, bool faces = false);
+// The mesh in blocks of at most 'tall' planes, its tetrahedra put in their order; 'faces', 'weighted': of the size that the sums over
+// faces, and those weighted by the density, take
+void sweepBlocks(Mesh &mesh, Grid const &grid, int axis, long tall, std::vector<SweepBlock> &blocks, bool faces = false, bool weighted = false);
+
+// The bytes of a thread's blocks for these sums (Target: the velocity; over the cells' faces, 'open' with their open ones; the momentum, the second
+// moments and the density-weighted sums over the faces) on a grid of 'spacing' cells per mean particle spacing
+double blockBytes(double spacing, bool velocity, bool faces, bool open, bool momentum, bool second, bool faceMomentum);
 
 class StackDeposit
 {
@@ -123,14 +140,27 @@ private:
 };
 
 /* STANDARD DTFE's sums (std_sweep.cc): the tetrahedra fill space once, and the density at their vertices is linear in between, as
-   the velocity is. A cell's words, one after the other: the density's volume integral; the velocity's, three (fields >= 4); and
-   over the lower face on axis a the velocity's, three each (fields 13: words 4 + 3 a ..). All volumes and areas in cell units. */
+   the velocity is. A cell's words, one after the other: the density's volume integral; the velocity's, three ('velocity': words 1 ..);
+   over the lower face on axis a the velocity's, three each ('faces': words 4 + 3 a ..), and the density's ('densityFaces' + a); and the
+   volume integral of the density times the velocity, three ('momentum' ..).
+   All volumes and areas in cell units. Of the mesh's further values up to three go in a pass of their own, in the velocity's place. */
+struct Part
+{
+    size_t first, lanes;                 // these of Mesh::more
+    size_t word;                         // their integrals' words, then those over the faces, 'lanes' an axis
+    bool faces;
+    double scale;
+};
 struct Planes
 {
-    int fields = 13;                     // 1, 4 or 13 words per cell
+    int fields = 13;                     // words per cell
+    bool velocity = true, faces = true;  // (faces: with the velocity)
+    int densityFaces = 0, momentum = 0;  // (0: not summed)
     long n[3];                           // the grid
     std::vector<int64_t*> at;            // the planes x = 0 .. of the unwrapped grid (n[0] and on: images of 0 ..); null: not made
     double densityScale, velocityScale;  // what a word counts: value times scale
+    double faceScale, momentumScale;     // ... of the density's over a face
+    std::vector<Part> parts;
 };
 
 class LinearDeposit

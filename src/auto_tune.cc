@@ -50,8 +50,8 @@ void autoTuneServe(User_options &u, size_t const nParticles)
     if ( u.psServeFlat )
     {
         std::array<int,3> split{};
-        int const have = cachedFlatSplit( u, split ), all = split[0] * split[1] * split[2];
-        if ( have > 0 and 2 * have >= all )
+        int const have = autoTuneKeptSplit( u, split ), all = split[0] * split[1] * split[2];
+        if ( have > 0 )
         {
             u.partition = std::vector<size_t>( split.begin(), split.end() );
             u.partitionOn = true;
@@ -199,7 +199,45 @@ inline bool tuneDebug(User_options const &u) { return not u.tunePlanOnly and Env
 #include "auto_tune/ps_inputs.cc"
 #include "auto_tune/ps_planner.cc"
 
+// '--sample-points': how many points there are, or will be; whether with the velocity's gradient
+inline size_t pointsPlanned(User_options const &u, bool &velocityGradient)
+{
+    velocityGradient = u.psPtsVelGrad or Env::flag( "LAMINA_AUTO_PTS_VEL_GRAD" );
+    double const v = Env::real( "LAMINA_AUTO_PTS_N", -1. );
+    return v >= 0. ? size_t( v ) : autoTuneSamplePointCount( u.psSamplePointsFile );
+}
+// ... and the streams of each where the particles cannot be asked: what they said before they went to disk, else 4
+inline void pointStreamsUnasked(User_options const &u, double &streams, char (&why)[200])
+{
+    streams = u.psPlannedStreams > 0. ? u.psPlannedStreams : 4.;
+    snprintf( why, sizeof(why), u.psPlannedStreams > 0. ? "%.2f streams/point budgeted, estimated before the particles went to disk"
+                                                        : "%.0f streams/point assumed, not estimated from the particles", streams );
+}
+
 }  // namespace
+
+int autoTuneKeptSplit(User_options const &u, std::array<int, 3> &split)
+{
+    split = std::array<int, 3>{};
+    int const have = cachedFlatSplit( u, split );
+    return 2 * have >= split[0] * split[1] * ( NO_DIM == 3 ? split[2] : 1 ) ? have : 0;
+}
+
+AutoTunePoints autoTunePoints(User_options &u, double const N, std::vector<Particle_data> const *const particles)
+{
+    AutoTunePoints out;
+    bool velocityGradient;
+    size_t const n = pointsPlanned( u, velocityGradient );
+    if ( n == 0 ) return out;
+    AutoTuneReport asked;
+    char why[200] = "";
+    pointStreamsUnasked( u, out.streams, why );
+    autoTunePSPointStreams( u, N, n, particles, asked, out.streams, why );
+    out.bytes = autoTunePSPointBytes( u, n, velocityGradient, out.streams );
+    out.estimate = asked.streamsEstimate;
+    out.why = why;
+    return out;
+}
 #endif
 
 AutoTuneReport autoTunePartitioning(User_options &u,
@@ -293,10 +331,8 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // structures shared by every partition (each partition appends its hits), so --partition
     // does not shrink them. Without this a points-only run (tiny --grid, so the grid term
     // vanishes) could pick a coarse split against a budget that ignores tens of GB.
-    size_t nPts = autoTuneSamplePointCount( u.psSamplePointsFile );
-    if ( double const v = Env::real( "LAMINA_AUTO_PTS_N", -1. ); v >= 0. )      // a plane that does not exist yet
-        nPts = size_t(v);
-    bool const ptsVelGrad = u.psPtsVelGrad or Env::flag( "LAMINA_AUTO_PTS_VEL_GRAD" );
+    bool ptsVelGrad;
+    size_t const nPts = pointsPlanned( u, ptsVelGrad );
     // Mean streams (containing tetrahedra) per point. No fixed number fits: it grows with the mass resolution. So it is
     // ESTIMATED from the particles themselves (psEstimateMeanStreams: Eulerian over Lagrangian volume of the
     // tessellation, on random Lagrangian patches) and budgeted above the estimate (autoTunePSPointStreams): the
@@ -305,12 +341,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     char ptsStreamsWhy[200] = "2 streams/point assumed";
     // (particles on disk, ps_particle_store.h: the estimate needs whole patches, not the sample; its runs are large boxes at
     // a fine mass resolution, whose late snapshots reach 3 and more)
-    if ( u.psParticlesOnDisk )
-    {
-        ptsMeanStreams = u.psPlannedStreams > 0. ? u.psPlannedStreams : 4.0;
-        snprintf( ptsStreamsWhy, sizeof(ptsStreamsWhy), u.psPlannedStreams > 0. ? "%.2f streams/point budgeted, estimated before the particles went to disk"
-                                                                                : "%.0f streams/point assumed, the particles being on disk", ptsMeanStreams );
-    }
+    if ( u.psParticlesOnDisk ) pointStreamsUnasked( u, ptsMeanStreams, ptsStreamsWhy );
     autoTunePSPointStreams( u, N, nPts, u.psParticlesOnDisk or u.tunePlanSample ? nullptr : particles, report, ptsMeanStreams, ptsStreamsWhy );
     double ptsRecordBytes = 0., ptsOutputBytes = 0.;
     double const ptsBytes = autoTunePSPointBytes( u, nPts, ptsVelGrad, ptsMeanStreams, &ptsRecordBytes, &ptsOutputBytes );

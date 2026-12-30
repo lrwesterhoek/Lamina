@@ -309,6 +309,12 @@ struct User_options
     bool   psNoDiagnostics = false;   // --ps-no-diagnostics: no '.hidden_streams' grids, no '.caustic' file
     bool   psPointValues = false;     // --point-values: the plain fields hold each cell centre's own values (dtfe/ps_grid_sweep.cc, point_raster.h)
     bool   psGridSweep = false;       // DTFE(): this run goes in one sweep of the box, not in partitions (dtfe/ps_grid_sweep.cc)
+    // ... its fields without '_a' in a pass of their own (psPasses there): this is it, and it comes back where it cannot make them; it leaves the
+    // particles for the averages' pass; that one makes the caustics' files alone. Why the first could not, and the bytes of the grids it left in memory
+    bool   psCentresPass = false, psKeepsParticles = false, psCausticsAlone = false;
+    std::string psCentresRefused;
+    double psGridsHeld = 0.;
+    Field  psPlainWritten;            // ... and the fields whose files it wrote before a second one in partitions (their copies: writeOutputData)
     bool   psMap = false;             // --ps-map: the exact density and streams from the tetrahedra's edges (map_sweep.h)
     bool   psTetTouch = false;        // --ps-diagnostics: '.tetTouch', the exact deposit's count of the tetrahedra touching each cell
     // whether that count is made: it keeps a run from the sweep and from the shared faces (that the deposit is the exact one is the
@@ -510,6 +516,15 @@ private:
     void applyMethodFieldRules();                        // the field choice the build and the grid method allow
     void applyRunMode();                                 // the mode's levers: the thread budget, gentle's nice (run_mode.h)
 };
+
+#if defined(PHASE_SPACE) && NO_DIM==3
+// Whether the fields without '_a' are the values at the cell centres (dtfe/ps_grid_sweep.cc)
+bool psPlainAtCentres(User_options const &given, std::string &why);
+#endif
+#ifdef PHASE_SPACE
+// ... in words; 'why': the reason why they are not after all, where the sweep has found one
+std::string psPlainValues(User_options const &u, std::string why = "");
+#endif
 
 
 

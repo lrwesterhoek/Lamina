@@ -306,7 +306,7 @@ class CellTree
         }
     }
     // f(shift) for the images of the box [from, to] that meet the whole tree's
-    template <class F> void images(double const from[3], double const to[3], F const &f) const
+    template <class F> void images(double const *const from, double const *const to, F const &f) const
     {
         int const K = g_pe.ctx.periodic ? 1 : 0;
         double const *const L = g_pe.ctx.boxLen;
@@ -412,6 +412,14 @@ public:
                 }
             levels.push_back( std::move( up ) );
         }
+    }
+
+    // whether a point of the box [from, to] can lie in a cell at all
+    bool meets(double const *const box) const
+    {
+        bool any = false;
+        images( box, box + 3, [&](double const *) { any = true; } );
+        return any;
     }
 
     /* f(k, cell) for the cells that may hold the points x_k = x[3 k + d], k < n (now and then twice). Points close together, no

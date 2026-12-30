@@ -92,7 +92,7 @@ def t_plan():
                 assert got["partition"] == want["partition"], (program, grid, ram, got, want)
                 assert 0.98 * want["predicted_gb"] - 0.01 <= got["predicted_gb"] <= 1.1 * want["predicted_gb"] + 0.2, (program, grid, got, want)
     # PS-DTFE in one sweep of the box (many cells a particle, an output folder that is there): its planes are planned, not whole
-    # grids; a tessellation it is to keep makes it run in partitions
+    # grids. One that is to keep its tessellation goes so too, from 250,000 particles on
     (TMP / "there").mkdir(exist_ok=True)
     sweep = ["--grid", "512", "--periodic", *fields[:3]]
     got, want = (report("PS-DTFE", snap, *sweep, plan=plan, folder="there", LAMINA_RAM_GB="64") for plan in (True, False))
@@ -100,9 +100,12 @@ def t_plan():
     kept = report("PS-DTFE", snap, *sweep, "--tessellation-cache", str(TMP / "there"), "--flat-mesh", plan=True, folder="there",
                   LAMINA_RAM_GB="64")
     assert kept and "planes_gb" not in kept and kept["predicted_gb"] > got["predicted_gb"], (kept, got)
-    assert not any((TMP / "there").iterdir())
     # a snapshot whose particles cannot be read is planned all the same: only its header is
     head = snapshot(TMP / "head.hdf5", 540, particles=False)
+    bare, kept = (report("PS-DTFE", head, *sweep, *more, plan=True, folder="there", LAMINA_RAM_GB="64")
+                  for more in ((), ("--tessellation-cache", str(TMP / "there"), "--flat-mesh")))
+    assert bare and kept and "planes_gb" in bare and "planes_gb" in kept and kept["predicted_gb"] > bare["predicted_gb"], (bare, kept)
+    assert not any((TMP / "there").iterdir())
     t0 = time.time()
     assert report("PS-DTFE", head, "--grid", "1024", *fields, plan=True, LAMINA_RAM_GB="64")["predicted_gb"] > 4 * 13
     assert time.time() - t0 < 20 and not (TMP / "none").exists()
@@ -284,23 +287,21 @@ def t_beside_a_program():
     need(LAMINA, APP, REPO / "PS-DTFE")
     with a_program("sleep 300\n", str(TMP / "other" / "ps_output"), "--grid", "64"):
         installed = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / GB
-        small = grids(sim="Small", grid=384, keep_tess=True)
+        small = grids(sim="Small", keep_tess=True)
         snapshot(ROOT / "Small" / "snapdir_099" / "combined_099.hdf5", 64, particles=False)
         roomy = pages(small, LAMINA_FREE_GB=str(installed))[0]
         assert said(FITS, roomy) and not any("running" in c for c in roomy), roomy
         tight = pages(small, LAMINA_FREE_GB="4.5")[0]
         line = next((c for c in tight if "is running" in c or "are running" in c), "")
         assert re.search(r"PS-DTFE.* running: 4\.5 GB free, this run needs ~[\d.]+ GB", line) and not said(MEMORY, tight), tight
-        # (without the tessellation for Explore it is one sweep of the box, with less memory)
-        small["spec"]["keep_tess"] = False
-        assert said(FITS, pages(small, LAMINA_FREE_GB="4.5")[0])
-        small["spec"]["keep_tess"] = True
+        assert said(FITS, pages(grids(sim="Small", grid=384, keep_tess=True), LAMINA_FREE_GB="4.5")[0])
     held = re.compile(r"tessellation holds (?:< )?([\d.]+) GB")
     with a_program("sleep 300\n", str(TMP / "server"), "--serve"):               # (a server that holds next to nothing)
         assert said(FITS, pages(small, LAMINA_FREE_GB=str(installed))[0])
         tight = pages(small, LAMINA_FREE_GB="4.5")[0]
         assert said(MEMORY, tight) and said(held, tight) and not any("Ready to run" in c for c in tight), tight
     # one that holds what the run is short of
+    small = grids(sim="Small", grid=384, keep_tess=True)
     with a_program("printf -v x %0700000000d 0\nsleep 300\n", str(TMP / "server"), "--serve") as server:
         for _ in range(240):                                                   # (until it holds them)
             if int(subprocess.run(["ps", "-o", "rss=", "-p", str(server.pid)], capture_output=True, text=True).stdout) > 650000:

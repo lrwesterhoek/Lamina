@@ -1648,7 +1648,7 @@ struct Driver {
     // own (TESSELLATION_CACHE), with a padding the app's server does not use, with a SCALAR_DATASET (part of a cache file's
     // identity, and that server reads none: it would tessellate again), or where the grids, the steps after them, the
     // fast-read copies and the tessellation would leave less than kKeepFreeBytes of that disk. cmd: the run's command without it.
-    // A memory check has these options too: they take memory, and the run goes in partitions with them
+    // A memory check has these options too: they take memory
     std::vector<std::string> keep_flat_args(const std::string& input_dir, const std::string& input_file,
                                             const std::string& lagrangian, std::vector<std::string> cmd) const {
         if (smooth_sheet() || KEEP_TESSELLATION != "1" || !TESSELLATION_CACHE.empty() || LAMINA_PRECISION != "single" ||
