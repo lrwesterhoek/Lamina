@@ -94,19 +94,23 @@ json::object own_state(const json::object& before, const json::object& set, cons
         if (const json::value* v = now.if_contains(k)) out[k] = *v;
     return out;
 }
+double hundredths(double mpc) { return std::round(100 * mpc) / 100; }      // (as the Smooth box holds it)
 // the menus' order (the figure grid's: as they were added)
-constexpr std::array<std::string_view, 8> kOrder{"caustic_skeleton", "expansion", "density_streams", "void_flow", "tides",
-                                                 "lowest_wall", "wall_phase_space", "box_void_wall_fold"};
+constexpr std::array<std::string_view, 16> kOrder{"voids", "void_basins", "void_depths", "void_surroundings", "void_expansion", "void_flow", "tides",
+                                                 "caustic_skeleton", "expansion", "density_streams",
+                                                 "void_close", "into_void", "box_void_wall_fold", "lowest_wall", "wall_phase_space", "into_cluster"};
 }  // namespace
 
 void MapPresets::add_menu(QFormLayout* form, const std::string& menu) {
     if (all_.empty()) {
         add_overlay_presets(all_);
+        add_void_presets(all_);
         add_map_presets(all_);
         add_zoom_presets(all_);
         add_phase_preset(all_);
         add_grid_presets(all_);
         add_page_presets(all_);
+        add_void_pages(all_);
         const auto place = [](const ViewPreset& p) { return std::find(kOrder.begin(), kOrder.end(), p.id); };
         std::stable_sort(all_.begin(), all_.end(), [&](const ViewPreset& a, const ViewPreset& b) { return place(a) < place(b); });
         preset_later_ = new QTimer(&c_);
@@ -137,40 +141,49 @@ void MapPresets::add_menu(QFormLayout* form, const std::string& menu) {
     row->addWidget(box, 1);
     row->addWidget(missing_[menu] = new MissingPresets(menu, [this] { return missing_shown(); }, [this] { return missing_queue(); }));
     form->addRow("Preset", row);
-    if (menu != "map") return;
-    map_form_ = form;
-    void_menu_ = VoidMenu::combo();
-    QObject::connect(void_menu_, qOverload<int>(&QComboBox::activated), &c_, [this](int j) {
-        if (const QVariant d = void_menu_->itemData(j); d.isValid()) choose_void(d.toLongLong());
+    QComboBox* voids = VoidMenu::combo();
+    void_menus_[menu] = {form, voids};
+    QObject::connect(voids, qOverload<int>(&QComboBox::activated), &c_, [this, voids](int j) {
+        if (const QVariant d = voids->itemData(j); d.isValid()) choose_void(d.toLongLong());
         list_voids();
     });
-    form->addRow("Void", void_menu_);
+    form->addRow("Void", voids);
     list_voids();
+    if (menu == "zoom") add_cluster_menu(form);
 }
 
 void MapPresets::list_voids() {
     const auto* p = preset();
-    const bool on = p && p->one_void;
-    map_form_->setRowVisible(void_menu_, on);
-    if (!on) return;
-    std::vector<VoidMenu::Line> first{{"Whole slice", VoidMenu::kWhole}};
+    QComboBox* box = nullptr;
+    for (const auto& [menu, its] : void_menus_) {
+        const bool on = p && p->one_void && p->menu == menu;
+        its.form->setRowVisible(its.box, on);
+        if (on) box = its.box;
+    }
+    if (!box) return;
+    std::vector<VoidMenu::Line> first;
+    if (p->whole) first.push_back({"Whole slice", VoidMenu::kWhole});
     const auto cat = c_.voids_->shown_catalogue();
     if (!cat) {
         if (const std::string why = c_.voids_->state_text(); !why.empty()) first.push_back({qs(sentence(preset_words(why))), std::nullopt});
         all_voids_.reset();
-    } else if (!all_voids_ || all_voids_->cat != cat) {          // (whatever the Sizes of those drawn)
+    } else if (const auto look = c_.voids_->look(); look != listed_of_ || !all_voids_) {     // (whatever the Sizes of those drawn)
+        VoidLook all = *look;
+        all.rows = ex::void_rows(drawable(all), all.radius, 0, 0);
         all_voids_ = std::make_shared<VoidSource3D>();
-        all_voids_->cat = cat, all_voids_->key = c_.voids_->shown_key(), all_voids_->ellipsoids = false, all_voids_->largest = true;
-        for (size_t k = 0; k < cat->size(); k++)
-            if (cat->shown[k] && std::isfinite(cat->r_largest[k])) all_voids_->rows.push_back(int64_t(k));
+        all_voids_->key = c_.voids_->shown_key(), all_voids_->look = std::make_shared<const VoidLook>(std::move(all));
+        listed_of_ = look;
     }
-    const auto row = cat ? c_.voids_->picked_row() : std::nullopt;
-    auto* menu = static_cast<VoidMenu*>(void_menu_->model());
-    menu->set(void_menu_, std::move(first), all_voids_.get(), row, [&] { return row ? menu->place(*row) : 0; });
+    auto row = cat ? c_.voids_->picked_row() : std::nullopt;
+    if (cat && !row && !p->whole && void_shown_ && size_t(*void_shown_) < cat->size()) row = void_shown_;
+    auto* menu = static_cast<VoidMenu*>(box->model());
+    const int none = first.empty() ? -1 : 0;
+    menu->set(box, std::move(first), all_voids_.get(), row, [&] { return row ? menu->place(*row) : none; });
 }
 
 void MapPresets::choose_void(int64_t row) {
     whole_slice_ = row == VoidMenu::kWhole;
+    asked_void_ = !whole_slice_;
     if (!whole_slice_) return c_.voids_->pick_row(row);          // (the preset follows the void chosen)
     c_.voids_->unpick();
     preset_place();
@@ -253,6 +266,7 @@ void MapPresets::choose_preset(const std::string& id) {
     preset_on_ = PresetOn{.id = id, .view = was, .own = std::move(own), .chosen = chosen, .chosen_of = chosen_of, .place = c_.keep_frac_,
                           .axis_own = c_.keep_axis_, .out = out, .last = c_.current_, .led = c_.grid_->led(), .grid_steps = panels_steps};
     preset_on_->shown = own_shown();
+    void_shown_.reset();
     if (!c_.stacks_->chosen().empty() && !c_.zoom_->steps().empty()) preset_on_->steps = c_.steps_->slice_kept();
     const json::array rows = c_.grid_->rows();                      // (the panels before the view opens, which fills them)
     zooms_before();
@@ -365,7 +379,7 @@ json::object MapPresets::end_preset(bool back, bool next) {
         std::vector<std::string> keys;
         for (const auto& [key, _] : on.before) keys.emplace_back(key);
         for (auto key = keys.rbegin(); key != keys.rend(); ++key) {
-            if (kLook.count(control(*key))) continue;
+            if (kLook.count(control(*key)) || control(*key) == "smooth3d") continue;
             QWidget* w = c_.widget(control(*key));
             if (w == c_.widget("hires") || (flat && (w == c_.index_ || w == c_.axis_))) continue;
             if (w == c_.index_ && on.place >= 0 && c_.stacks_->shown().empty()) {        // (on another grid by now: another cell)
@@ -380,6 +394,8 @@ json::object MapPresets::end_preset(bool back, bool next) {
             c_.set_value(w, on.before.at(*key));
             if (grey) w->setEnabled(false);
         }
+        // (what was chosen, also where the output or its field shown cannot have it)
+        if (const json::value* v = own.if_contains("smooth3d"); v && v->is_bool() && v->as_bool() != c_.smooth3d_chosen_) c_.smooth_in_3d(v->as_bool());
         field_there();
         component();
         // (the axis turned by hand: leave() puts the zoom back alone. A zoom made since is on this slice)
@@ -457,8 +473,10 @@ void MapPresets::preset_follow() {
     }
     field_along();
     // the slices along another axis: through the void again (one that follows chose its own)
-    if (const auto* p = preset(preset_on_->id); p && p->voids && !p->follows && preset_on_->axis >= 0 && preset_on_->axis != c_.axis_->currentIndex()) preset_place();
-    if (const auto* p = preset(preset_on_->id); p && (p->follows || p->one_void) && preset_on_->sigma != c_.voids_->sigma_now()) preset_place();
+    if (const auto* p = preset(preset_on_->id); p && (p->voids || p->turns) && !p->follows && preset_on_->axis >= 0 && preset_on_->axis != c_.axis_->currentIndex()) preset_place();
+    if (const auto* p = preset(preset_on_->id); p && (p->follows || p->one_void || p->ground) && preset_on_->sigma != c_.voids_->sigma_now()) preset_place();
+    // (a page of the smoothed density draws the voids as the menus have them now)
+    if (const auto* p = preset(preset_on_->id); p && p->ground && p->menu == "grid" && !preset_on_->waiting && c_.voids_->shown_catalogue() && preset_on_->look != c_.voids_->look()) preset_place();
 }
 
 void MapPresets::preset_place() {
@@ -476,10 +494,13 @@ void MapPresets::preset_place() {
     preset_applying_++;
     preset_on_->sigma = c_.voids_->sigma_now();
     auto its = by_preset();
+    if (p->ground) preset_again("smooth", hundredths(c_.voids_->sigma()));
+    preset_on_->look = p->ground ? c_.voids_->look() : nullptr;
     const ViewPreset::Placed placed = p->place();
     its.reset();
     if (p->one_void) preset_on_->picked = c_.voids_->picked_row();            // (its own menu chose it)
     preset_applying_--;
+    if (p->one_void && !p->whole) list_voids();
     preset_on_->axis = c_.axis_->currentIndex();
     preset_placed(placed.why, placed.coming);
 }
@@ -592,6 +613,11 @@ void MapPresets::leave_panels() {
     else if (preset_shown() && (preset_on_->view == Picture::grid || preset_on_->view == Picture::nested)) preset_on_->view = Picture::map;
 }
 
+json::object void_ground(double sigma) {
+    return {{"hires", 0}, {"compare", 0}, {"field", "density"}, {"~thickness", 1}, {"~cmap", "gray_r"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.1},
+            {"~smooth", hundredths(sigma)}, {"~smooth3d", true}, {"~contours", true}};
+}
+
 // the void a preset is about: the one chosen, else the largest
 std::optional<int64_t> MapPresets::preset_void() const {
     const auto cat = c_.voids_->shown_catalogue();
@@ -607,15 +633,6 @@ void MapPresets::preset_again(const std::string& name, const json::value& to) {
     QWidget* w = c_.widget(name);
     const json::value* was = preset_on_->set.if_contains(key);
     if (!w || !was || c_.value_of(w) != *was || *was == to) return;
-    c_.set_value(w, to);
-    preset_on_->set[key] = c_.value_of(w);
-}
-
-void MapPresets::preset_also(const std::string& name, const json::value& to) {
-    const std::string key = "~" + name;
-    QWidget* w = c_.widget(name);
-    if (preset_on_->set.contains(key) || !w) return preset_again(name, to);
-    preset_on_->before[key] = c_.value_of(w);
     c_.set_value(w, to);
     preset_on_->set[key] = c_.value_of(w);
 }
@@ -659,8 +676,9 @@ json::value MapPresets::preset_dump() const {
         d[menu] = items;
     }
     d["on"] = preset_on_ ? json::value(preset_on_->id) : json::value(nullptr);
-    if (map_form_->isRowVisible(void_menu_))
-        d["void"] = json::object{{"now", ss(void_menu_->currentText())}, {"first", json::array{ss(void_menu_->itemText(0)), ss(void_menu_->itemText(1))}}, {"lines", void_menu_->count()}};
+    for (const auto& [_, its] : void_menus_)
+        if (const QComboBox* b = its.box; its.form->isRowVisible(its.box))
+            d["void"] = json::object{{"now", ss(b->currentText())}, {"first", json::array{ss(b->itemText(0)), ss(b->itemText(1))}}, {"lines", b->count()}};
     d["waiting"] = preset_on_ && preset_on_->waiting;
     d["zooms"] = zoom_presets_dump();
     json::object lacks;                                // (only where a button is there)
@@ -732,7 +750,9 @@ QWidget* MapPresets::widget(const std::string& name) const {
         const auto it = preset_menus_.find(name.substr(0, name.size() - 7));
         if (it != preset_menus_.end()) return it->second;
     }
-    if (name == "map_void") return void_menu_;
+    if (name == "zoom_cluster") return zoom_cluster_box();
+    if (name.ends_with("_void"))
+        if (const auto it = void_menus_.find(name.substr(0, name.size() - 5)); it != void_menus_.end()) return it->second.box;
     if (name.starts_with("missing_")) {
         const auto it = missing_.find(name.substr(8));
         return it == missing_.end() ? c_.v3d_->widget("missing") : it->second;

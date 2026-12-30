@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../analysis/explore/view3d.h"
+#include "explore_layers.h"
 
 namespace lamina::app {
 
@@ -43,12 +44,12 @@ struct Plane3D {
 
 struct Voids3D {
     std::vector<v3::V3> centres;             // Mpc
-    std::vector<v3::M3> M;                   // shapes: centre + M u, |u| <= 1
+    std::vector<v3::M3> M;                   // their ellipsoids: centre + M u, |u| <= 1
     std::vector<int> rows;                   // catalogue rows
     std::vector<std::string> labels;
-    std::optional<std::vector<double>> r_eff;   // dashed spheres
-    double box = 0;
-    bool periodic = true;
+    std::vector<QColor> colours;             // what they are shaded by (none: one colour)
+    std::array<std::shared_ptr<const VoidLayer>, 3> cuts;        // what each plane cuts, in its texture's pixels
+    std::vector<VoidLayer::Key> keys;        // what the shading is
     bool quiet = false;                      // drawn only under the mouse
 };
 
@@ -64,7 +65,7 @@ struct Look3D {
     double ratio = 1;                        // picture pixels per widget pixel
     double line = 1;                         // its lines' width times: a saved picture's are as wide as the screen's
     std::shared_ptr<const Voids3D> voids;
-    std::optional<int> selected, hovered;    // catalogue rows
+    std::optional<int> selected, hovered;    // catalogue rows (hovered: over a volume)
     bool focus = false;                      // a close-up: the other voids dim
     bool crowded() const;                    // more voids than can be read one by one: faint fills and dots
 };

@@ -502,7 +502,7 @@ def t_again_with_more():
     (TMP / "a_vel").rename(velocity)
     said = [w["title" if w["kind"] == "group" else "text"] for w in widgets(got[-1]["dialog"]) if w["kind"] in ("label", "check", "group")]
     note = "runs the grids again, about 2.1 h"
-    assert said[1:-1] == [x for name in ("Flow out of voids", "Flow into clusters") for x in (name, "Velocity", note)], said
+    assert said[1:-1] == [x for name in ("Expansion of voids", "Flow out of voids", "Flow into clusters") for x in (name, "Velocity", note)], said
     # it asks before it replaces them; without a yes nothing is queued
     ask = {"missing": "map", "tick": ["Dispersion"], "make": True}
     got = app("--explore-steps", {"steps": [{"tab": 5}, {"select": out}, {"add_preset": preset}, ask, {**ask, "answer": True}]})

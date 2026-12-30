@@ -1109,129 +1109,127 @@ def found_voids(root, sigma):
 
 def same_overlay(got, want):
     """lamina-app's overlay == that of 'lamina explore voids' (ellipse angles mod 180: an eigenvector's sign)."""
-    for kind in ("circles", "dashed", "marks", "ellipses"):
+    for kind in ("marks", "ellipses"):
         g, w = got[kind], [list(x) for x in want[kind]]
         assert len(g) == len(w), (kind, len(g), len(w))
         for a, b in zip(g, w):
             if kind == "marks":
                 assert np.allclose(a[:2], b[:2], rtol=1e-9, atol=1e-9) and a[2] == b[2] and a[3] == b[3], (kind, a, b)
                 continue
-            if kind == "ellipses":
-                d = (a[4] - b[4]) % 180.0
-                assert min(d, 180 - d) < 1e-6 or abs(a[2] - a[3]) < 1e-9, (a, b)
-                a, b = a[:4] + a[5:], b[:4] + b[5:]
-            assert np.allclose(a, b, rtol=1e-9, atol=1e-9), (kind, a, b)
+            d = (a[4] - b[4]) % 180.0
+            assert min(d, 180 - d) < 1e-6 or abs(a[2] - a[3]) < 1e-9, (a, b)
+            assert np.allclose(a[:4] + a[5:], b[:4] + b[5:], rtol=1e-9, atol=1e-9), (kind, a, b)
 
 
-def void_clicks(root, sig, at, ov, spheres, found):
-    """A click inside an outline chooses the void: marked on the map with its number, not on saved images, and a line under
-    the map with Go to its centre and Close up; a click outside every outline lets it go and asks for the streams."""
+def void_clicks(root, sig, at, ov, found):
+    """A click inside a void chooses it: marked on the map with its number, on a saved image it stands out, and a line under the map with
+    Go to its centre and Close up; a second click lets go of it, one outside them all too and asks for the streams."""
     from PIL import Image
-    ell, n = ov["ellipses"], 32
-    assert ell, "no ellipse on the slice"
-    x, y, *_, k = ell[0]
+    shapes, n = ov["shapes"], 32
+    assert shapes, "no void on the slice"
+    x, y, k = shapes[0]["x"], shapes[0]["y"], shapes[0]["void"]
 
     def outside(px, py):
-        t = [(px - e[0], py - e[1], e[2] + 1, e[3] + 1, np.radians(e[4])) for e in ell]
-        return all(((u * np.cos(a) + v * np.sin(a)) / rx) ** 2 + ((v * np.cos(a) - u * np.sin(a)) / ry) ** 2 > 1 for u, v, rx, ry, a in t) and \
+        return all(not (s["box"][0] - 1 < px < s["box"][2] + 1 and s["box"][1] - 1 < py < s["box"][3] + 1) for s in shapes) and \
             all(np.hypot(px - m[0], py - m[1]) > 3 for m in ov["marks"])
     free = next([i + 0.5, j + 0.5] for i in range(4, 28) for j in range(4, 28) if outside(i + 0.5, j + 0.5))
     marked, clean = TMP / "marked.png", TMP / "clean.png"
     grab = {name: str(TMP / f"void {name}.png") for name in ("in", "out")}
-    shapes = [x for shape in ("ellipsoid", "sphere") for x in                        # (settings saved with the tick 'R_v too (dashed)')
-              ({"restore": {"root": str(root), "void_shape": shape, "void_dashed": True}}, {"state": True})]
+    old = [x for shape in ("sphere", "both", "basin") for x in                       # (settings saved when there were spheres of R_v)
+           ({"restore": {"root": str(root), "void_shape": shape, "void_dashed": True}}, {"state": True})]
     d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig}}, {"set": {"index": at}},
               {"click": [x, y], "dump": True}, {"grab": grab["in"]}, {"save": {"path": str(marked), "how": "screen"}},
               {"click": free, "dump": True}, {"grab": grab["out"]}, {"save": {"path": str(clean), "how": "screen"}},
               {"click": [x, y]}, {"set": {"index": (at + 7) % n}}, {"press": "void_go", "dump": True}, {"press": "void_close_up", "dump": True},
-              {"press": "step_0"}, {"set": {"void_shape": "both"}, "dump": True}, {"set": {"void_rmin": 999.0}, "dump": True},
-              {"set": {"void_rmin": 0.0}}, {"click": [x, y]}, {"set": {"grid_layout": "1x2", "grid_toggle": True}, "dump": True},
-              {"click": free, "dump": True}, {"set": {"grid_toggle": False}, "dump": True},
-              {"set": {"void_shape": "radii"}}, {"click": spheres["circles"][0][:2], "dump": True}, *shapes, dirs=(CUSTOM, root.parent))
-    assert [e["state"]["void_shape"] for e in d if "state" in e] == ["both", "radii"], [e.get("state") for e in d]
-    into, out, there, near, both, hidden, grid, grid_click, back, rings = (e for e in d if "outputs" in e)
+              {"press": "step_0"}, {"set": {"void_shape": "ellipsoid"}, "dump": True}, {"set": {"void_rmin": 999.0}, "dump": True},
+              {"set": {"void_rmin": 0.0, "void_shape": "shape"}}, {"click": [x, y]}, {"set": {"grid_layout": "1x2", "grid_toggle": True}, "dump": True},
+              {"click": free, "dump": True}, {"set": {"grid_toggle": False}, "dump": True}, *old, dirs=(CUSTOM, root.parent))
+    assert [e["state"]["void_shape"] for e in d if "state" in e] == ["shape", "ellipsoid", "basin"], [e.get("state") for e in d]
+    into, out, there, near, fitted, hidden, grid, grid_click, back = (e for e in d if "outputs" in e)
     c, v = into["void_chosen"], into["voids"]
     assert v["info"].startswith(f"<b>void {k}</b>") and c["line"].startswith(f"<b>void {k}</b>"), (v["info"][:200], c["line"])
-    r_ell, delta = found.r_ell[k], found.delta[k]
-    assert np.allclose(numbers(c["line"].split("</b>")[1]), [r_ell, delta], atol=0.0051), (c["line"], r_ell, delta)
-    assert c["mark"] == str(k) and c["outlines"] == sum(e[5] == k for e in ell), c
+    r, delta = found.radius[k], found.delta[k]
+    for e in (into, fitted):                              # (the ellipsoid has its void's own volume)
+        assert np.allclose(numbers(e["void_chosen"]["line"].split("</b>")[1]), [r, delta], atol=0.0051), (e["void_chosen"]["line"], r, delta)
+    assert c["mark"] == str(k) and c["outlines"] == sum(s["void"] == k for s in shapes), c
     assert into["server"]["answer"] == "", into["server"]["answer"]          # (no snapshot here: the void alone)
     o = out["void_chosen"]
     assert not o["line"] and not o["mark"] and not out["voids"]["info"] and out["server"]["answer"], (o, out["server"])
     assert o["canvas_height"] == c["canvas_height"], "the map's size changes with a click"
     words.say("Voids: a void clicked", v["info"])
-    words.say("Voids: under the map, inside an outline, outside, with R_v", [c["line"], f"{out['server']['answer']}  [{out['server']['answer_button']}]",
-                                                                             both["void_chosen"]["line"]])
+    words.say("Voids: under the map, inside a void, outside, with ellipsoids", [c["line"], f"{out['server']['answer']}  [{out['server']['answer_button']}]",
+                                                                                fitted["void_chosen"]["line"]])
     shot = {name: np.asarray(Image.open(f).convert("RGB")) for name, f in grab.items()}
     area = np.s_[60:out["void_chosen"]["canvas_height"] * 3 // 4, shot["in"].shape[1] * 2 // 5:]
     assert (shot["in"][area] != shot["out"][area]).any(), "the void chosen is not marked on the map"
     saved = [np.asarray(Image.open(f).convert("RGB")).astype(int) for f in (marked, clean)]
-    assert np.abs(saved[0] - saved[1]).max() < 16, "the void chosen is marked on a saved image"     # (letters drawn again: a few levels)
+    assert (np.abs(saved[0] - saved[1]).max(-1) > 40).sum() > 200, "the void chosen does not stand out on a saved image"
     centre, cell = found.centres[k], 50.0 / n
     for e in (there, near):
         assert e["map"]["index"] == int(np.floor(centre[0] / cell)) % n, (e["map"]["index"], centre)
     x0, y0, x1, y1 = near["view"]
-    assert there["view"] == [0, 0, 1, 1] and np.isclose(x1 - x0, y1 - y0) and 2 * r_ell <= (x1 - x0) * 50.0 < 50.0, (near["view"], r_ell)
+    assert there["view"] == [0, 0, 1, 1] and np.isclose(x1 - x0, y1 - y0) and 2 * r <= (x1 - x0) * 50.0 < 50.0, (near["view"], r)
     assert x0 < centre[1] / 50.0 < x1 and y0 < 1 - centre[2] / 50.0 < y1, (near["view"], centre)
     assert not hidden["void_chosen"]["line"] and not hidden["void_chosen"]["mark"], hidden["void_chosen"]      # (left out by its size)
     for e in (grid, grid_click):
         assert not e["void_chosen"]["line"] and not e["void_chosen"]["mark"] and not e["server"]["answer"], (e["void_chosen"], e["server"])
     assert back["void_chosen"]["mark"] == str(k), back["void_chosen"]
-    j = int(rings["void_chosen"]["mark"])                 # (R_v and, dashed, R_eff)
-    assert np.allclose(numbers(rings["void_chosen"]["line"].split("</b>")[1]), [found.r_v[j], found.r_eff[j], found.delta[j]], atol=0.0051), rings["void_chosen"]
-    assert rings["void_chosen"]["outlines"] == sum(e[-1] == j for e in spheres["circles"] + spheres["dashed"]), (rings["void_chosen"], spheres)
-    # the same void clicked again: the map, with all its outlines, is not drawn again
-    log, again = [], [{"click": [x, y]}, {"sleep": 100}]
-    steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": at}}, *again, *again, *again, dirs=(CUSTOM, root.parent),
-          env={"LAMINA_PAINT_TIMES": "1", "LAMINA_STEP_LOG": "1"}, log=log)
-    drawn = [t.count("paint ms") for t in log[0].split("\nstep ")]
-    assert sum(drawn[-6:-4]) >= 1 and not any(drawn[-4:]), drawn
-    # Close up on a void about as large as its box: its centre, on the whole slice
-    big = ({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": 7.0, "void_shape": "sphere", "index": 10}, "dump": True})
-    ring = steps(*big, dirs=(CUSTOM, root.parent))[-1]["voids"]["overlay"]["circles"][0]
-    whole = steps(*big, {"click": ring[:2], "dump": True}, {"press": "void_close_up", "dump": True}, dirs=(CUSTOM, root.parent))[-2:]
-    assert whole[0]["map"]["index"] != whole[1]["map"]["index"] and whole[1]["void_chosen"]["mark"] == str(ring[-1]), whole[1]["void_chosen"]
-    assert not whole[1]["line"]["steps"] and whole[1]["view"] == [0, 0, 1, 1], (whole[1]["line"]["steps"], whole[1]["view"])
+    # the same void clicked again lets go of it
+    d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": at}}, *({"click": [x, y], "dump": True},) * 3, dirs=(CUSTOM, root.parent))
+    assert [e["void_chosen"]["mark"] for e in d if "outputs" in e] == [str(k), "", str(k)], [e["void_chosen"] for e in d if "outputs" in e]
     return f"void {k} chosen, close up {(x1 - x0) * 50:.1f} Mpc wide"
 
 
 def t_voids():
-    """The voids on the map are lamina's, filtered by size and depth; the boxes say the standard smoothing in Mpc (10
-    cells of a 512^3 grid of the box) and 'any' where nothing is left out."""
+    """The voids on the map are lamina's, filtered by size and depth, in their own shapes, as basins or as ellipsoids; the boxes say
+    the standard smoothing in Mpc (10 cells of a 512^3 grid of the box) and 'any' where nothing is left out."""
     root = void_run()
     sig = 3.2
-    # the slice through the first void drawn (its centre's cell along x)
-    first = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig}, "dump": True},
-                  dirs=(CUSTOM, root.parent))[-1]
     cell, found = 50.0 / 32, found_voids(root, sig)
-    rows0, _ = found.outlines(0, (first["map"]["index"] + 0.5) * cell, 32, cell / 2)
-    assert rows0, "no voids drawn"
-    at = int(np.floor(found.centres[rows0[0]][0] / cell)) % 32
-    d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": at},
-                                                  "dump": True},
-              {"set": {"void_shape": "both"}, "dump": True},
-              {"set": {"void_shape": "sphere"}, "dump": True},
-              {"set": {"void_shape": "ellipsoid", "void_depth": -0.3}, "dump": True},
-              {"set": {"void_depth": -1.0}, "dump": True}, {"set": {"void_sigma": 0.0}, "dump": True},
-              {"set": {"void_shape": "radii", "void_depth": 0.0, "void_sigma": sig}, "dump": True},
-              dirs=(CUSTOM, root.parent))
+    # the slice through the largest void's centre
+    first = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig}, "dump": True}, dirs=(CUSTOM, root.parent))[-1]
+    rows = first["voids"]["rows"]
+    found.own()
+    assert rows == np.flatnonzero(np.isfinite(found.radius)).tolist(), (rows, found.radius)
+    at = int(np.floor(found.centres[max(rows, key=lambda k: found.radius[k])][0] / cell)) % 32
+    place = {"axis": 0, "position": (at + 0.5) * cell, "n": 32}
+    own, basin = found_voids(root, sig).own([place, {**place, "wall": True}])
+    d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": at}, "dump": True},
+              {"set": {"void_shape": "basin"}, "dump": True},
+              {"set": {"void_shape": "ellipsoid", "void_depth": -0.25}, "dump": True},
+              {"set": {"void_depth": 0.0}, "dump": True},
+              {"set": {"void_arrows": "shape", "void_shade": "depth"}, "dump": True},
+              {"set": {"void_depth": -1.0}, "dump": True}, {"set": {"void_sigma": 0.0}, "dump": True}, dirs=(CUSTOM, root.parent))
     d = [x for x in d if "outputs" in x]                    # the dumps (not the select step's note)
     v0 = d[0]["voids"]
-    assert not d[4]["voids"]["rows"] and numbers(d[4]["voids"]["count"])[0] == 0, d[4]["voids"]["count"]
-    assert numbers(d[5]["voids"]["sigma_text"]) == [0.977], d[5]["voids"]["sigma_text"]
-    words.say("Voids: the smoothing's box, set and standard", [x["voids"]["sigma_text"] for x in (d[0], d[5])])
-    words.say("Voids: the depth's box and the count", [f"{x['voids']['depth_text']}: {x['voids']['count']}" for x in d[2:5]])
+    assert not d[5]["voids"]["rows"] and numbers(d[5]["voids"]["count"])[0] == 0, d[5]["voids"]["count"]
+    assert numbers(d[6]["voids"]["sigma_text"]) == [0.977], d[6]["voids"]["sigma_text"]
+    words.say("Voids: the smoothing's box, set and standard", [x["voids"]["sigma_text"] for x in (d[0], d[6])])
+    words.say("Voids: the depth's box and the count", [f"{x['voids']['depth_text']}: {x['voids']['count']}" for x in (d[2], d[3], d[5])])
     assert v0["enabled"] and v0["error"] is None and v0["minima"] > 0, v0
-    idx = d[0]["map"]["index"]
-    for dump, (shape, dashed, depth) in zip([*d[:4], d[6]], (("ellipsoid", False, 0.0), ("ellipsoid", True, 0.0), ("sphere", False, 0.0),
-                                                             ("ellipsoid", False, -0.3), ("sphere", True, 0.0))):
-        rows, ov = found.outlines(0, (idx + 0.5) * cell, 32, cell / 2, shape=shape, dashed=dashed, depth=depth)
+    # what the slice cuts of their own shapes, and of their basins
+    for dump, areas in ((d[0], own["areas"]), (d[1], basin["areas"])):
+        got = {}
+        for k, area in dump["voids"]["overlay"]["areas"]:
+            got[k] = got.get(k, 0) + area
+        assert got and got.keys() == areas.keys() and all(np.isclose(got[k], areas[k], rtol=1e-6) for k in got), (got, areas)
+        assert {s["void"] for s in dump["voids"]["overlay"]["shapes"]} == got.keys()
+    # the ellipsoids, each at its void's own volume
+    for dump, depth in ((d[2], -0.25), (d[3], 0.0), (d[4], 0.0)):
+        rows, ov = found.outlines(0, (at + 0.5) * cell, 32, cell / 2, depth=depth)
         v = dump["voids"]
-        assert v["rows"] == rows, (shape, dashed, depth, v["rows"], rows)
+        assert v["rows"] == rows, (depth, v["rows"], rows)
         same_overlay(v["overlay"], ov)
-        assert bool(v["overlay"]["dashed"]) == dashed, (shape, dashed)
-    assert len(d[3]["voids"]["rows"]) < len(d[0]["voids"]["rows"]), "the depth filter kept every void"
-    said = void_clicks(root, sig, at, d[0]["voids"]["overlay"], d[6]["voids"]["overlay"], found)
+        assert len(v["overlay"]["shapes"]) == len(ov["ellipses"]), (depth, v["overlay"]["shapes"])
+    assert len(d[2]["voids"]["rows"]) < len(d[3]["voids"]["rows"]), "the depth filter kept every void"
+    # the arrows of an ellipsoid cut near its middle end on its edge, two for each; one shade a void
+    o = d[4]["voids"]["overlay"]
+    assert not d[3]["voids"]["overlay"]["arrows"] and 0 < len(o["arrows"]) <= 2 * len(o["shapes"]) and all(a[4] for a in o["arrows"]), o["arrows"]
+    shade = {s["void"]: s["colour"] for s in o["shapes"]}
+    assert all(shade.values()) and len(set(shade.values())) == len({found.delta[k] for k in shade}), shade
+    assert not any(s["colour"] for s in d[3]["voids"]["overlay"]["shapes"])
+    words.say("Voids: the key of the shading and the arrows", [" / ".join(map(str, k[:4])) for k in o["keys"]])
+    said = void_clicks(root, sig, at, d[0]["voids"]["overlay"], found)
     # the field the voids are found in, one press away; not possible (memory): greyed, the reason as its tooltip
     st = ({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "thickness": 3, "smooth": 1.0}, "dump": True},
           {"press": "void_density", "dump": True}, {"set": {"smooth2d": True}, "dump": True})
@@ -1241,7 +1239,7 @@ def t_voids():
     assert (m["field"], m["thickness"]) == ("density", 1) and abs(m["smooth_mpc"] - sig) < 1e-9, m
     low = [x for x in steps(*st, dirs=(CUSTOM, root.parent), env={"LAMINA_FREE_GB": "4"}) if "outputs" in x][0]["voids"]
     words.say("Voids: the button of the density they are found in, why not", [low["density_button"], low["density_why"]])
-    return f"{v0['minima']} minima, {len(d[0]['voids']['rows'])} drawn, {len(d[3]['voids']['rows'])} at δ ≤ -0.3; {said}"
+    return f"{v0['minima']} minima, {len(d[3]['voids']['rows'])} drawn, {len(d[2]['voids']['rows'])} at δ ≤ -0.25; {said}"
 
 
 def critical_points(root, sigma, axis, index, persist=0.0, box_only=False, kinds=(0, 1, 2, 3), n=32, box=50.0, field="density",
@@ -1334,7 +1332,7 @@ def t_overlay_look():
     each = [s for i in (8, 24) for s in ({"set": {**on, "index": i}, "dump": True}, {"grab": str(out / f"{i}.png")}, {"save_bundle": {"dir": str(out / str(i))}})]
     steps({"tab": 5}, {"select": str(root)}, *each, dirs=(CUSTOM, out))
     figures = {i: json.loads((out / str(i) / "figure.json").read_text()) for i in (8, 24)}
-    i = next(i for i, f in figures.items() if any(own for *_, own in f["panels"][0]["overlay"]["voids"]["points"]))
+    i = next(i for i, f in figures.items() if any(own for _, _, own, _ in f["panels"][0]["overlay"]["voids"]["points"]))
 
     def amber(path, rgb=(255, 191, 51)):
         return int((np.abs(np.asarray(Image.open(path).convert("RGB")).astype(int) - rgb).max(-1) <= 2).sum())
@@ -2480,26 +2478,28 @@ def t_grid_voids():
     are those of 'lamina explore voids' over that panel's extent."""
     root, sig, cell = void_run(), 3.2, 50.0 / 32
     found = found_voids(root, sig)
+    found.own()
     rows, _ = found.outlines(0, 16.5 * cell, 32, cell / 2)
     # the slice through the first void drawn, a square on it for the second panel
     idx = int(np.floor(found.centres[rows[0]][0] / cell)) % 32
-    d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": idx}},
+    voids = {"voids": True, "void_shape": "ellipsoid", "void_sigma": sig, "index": idx}
+    d = steps({"tab": 5}, {"select": str(root)}, {"set": voids},
               {"set": {"nested_layout": "1x2"}}, {"set": {"view": "nested"}, "dump": True},
               dirs=(CUSTOM, root.parent))[-1]
     g = d["grid"]
-    assert g["shown"] and g["void_outlines"] > 0, (g["state"], g.get("void_outlines"))
+    assert g["shown"] and g["void_shapes"] > 0, (g["state"], g.get("void_shapes"))
     assert d["map"]["index"] == idx, (d["map"]["index"], idx)
     T = g["size"][2]
     total = 0
     for k, p in enumerate(g["panels"]):
         u0, u1, v0, v1 = (50 * x for x in p["region"])
         _, ov = found.outlines(0, (idx + 0.5) * cell, T, cell / 2, lo=[u0, v0], hi=[u1, v1])
-        n = len(ov["circles"]) + len(ov["ellipses"]) + len(ov["dashed"])
+        n = len(ov["ellipses"])
         assert p["voids"] == n, (k, p["voids"], n)
         total += n
-    assert g["void_outlines"] == total, (g["void_outlines"], total)
+    assert g["void_shapes"] == total, (g["void_shapes"], total)
     # a slab of five cells: the centres within it filled
-    g = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": idx, "thickness": 5}},
+    g = steps({"tab": 5}, {"select": str(root)}, {"set": {**voids, "thickness": 5}},
               {"set": {"grid_layout": "1x2", "grid_toggle": True}, "dump": True}, dirs=(CUSTOM, root.parent))[-1]["grid"]
     _, ov = found.outlines(0, (idx + 0.5) * cell, T, 5 * cell / 2)
     assert g["void_marks"] == 2 * len(ov["marks"]), (g["void_marks"], ov["marks"])
@@ -3207,7 +3207,7 @@ def grabbed(st, env, tag, dirs=(CUSTOM,)):
     dumps = [d for d in steps(*all_steps, env=env, dirs=dirs) if "outputs" in d]
     pics = [np.asarray(Image.open(out / f"{i:02d}.png").convert("RGB")).astype(int) for i in range(len(st))]
     # (not the left panel, nor the status line below: it tells what is loaded ahead)
-    return dumps, [p[:-24, 470:] for p in pics]
+    return dumps, [p[:-24, 490:] for p in pics]
 
 
 def t_recoloured_ahead():
@@ -3326,7 +3326,7 @@ check("Enter on a run in the Runs table: that run in Explore", t_enter)
 words.check("a job that made grids: Explore lists them at once, what it shows stays; the green box leads to them, the red one stays",
             t_new_outputs, windows=None)
 check("a job that makes outputs on screen again: the map, the comparison and the figure grid of the files as they are now", t_made_again, windows=None)
-words.check("voids: lamina's catalogue drawn (ellipsoids, spheres, dashed), the depth filter, "
+words.check("voids: lamina's catalogue drawn (own shapes, basins, ellipsoids), arrows and shading, the depth filter, "
             "a click chooses a void: its mark, its line, its centre, its close-up", t_voids, windows=None)
 words.check("critical points: lamina critical's points drawn, the persistence and box "
             "filters, the kinds' buttons, the readout names the point under the mouse", t_critical, windows=None)

@@ -13,9 +13,9 @@
 
 namespace lamina::app {
 
-// the void outlines white over a dark edge (dashed: the other radius), the centres a dot on their own layer and a ring
-// elsewhere, the field's extrema amber. 'f': where the
-// overlays' whole picture lies, 's' its pixels' size; what lies outside t wholly is left out
+// the voids (explore_void_draw.h), the centres a dot on their own layer and a ring elsewhere, the field's extrema amber.
+// 'f': where the overlays' whole picture lies, 's' its pixels' size; what lies outside t wholly is left out
+void paint_under_lines(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRectF& f, double s);      // the voids' tints
 void paint_voids(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRectF& f, double s);
 
 // a marker per kind in its colour over a dark edge, large and thick on the slice's own layer

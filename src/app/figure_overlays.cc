@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include <QBrush>
 #include <QColor>
@@ -21,6 +22,7 @@
 #include <QTransform>
 
 #include "../analysis/base/json_get.h"
+#include "explore_void_draw.h"
 #include "figure_strokes.h"
 #include "figure_text.h"
 #include "quiver.h"
@@ -32,23 +34,6 @@ namespace json = boost::json;
 
 namespace {
 
-// an ellipse in axes of unequal scale
-std::array<double, 3> scale_ellipse(double rx, double ry, double angle, double k0, double k1) {
-    if (std::abs(k0 - k1) <= 1e-12 * std::max({std::abs(k0), std::abs(k1), 1e-300})) return {rx * k0, ry * k0, angle};
-    const double t = angle * M_PI / 180.0, c = std::cos(t), s = std::sin(t);
-    // M = D R diag(rx^2, ry^2) R^T D
-    const double a = rx * rx, b = ry * ry;
-    const double m00 = k0 * k0 * (c * c * a + s * s * b), m11 = k1 * k1 * (s * s * a + c * c * b),
-                 m01 = k0 * k1 * (c * s * a - s * c * b);
-    const double tr = m00 + m11, det = m00 * m11 - m01 * m01, disc = std::sqrt(std::max(tr * tr / 4 - det, 0.0));
-    const double w1 = tr / 2 + disc, w0 = tr / 2 - disc;
-    double vx, vy;                                                   // the eigenvector of w1
-    if (std::abs(m01) > 1e-300) vx = w1 - m11, vy = m01;
-    else if (m00 >= m11) vx = 1, vy = 0;
-    else vx = 0, vy = 1;
-    return {std::sqrt(std::max(w1, 0.0)), std::sqrt(std::max(w0, 0.0)), std::atan2(vy, vx) * 180.0 / M_PI};
-}
-
 class Overlays {
 public:
     Overlays(const json::object* ov, const UnitMap& um, const DMap& m, const QRectF& axes, const OverlayOpts& o)
@@ -59,6 +44,7 @@ public:
         if (!ov_) return s;
         vectors(s);
         s.vectors = s.layers.size();
+        if (o_.voids) void_shapes(s);
         contours(s);
         labels(s);
         if (o_.arrows) {
@@ -73,7 +59,8 @@ public:
         marks(s);
         if (o_.voids) voids(s);
         if (o_.critical) critical(s);
-        if (o_.arrows) flow_key(s, obj(*ov_, "flow"));
+        if (const json::object* f = o_.arrows ? obj(*ov_, "flow") : nullptr; f && obj(*f, "key")) colour_key(s, *obj(*f, "key"));
+        if (o_.voids) void_keys(s);
         mark_key(s);
         return s;
     }
@@ -349,7 +336,9 @@ private:
             }
     }
     std::vector<Layer> key_layers_;
-    double key_bottom_ = 0.865;                 // of the flow lines' key, in the axes' fraction (flow_key)
+    std::shared_ptr<const VoidLayer> voids_;
+    double key_top_ = 0.99;                     // where the next key goes, in the axes' fraction (colour_key)
+    bool keyed_ = false;                        // ... under others
 
     void flow_rest(Scene& s, const json::object* f) {
         for (auto& l : key_layers_) s.layers.push_back(std::move(l));    // (the arrows' key: z 6, before the heads)
@@ -397,29 +386,30 @@ private:
         }
     }
 
-    void flow_key(Scene& s, const json::object* f) {
-        const json::object* key = f ? obj(*f, "key") : nullptr;
-        if (!key) return;
-        const QString lo = qs(str(*key, "lo")), hi = qs(str(*key, "hi")), label = qs(str(*key, "label"));
+    // what the colours of the flow lines or of the voids are
+    void colour_key(Scene& s, const json::object& key) {
+        const QString lo = qs(str(key, "lo")), hi = qs(str(key, "hi")), label = qs(str(key, "label"));
         const double sz = o_.size * o_.key_k;
         const bool serif = o_.serif;
         const TM tl = measure(lo, sz, serif), th = measure(hi, sz, serif), tt = measure(label, sz, serif);
-        // a rounded box at (0.585, 0.865) of the axes, 0.385 x 0.125, black at 47 %; the colours' bar at (0.62, 0.925),
-        // 0.3 x 0.025, white frame; lo and hi under its ends, the label above. Words that need more (a figure as wide as a
+        // a rounded box at (0.585, 0.865) of the axes, 0.385 x 0.125 (the first), black at 47 %; the colours' bar at
+        // (0.62, 0.925), 0.3 x 0.025, white frame; lo and hi under its ends, the label above. Words that need more (a figure as wide as a
         // column) make the box wider and higher, its upper right corner where it is
         const QRectF& A = axes_;
         auto at = [&](double fx, double fy) { return QPointF(A.left() + fx * A.width(), A.bottom() - fy * A.height()); };
-        constexpr double kRight = 0.97, kTop = 0.99, kEdge = 0.008;
+        constexpr double kRight = 0.97, kEdge = 0.008;
+        const double top = std::exchange(key_top_, 0);
         const double half = tt.w / 2 / A.width() + kEdge;
         double x1 = std::min(0.92, kRight - kEdge - th.w / 2 / A.width());
         x1 -= std::max(0.0, x1 - 0.15 + half - kRight);
         const double left = std::min({0.585, x1 - 0.15 - half, x1 - 0.3 - kEdge - tl.w / 2 / A.width()});
-        const double y1 = std::min(0.95, kTop - (3 * o_.key_k + tt.h - tt.d) / A.height());
-        key_bottom_ = std::min(0.865, y1 - 0.025 - (2 * o_.key_k + std::max(tl.h, th.h)) / A.height());
-        const QRectF box(at(left, kTop), at(kRight, key_bottom_));
+        const double y1 = std::min(top - 0.04, top - (3 * o_.key_k + tt.h - tt.d) / A.height());
+        const double bottom = std::min(top - 0.125, y1 - 0.025 - (2 * o_.key_k + std::max(tl.h, th.h)) / A.height());
+        key_top_ = bottom - 0.005, keyed_ = true;
+        const QRectF box(at(left, top), at(kRight, bottom));
         const QRectF bar(at(x1 - 0.3, y1), at(x1, y1 - 0.025));
         QImage lut(256, 1, QImage::Format_RGB888);
-        const auto L = nums(key->at("lut"));
+        const auto L = nums(key.at("lut"));
         for (int i = 0; i < 256; i++)
             for (int c = 0; c < 3; c++)
                 lut.scanLine(0)[3 * i + c] = uint8_t(size_t(3 * i + c) < L.size() ? std::clamp(L[size_t(3 * i + c)], 0.0, 255.0) : 0);
@@ -450,87 +440,80 @@ private:
         });
     }
 
-    void voids(Scene& s) {
+    // the voids' tints (explore_void_draw.h), under the lines
+    void void_shapes(Scene& s) {
         const json::object* v = obj(*ov_, "voids");
         if (!v) return;
-        struct R {
-            QPainterPath path;
-            QRectF bb;
-            QColor colour;
-            int style;                    // 0 solid, 1 dashed, 2 dotted
-            double width = 1;             // of the usual line
-        };
-        auto rings = std::make_shared<std::vector<R>>();
-        const QColor amber = look::amber();
-        const QTransform dt = m_.t();
-        for (int which = 0; which < 2; which++) {
-            const json::array* rs = arr(*v, which == 0 ? "rings" : "regions");
-            if (!rs) continue;
-            for (const auto& rv : *rs) {
-                const auto r = nums(rv);
-                if (r.size() < 5) continue;
-                const bool dashed = r.size() > 5 && r[5] != 0;
-                const auto e = scale_ellipse(r[2], r[3], r[4], um_.k0, um_.k1);
-                QPainterPath p;
-                p.addEllipse(QPointF(0, 0), e[0], e[1]);
-                QTransform tr;
-                tr.translate(um_.x(r[0]), um_.y(r[1]));
-                tr.rotate(e[2]);
-                p = (tr * dt).map(p);
-                rings->push_back({p, p.boundingRect(), which == 1 ? amber : QColor(r.size() > 7 && r[7] != 0 ? Qt::black : Qt::white), which == 1 ? 2 : dashed ? 1 : 0,
-                                  r.size() > 6 ? r[6] : 1});
-            }
-        }
-        struct M {
-            QPointF at;
-            bool own;
-        };
-        auto marks = std::make_shared<std::vector<M>>(), points = std::make_shared<std::vector<M>>();
-        if (const json::array* ms = arr(*v, "marks"))
-            for (const auto& mv : *ms) {
-                const auto d = nums(mv);
-                if (d.size() >= 3) marks->push_back({P(d[0], d[1]), d[2] != 0});
-            }
-        if (const json::array* ps = arr(*v, "points"))
-            for (const auto& pv : *ps) {
-                const auto d = nums(pv);
-                if (d.size() >= 3) points->push_back({P(d[0], d[1]), d[2] != 0});
-            }
-        s.layers.push_back([rings, marks, points, amber](QPainter& g, const QRectF& clip) {
+        voids_ = std::make_shared<const VoidLayer>(void_layer_of(*v));
+        if (!voids_->shapes.empty()) s.layers.push_back([all = voids_, to = voids_to()](QPainter& g, const QRectF& clip) { paint_void_tints(g, *all, void_paint(g, to, clip)); });
+    }
+    QTransform voids_to() const { return QTransform(um_.k0, 0, 0, um_.k1, um_.x(0), um_.y(0)) * m_.t(); }
+    static VoidPaint void_paint(QPainter& g, const QTransform& to, const QRectF& clip) {
+        return {to, clip, 0.7, !(g.paintEngine() && g.paintEngine()->type() == QPaintEngine::SVG)};      // (Qt writes no clipping in an SVG)
+    }
+    // ... their edges and arrows, the field's single-stream regions and maxima
+    void voids(Scene& s) {
+        const auto all = voids_;
+        if (!all) return;
+        const QTransform to = voids_to();
+        if (!all->shapes.empty() || !all->arrows.empty())
+            s.layers.push_back([all, to](QPainter& g, const QRectF& clip) { paint_void_edges(g, *all, void_paint(g, to, clip)); });
+        s.layers.push_back([all, to, amber = look::amber()](QPainter& g, const QRectF& clip) {
             g.setBrush(Qt::NoBrush);
-            for (const auto& r : *rings) {
-                if (!near(r.bb, clip, 2)) continue;
+            for (const auto& r : all->regions) {
+                const QRectF at = to.mapRect(QRectF(r.x - r.rx, r.y - r.ry, 2 * r.rx, 2 * r.ry));
+                if (!near(at, clip, 2)) continue;
                 for (int pass = 0; pass < 2; pass++) {
-                    QPen pen(pass ? r.colour : grey(r.colour == QColor(Qt::black) ? 1 : 0, 0.65), 0.7 * r.width + (pass ? 0 : 0.9), Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
-                    if (r.style == 1) pen.setDashPattern(look::dashes(look::kDash));
-                    if (r.style == 2) pen.setDashPattern(look::dashes(look::kDots));
+                    QPen pen(pass ? amber : grey(0, 0.65), 0.7 + (pass ? 0 : 0.9), Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
+                    pen.setDashPattern(look::dashes(look::kDots));
                     g.setPen(pen);
-                    s_path(g, own(r.path));
+                    s_ellipse(g, at.center(), at.width() / 2, at.height() / 2);
                 }
             }
             const QPainterPath o = marker_path('o', look::kCentrePt);
-            for (const auto& m : *marks) {
-                if (!near(QRectF(m.at, m.at), clip, 4)) continue;
-                g.save();
-                g.setBrush(m.own ? QBrush(Qt::white) : QBrush());
-                g.setPen(QPen(grey(0, 0.65), 1.6));
-                draw_marker(g, m.at, o, false);
-                g.setPen(QPen(Qt::white, 0.7));
-                draw_marker(g, m.at, o, false);
-                g.restore();
-            }
-            for (const auto& m : *points) {
-                if (!near(QRectF(m.at, m.at), clip, 6)) continue;
+            for (const auto& m : all->marks)
+                if (const QPointF at = to.map(QPointF(m.x, m.y)); near(QRectF(at, at), clip, 4)) mark_centre(g, at, o, m.own, 1);
+            for (const auto& m : all->points) {
+                const QPointF at = to.map(QPointF(m.x, m.y));
+                if (!near(QRectF(at, at), clip, 6)) continue;
                 const QPainterPath plus = marker_path('+', look::kExtremumPt.of(m.own));
                 g.save();
                 g.setBrush(Qt::NoBrush);
                 g.setPen(QPen(grey(0, 0.65), 2.0, Qt::SolidLine, Qt::FlatCap));
-                draw_marker(g, m.at, plus, true);
+                draw_marker(g, at, plus, true);
                 g.setPen(QPen(amber, 0.9, Qt::SolidLine, Qt::FlatCap));
-                draw_marker(g, m.at, plus, true);
+                draw_marker(g, at, plus, true);
                 g.restore();
             }
         });
+    }
+    // what their shading and arrows mean, under the flow lines' key
+    void void_keys(Scene& s) {
+        const json::object* v = obj(*ov_, "voids");
+        const json::array* keys = v ? arr(*v, "keys") : nullptr;
+        if (!keys) return;
+        for (const auto& kv : *keys) {
+            const json::object& k = kv.as_object();
+            if (!str(k, "label").empty()) colour_key(s, k);
+            VoidLayer::Key key;
+            key.speed = num(k, "speed", 0), key.length = num(k, "length", 0);
+            if (!(key.speed > 0)) continue;
+            const auto [len, words] = key_arrow(key, std::abs(um_.k0 * m_.sx()), axes_.width());
+            const TM size = measure(words, o_.size, o_.serif);
+            const double w = std::max(len, size.w) + 1.4 * o_.size, h = 1.9 * o_.size + size.h;
+            const QRectF box(axes_.left() + 0.97 * axes_.width() - w, axes_.bottom() - key_top_ * axes_.height(), w, h);
+            key_top_ -= h / axes_.height() + 0.005, keyed_ = true;
+            const QPointF at(box.center().x(), box.top() + 0.9 * o_.size), text(box.center().x() - size.w / 2, box.bottom() - 0.5 * o_.size - size.d);
+            s.layers.push_back([=, len = len, words = words, font = make_font(o_.size, o_.serif), round = 0.3 * o_.size](QPainter& g, const QRectF&) {
+                g.setPen(Qt::NoPen);
+                g.setBrush(grey(0, 0.47));
+                g.drawRoundedRect(box, round, round);
+                paint_void_arrow(g, at - QPointF(len / 2, 0), at + QPointF(len / 2, 0), false, false, 0.7);
+                g.setBrush(Qt::NoBrush);
+                g.setPen(Qt::white);
+                text_at(g, text, 0, words, font);
+            });
+        }
     }
 
     void critical(Scene& s) {
@@ -667,7 +650,7 @@ private:
         }
         g.restore();
     }
-    // what the marks' colours are: the axes' top-right corner, under the flow lines' key
+    // what the marks' colours are: the axes' top-right corner, under the other keys
     void mark_key(Scene& s) {
         const json::array* ms = arr(*ov_, "marks");
         if (!ms) return;
@@ -691,10 +674,8 @@ private:
                     key.push_back(std::move(one));
                 }
         if (key.empty()) return;
-        const json::object* flow = obj(*ov_, "flow");
-        const bool under = o_.arrows && flow && obj(*flow, "key");
         const double line = 1.6 * o_.size, right = axes_.right() - 0.03 * axes_.width(),
-                     top = axes_.top() + (under ? 1.015 - key_bottom_ : 0.02) * axes_.height();
+                     top = axes_.top() + (keyed_ ? 1.01 - key_top_ : 0.02) * axes_.height();
         w += 1.8 * o_.size + 2 * half;
         const QRectF box(right - w, top, w, line * double(key.size()) + 0.6 * o_.size);
         s.layers.push_back([key, box, line, half, size = o_.size, fnt = make_font(o_.size, o_.serif)](QPainter& g, const QRectF&) {
@@ -727,6 +708,16 @@ private:
 };
 
 }  // namespace
+
+void mark_centre(QPainter& g, const QPointF& at, const QPainterPath& o, bool own, double k) {
+    g.save();
+    g.setBrush(own ? QBrush(Qt::white) : QBrush());
+    g.setPen(QPen(grey(0, 0.65), 1.6 * k));
+    draw_marker(g, at, o, false);
+    g.setPen(QPen(Qt::white, 0.7 * k));
+    draw_marker(g, at, o, false);
+    g.restore();
+}
 
 Scene overlay_scene(const json::object* ov, const UnitMap& um, const DMap& m, const QRectF& axes, const OverlayOpts& o) {
     return Overlays(ov, um, m, axes, o).build();

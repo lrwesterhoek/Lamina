@@ -10,6 +10,9 @@
 
 #include <atomic>
 #include <chrono>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -474,6 +477,154 @@ static double requestShare()
     return double( heldBuckets( n, invW, held ) ) / nTot;
 }
 
+// f(array) for the '.pts_*' arrays of the points just evaluated, in the order they are sent in
+template <typename F>
+static void eachOutput(Context &C, F const &f)
+{
+    f( C.outDen );
+    f( C.outVel );
+    f( C.outDisp );
+    f( C.outStreams );
+    if ( C.psCaustics )   f( C.outCaustic );
+    if ( C.ptsDenGrad )   f( C.outDenGrad );
+    if ( C.ptsVelGrad )   f( C.outVelGrad );
+    if ( C.perStream )
+    {
+        f( C.outOffsets );
+        f( C.outRecords );
+        if ( C.perStreamIds ) f( C.outIds );
+        if ( C.ptsDenGrad )   f( C.outRecGrad );
+    }
+    if ( C.ptsScalar )
+    {
+        f( C.outScalar );
+        if ( C.perStream ) f( C.outRecScalar );
+    }
+    if ( C.ptsLagrangian ) f( C.outRecLag );
+}
+
+// The outputs of a request's points taken in parts, one behind the other
+class OutputParts
+{
+    std::vector<std::vector<unsigned char>> bytes;
+public:
+    void add(Context &C)
+    {
+        size_t k = 0;
+        eachOutput( C, [&](auto &part)
+        {
+            using T = typename std::decay_t<decltype( part )>::value_type;
+            if ( bytes.size() == k ) bytes.emplace_back();
+            std::vector<unsigned char> &all = bytes[k++];
+            size_t skip = 0;
+            if constexpr ( std::is_same_v<T, uint64_t> )
+                if ( &part == &C.outOffsets and not all.empty() )       // (they go on from the last one, which is there already)
+                {
+                    uint64_t last;
+                    std::memcpy( &last, all.data() + all.size() - sizeof last, sizeof last );
+                    for (uint64_t &x : part) x += last;
+                    skip = 1;
+                }
+            unsigned char const *const from = reinterpret_cast<unsigned char const*>( part.data() + skip );
+            all.insert( all.end(), from, from + ( part.size() - skip ) * sizeof(T) );
+            std::remove_reference_t<decltype( part )>().swap( part );
+        } );
+    }
+    void giveBack(Context &C)
+    {
+        size_t k = 0;
+        eachOutput( C, [&](auto &whole)
+        {
+            using T = typename std::decay_t<decltype( whole )>::value_type;
+            whole.resize( bytes[k].size() / sizeof(T) );
+            if ( not whole.empty() ) std::memcpy( whole.data(), bytes[k].data(), bytes[k].size() );
+            std::vector<unsigned char>().swap( bytes[k++] );
+        } );
+    }
+};
+
+// The memory a request's stream records may take: a sixth of what is free (LAMINA_POINT_RECORDS_GB pins it)
+static double requestRecordLimit()
+{
+    if ( double const v = Env::real( "LAMINA_POINT_RECORDS_GB", 0. ); v > 0. ) return v * gb::kMemory;
+    return std::max( memory_now::available() / 6., 0.25 * gb::kMemory );
+}
+
+/* A request's points evaluated and reduced to the outputs (serveLoop). Where so many streams cross them (the core of a cluster has
+   thousands at every point) that their records would not fit in memory, fewer points at once: half as many until they fit, then as many as
+   the last ones' streams allow, which the next request starts from. No point's outputs depend on the others', so the answer is that of one
+   evaluation. */
+template <typename Evaluate>
+static std::string servePoints(User_options &userOptions, std::vector<double> &&pts, size_t const indexCells, Evaluate &evaluate)
+{
+    Context &C = g_pe.ctx;
+    size_t const N = pts.size() / NO_DIM;
+    double const limit = requestRecordLimit();
+    OutputParts done;
+    std::vector<double> part;
+    static double each = 0.;                        // bytes a point's records took in the last part
+    auto const fitting = [&] { return size_t( std::clamp( 0.7 * limit / each, 1., double( N ) ) ); };
+    size_t from = 0, take = N, row = 0;
+    // The points of a row of a grid of them: after so many the outermost axis goes on, and the other two begin again. (Each place
+    // along an axis steps over so many points; a zoom's pixels have points of their own, so an axis has small steps and large ones)
+    auto const findRow = [&]
+    {
+        if ( not C.lattice ) return;
+        size_t most[3], outer = 0;
+        for (size_t d = 0; d < 3; ++d)
+        {
+            most[d] = *std::max_element( C.axis[d].step.begin(), C.axis[d].step.end() );
+            if ( most[d] > most[outer] ) outer = d;
+        }
+        size_t const inner = most[0] + most[1] + most[2] - most[outer];
+        row = 0;
+        for (uint32_t const s : C.axis[outer].step) if ( s > inner and ( row == 0 or s < row ) ) row = s;
+    };
+    if ( each > 0. and each * double( N ) > limit )
+    {
+        installPoints( std::vector<double>( pts ) );
+        findRow();
+        take = fitting();
+    }
+    while ( from < N )
+    {
+        if ( take < N - from )                  // (whole rows, of a grid of points: they stay one)
+        {
+            if ( row > 0 and take > row ) take -= take % row;
+        }
+        else take = N - from;
+        part.assign( pts.begin() + std::ptrdiff_t( from * NO_DIM ), pts.begin() + std::ptrdiff_t( ( from + take ) * NO_DIM ) );
+        installPoints( std::move(part) );
+        if ( take == N ) findRow();
+        wrapPoints();
+        g_pe.recordLimit = take > 1 ? limit : 0.;   // (one point needs what it needs)
+        g_pe.full = false;
+        size_t streams = 0;
+        try
+        {
+            std::string const failure = evaluate( take * 64 < indexCells or requestShare() <= THIN_SHARE );
+            g_pe.cellList = nullptr;
+            if ( not failure.empty() ) return failure;
+            streams = C.nRecs;
+        }
+        catch (TooManyStreams const &)
+        {
+            g_pe.cellList = nullptr;
+            take = ( take + 1 ) / 2;
+            continue;
+        }
+        psPointEvalFinalize( userOptions );
+        each = std::max( 1., double( streams ) / double( take ) ) * double( sizeof(uint32_t) + C.layout.bytes );
+        if ( take == N ) return std::string();
+        done.add( C );
+        from += take;
+        take = fitting();
+    }
+    done.giveBack( C );
+    C.nPoints = N;
+    return std::string();
+}
+
 /* The request loop shared by the single and the composite server. 'evaluate' collects the streams of the installed query points
    and returns an empty string, or an error message (the request is then refused and the session continues). 'indexCells': fewer
    points than 1/64 of it go through the servers' cell indices ('useIndex'), and so does a request of any size whose points fill
@@ -481,6 +632,9 @@ static double requestShare()
 template <typename Evaluate>
 [[noreturn]] void serveLoop(User_options &userOptions, size_t const indexCells, Evaluate evaluate)
 {
+#ifdef __GLIBC__
+    mallopt( M_MMAP_THRESHOLD, 4 << 20 );           // a request's large blocks go back to the system with it, whatever is between them
+#endif
     size_t nRequests = 0;
     for (;;)
     {
@@ -516,42 +670,18 @@ template <typename Evaluate>
             continue;
         }
 
-        installPoints( std::move(pts) );
-        wrapPoints();
-        bool const useIndex = n * 64 < uint64_t(indexCells) or requestShare() <= THIN_SHARE;
-        std::string const failure = evaluate( useIndex );
-        g_pe.cellList = nullptr;
+        std::string const failure = servePoints( userOptions, std::move(pts), indexCells, evaluate );
         if ( not failure.empty() )
         {
             serveError( failure );
             continue;
         }
-        psPointEvalFinalize( userOptions );
 
         uint64_t const R = g_pe.ctx.perStream ? uint64_t( g_pe.ctx.outRecords.size() / (1 + noVelComp) ) : 0;
         serveWrite( "DTFEPTS1", 8 );
         serveWrite( &n, sizeof(n) );
         serveWrite( &R, sizeof(R) );
-        serveWriteVec( g_pe.ctx.outDen );
-        serveWriteVec( g_pe.ctx.outVel );
-        serveWriteVec( g_pe.ctx.outDisp );
-        serveWriteVec( g_pe.ctx.outStreams );
-        if ( g_pe.ctx.psCaustics )   serveWriteVec( g_pe.ctx.outCaustic );
-        if ( g_pe.ctx.ptsDenGrad )   serveWriteVec( g_pe.ctx.outDenGrad );
-        if ( g_pe.ctx.ptsVelGrad )   serveWriteVec( g_pe.ctx.outVelGrad );
-        if ( g_pe.ctx.perStream )
-        {
-            serveWriteVec( g_pe.ctx.outOffsets );
-            serveWriteVec( g_pe.ctx.outRecords );
-            if ( g_pe.ctx.perStreamIds ) serveWriteVec( g_pe.ctx.outIds );
-            if ( g_pe.ctx.ptsDenGrad )   serveWriteVec( g_pe.ctx.outRecGrad );
-        }
-        if ( g_pe.ctx.ptsScalar )
-        {
-            serveWriteVec( g_pe.ctx.outScalar );
-            if ( g_pe.ctx.perStream ) serveWriteVec( g_pe.ctx.outRecScalar );
-        }
-        if ( g_pe.ctx.ptsLagrangian ) serveWriteVec( g_pe.ctx.outRecLag );
+        eachOutput( g_pe.ctx, [](auto const &values) { serveWriteVec( values ); } );
         ++nRequests;
     }
 
@@ -1499,7 +1629,7 @@ static std::vector<size_t> compositeNeeded(size_t const nParts)
 }
 
 // Composite request, phase 2: the parallel loads (compositeStartLoads) and their state. The destructor waits for the
-// loads in flight, so every exit path of a request does.
+// loads in flight, so every exit path of a request does, and keeps those not evaluated (a request that is taken in parts).
 struct CompositeLoads
 {
     struct Prefetch { std::unique_ptr<DT> dt; bool ok = false, done = false; double sec = 0.; };
@@ -1510,7 +1640,12 @@ struct CompositeLoads
     std::condition_variable preCv;
     std::atomic<size_t> preNext{ 0 };
     std::vector<std::thread> loaders;
-    ~CompositeLoads() { for (std::thread &t : loaders) if ( t.joinable() ) t.join(); }
+    ~CompositeLoads()
+    {
+        for (std::thread &t : loaders) if ( t.joinable() ) t.join();
+        for (size_t i = 0; i < pre.size(); ++i)
+            if ( pre[i].ok and pre[i].dt and not g_serve.comp.parts[toLoad[i]].dt ) g_serve.comp.parts[toLoad[i]].dt = std::move( pre[i].dt );
+    }
 };
 
 // PARALLEL LOADS: the needed partitions not in memory are read back from the cache by background threads (as many as fit under

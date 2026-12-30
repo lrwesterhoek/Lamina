@@ -1,4 +1,5 @@
 #include "explore_save.h"
+#include "explore_void_draw.h"
 
 #include <QButtonGroup>
 #include <QCheckBox>
@@ -564,19 +565,11 @@ json::object arrows_json(const ArrowLayer& a, const Frame& f) {
     return o;
 }
 
-json::object voids_json(const VoidLayer& v, const Frame& f) {
-    auto ring = [&](const VoidLayer::Ring& r) {
-        const auto e = ex::scale_ellipse(r.rx, r.ry, -r.angle, f.sx(), f.sy());
-        json::array to{f.x(r.x), f.y(r.y), e[0], e[1], e[2], r.dashed};
-        if (r.width != 1 || r.dark) to.push_back(r.width), to.push_back(r.dark);
-        return to;
-    };
-    json::array rings, marks, regions, points;
-    for (const auto& r : v.outlines) rings.push_back(ring(r));
-    for (const auto& r : v.regions) regions.push_back(ring(r));
-    for (const auto& d : v.marks) marks.push_back(json::array{f.x(d.x), f.y(d.y), d.own});
-    for (const auto& d : v.points) points.push_back(json::array{f.x(d.x), f.y(d.y), d.own});
-    return {{"rings", rings}, {"marks", marks}, {"regions", regions}, {"points", points}};
+json::object voids_json(const VoidLayer& v, const VoidLayer* chosen, const Frame& f) {
+    const QTransform to(f.sx(), 0, 0, -f.sy(), f.x(0), f.y(0));
+    VoidLayer all = v;
+    if (chosen) all.shapes.insert(all.shapes.end(), chosen->shapes.begin(), chosen->shapes.end()), all.fade = chosen->fade;
+    return void_layer_json(all, to);
 }
 
 json::array critical_json(const CritLayer& c, const Frame& f) {

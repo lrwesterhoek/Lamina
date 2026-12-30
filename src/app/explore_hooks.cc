@@ -281,6 +281,9 @@ void ExploreControls::wire_voids() {
         v3d_->voids_changed();
         if (grid_->shown()) grid_->refresh();
     });
+    voids_->basins().table = [this](const std::shared_ptr<const ex::OutputSet>& o, double sigma, int cells) { return tables_->tree(o, sigma, cells); };
+    voids_->basins().again = [this] { tables_->again(); };
+    voids_->basins().forget = [this](const std::string& file) { tables_->forget(file); };
     voids_->map_coming = [this] { return !v3d_->shown() && !grid_->shown(); };
     crit_->changed = [this] {
         voids_redraw();
@@ -368,15 +371,10 @@ void ExploreControls::wire_volume() {
         return all;
     };
     v3d_->voids = [this]() -> std::optional<VoidSource3D> {
-        auto cat = !v3d_->shown() || voids_->needed(VoidsPanel::solid) ? voids_->shown_catalogue() : nullptr;
-        if (!cat) return std::nullopt;
         VoidSource3D v;
-        v.cat = cat;
+        v.look = !v3d_->shown() || voids_->needed(VoidsPanel::solid) ? voids_->look() : nullptr;
+        if (!v.look) return std::nullopt;
         v.key = voids_->shown_key();
-        v.rows = voids_->shown_rows();
-        v.ellipsoids = voids_->ellipsoids();
-        v.largest = voids_->largest();
-        v.dashed = voids_->dashed();
         v.ticked = voids_->ticked();
         v.picked = voids_->picked_row();
         return v;
@@ -453,7 +451,7 @@ void ExploreControls::wire_grid() {
     // (a preset about one void draws its own, and one that is ending leaves panels nobody asked for: no catalogue is found for those)
     grid_->panel_voids = [this](std::shared_ptr<const ex::OutputSet> o) {
         const auto* p = presets_->preset();
-        return (p ? p->menu == "grid" && p->voids : presets_->preset_applying()) ? nullptr : voids_->panel_set(std::move(o));
+        return (p ? p->menu == "grid" && p->voids : presets_->preset_applying()) ? nullptr : voids_->panel_look(std::move(o));
     };
     grid_->status = [this](const std::string& m) {
         if (status) status(m);

@@ -7,7 +7,7 @@ three presets made of them (src/app/explore_preset_maps.cc), on a small box made
   * Flow out of voids, one of them: the motion taken off is the mean velocity of the cells within half the void's radius (numpy's,
     over the box's faces too), also read off a large grid in place; the lines follow the velocity less that motion; so do the
     arrows; the window is four radii wide and the circle is the void's; another void clicked and another axis are followed;
-  * ... the whole slice: lines and arrows inside the circles of the voids it cuts alone, across the box's faces too, each less the
+  * ... the whole slice: lines and arrows inside the voids it cuts alone, across the box's faces too, each less the
     motion of its own void; the Void menu goes to one and back;
   * 'none' puts everything back; the tick, the frame and the preset are remembered; the tick is not there for the density,
     in 2D or without a density, and greyed in a comparison; the presets a run cannot have are greyed with why.
@@ -23,6 +23,7 @@ import numpy as np
 
 from _answers import Answers
 from _app_golden import draw_figure, plain_env
+from _void_slices import Voids
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_two_fields_", paths=("python", "tests"), mpl_agg=True))
@@ -304,6 +305,14 @@ def velocity(x):
     return out
 
 
+def frame_of(key):
+    """The void's centre and half its radius (Mpc) that the key of a picture's lines has."""
+    one = re.findall(r"(?:^|\|)(-?[\d.]+(?:,-?[\d.]+){3})(?=\||$)", key)
+    assert one, key[-200:]
+    one = one[0]
+    return np.array([float(x) for x in one.split(",")])
+
+
 def follows(d, v0):
     """How well each piece of the lines shown lies along the velocity less 'v0' in the slice, and their speeds."""
     axis, rest = d["map"]["axis"], [a for a in range(3) if a != d["map"]["axis"]]
@@ -321,7 +330,7 @@ def follows(d, v0):
 
 def t_void():
     """One void: the largest from the menu, then the one across the box's face clicked, then along another axis: the motion, the
-    lines, the window, the circle; 'none' puts back the controls, the slice whole."""
+    lines, the window, the shape; 'none' puts back the controls, the slice whole."""
     before = {"field": "streams", "cmap": "viridis", "axis": 2, "index": 9}
     b = bundle("void")
     full = bundle("void-full")
@@ -329,12 +338,11 @@ def t_void():
              {"save_bundle": {"dir": str(full), "options": {"kind": "full"}}}]
     out = app(*first)
     old, one = dumps(out)
-    assert one["presets"]["on"] == "void_flow" and not one["voids"]["ticked"] and one["void_chosen"], one["presets"]
+    assert one["presets"]["on"] == "void_flow" and one["voids"]["ticked"] and one["void_chosen"], one["presets"]
     fig, p, *_ = read(b)
-    of = lambda key: np.array([float(x) for x in key.split("|")[10].split(",")])
     seen = []
     # (the frame the lines were made in is in their key: the void's centre and half its radius)
-    x, y, z, half = of(one["flow"]["key"])
+    x, y, z, half = frame_of(one["flow"]["key"])
     want, cells = motion((x, y, z), half)
     np.testing.assert_allclose(one["flow"]["motion"], want, atol=1e-3)
     k = int(np.argmin([np.abs((np.array([x, y, z]) - v[:3] + BOX / 2) % BOX - BOX / 2).max() for v in VOIDS]))
@@ -344,14 +352,14 @@ def t_void():
     assert np.mean(follows(one, 0 * want) > 0.99) < 0.7, "the lines are those of the box's frame"
     view = np.array(one["view"])
     width = np.array([view[2] - view[0], view[3] - view[1]]) * BOX
-    np.testing.assert_allclose(width, 8 * half, atol=0.05)
+    np.testing.assert_allclose(width, 8 * half, rtol=0.05)
     seen.append((k, 2 * half, cells))
-    ring = np.array(p["overlay"]["marks"][0]["lines"][0]["segs"])
-    c = np.array([x, y, z])
-    off = np.hypot(ring[:, 0] - c[0], ring[:, 1] - c[1])      # (the slice is z = the centre's cell)
-    assert np.abs(off - 2 * half).max() < 0.05 * 2 * half and not p["overlay"]["marks"][0]["lines"][0]["dashed"], (off.min(), off.max(), 2 * half)
-    said = re.search(r"</b> · δ = −0\.8 radius ([0-9.]+) Mpc", one["void_chosen"]["line"])      # (the circle's, not another of the void's radii)
-    assert said and abs(float(said[1]) - 2 * half) < 0.01, (one["void_chosen"], half)
+    (edge,) = [v["line"] for v in p["overlay"]["voids"]["shapes"] if v["chosen"]]
+    edge = np.array(edge).reshape(-1, 3)[:, 1:]
+    off = np.hypot(*(edge - edge.mean(0)).T)                  # (the slice is z = the centre's cell)
+    assert np.abs(off - 2 * half).max() < 0.1 * 2 * half and np.hypot(*(edge.mean(0) - [x, y])) < 1.5 * CELL, (off.min(), off.max(), 2 * half)
+    said = re.search(r"</b> · R ([0-9.]+) Mpc", one["void_chosen"]["line"])      # (of its own shape)
+    assert said and np.abs(width - 4 * float(said[1])).max() < 0.05, (one["void_chosen"], width)
     key = p["overlay"]["flow"]["key"]
     assert key["label"] == "speed in the void's frame" and key["hi"].endswith("km/s"), key["label"]
     assert old["map"]["field"] == "streams"
@@ -371,7 +379,7 @@ def t_void():
               {"click": [1.0, 1.0]}, {"dump": True}, {"set": {"map_preset": "none"}}, {"dump": True})
     clicked, turned, beside, none = dumps(out)
     for d, axis in ((clicked, 2), (turned, 0)):
-        x, y, z, half = of(d["flow"]["key"])
+        x, y, z, half = frame_of(d["flow"]["key"])
         assert np.abs((np.array([x, y, z]) - VOIDS[k][:3] + BOX / 2) % BOX - BOX / 2).max() < 2 * CELL, (x, y, z)
         want, cells = motion((x, y, z), half)
         np.testing.assert_allclose(d["flow"]["motion"], want, atol=1e-3)
@@ -385,10 +393,20 @@ def t_void():
     return "; ".join(f"void {k}: r {r:.1f} Mpc, {n} cells" for k, r, n in seen)
 
 
-def in_circles(axis, position):
+def found():
+    """The four voids as the app has them: their centres and the radii of their own shapes."""
+    v = Voids(LAMINA, ROOT, 10 * BOX / 512, TMP / "voids" / "cache")
+    v.own()
+    near = [np.linalg.norm((v.centres - x[:3] + BOX / 2) % BOX - BOX / 2, axis=1) + np.where(v.radius > 0.7 * x[3], 0, 99) for x in VOIDS]
+    rows = [int(np.argmin(d)) for d in near]
+    assert max(d.min() for d in near) < 2 * CELL, [d.min() for d in near]
+    return np.column_stack([v.centres[rows], v.radius[rows]])
+
+
+def in_circles(voids, axis, position):
     """The voids a slice cuts, their periodic images too: (centre in the slice, radius of the circle, the void)."""
     rest, out = [a for a in range(3) if a != axis], []
-    for k, (*c, r) in enumerate(VOIDS):
+    for k, (*c, r) in enumerate(voids):
         for s in np.ndindex(3, 3, 3):
             x = np.array(c) + BOX * (np.array(s) - 1)
             cut = np.sqrt(max(0, r ** 2 - (position - x[axis]) ** 2))
@@ -398,45 +416,38 @@ def in_circles(axis, position):
 
 
 def t_whole_slice():
-    """All the voids a slice cuts, along each axis: the lines, the arrows, the circles, the key; the menu to one void and back."""
+    """All the voids a slice cuts, along each axis: the lines, the arrows, the shapes, the key; the menu to one void and back."""
     b = bundle("slice")
     slices = [(0, 45.0), (1, 13.0), (2, 58.5), (2, 20.0)]        # (the first three cut the void across the box's face)
     st = [s for a, x in slices for s in ({"set": {"axis": a, "index": int(x / CELL)}}, {"dump": True})]
     out = dumps(app({"set": {"map_preset": "void_flow"}}, *st, {"set": {"vectors": True, "smooth": 0}}, {"save_bundle": {"dir": str(b)}}, ONE, {"dump": True},
                     {"set": {"map_void": 0}}, {"dump": True}))
+    voids = found()
     for (axis, _), d in zip(slices, out):
         position = (d["map"]["index"] + 0.5) * CELL
-        circles = in_circles(axis, position)
+        circles = in_circles(voids, axis, position)
         assert d["presets"]["void"]["now"] == "Whole slice" and d["flow"]["own_frames"] and "motion" not in d["flow"] and d["voids"]["ticked"], d["flow"]
-        seen = sorted((x * CELL, BOX - y * CELL, r * CELL) for x, y, r, *_ in d["voids"]["overlay"]["circles"])
-        assert np.abs(np.array(seen) - sorted((*c, r) for c, r, _ in circles)).max() < 2 * CELL, (circles, seen)
-        circles = [(*next((np.array([x, y]), r) for x, y, r in seen if np.hypot(x - c[0], y - c[1]) < 2 * CELL), k) for c, _, k in circles]      # (the void finder's)
+        assert len(d["voids"]["overlay"]["shapes"]) == len({k for *_, k in circles}), (circles, d["voids"]["overlay"]["shapes"])
         cos = {}
         for ln in d["flow"]["lines"]:
             ln = np.array(ln)
             depth = np.array([r - np.hypot(*(ln - c).T) for c, r, _ in circles])
-            assert depth.max(0).min() > -CELL, ("a line outside the voids", depth.max(0).min())
+            assert depth.max(0).min() > -1.5 * CELL, ("a line outside the voids", depth.max(0).min())
             k = {circles[j][2] for j in set(depth.argmax(0)[1:-1])}
             assert len(k) == 1, f"one line in two voids: {k}"
             cos.setdefault(k.pop(), []).append({**d, "flow": {"lines": [ln]}})
         assert set(cos) == {k for _, r, k in circles if r > 3}, (set(cos), circles)
         for k, lines in cos.items():
-            at, cut = next((c, r) for c, r, j in circles if j == k)
-            best = []
-            for cell in range(-1, 2):                # (which of the cells at its middle the finder took: the slice does not say)
-                x = (np.floor(VOIDS[k][axis] / CELL) + 0.5 + cell) * CELL
-                off = (position - x + BOX / 2) % BOX - BOX / 2
-                own = np.concatenate([follows(q, motion(np.insert(at, axis, x), 0.5 * np.hypot(cut, off))[0]) for q in lines])
-                best.append(np.mean(own > 0.99))
-            assert len(own) > 20 and max(best) > 0.95, (axis, k, best, len(own))
+            own = np.concatenate([follows(q, motion(voids[k][:3], 0.5 * voids[k][3])[0]) for q in lines])
+            assert len(own) > 20 and np.mean(own > 0.99) > 0.95, (axis, k, np.mean(own > 0.99), len(own))
     _, p, *_ = read(b)
     assert p["overlay"]["flow"]["key"]["label"] == "speed in each void's frame", p["overlay"]["flow"]["key"]
-    # the arrows: inside the circles alone, each less its own void's motion
+    # the arrows: inside the shapes alone, each less its own void's motion
     a, i = p["overlay"]["arrows"], int(20.0 / CELL)            # (the last of the slices)
     assert a["key"]["text"].endswith("km/s in each void's frame"), a["key"]["text"]
     at = np.array([a["x"], a["y"]]).T
     depth = np.array([r - np.hypot(*(at - c).T) for c, r, _ in circles])
-    assert len(at) > 20 and depth.max(0).min() > -0.01, (len(at), depth.max(0).min())
+    assert len(at) > 20 and depth.max(0).min() > -CELL, (len(at), depth.max(0).min())
     one, back = out[-2:]
     assert {k for *_, k in circles} == {0}, circles             # (the largest, which the menu went to: its motion as t_void has it)
     less = np.array(one["flow"]["motion"])
@@ -449,7 +460,7 @@ def t_whole_slice():
     whole = size < 1.001 * np.hypot(*got.T).max()
     assert whole.mean() > 0.7, whole.mean()
     np.testing.assert_allclose(got[whole], want[whole], atol=0.03 * size.max())
-    assert one["presets"]["void"]["now"].startswith("void ") and one["flow"]["motion"] and not one["voids"]["ticked"] and one["zoom"]["at"] == 1, one["presets"]
+    assert one["presets"]["void"]["now"].startswith("void ") and one["flow"]["motion"] and one["voids"]["ticked"] and one["zoom"]["at"] == 1, one["presets"]
     assert back["presets"]["void"]["now"] == "Whole slice" and back["flow"]["own_frames"] and back["view"] == [0, 0, 1, 1] and back["map"]["index"] == one["map"]["index"], back["presets"]
     return f"{len(at)} arrows"
 
@@ -489,10 +500,10 @@ def t_arrows():
     i = int(VOIDS[0][2] / CELL)
     out = dumps(app({"set": {"map_preset": "void_flow"}}, ONE, {"set": {"flow_mode": ""}}, {"dump": True},
                     {"set": {"frame": "box", "voids": True, "field": "density", "smooth": 0, "axis": 2, "index": i}},
-                    {"click": [VOIDS[0][0] / CELL, N - VOIDS[0][1] / CELL]}, {"set": {"vectors": True}}, {"save_bundle": {"dir": str(c)}},
+                    {"set": {"vectors": True}}, {"save_bundle": {"dir": str(c)}},
                     {"set": {"flow_mode": "stream", "frame": "void"}}, {"dump": True}, {"save_bundle": {"dir": str(b)}}))
     assert out[0]["presets"]["on"] is None and out[0]["flow"]["mode"] == "", "the preset ends with its lines"
-    x, y, z, half = [float(v) for v in out[1]["flow"]["key"].split("|")[10].split(",")]
+    x, y, z, half = frame_of(out[1]["flow"]["key"])
     v0, _ = motion((x, y, z), half)
     w, v = G["den"][:, :, i].astype(float), G["vel"][:, :, i].astype(float)
     block = lambda a: a.reshape(N // 2, 2, N // 2, 2).sum((1, 3))

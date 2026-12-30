@@ -210,6 +210,7 @@ private:
     void draw_axes(QPainter& p, const QRectF& t);
     void draw_arrow_key(QPainter& p, const QRectF& t);
     void draw_void_mark(QPainter& p, const QRectF& t);
+    double keys_height() const;
     void draw_mark_key(QPainter& p, const QRectF& t);
     void draw_panel_labels(QPainter& p, const QRectF& t);
     void draw_panel_bar(QPainter& p, const PanelLabel& l, const QRectF& tile, double under) const;

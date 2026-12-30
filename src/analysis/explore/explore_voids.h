@@ -1,7 +1,6 @@
 // The Explore map's voids without Qt: a 'lamina voids --json' catalogue read as the map uses it, the ellipsoids drawn
-// at half the depth (the one place their size is computed), the ellipsoid sample, where spheres and ellipsoids cut
-// the shown slice (image pixels and a saved figure's Mpc frame), the centres' marks, picking an outline, the field
-// extrema drawn with them and the inspector's texts.
+// at half the depth (the one place their size is computed), the ellipsoid sample, where ellipsoids cut the shown slice
+// (image pixels), the centres' marks, picking an outline, the field extrema drawn with them and the inspector's texts.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -35,7 +34,7 @@ struct VoidCatalogue {
     bool periodic = true;
     std::vector<double> lo;
     DrawnEllipsoids drawn;
-    std::vector<bool> shown;                     // the spheres' sample: the distinct voids
+    std::vector<bool> shown;                     // the distinct voids
     std::vector<bool> shown_ell;                 // the ellipsoids' sample (ellipsoid_sample)
     // the largest voids that hardly overlap (presets3d.h add_largest): their spheres, the sample, and whether these are still
     // the ellipsoids' mean radii
@@ -54,6 +53,7 @@ VoidCatalogue read_catalogue(const boost::json::object& j);
 std::string frame_mismatch(const VoidCatalogue& c, const OutputSet& o);
 DrawnEllipsoids drawn_ellipsoids(const boost::json::object& res);
 constexpr double kEllMaxAxisRatio = 10.0;
+bool fits_well(const DrawnEllipsoids& d, size_t k);            // it has one, no needle
 std::vector<bool> ellipsoid_sample(const boost::json::object& res, const DrawnEllipsoids& d);
 
 // ---- what a slice shows
@@ -92,42 +92,28 @@ std::vector<Mark> void_marks(const std::vector<Vec3>& centres, const std::vector
                              double position, std::array<int, 2> rest, std::array<double, 2> lo,
                              std::array<double, 2> hi, double n0, double n1, double half, bool periodic = true);
 
-// the voids to draw: rows in the Sizes range, the shape chosen, the dashed radii if ticked
+// the voids to draw as ellipsoids
 struct VoidSet {
     std::vector<int64_t> rows;
     std::vector<Vec3> centres;
-    double box = 0, cell = 0;
-    std::string shape = "ellipsoid";             // 'ellipsoid' | 'sphere' | 'largest'
-    bool periodic = true;
-    std::vector<double> r_v;                     // the spheres' radii (sphere_radii)
     std::vector<Mat3> M;
-    std::vector<Vec3> reach;                     // how far each ellipsoid reaches along each axis
-    std::optional<std::vector<double>> other;    // the dashed outline's radii
+    double box = 0;
 };
-// the spheres of a shape: of R_v, or of the largest voids; and what their radius is called
-const std::vector<double>& sphere_radii(const VoidCatalogue& c, bool largest);
-std::string sphere_name(const VoidCatalogue& c, bool largest);
-// the rows drawn whose radius ('_r_ell', '_r_v' or 'largest') lies in [lo, hi] (0 = no bound)
-std::vector<int64_t> void_rows(const VoidCatalogue& c, const std::string& radius, double lo, double hi);
-VoidSet void_set(const VoidCatalogue& c, const std::vector<int64_t>& rows, const std::string& shape, bool dashed);
+VoidSet void_set(const VoidCatalogue& c, const std::vector<int64_t>& rows);
+// the rows of a sample whose radius lies in [lo, hi] (0 = no bound)
+std::vector<int64_t> void_rows(const std::vector<bool>& sample, const std::vector<double>& radius, double lo, double hi);
 
 struct Overlay {
-    std::vector<Circle> circles, dashed;
     std::vector<Ellipse> ellipses;
-    std::vector<Mark> marks;
+    std::vector<Mark> marks;                     // the centres in the map's own layer
 };
-Overlay void_overlay(const VoidSet* v, int axis, double position, std::array<int, 2> rest, std::array<double, 2> lo,
+Overlay void_overlay(const VoidSet& v, int axis, double position, std::array<int, 2> rest, std::array<double, 2> lo,
                      std::array<double, 2> hi, double n0, double n1, double half, bool periodic = true);
-// the same in a saved figure's DATA frame (imshow extent, y up): circles (u, v, r, r, k), ellipses' angle counter-clockwise
-Overlay void_overlay_mpc(const VoidSet* v, int axis, double position, std::array<int, 2> rest,
-                         std::array<double, 2> lo, std::array<double, 2> hi, double half, bool periodic = true);
 // an ellipse in axes scaled by k0 along x and k1 along y: (rx', ry', angle')
 std::array<double, 3> scale_ellipse(double rx, double ry, double angle, double k0, double k1);
 // the catalogue row under image position (x, y): the smallest outline holding it, else the nearest mark within reach
-std::optional<int64_t> outline_pick(double x, double y, const std::vector<Circle>& circles,
-                                    const std::vector<Ellipse>& ellipses, const std::vector<Mark>& marks,
+std::optional<int64_t> outline_pick(double x, double y, const std::vector<Ellipse>& ellipses, const std::vector<Mark>& marks,
                                     double mark_radius = 3.0);
-std::optional<int64_t> void_at(const std::vector<Circle>& circles, double x, double y);
 
 // ---- the field's extrema drawn with the voids
 std::string field_extrema_kind(const std::string& field);      // '' when the field has none
@@ -144,9 +130,8 @@ std::optional<ExtremaItems> extrema_items(const VoidCatalogue& c, const std::str
 std::string ellipsoid_text(const VoidCatalogue& c, int64_t k);
 std::string void_info(const VoidCatalogue& c, int64_t k, bool short_text = false);
 std::string depth_text(double delta);                          // 'δ_min −0.761'
-// the line of a chosen void (rich text): its number, the radii it is drawn with (named; or as void_set) and its depth
+// the line of a chosen void (rich text): its number, radii of it (named) and its depth
 std::string void_line(const VoidCatalogue& c, int64_t k, const std::vector<std::pair<std::string, double>>& radii);
-std::string void_line(const VoidCatalogue& c, int64_t k, const std::string& shape, bool dashed);
 std::string voids_applicable(const OutputSet* o);              // '' when lamina voids can find this output's voids
 // the standard smoothing in Mpc: 10 cells of a 512^3 grid of the simulation's box (void_source.cc)
 double standard_sigma(const OutputSet& o);

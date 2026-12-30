@@ -42,14 +42,29 @@ struct ArrowLayer {                        // explore::Arrows in image cells, th
     std::vector<QRgb> colours;
     QRectF clip = {};                      // drawn inside this part of the picture only (a grid panel's tile; null: all)
 };
-constexpr double kVoidLine = 2;            // the voids a preset is about: rings of twice the usual width
-struct VoidLayer {                         // explore::void_overlay + the field's extrema, in IMAGE pixels
+struct VoidShape {                         // a void, in IMAGE pixels
+    int64_t k = -1;                        // its row in the catalogue
+    QPainterPath area;                     // filled by the odd-even rule; past the picture's sides where it reaches them
+    QPainterPath line;                     // its outline (not the picture's sides)
+    QPainterPath shared;                   // ... where another void drawn lies behind it, which draws its own side
+    QColor colour;                         // what it is shaded by (invalid: the voids' own colour)
+    QPointF middle;                        // a place well inside it
+    bool chosen = false;                   // the void chosen: orange
+    bool light = false;                    // on a map that is light where it is empty
+    QRectF clip = {};                      // drawn inside this part of the picture only (a grid panel's tile; null: all)
+    bool operator==(const VoidShape&) const = default;
+};
+struct VoidArrow {                         // along a void's axes: from its middle, or towards it
+    int64_t k = -1;
+    QPointF from, to;
+    bool both = false;                     // a head at either end
+    bool light = false;
+    QRectF clip = {};
+    bool operator==(const VoidArrow&) const = default;
+};
+struct VoidLayer {                         // the voids and the field's extrema, in IMAGE pixels
     struct Ring {
-        double x, y, rx, ry, angle;        // angle (degrees) turns an ellipsoid's section
-        bool dashed;
-        QRectF clip = {};                  // drawn inside this part of the picture only (a grid panel's tile; null: all)
-        double width = 1;                  // of the usual line, and dark over a light edge (on white) instead of the reverse
-        bool dark = false;
+        double x, y, rx, ry;
         bool operator==(const Ring&) const = default;
     };
     struct Dot {
@@ -58,15 +73,25 @@ struct VoidLayer {                         // explore::void_overlay + the field'
         QRectF clip = {};
         bool operator==(const Dot&) const = default;
     };
-    std::vector<Ring> outlines;            // white over a dark edge
+    struct Key {                           // what the shading is, and how long an arrow is (empty words: none)
+        QString label, lo, hi;
+        std::array<uint8_t, 768> lut{};
+        double speed = 0;                  // km/s
+        double length = 0;                 // ... of an arrow as long as this: image pixels
+        QRectF clip = {};
+        bool operator==(const Key&) const = default;
+    };
+    std::vector<VoidShape> shapes;
+    std::vector<VoidArrow> arrows;
     std::vector<Dot> marks;                // the voids' centres
     std::vector<Ring> regions;             // the field's single-stream regions: dotted amber
     std::vector<Dot> points;               // the field's maxima: amber crosses
+    std::vector<Key> keys;                 // one, or a grid panel's own
+    bool fade = false;                     // what lies outside the void chosen is faded
     bool operator==(const VoidLayer&) const = default;
 };
-struct VoidMark {                          // the void chosen: its outlines thicker and its number, on the screen only
-    std::vector<VoidLayer::Ring> outlines;
-    std::vector<VoidLayer::Dot> marks;     // its centres
+struct VoidMark {                          // the void chosen, over the others, and its number (on the screen only)
+    VoidLayer over;
     QString text;
     bool operator==(const VoidMark&) const = default;
 };

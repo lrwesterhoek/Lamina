@@ -82,14 +82,15 @@ public:
     void reset_view();
     static constexpr int kFlight = 320;      // ms
     void fly_to(const v3::V3& lo, const v3::V3& hi, int ms = kFlight);
-    std::optional<int> sphere_at(double x, double y) const;
-    const auto& outlines() const { return frame_.placed.outlines; }        // where the mouse finds them
+    std::optional<int> void_at(double x, double y) const;                  // (or a preset's cluster) under the mouse
+    const auto& outlines() const { return frame_.placed.outlines; }        // ... over a volume
     struct PlanePoint {
         int axis = 0;
         v3::V3 xyz{0, 0, 0};
         double value = 0;
     };
     std::optional<PlanePoint> point_at(double x, double y) const;
+    std::optional<std::pair<int, QPointF>> plane_at(double x, double y) const;     // the plane in front there, and where on its texture
 
     // how the volume is drawn: "GPU (Metal, Apple M2)" or "CPU (why)" ("" before it has been looked for); the last
     // settled volume's cost

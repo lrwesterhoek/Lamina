@@ -240,6 +240,27 @@ check("V6", ok1 and ok2 and indexed and ok3 and meshes == (0 if PREC == "double"
       f"PS --serve, a {len(PL)}-point image plane: == --sample-points, one tessellation ({ok1}) and the composite 2x2x2 over 10 "
       f"requests, its partitions CGAL's ({ok2}), answering through their cell indices ({indexed}), and {meshes} flat meshes in memory ({ok3})")
 
+# V7: with memory for the streams of a small part of the points only, a request is taken in parts (ps_serve.cc servePoints)
+_os.environ["LAMINA_POINT_RECORDS_GB"] = "0.002"
+try:
+    with Estimator(snap, mpc_unit=1, per_stream=True, per_stream_ids=True, density_gradient=True, velocity_gradient=True) as est:
+        g = est(P)
+    ok1 = all(np.array_equal(getattr(g, k), getattr(f, k)) for k in ("density", "velocity", "dispersion", "streams", "density_gradient",
+              "velocity_gradient", "offsets", "stream_density", "stream_velocity", "stream_ids", "stream_density_gradient"))
+    ok2, log2 = plane_session(True)
+    # (many streams first, then few: the parts grow while fewer points are left than would fit)
+    deep, thin = int(np.argmax(f.streams)), np.flatnonzero(f.streams == 1)
+    at = np.concatenate([np.full(66000 // int(f.streams[deep]), deep), np.resize(thin, 8000)])
+    with Estimator(snap, mpc_unit=1) as est:
+        g = [est(P[at]) for _ in range(2)]
+    ok3 = all(np.array_equal(h.density, f.density[at]) and np.array_equal(h.streams, f.streams[at]) for h in g)
+finally:
+    del _os.environ["LAMINA_POINT_RECORDS_GB"]
+parts_taken = log2.count("[request done]") / 10
+check("V7", ok1 and ok2 and ok3 and (parts_taken > 3 or PREC == "double"),
+      f"PS --serve, 2 MB for the streams: the same answers, every optional output ({ok1}) and the image plane in {parts_taken:g} parts ({ok2}), "
+      f"a crowded place before an empty one ({ok3})")
+
 with Estimator(snap, mpc_unit=1, phase_space=False) as est:
     a = est(C)
     b = est(C[::997])

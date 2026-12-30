@@ -17,8 +17,9 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
-#include <set>
+#include <map>
 #include <stdexcept>
 #include <chrono>
 #include <thread>
@@ -54,11 +55,7 @@ const char* kNotCompared = "not on a comparison";
 constexpr int kSigmaPauseMs = 700;          // the arrows of the smoothing box: a search starts this long after
 
 const char* const kVoidTip = "Click a void on the map for its details";
-const char* const kSizeTip = "R_ell = (a b c)^⅓ of ellipsoids, else the spheres' radius";
-const char* const kLargest = "largest spheres of δ = −0.8";
-const char* const kLargestEarly = "largest spheres of R_ell";       // (most voids are not that empty yet)
-const char* const kLargestTip = "The largest voids that hardly overlap";
-const char* const kReffTip = "R_eff, dashed: (a b c)^⅓ of the catalogue's fit";
+const char* const kSizeTip = "The radius of a sphere of the void's volume";
 const char* const kDepthTip = "δ_min: the smoothed density contrast at the void's minimum";
 }  // namespace
 
@@ -113,15 +110,35 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     tick_->setToolTip(kVoidTip);
     auto* row = new WrapRow;
     shape_ = new QComboBox;
-    shape_->addItem("ellipsoids", "ellipsoid");
-    shape_->addItem("spheres of R_v", "sphere");
-    shape_->addItem(kLargest, "largest");
-    shape_->setItemData(shape_->count() - 1, qs(kLargestTip), Qt::ToolTipRole);
-    shape_->addItem("ellipsoids and R_v", "both");
-    shape_->addItem("spheres of R_v and R_eff", "radii");
-    shape_->setItemData(shape_->count() - 1, qs(kReffTip), Qt::ToolTipRole);
+    const auto item = [](QComboBox* box, const char* text, const char* data, const char* tip = nullptr) {
+        box->addItem(QString::fromUtf8(text), data);
+        if (tip) box->setItemData(box->count() - 1, QString::fromUtf8(tip), Qt::ToolTipRole);
+    };
+    item(shape_, "own shapes", "shape", "The basin around each centre, out to half its depth");
+    item(shape_, "whole basins", "basin", "Wall to wall");
+    item(shape_, "ellipsoids", "ellipsoid", "Axis ratios fitted around the centre, each void's own volume");
     row->addWidget(shape_, 1);
     form->addRow(tick_, row);
+    row = new WrapRow;
+    arrows_ = new QComboBox;
+    item(arrows_, "none", "none");
+    item(arrows_, "shape", "shape", "The axes of its ellipsoid");
+    item(arrows_, "expansion", "expansion", "How its matter moves, seen from the void");
+    row->addWidget(arrows_, 1);
+    form->addRow("Void arrows", row);
+    rows_.push_back(row);
+    row = new WrapRow;
+    shade_ = new QComboBox;
+    item(shade_, "one colour", "none");
+    item(shade_, "depth", "depth");
+    item(shade_, "size", "size");
+    item(shade_, "lowest wall", "wall", "Its density over the centre's");
+    item(shade_, "surroundings", "around", "The mean contrast within three radii");
+    item(shade_, "roundness", "round", "The shortest axis over the longest");
+    item(shade_, "expansion", "flow", "The mean velocity divergence");
+    row->addWidget(shade_, 1);
+    form->addRow("Void shading", row);
+    rows_.push_back(row);
     row = new WrapRow;
     row->addWidget(new QLabel("Smoothing"));
     row->join();
@@ -215,12 +232,14 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
             refused_.clear();
             queue_.clear();
             unpick();
+            forget_tables();
         }
         show_rows();
         note();
         redraw();
     });
-    connect(shape_, qOverload<int>(&QComboBox::currentIndexChanged), this, redraw);
+    for (QComboBox* w : {shape_, arrows_, shade_}) connect(w, qOverload<int>(&QComboBox::currentIndexChanged), this, redraw);
+    basins_.made = redraw;
     for (QDoubleSpinBox* w : {rmin_, rmax_, static_cast<QDoubleSpinBox*>(depth_)})
         connect(w, qOverload<double>(&QDoubleSpinBox::valueChanged), this, redraw);
     connect(sigma_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] {
@@ -244,6 +263,8 @@ VoidsPanel::~VoidsPanel() = default;
 QWidget* VoidsPanel::widget(const std::string& name) const {
     if (name == "voids") return tick_;
     if (name == "void_shape") return shape_;
+    if (name == "void_arrows") return arrows_;
+    if (name == "void_shade") return shade_;
     if (name == "void_sigma") return sigma_;
     if (name == "void_rmin") return rmin_;
     if (name == "void_rmax") return rmax_;
@@ -288,6 +309,7 @@ void VoidsPanel::want(bool on, Needs by) {
 void VoidsPanel::try_again() {
     refused_.clear();
     finds_.forget_errors();
+    basins_.try_again();
     request();
 }
 
@@ -311,6 +333,7 @@ void VoidsPanel::set_output(std::shared_ptr<ex::OutputSet> o) {
         finds_.another_map();
         picked_.reset();
         show_picked();
+        forget_tables();
     }
     sync();
     map_first_ = false;
@@ -352,7 +375,7 @@ void VoidsPanel::show_rows() {
     const bool on = tick_->isChecked();
     const std::string why = why_not();
     set_use(shape_, on, on ? why : "");
-    for (QWidget* w : {static_cast<QWidget*>(sigma_), static_cast<QWidget*>(rmin_), static_cast<QWidget*>(rmax_),
+    for (QWidget* w : {static_cast<QWidget*>(arrows_), static_cast<QWidget*>(shade_), static_cast<QWidget*>(sigma_), static_cast<QWidget*>(rmin_), static_cast<QWidget*>(rmax_),
                        static_cast<QWidget*>(depth_)})
         set_use(w, true, why);
     for (QLayout* r : rows_) form_->setRowVisible(r, on);
@@ -393,6 +416,7 @@ void VoidsPanel::sigma_commit() {
     sigma_now_ = v;
     finds_.another_map();
     unpick();
+    forget_tables();
     if (on()) request();
     note();
     count_note();
@@ -575,13 +599,12 @@ void VoidsPanel::next() {
     }
 }
 
-std::shared_ptr<const ex::VoidSet> VoidsPanel::panel_set(std::shared_ptr<const ex::OutputSet> o) {
+std::shared_ptr<const VoidLook> VoidsPanel::panel_look(std::shared_ptr<const ex::OutputSet> o) {
     if (!o || !tick_->isChecked() || !ex::voids_applicable(o.get()).empty()) return nullptr;
-    const Entry* e = finds_.show(key_of(*o, sigma_now_));
+    const std::string key = key_of(*o, sigma_now_);
+    const Entry* e = finds_.show(key);
     if (!e) request_for(o, true);
-    if (!e || !e->what) return nullptr;
-    const ex::VoidCatalogue& c = *e->what;
-    return std::make_shared<const ex::VoidSet>(ex::void_set(c, rows(c), drawn_as(), dashed()));
+    return e && e->what ? look_of(o, key, e->what) : nullptr;
 }
 
 void VoidsPanel::stop_search() {
@@ -632,76 +655,139 @@ void VoidsPanel::ended(const std::shared_ptr<OverlaySearch>& s) {
     if (quiet && ahead_done) ahead_done();
 }
 
-std::string VoidsPanel::sizes() const { return fmt("|%.9g|%.9g|%.9g", rmin_->value(), rmax_->value(), depth_->value()); }
-
-std::vector<int64_t> VoidsPanel::rows(const ex::VoidCatalogue& c) const {
-    std::vector<int64_t> r = ex::void_rows(c, ellipsoids() ? "_r_ell" : largest() ? "largest" : "_r_v", rmin_->value(), rmax_->value());
-    const double depth = depth_->value();
-    if (depth < 0) {        // only voids at least this deep
-        std::vector<int64_t> keep;
-        for (int64_t k : r)
-            if (c.delta[size_t(k)] <= depth) keep.push_back(k);
-        r = std::move(keep);
-    }
-    return r;
+VoidLook::As VoidsPanel::as() const {
+    const QString s = shape_->currentData().toString();
+    return s == "basin" ? VoidLook::As::basin : s == "ellipsoid" ? VoidLook::As::ellipsoid : VoidLook::As::shape;
 }
 
-std::optional<VoidLayer> VoidsPanel::layer(const SliceGeom& g) {
+std::string VoidsPanel::sizes() const {
+    return ss(shape_->currentData().toString()) + fmt("|%.9g|%.9g|%.9g", rmin_->value(), rmax_->value(), depth_->value());
+}
+
+std::shared_ptr<const VoidLook> VoidsPanel::look_of(const std::shared_ptr<const ex::OutputSet>& o, const std::string& key,
+                                                    const std::shared_ptr<const ex::VoidCatalogue>& c, VoidBasins::Have* have) const {
+    using By = VoidLook::By;
+    static const std::map<QString, By> kBy{{"depth", By::depth}, {"size", By::size}, {"wall", By::wall}, {"around", By::around}, {"round", By::round}, {"flow", By::flow}};
+    VoidLook v;
+    v.cat = c, v.as = as();
+    if (const auto it = kBy.find(shade_->currentData().toString()); it != kBy.end()) v.by = it->second;
+    const QString arrows = arrows_->currentData().toString();
+    v.arrows = arrows == "shape" ? VoidLook::Arrows::axes : arrows == "expansion" ? VoidLook::Arrows::flow : VoidLook::Arrows::none;
+    const bool moves = v.arrows == VoidLook::Arrows::flow || v.by == By::flow;
+    const VoidBasins::Have h = basins_.of(key, o, sigma_now_ > 0 ? sigma_now_ : ex::standard_sigma(*o), c, moves);
+    v.shapes = h.shapes, v.flow = h.flow, v.coming = !h.shapes && !h.coming.empty();
+    if (!h.shapes && !v.coming) v.as = VoidLook::As::ellipsoid;                 // (they cannot be had)
+    if (have) *have = h;
+    const std::string as_drawn = key + "|" + std::to_string(int(v.as)) + "|" + std::to_string(int(v.by)) + "|" + std::to_string(int(v.arrows)) + (v.coming ? "|coming" : "") + sizes() + "|" +
+                                 std::to_string(reinterpret_cast<uintptr_t>(v.shapes.get())) + "|" + std::to_string(reinterpret_cast<uintptr_t>(v.flow.get()));
+    for (const Looked& l : looks_)
+        if (l.key == as_drawn && l.cat == c) return l.look;
+    v.rows = ex::void_rows(drawable(v), void_sizes(*c, v.shapes.get(), v.as), rmin_->value(), rmax_->value());
+    if (const double depth = depth_->value(); depth < 0) std::erase_if(v.rows, [&](int64_t k) { return !(c->delta[size_t(k)] <= depth); });      // only voids at least this deep
+    v.prepare();
+    looks_.insert(looks_.begin(), {as_drawn, c, std::make_shared<const VoidLook>(std::move(v))});
+    if (looks_.size() > 16) looks_.pop_back();
+    std::erase_if(looks_, [&](const Looked& l) { return l.look->shapes && !basins_.has(l.look->shapes.get()); });       // (they hold the shapes)
+    return looks_.front().look;
+}
+
+int64_t VoidsPanel::let_go() {
+    const std::string shown = shown_key();
+    std::erase_if(looks_, [&](const Looked& l) { return shown.empty() || !l.key.starts_with(shown + "|"); });
+    return finds_.let_go() + basins_.let_go(shown);
+}
+
+// (the panels of a grid show other outputs, at the same smoothing; a preset's own go with it)
+void VoidsPanel::forget_tables() {
+    const std::string shown = on() ? shown_key() : "", smoothing = shown.substr(std::min(shown.size(), shown.rfind('|')));
+    const bool map = !map_coming || map_coming();
+    basins_.forget_but([&](const std::string& key) { return key.starts_with("each|") || (!shown.empty() && (map ? key == shown : key.ends_with(smoothing))); });
+}
+
+std::shared_ptr<const VoidLook> VoidsPanel::look() const {
+    const Entry* e = entry();
+    return e && e->what ? look_of(out_, key_of(*out_, sigma_now_), e->what) : nullptr;
+}
+
+VoidBasins::Have VoidsPanel::own_shapes() {
+    const Entry* e = entry();
+    return e && e->what ? basins_.of(key_of(*out_, sigma_now_), out_, sigma(), e->what, false) : VoidBasins::Have{};
+}
+
+std::shared_ptr<const VoidLook> VoidsPanel::one_look(int64_t row) {
+    const Entry* e = entry();
+    if (!e || !e->what || row < 0 || row >= int64_t(e->what->size())) return nullptr;
+    const VoidBasins::Have h = own_shapes();
+    if (!h.shapes && !h.coming.empty()) return nullptr;
+    VoidLook v;
+    const bool own = h.shapes && h.shapes->has(row);
+    v.cat = e->what, v.shapes = own ? h.shapes : nullptr, v.rows = {row}, v.chosen = row;
+    v.as = own ? VoidLook::As::shape : VoidLook::As::ellipsoid;
+    v.prepare();
+    return std::make_shared<const VoidLook>(std::move(v));
+}
+
+namespace {
+bool same_place(const SliceGeom& a, const SliceGeom& b) {
+    return a.axis == b.axis && a.position == b.position && a.rest == b.rest && a.lo == b.lo && a.hi == b.hi && a.n0 == b.n0 && a.n1 == b.n1 && a.half == b.half;
+}
+}  // namespace
+
+std::optional<VoidLayer> VoidsPanel::layer(const SliceGeom& g, bool light) {
     if (map_first_) map_wait_->start(0);       // the output's map is drawn: its search now
-    geom_ = g;
-    shown_ = ex::Overlay{};
+    const bool here = geom_ && same_place(*geom_, g) && drawn_light_ == light;
+    geom_ = g, drawn_light_ = light;
     shown_w_ = int64_t(std::max(g.n0, g.n1));
     const Entry* e = entry();
     if (e) finds_.show(key_of(*out_, sigma_now_));
     std::optional<VoidLayer> out;
-    if (e && e->what && !g.compared && !hidden_) {
-        const ex::VoidCatalogue& c = *e->what;
-        const ex::VoidSet v = ex::void_set(c, rows(c), drawn_as(), dashed());
-        shown_ = ex::void_overlay(&v, g.axis, g.position, g.rest, g.lo, g.hi, g.n0, g.n1, g.half, v.periodic);
-        VoidLayer L;
-        for (const auto& k : shown_.circles) L.outlines.push_back({k.x, k.y, k.rx, k.ry, 0.0, false});
-        for (const auto& k : shown_.ellipses) L.outlines.push_back({k.x, k.y, k.rx, k.ry, k.angle, false});
-        for (const auto& k : shown_.dashed) L.outlines.push_back({k.x, k.y, k.rx, k.ry, 0.0, true});
-        for (const auto& m : shown_.marks) L.marks.push_back({m.x, m.y, m.own});
-        if (auto x = ex::extrema_items(c, g.field, g.axis, g.position, g.rest, g.lo, g.hi, g.n0, g.n1, g.half,
-                                       c.periodic)) {
-            for (const auto& k : x->regions) L.regions.push_back({k.x, k.y, k.rx, k.ry, 0.0, false});
+    const auto now = e && e->what && !g.compared && !hidden_ ? look() : nullptr;
+    if (!now) shown_ = {};
+    else if (now != drawn_ || !here) shown_ = voids_on(*now, g, light);       // (a slice's cuts take some ms: not made again)
+    drawn_ = now;
+    if (now && tick_->isChecked()) {           // (else a preset's: a click finds them, none is drawn)
+        const ex::VoidCatalogue& c = *now->cat;
+        VoidLayer L = shown_.layer;
+        if (auto x = ex::extrema_items(c, g.field, g.axis, g.position, g.rest, g.lo, g.hi, g.n0, g.n1, g.half, c.periodic)) {
+            for (const auto& k : x->regions) L.regions.push_back({k.x, k.y, k.rx, k.ry});
             for (const auto& m : x->points) L.points.push_back({m.x, m.y, m.own});
         }
-        if (tick_->isChecked()) out = std::move(L);              // (else a preset's: a click finds them, none is drawn)
+        out = std::move(L);
     }
     note();
     return out;
 }
 
 std::optional<int64_t> VoidsPanel::pick(double x, double y) const {
-    if (!geom_) return std::nullopt;
-    const double reach = std::max(3.0, 0.012 * double(shown_w_));
-    auto k = ex::outline_pick(x, y, shown_.circles, shown_.ellipses, shown_.marks, reach);
-    if (!k) k = ex::void_at(shown_.dashed, x, y);
-    return k;
+    if (!geom_ || !drawn_) return std::nullopt;
+    return shown_.at(x, y, std::max(3.0, 0.012 * double(shown_w_)));
 }
 
 std::string VoidsPanel::hover_text(double x, double y) const {
     auto k = pick(x, y);                       // the hit test first: the catalogue's key stats the density file
-    if (!k) return {};
-    const Entry* e = entry();
-    return e && e->what ? ex::void_info(*e->what, *k, true) : std::string{};
+    return k ? info(*k, true) : std::string{};
 }
 
 bool VoidsPanel::click(double x, double y) {
     const Entry* e = entry();
     if (!e || !e->what || hidden_) return false;
     auto k = pick(x, y);
-    if (k) pick_row(*k);
-    else if (picked_ && !(wanted_ & map)) unpick();              // (a map about one void keeps it)
+    const auto now = picked_row();
+    if (k && k != now) pick_row(*k);
+    else if (picked_ && !(wanted_ & map)) unpick();              // (once more on it, or beside them all; a map about one void keeps it)
     return k.has_value();
 }
 
+namespace {
+std::pair<std::string, double> size_of(const VoidLook& v, int64_t k) {
+    return {size_name(v), v.radius[size_t(k)]};
+}
+}  // namespace
+
 std::string VoidsPanel::line() const {
     const auto row = picked_row();
-    const Entry* e = row ? entry() : nullptr;
-    return e && e->what ? ex::void_line(*e->what, *row, drawn_as(), dashed()) : "";
+    const auto v = row ? look() : nullptr;
+    return v ? ex::void_line(*v->cat, *row, {size_of(*v, *row)}) : "";
 }
 
 std::optional<std::array<double, 3>> VoidsPanel::picked_centre() const {
@@ -715,31 +801,24 @@ std::optional<VoidMark> VoidsPanel::mark() const {
     if (!row) return std::nullopt;
     VoidMark m;
     m.text = QString::number(*row);
-    for (const auto& k : shown_.circles)
-        if (k.k == *row) m.outlines.push_back({k.x, k.y, k.rx, k.ry, 0.0, false});
-    for (const auto& k : shown_.ellipses)
-        if (k.k == *row) m.outlines.push_back({k.x, k.y, k.rx, k.ry, k.angle, false});
-    for (const auto& k : shown_.dashed)
-        if (k.k == *row) m.outlines.push_back({k.x, k.y, k.rx, k.ry, 0.0, true});
+    m.over = chosen_void(shown_.layer, *row);
     for (const auto& k : shown_.marks)
-        if (k.k == *row) m.marks.push_back({k.x, k.y, k.own});
+        if (k.k == *row) m.over.marks.push_back({k.x, k.y, k.own});
     return m;
 }
 
 void VoidsPanel::drop_hidden() {
     if (((wanted_ & map) && !tick_->isChecked()) || (about_one && about_one())) return;         // (a map about one void keeps it)
     const auto row = picked_row();
-    const Entry* e = row ? entry() : nullptr;
-    if (!e || !e->what) return;
-    const std::vector<int64_t> r = rows(*e->what);
-    if (std::find(r.begin(), r.end(), *row) == r.end()) unpick();
+    const auto v = row ? look() : nullptr;
+    if (v && std::find(v->rows.begin(), v->rows.end(), *row) == v->rows.end()) unpick();
 }
 
 // the chosen void's details
 void VoidsPanel::show_picked() {
     const Entry* e = picked_ ? entry() : nullptr;
     const bool any = e && e->what;
-    info_->setText(any ? qs(ex::void_info(*e->what, picked_->second)) : QString());
+    info_->setText(any ? qs(info(picked_->second, false)) : QString());
     form_->setRowVisible(info_, any);
     if (picked) picked();
 }
@@ -759,22 +838,14 @@ std::shared_ptr<const ex::VoidCatalogue> VoidsPanel::shown_catalogue() const {
 std::string VoidsPanel::shown_key() const { return out_ ? key_of(*out_, sigma_now_) : std::string{}; }
 
 std::vector<int64_t> VoidsPanel::shown_rows() const {
-    const Entry* e = entry();
-    return e && e->what ? rows(*e->what) : std::vector<int64_t>{};
-}
-
-std::string VoidsPanel::drawn_as() const {
-    const QString s = shape_->currentData().toString();
-    return s == "largest" ? "largest" : s == "sphere" || s == "radii" ? "sphere" : "ellipsoid";
-}
-
-bool VoidsPanel::dashed() const {
-    const QString s = shape_->currentData().toString();
-    return s == "both" || s == "radii";
+    const auto v = look();
+    return v ? v->rows : std::vector<int64_t>{};
 }
 
 void VoidsPanel::restore_old(const json::object& d) {
-    if (jget::flag(d, "void_dashed")) shape_->setCurrentIndex(shape_->findData(ellipsoids() ? "both" : "radii"));
+    const std::string s = jget::str(d, "void_shape");
+    if (s == "both") shape_->setCurrentIndex(shape_->findData("ellipsoid"));
+    if (s == "sphere" || s == "largest" || s == "radii") shape_->setCurrentIndex(shape_->findData("shape"));
 }
 
 std::optional<int64_t> VoidsPanel::picked_row() const {
@@ -792,25 +863,37 @@ void VoidsPanel::pick_row(int64_t row) {
 std::string VoidsPanel::info(int64_t row, bool short_text) const {
     const Entry* e = entry();
     if (!e || !e->what || row < 0 || row >= int64_t(e->what->size())) return {};
-    return ex::void_info(*e->what, row, short_text);
-}
-
-const std::vector<bool>& VoidsPanel::sample(const ex::VoidCatalogue& c) const {
-    return ellipsoids() ? c.shown_ell : largest() ? c.shown_largest : c.shown;
+    const auto v = look();
+    const auto [name, r] = size_of(*v, row);
+    const size_t k = size_t(row);
+    if (short_text) {
+        std::string t = "void " + std::to_string(row) + ": " + name + " " + (std::isfinite(r) ? fmt("%.2f", r) + " Mpc" : "none") + ", " + ex::depth_text(e->what->delta[k]);
+        if (v->by != VoidLook::By::none && v->by != VoidLook::By::depth && v->by != VoidLook::By::size && std::isfinite(v->value[k]))
+            t += ", " + v->scale.label + " " + fmt("%.3g", v->value[k]);
+        return t;
+    }
+    std::string t = ex::void_info(*e->what, row);
+    if (v->shapes && v->shapes->has(row)) {
+        const auto& s = *v->shapes;
+        t += "<br>own shape: R " + fmt("%.2f", s.radius[k]) + " Mpc · whole basin " + fmt("%.2f", s.whole[k]) + " Mpc";
+        if (std::isfinite(s.wall[k])) t += " · lowest wall " + fmt("%.3g", s.wall[k]) + " × centre";
+        if (std::isfinite(s.around[k])) t += " · mean δ within 3 R " + fmt("%.2f", s.around[k]);
+    }
+    if (v->flow && k < v->flow->size() && std::isfinite((*v->flow)[k][0])) {
+        const auto w = ex::shapes::principal((*v->flow)[k]).first;
+        t += "<br>expands at " + fmt("%.0f, %.0f, %.0f", w[2], w[1], w[0]) + " km/s/Mpc along its axes";
+    }
+    return t;
 }
 
 void VoidsPanel::count_note() {
-    const Entry* e = entry();
-    shape_->setItemText(shape_->findData("largest"), qs(e && e->what && e->what->early ? kLargestEarly : kLargest));
-    if (!e || !e->what) {
+    const auto v = look();
+    if (!v) {
         count_->clear();
         return;
     }
-    const ex::VoidCatalogue& c = *e->what;
-    const auto& base = sample(c);
-    int64_t n = 0;
-    for (bool b : base) n += b;
-    const int64_t kept = int64_t(rows(c).size());
+    const auto base = drawable(*v);
+    const int64_t n = std::count(base.begin(), base.end(), true), kept = int64_t(v->rows.size());
     count_->setText(qs((kept == n ? "" : std::to_string(kept) + " of ") + std::to_string(n) + (n == 1 ? " void" : " voids")));
 }
 
@@ -821,8 +904,9 @@ std::string VoidsPanel::state_text() const {
     const Entry* e = entry();
     if (!e) return refused_.empty() ? "finding the voids…" : refused_;
     if (!e->what) return "no voids: " + e->error;
-    if (!rows(*e->what).empty()) return "";
-    const auto& base = sample(*e->what);
+    const auto v = look();
+    if (!v->rows.empty()) return "";
+    const auto base = drawable(*v);
     return std::find(base.begin(), base.end(), true) == base.end() ? "no voids at this smoothing"
                                                                    : "no voids of this size and depth";
 }
@@ -851,6 +935,11 @@ void VoidsPanel::note() {
                     if (cs && cs->is_array() && !cs->as_array().empty())
                         t += (t.empty() ? "" : "\n") + std::to_string(cs->as_array().size()) + " " + ex::extrema_text(kind);
                 }
+                VoidBasins::Have have;
+                look_of(out_, key_of(*out_, sigma_now_), e->what, &have);
+                const std::string more = !have.coming.empty() ? sentence(have.coming) + "…" : !have.why.empty() ? "No own shapes: " + have.why
+                                         : !have.flow_why.empty() ? "No expansion: " + have.flow_why : "";
+                if (!more.empty()) t += (t.empty() ? "" : "\n") + more;
                 if (c.coarsened > 1)
                     t = "Voids found at " + std::to_string(c.n_grid) + "³: the full grid does not fit in memory" +
                         (t.empty() ? "" : "\n" + t);
@@ -883,8 +972,7 @@ json::object VoidsPanel::dump() const {
     d["error"] = e && !e->what ? json::value(e->error) : json::value(nullptr);
     d["minima"] = e && e->what ? int64_t(e->what->size()) : int64_t(0);
     json::array rws;
-    if (e && e->what)
-        for (int64_t k : rows(*e->what)) rws.push_back(k);
+    for (int64_t k : shown_rows()) rws.push_back(k);
     d["rows"] = rws;
     auto list = [](const auto& v, auto row) {
         json::array a;
@@ -892,8 +980,14 @@ json::object VoidsPanel::dump() const {
         return a;
     };
     json::object ov;
-    ov["circles"] = list(shown_.circles, [](const ex::Circle& c) { return json::array{c.x, c.y, c.rx, c.ry, c.k}; });
-    ov["dashed"] = list(shown_.dashed, [](const ex::Circle& c) { return json::array{c.x, c.y, c.rx, c.ry, c.k}; });
+    ov["shapes"] = list(shown_.layer.shapes, [](const VoidShape& s) {
+        const QRectF r = s.area.boundingRect();
+        return json::object{{"void", s.k}, {"x", s.middle.x()}, {"y", s.middle.y()}, {"box", json::array{r.left(), r.top(), r.right(), r.bottom()}},
+                            {"points", s.area.elementCount()}, {"colour", s.colour.isValid() ? ss(s.colour.name()) : ""}};
+    });
+    ov["areas"] = list(shown_.pieces, [](const auto& p) { return json::array{p.k, p.area}; });       // Mpc^2
+    ov["arrows"] = list(shown_.layer.arrows, [](const VoidArrow& a) { return json::array{a.from.x(), a.from.y(), a.to.x(), a.to.y(), a.both}; });
+    ov["keys"] = list(shown_.layer.keys, [](const auto& k) { return json::array{ss(k.label), ss(k.lo), ss(k.hi), k.speed > 0 ? ss(key_arrow(k, 1, 1e30).second) : "", k.length}; });
     ov["ellipses"] = list(shown_.ellipses,
                           [](const ex::Ellipse& c) { return json::array{c.x, c.y, c.rx, c.ry, c.angle, c.k}; });
     ov["marks"] = list(shown_.marks, [](const ex::Mark& m) { return json::array{m.x, m.y, m.k, m.own}; });
@@ -906,21 +1000,18 @@ json::object VoidsPanel::dump() const {
 namespace lamina::app {
 
 bool VoidsPanel::outlines_shown() const {
-    return tick_->isChecked() && !(shown_.circles.empty() && shown_.ellipses.empty() && shown_.dashed.empty() && shown_.marks.empty());
+    return tick_->isChecked() && !shown_.empty();
 }
 
 // one row per void drawn (the outlines and the
 // centres' marks on the map now), the catalogue's radii, R_eff, central delta, resolved and distinct, then the drawn
 // ellipsoid's semi-axes and R_ell; a '#' line first saying the snapshot, the frame and the smoothing
 std::string VoidsPanel::write_csv(const std::string& path) const {
-    const Entry* e = entry();
-    std::set<int64_t> rows;
-    for (const auto& k : shown_.circles) rows.insert(k.k);
-    for (const auto& k : shown_.ellipses) rows.insert(k.k);
-    for (const auto& k : shown_.dashed) rows.insert(k.k);
-    for (const auto& m : shown_.marks) rows.insert(m.k);
-    if (!e || !e->what || rows.empty()) throw std::runtime_error("no voids on the map");
-    const ex::VoidCatalogue& c = *e->what;
+    const auto v = look();
+    const std::vector<int64_t> rows = shown_.rows();
+    if (!v || rows.empty()) throw std::runtime_error("no voids on the map");
+    const ex::VoidCatalogue& c = *v->cat;
+    const ex::shapes::Shapes* own = v->shapes.get();
     const json::object& res = c.raw;
     auto num = [](double v) { return std::isfinite(v) || std::isinf(v) ? fmt("%.6g", v) : std::string(); };
     auto jnum = [&](const json::value* v) {
@@ -948,12 +1039,20 @@ std::string VoidsPanel::write_csv(const std::string& path) const {
     head += ": box " + jnum(res.if_contains("box_mpc")) + " Mpc, " + jtext(res.if_contains("n_grid")) +
             "^3 cells, sigma " + jnum(res.if_contains("sigma_mpc")) +
             " Mpc; centres = cell centres; R_v = first up-crossing of the mean, R_eff = (a b c)^(1/3) of the "
-            "catalogue's resolved ellipsoid; ell_a/b/c = the semi-axes of the ellipsoid drawn, where the quadratic fit "
-            "around the minimum reaches half its depth (sqrt(|delta| / lambda)), r_ell = (a b c)^(1/3) of it; r_v_raw08 = "
-            "where the mean of the unsmoothed density inside rises through a fifth of the cosmic mean\n";
+            "catalogue's resolved ellipsoid; ell_a/b/c = the semi-axes of the fitted ellipsoid, where the quadratic fit "
+            "around the minimum reaches half its depth (sqrt(|delta| / lambda)), r_ell = (a b c)^(1/3) of it" +
+            std::string(own ? " (drawn times r_shape / r_ell: at the void's own volume)" : "") + "; r_v_raw08 = "
+            "where the mean of the unsmoothed density inside rises through a fifth of the cosmic mean" +
+            (own ? "; r_shape, r_basin = the radius of a sphere of the void's volume, out to half its depth and of its whole basin; wall_over_centre = "
+                   "the density of the lowest wall around it over its centre's; delta_3r = the mean contrast within 3 r_shape; c_over_a = its shortest "
+                   "axis over its longest, from its second moments" : std::string()) +
+            (v->flow ? "; h_1..3 = how it expands along its axes, km/s/Mpc" : "") + "\n";
     std::string cols = "void,x_mpc,y_mpc,z_mpc,r_v_mpc";
     for (const auto& [d, _a] : defs) cols += ",r_v_" + d + "_mpc";
-    cols += ",r_eff_mpc,delta,resolved,distinct,ell_a_mpc,ell_b_mpc,ell_c_mpc,r_ell_mpc,r_v_raw08_mpc\r\n";
+    cols += ",r_eff_mpc,delta,resolved,distinct,ell_a_mpc,ell_b_mpc,ell_c_mpc,r_ell_mpc,r_v_raw08_mpc";
+    if (own) cols += ",r_shape_mpc,r_basin_mpc,wall_over_centre,delta_3r,c_over_a";
+    if (v->flow) cols += ",h_1,h_2,h_3";
+    cols += "\r\n";
     const json::value* raw = res.if_contains("raw08_mpc");
     const json::array* fifth = raw && raw->is_array() ? &raw->as_array() : nullptr;
     std::string body = head + cols;
@@ -972,7 +1071,15 @@ std::string VoidsPanel::write_csv(const std::string& path) const {
         for (int j = 0; j < 3; j++)
             line += "," + num(size_t(k) < c.drawn.semi.size() ? c.drawn.semi[size_t(k)][size_t(j)]
                                                                : std::numeric_limits<double>::quiet_NaN());
-        line += "," + num(at(c.drawn.r, k)) + "," + (fifth && size_t(k) < fifth->size() ? jnum(&(*fifth)[size_t(k)]) : std::string()) + "\r\n";
+        line += "," + num(at(c.drawn.r, k)) + "," + (fifth && size_t(k) < fifth->size() ? jnum(&(*fifth)[size_t(k)]) : std::string());
+        if (own)
+            for (const auto* x : {&own->radius, &own->whole, &own->wall, &own->around, &own->round}) line += "," + num(at(*x, k));
+        if (v->flow) {
+            const ex::Mat3& m = (*v->flow)[size_t(k)];
+            const auto w = std::isfinite(m[0]) ? ex::shapes::principal(m).first : ex::Vec3{m[0], m[0], m[0]};
+            for (const int j : {2, 1, 0}) line += "," + num(w[size_t(j)]);
+        }
+        line += "\r\n";
         body += line;
     }
     const bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();

@@ -42,6 +42,7 @@ constexpr size_t kArrowsNow = 300;
 constexpr size_t kFlowPiecesNow = 1500;
 constexpr size_t kOverNow = 1500;                        // pieces of the lines and dots of set_marks
 constexpr double kShrinkNow = 1.6e6;                     // picture pixels shrunk to the screen's
+constexpr double kShapeMs = 0.7;                         // a void with its tint
 constexpr double kMarksNow = 6;                          // voids and critical points: ms, about, for those in view
 constexpr double kMarkMs = 0.02, kRingMs = 0.005;        // ... of a mark, of an outline per device pixel of its radius
 constexpr auto kLateAfter = std::chrono::milliseconds(80);       // flow lines for a view passed by are given up after this
@@ -199,7 +200,7 @@ bool MapCanvas::many_marks(const CanvasPlace& at) const {
     // (a fraction of a pixel: a layer would be drawn between the screen's pixels)
     if (here || at.key.dpr != std::floor(at.key.dpr)) return false;
     size_t all = in_.crit ? in_.crit->points.size() : 0;
-    if (in_.voids) all += in_.voids->outlines.size() + in_.voids->marks.size() + in_.voids->regions.size() + in_.voids->points.size();
+    if (in_.voids) all += in_.voids->shapes.size() + in_.voids->marks.size() + in_.voids->regions.size() + in_.voids->points.size();
     if (all == 0) return false;
     const double s = at.over.width() / at.ow;
     const QRectF t = at.key.t.translated(-at.over.topLeft());
@@ -208,11 +209,11 @@ bool MapCanvas::many_marks(const CanvasPlace& at) const {
         if ((x + r) * s >= t.left() && (x - r) * s <= t.right() && (y + r) * s >= t.top() && (y - r) * s <= t.bottom()) ms += takes;
     };
     if (in_.voids) {
-        for (const auto* of : {&in_.voids->outlines, &in_.voids->regions})
-            for (const auto& o : *of) {
-                const double r = std::max(o.rx, o.ry);
-                count(o.x, o.y, r, kMarkMs + kRingMs * r * s * at.key.dpr * (o.dashed || of == &in_.voids->regions ? 2 : 1));
-            }
+        for (const auto& o : in_.voids->shapes) {
+            const QRectF r = o.area.controlPointRect();
+            count(r.center().x(), r.center().y(), std::max(r.width(), r.height()) / 2, kShapeMs);
+        }
+        for (const auto& o : in_.voids->regions) count(o.x, o.y, std::max(o.rx, o.ry), kMarkMs + 2 * kRingMs * std::max(o.rx, o.ry) * s * at.key.dpr);
         for (const auto* of : {&in_.voids->marks, &in_.voids->points})
             for (const auto& m : *of) count(m.x, m.y, 0, kMarkMs);
     }
@@ -379,6 +380,10 @@ void MapCanvas::lay(QPainter& p, const Contents& in, const CanvasPlace& at, cons
         p.setRenderHint(QPainter::SmoothPixmapTransform, true);
     }
     done("image");
+    if (marks && in.voids) {
+        paint_under_lines(p, *in.voids, t, at.over, at.over.width() / at.ow);
+        done("tints");
+    }
     // stroked opaque on a layer, laid over the map at kContourAlpha (a translucent pen would darken every joint)
     if (!in.lines->empty() && L.lines.of == in.lines_no) {
         p.save();

@@ -42,6 +42,7 @@ namespace lamina::app {
 
 class ExploreView;
 class VoidTables;
+struct VoidLook;
 
 // what the map shows, as the 3D view follows it
 struct Ctx3D {
@@ -59,10 +60,8 @@ struct Ctx3D {
 
 // the voids the map's Overlays rows draw: the catalogue, its rows in the Sizes range, how they are drawn
 struct VoidSource3D {
-    std::shared_ptr<const explore::VoidCatalogue> cat;
+    std::shared_ptr<const VoidLook> look;                 // (never null)
     std::string key;                                      // the catalogue's (output, smoothing)
-    std::vector<int64_t> rows;
-    bool ellipsoids = true, largest = false, dashed = false;
     bool ticked = true;                                   // else a preset has them found, and none is drawn
     std::optional<int64_t> picked;
 };
@@ -152,6 +151,7 @@ private:
     void want();                                          // the voids, where the preset or the void chosen needs them
     void keep_void();                                     // the void closed up on, in the window that the preset chosen gives it
     bool own_window() const;
+    bool shape_window() const;
     bool make_window(int64_t row);                        // close_ is this void; false: it has no window
     bool go_to(int64_t row);                              // ... and shown
     void list_clusters(const std::string& of, const std::vector<std::string>& lines);       // the Cluster menu, of this output
@@ -217,6 +217,14 @@ private:
     bool eventFilter(QObject* w, QEvent* e) override;
     bool list_late_ = false;                              // ... it has changed since
     void build_voids();
+    void cut_planes(Voids3D& v, const std::shared_ptr<const VoidLook>& of, const VoidLook& look);
+    struct PlaneCut {
+        std::shared_ptr<const VoidLook> of;
+        std::shared_ptr<const Plane3D> plane;
+        std::vector<int64_t> rows;
+        std::shared_ptr<const VoidLayer> layer;
+    };
+    std::array<PlaneCut, 3> cuts_;
     void select(int64_t row);
     void whole_box();
     void quiet_voids();                                   // a preset's own voids or clusters, for the mouse
@@ -264,6 +272,7 @@ private:
         std::string of;                                    // ... of this void table and place
         double box = 0;                                    // the side of the box it lies in
         bool carried = false;                              // of the output before, not found in this one yet
+        bool shape = false;                                // the preset's own window, as wide as the void's own shape needs
     };
     std::optional<Close> close_;
     std::optional<Close> aside_;                           // the one before the preset about clusters

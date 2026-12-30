@@ -119,7 +119,7 @@ bool ExploreControls::wait_drawn(int ms) {
     QTimer tick;                        // (woken by the next event, a worker's result, or this at the latest: a state
     tick.start(5);                      // that changes without one)
     while (outputs_->listing() || outputs_->looking() || stacks_->looking() || drawn_serial_ < serial_ || steps_->following() || colours_->waiting() || seen_timer_->isActive() ||
-           zoom_->carrying() || provisional_ || render_pending_ || lines_stale_ || presets_->busy() || voids_->searching() || tables_->busy() || crit_->searching() ||
+           zoom_->carrying() || provisional_ || render_pending_ || lines_stale_ || presets_->busy() || voids_->searching() || voids_->basins().busy() || tables_->busy() || crit_->searching() ||
            flow_->busy() || marks_->busy() || grid_->busy() || grid_->zoom_busy() || saver_->busy()) {
         if (t.elapsed() > ms) return false;
         QApplication::processEvents(ms > 0 ? QEventLoop::WaitForMoreEvents : QEventLoop::AllEvents);
@@ -135,7 +135,7 @@ namespace {
 
 // The options kept for every output, and those kept with its output (the voids' tick last: its catalogue is asked
 // for once, at the remembered smoothing)
-const char* const kStateEvery[] = {"smooth", "ps_gradient", "light", "vectors", "frame", "contours", "detail", "compare_mode", "void_shape"};
+const char* const kStateEvery[] = {"smooth", "ps_gradient", "light", "vectors", "frame", "contours", "detail", "compare_mode", "void_shape", "void_arrows", "void_shade"};
 
 const char* const kStateOutput[] = {"field",      "component",  "hires",     "hires_central", "axis",
                                     "index",      "compare",    "thickness", "void_sigma",    "void_rmin",
@@ -256,6 +256,7 @@ bool ExploreControls::restore_state(const json::object& d) {
             if (auto* b = qobject_cast<QCheckBox*>(w); b && v->is_bool()) b->setChecked(v->as_bool());    // (greyed ones too)
             else if (w) set_value(w, *v);
         }
+    voids_->restore_old(d);
     if (const json::value* p = d.if_contains("page"); p && p->is_string())
         for (int i = 0; i < pages_->count(); i++)
             if (pages_->widget(i)->objectName() == qs(std::string(p->as_string())).toLower()) pages_->setCurrentIndex(i);
@@ -292,7 +293,6 @@ bool ExploreControls::restore_state(const json::object& d) {
         colours_->restore_fixed(d);
         render();
     }
-    voids_->restore_old(d);
     overlays(true);
     if (on && on->is_object()) presets_->restore_preset(on->as_object(), controls_state());
     return true;
@@ -404,7 +404,7 @@ json::object ExploreControls::dump() const {
                                    {"answer", ss(view_->under->text())}, {"answer_button", ss(view_->under->button_text())}, {"streams", rows},
                                    {"streams_visible", view_->under->table_open()}};
         json::object chosen{{"line", ss(view_->under->void_text())}, {"mark", ""}, {"outlines", 0}, {"canvas_height", view_->canvas->height()}};
-        if (const auto& m = view_->canvas->void_mark()) chosen["mark"] = ss(m->text), chosen["outlines"] = int64_t(m->outlines.size());
+        if (const auto& m = view_->canvas->void_mark()) chosen["mark"] = ss(m->text), chosen["outlines"] = int64_t(m->over.shapes.size());
         d["void_chosen"] = chosen;
     }
     d["grid"] = grid_->dump();

@@ -870,15 +870,15 @@ std::optional<ex::flow::Frame> ExploreControls::void_frame() const {
 // ... those shown (or those a preset has found), where each has its own
 ex::flow::Spheres ExploreControls::void_frames() const {
     if (frame_->currentData().toString() != "voids" || !current_ || current_->dim != 3 || !current_->box) return {};
-    const auto cat = voids_->shown_catalogue();
-    if (!cat) return {};
-    const std::string as = voids_->drawn_as() + voids_->sizes();
-    if (cat != frames_of_.first || as != frames_of_.second) {        // (each map made ahead asks for them)
-        const auto& r = voids_->ellipsoids() ? cat->drawn.r : ex::sphere_radii(*cat, voids_->largest());
+    const auto look = voids_->look();
+    if (!look) return {};
+    if (look != frames_of_) {                            // (each map made ahead asks for them)
         std::vector<ex::flow::Sphere> all;
-        for (const int64_t k : voids_->shown_rows())
-            if (r[size_t(k)] > 0) all.push_back({cat->centres[size_t(k)], r[size_t(k)]});
-        frames_of_ = {cat, as}, frames_ = ex::flow::Spheres(std::move(all));
+        ex::flow::Spheres::Own own{.shapes = look->as == VoidLook::As::ellipsoid ? nullptr : look->shapes,
+                                   .edge = look->as == VoidLook::As::basin ? ex::shapes::Edge::wall : ex::shapes::Edge::half};
+        for (const int64_t k : look->rows)
+            if (const double r = look->radius[size_t(k)]; r > 0) all.push_back({look->cat->centres[size_t(k)], r}), own.rows.push_back(k);
+        frames_of_ = look, frames_ = ex::flow::Spheres(std::move(all), std::move(own));
     }
     return frames_;
 }
@@ -940,10 +940,8 @@ void ExploreControls::voids_redraw() {
     g.smooth3d = r.req.smooth3d;
     g.compared = r.compared;
     voids_->hide(presets_->phase_close());
-    auto outlines = voids_->layer(g);
-    if (outlines && light_ground(r))
-        for (auto& o : outlines->outlines) o.width = kVoidLine, o.dark = true;
-    view_->canvas->set_voids(std::move(outlines));
+    auto drawn = voids_->layer(g, light_ground(r));
+    view_->canvas->set_voids(drawn ? std::move(drawn) : presets_->wall_voids(g, light_ground(r)));
     answers_->show_void();
     view_->canvas->set_critical(crit_->layer(r.req.out, g, voids_->sigma_now()));   // at the map's smoothing (g.smooth_mpc)
     // where the slices k on lie (the flow lines of the next ones: none beside a zoom's or hi-res plane's)

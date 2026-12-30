@@ -2351,8 +2351,34 @@ Spheres::Spheres(std::vector<Sphere> of) {
     of_ = std::make_shared<const std::vector<Sphere>>(std::move(of));
 }
 
+Spheres::Spheres(std::vector<Sphere> of, Own own) : Spheres(std::move(of)) {
+    if (!of_ || !own.shapes) return;
+    char b[64];
+    std::snprintf(b, sizeof b, ":%p:%d", static_cast<const void*>(own.shapes->cells.get()), int(own.edge));
+    key_ += b;
+    own_ = std::make_shared<const Own>(std::move(own));
+}
+
 SliceVoids::SliceVoids(const Spheres& voids, const OutputSet& o, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi)
     : voids_(voids) {
+    if (const Spheres::Own* own = voids.own()) {
+        std::vector<bool> drawn(own->shapes->size());
+        std::vector<size_t> of(drawn.size());
+        for (size_t k = 0; k < own->rows.size(); k++) drawn[size_t(own->rows[k])] = true, of[size_t(own->rows[k])] = k;
+        constexpr double kAcross = 1000;
+        unit_ = std::max(hi[0] - lo[0], hi[1] - lo[1]) / kAcross, corner_ = {lo[0], hi[1]};
+        pieces_ = shapes::cut(*own->shapes, own->edge, drawn, axis, position, rest, lo, hi, (hi[0] - lo[0]) / unit_, (hi[1] - lo[1]) / unit_);
+        for (const auto& p : pieces_) {
+            Cut c{.of = of[size_t(p.k)], .lo = hi, .hi = lo, .reach = std::sqrt(p.area / M_PI)};
+            for (const auto& l : p.loops)
+                for (const auto& q : l.at) {
+                    const Pt x{corner_[0] + q[0] * unit_, corner_[1] - q[1] * unit_};
+                    for (size_t a = 0; a < 2; a++) c.lo[a] = std::max(lo[a], std::min(c.lo[a], x[a])), c.hi[a] = std::min(hi[a], std::max(c.hi[a], x[a]));
+                }
+            cuts_.push_back(c);
+        }
+        return;
+    }
     const auto box = o.length();
     const bool wraps = o.wraps();
     for (size_t k = 0; k < voids.size(); k++) {
@@ -2365,8 +2391,9 @@ SliceVoids::SliceVoids(const Spheres& voids, const OutputSet& o, int axis, doubl
         for (int i = wraps ? -1 : 0; i <= (wraps ? 1 : 0); i++)
             for (int j = wraps ? -1 : 0; j <= (wraps ? 1 : 0); j++) {
                 const Pt at{s.centre[size_t(rest[0])] + i * box[size_t(rest[0])], s.centre[size_t(rest[1])] + j * box[size_t(rest[1])]};
-                if (at[0] + reach > lo[0] && at[0] - reach < hi[0] && at[1] + reach > lo[1] && at[1] - reach < hi[1])
-                    cuts_.push_back({k, at, off * off, r2, reach});
+                Cut c{.of = k, .reach = reach, .at = at, .off2 = off * off, .r2 = r2};
+                for (size_t a = 0; a < 2; a++) c.lo[a] = std::max(lo[a], at[a] - reach), c.hi[a] = std::min(hi[a], at[a] + reach);
+                if (c.hi[0] > c.lo[0] && c.hi[1] > c.lo[1]) cuts_.push_back(c);
             }
     }
 }
@@ -2376,6 +2403,12 @@ int SliceVoids::at(Pt p) const {
     double least = 1;
     for (size_t k = 0; k < cuts_.size(); k++) {
         const Cut& c = cuts_[k];
+        if (!pieces_.empty()) {
+            if (p[0] >= c.lo[0] && p[0] <= c.hi[0] && p[1] >= c.lo[1] && p[1] <= c.hi[1] &&
+                shapes::inside(pieces_[k], (p[0] - corner_[0]) / unit_, (corner_[1] - p[1]) / unit_))
+                return int(k);
+            continue;
+        }
         const double x = p[0] - c.at[0], y = p[1] - c.at[1], deep = (x * x + y * y + c.off2) / c.r2;
         if (deep < least) least = deep, in = int(k);
     }
@@ -2400,11 +2433,10 @@ Streamlines void_streamlines(const FlowGrid& g, const Request& q, const FlowGrid
     for (size_t k = 0; k < in.cuts().size(); k++) {
         check(q.progress);
         const auto& c = in.cuts()[k];
-        Pt lo, hi;
-        for (size_t a = 0; a < 2; a++) lo[a] = std::max(q.lo[a], c.at[a] - c.reach), hi[a] = std::min(q.hi[a], c.at[a] + c.reach);
+        if (!(c.reach > 0)) continue;
         const double its = std::min(apart, 2 * c.reach / kLinesAcross);
-        const double wide = std::max(hi[0] - lo[0], hi[1] - lo[1]);       // (the window may leave a strip of it)
-        Streamlines one = even_streamlines(g, q.axis, q.position, q.rest, lo, hi, std::max(1, int(std::lround(wide / its))),
+        const double wide = std::max(c.hi[0] - c.lo[0], c.hi[1] - c.lo[1]);       // (the window may leave a strip of it)
+        Streamlines one = even_streamlines(g, q.axis, q.position, q.rest, c.lo, c.hi, std::max(1, int(std::lround(wide / its))),
                                            dense, motions[k], [&in, k](Pt p) { return in.at(p) == int(k); }, its);
         std::move(one.lines.begin(), one.lines.end(), std::back_inserter(all.lines));
         std::move(one.across.begin(), one.across.end(), std::back_inserter(all.across));

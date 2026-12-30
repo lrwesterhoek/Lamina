@@ -19,6 +19,7 @@
 #include <boost/json.hpp>
 
 #include "../analysis/explore/explore_data.h"
+#include "explore_layers.h"
 #include "explore_missing.h"
 #include "explore_save.h"
 #include "explore_zoom_steps.h"
@@ -31,13 +32,16 @@ class QWidget;
 
 namespace lamina::explore {
 struct GrowthMatch;
+struct VoidCatalogue;
 }
 
 namespace lamina::app {
 
 class ExploreControls;
+struct GridRequest;
 struct MapResult;
 struct SliceGeom;
+struct VoidLook;
 
 struct ViewPreset {
     // '' or why it could not be placed; coming: it waits for a table, a file or a search, and place() is called again
@@ -51,14 +55,23 @@ struct ViewPreset {
     std::string menu;                                  // the tab whose menu lists it: "map", "zoom" or "grid"
     Picture view = Picture::map;                       // what it opens
     bool voids = false;                                // needs the void catalogue: place() waits for it, and follows the void clicked
-    bool one_void = false;                             // ... its own menu under the presets': the whole slice, or one of the voids
+    bool one_void = false;                             // ... its own menu under the presets': one of the voids,
+    bool whole = false;                                // ... or the whole slice
+    bool ground = false;                               // stands on void_ground: smoothed as the voids are, also when that changes
     bool follows = false;                              // follows the void clicked (also without a catalogue) and the voids' smoothing
+    bool turns = false;                                // placed again on slices along another axis (one about voids is)
     std::vector<std::string> needs;                    // what makes it grey when it is not there (preset_needs.h)
     std::function<std::string()> why;                  // why the output shown cannot have it ('': it can), a few words
     std::function<boost::json::object()> settings;     // control -> value, set in this order; "~control": free to change after
     std::function<Placed()> place;                     // the slice, the part of it, the panels
     std::function<void()> leave;                       // what place() put on screen goes
 };
+
+// the density as the voids were found in it, light, with its contour lines: what their shapes follow ('sigma': Mpc)
+boost::json::object void_ground(double sigma);
+// all of them, as the menus under Voids have it
+boost::json::object voids_drawn(const char* shape, const char* shade, const char* arrows);
+boost::json::object joined(boost::json::object to, const boost::json::object& more);
 
 // The presets of the map, the zooms and the figure grid, and the one that is on.
 class MapPresets {
@@ -84,6 +97,7 @@ public:
         std::optional<ZoomSteps::GridSteps> grid_steps = {};      // the figure grid's, when it was the view before it
         int axis = -1;                            // the slices' axis it was placed on
         double sigma = 0;                         // the voids' smoothing it was placed at
+        std::shared_ptr<const VoidLook> look = nullptr;          // ... and how they were drawn (a preset on their ground)
     };
     explicit MapPresets(ExploreControls& controls) : c_(controls) {}
 
@@ -148,6 +162,7 @@ public:
     QWidget* wall_row();                          // Previous and Next, under the Zoom tab's Preset menu
     std::string wall_title(const MapResult& r) const;
     std::string wall_line() const;                // ... for the line under the map
+    std::optional<VoidLayer> wall_voids(const SliceGeom& g, bool light) const;        // the two voids it lies between
     bool fold_click(double x, double y);          // a click on the nested zoom's picture: the void there
 
 private:
@@ -158,10 +173,26 @@ private:
 
     void add_overlay_presets(std::vector<ViewPreset>& to);   // explore_preset_overlays.cc
     void add_map_presets(std::vector<ViewPreset>& to);       // explore_preset_maps.cc
+    void add_void_presets(std::vector<ViewPreset>& to);      // explore_preset_voids.cc
+    struct OneVoid {
+        std::optional<int64_t> row;               // (none: the whole slice)
+        bool whole = false, was = false;          // asked for in the menu; it was about one void before
+        bool asked = false;                       // chosen in the menu, or here of what is remembered
+    };
+    OneVoid one_void();
+    // a page about one void (explore_preset_grids.cc)
+    std::string page_why() const;
+    std::optional<int64_t> page_void(const explore::VoidCatalogue& c) const;
+    void page_about(const std::array<double, 3>& centre, double radius, std::optional<int64_t> row);
+    bool page_turned(int axis, const GridRequest& q);
+    bool voids_ticked() const;
     void add_zoom_presets(std::vector<ViewPreset>& to);      // explore_preset_zooms.cc
+    void add_close_ups(std::vector<ViewPreset>& to);         // explore_preset_close_ups.cc
+    void add_cluster_menu(QFormLayout* form);                // ... under the zooms' Preset menu
     void add_phase_preset(std::vector<ViewPreset>& to);      // explore_preset_phase.cc
     void add_grid_presets(std::vector<ViewPreset>& to);      // explore_preset_grids.cc
     void add_page_presets(std::vector<ViewPreset>& to);      // explore_preset_pages.cc
+    void add_void_pages(std::vector<ViewPreset>& to);        // explore_preset_void_pages.cc
 
     bool preset_with(const ViewPreset& p, const std::vector<std::string>& more);
     void choose_preset(const std::string& id);
@@ -169,7 +200,6 @@ private:
     void preset_follow();
     void preset_placed(const std::string& why, bool coming = false);          // ... or why it could not be, in the status bar
     void preset_again(const std::string& name, const boost::json::value& to);
-    void preset_also(const std::string& name, const boost::json::value& to);       // ... or set by it from here on
     void choose_void(int64_t row);                // in the Void menu (VoidMenu::kWhole: the whole slice)
     [[nodiscard]] std::shared_ptr<void> by_preset();         // while it is held, what is set is the preset's doing, not the user's
     bool preset_shown() const;                    // the view is the one it opened
@@ -196,6 +226,7 @@ private:
     void phase_curve();                           // ... in the chart
     bool phase_busy() const;
 
+    QComboBox* zoom_cluster_box() const;
     QWidget* wall_widget(const std::string& name) const;     // wall_previous, wall_next, wall_count
     std::string wall_title(int axis, double position, double half) const;       // of the wall this slice shows: its density
     bool folds_busy() const;
@@ -210,9 +241,15 @@ private:
     std::vector<ViewPreset> all_;
     std::map<std::string, QComboBox*> preset_menus_;
     std::map<std::string, MissingPresets*> missing_;          // beside each
-    QComboBox* void_menu_ = nullptr;              // under the map's
+    struct VoidBox {
+        QFormLayout* form = nullptr;
+        QComboBox* box = nullptr;
+    };
+    std::map<std::string, VoidBox> void_menus_;   // under each
+    std::optional<int64_t> void_shown_;           // the void that a page or a zoom is about, chosen or not
     std::shared_ptr<struct VoidSource3D> all_voids_;        // ... those it lists
-    QFormLayout* map_form_ = nullptr;
+    std::shared_ptr<const VoidLook> listed_of_;      // ... made of this look
+    bool asked_void_ = false;                     // a void was chosen in the Void menu, not on the map
     bool whole_slice_ = false;                    // it was chosen there: no void is, and the view goes back to all of it
     std::optional<PresetOn> preset_on_;
     std::optional<PresetOn> preset_waits_;        // the one that was on in the last session, until the list of outputs is there

@@ -65,6 +65,11 @@ namespace json = boost::json;
 
 namespace {
 
+bool voids_on_map(const MapCanvas& c) {
+    const auto v = c.void_layer();
+    return v && !(v->shapes.empty() && v->marks.empty());
+}
+
 json::value opt_num(const std::optional<double>& v) { return v ? json::value(*v) : json::value(nullptr); }
 
 void write_json(const std::string& path, const json::object& o) {
@@ -187,7 +192,7 @@ save::Context ExploreSaver::save_context() const {
     if (!c_.shown_) return c;
     const MapCanvas* cv = c_.view_->canvas;
     c.arrows = arrows_over(cv) || cv->has_flow() || c_.shown_->arrows_pending;       // (on their way)
-    c.voids = c_.voids_->outlines_shown() && cv->void_layer();
+    c.voids = voids_on_map(*cv);
     c.critical = cv->crit_layer() && !cv->crit_layer()->points.empty();
     c.hubble = c_.shown_->req.out->hubble();
     c.box = bool(c_.shown_->req.out->box);
@@ -275,7 +280,7 @@ std::string ExploreSaver::save_stem() const {
         if (!cv->contour_layers()->empty()) m.overlays.push_back("contours");
         if (o.at("arrows").as_bool() && arrows_over(cv)) m.overlays.push_back("arrows");
         if (o.at("arrows").as_bool() && cv->flow_layer()) m.overlays.push_back(c_.flow_->mode() == "particles" ? "particle-paths" : c_.flow_->mode() + "lines");
-        if (o.at("voids").as_bool() && c_.voids_->outlines_shown()) m.overlays.push_back("voids");
+        if (o.at("voids").as_bool() && voids_on_map(*cv)) m.overlays.push_back("voids");
         if (o.at("critical").as_bool() && cv->crit_layer() && !cv->crit_layer()->points.empty())
             m.overlays.push_back("critical-points");
         if (c_.presets_->phase_drawn()) m.overlays.push_back("phase-space");
@@ -392,7 +397,7 @@ save::Bundle ExploreSaver::map_bundle(const json::object& opts_in) const {
         words.push_back(json::array{"arrows", arrows_of(o, r.req.field) == r.req.field ? "arrows" : "velocity arrows"});
     if (cv->flow_layer())
         if (const std::string w = c_.flow_->title_words(); !w.empty()) words.push_back(json::array{"arrows", w});
-    if (cv->void_layer()) words.push_back(json::array{"voids", "void outlines"});
+    if (cv->void_layer()) words.push_back(json::array{"voids", "voids"});
     if (cv->crit_layer()) words.push_back(json::array{"critical", "critical points"});
     for (const auto& m : *cv->mark_layers())
         if (!m.words.empty()) words.push_back(json::array{"marks", m.words});
@@ -415,7 +420,7 @@ save::Bundle ExploreSaver::map_bundle(const json::object& opts_in) const {
                                   {"length", o.box ? o.length()[size_t(a)] : double(o.n)}};
     }
     return [=, pixels = save::writes_pixels(opts), lines = r.lines, contours = cv->contour_layers(), labels = cv->contour_labels(),
-            arrows = cv->arrow_layer(), flow = cv->flow_layer(), voids = cv->void_layer(),
+            arrows = cv->arrow_layer(), flow = cv->flow_layer(), voids = cv->void_layer(), mark = cv->void_mark(),
             crit = cv->crit_layer(), marks = cv->mark_layers(), phase = c_.presets_->phase_bundle()](const std::string& folder) {
         const MapResult& r = *map;
         const int64_t n0 = r.plane->n0, n1 = r.plane->n1;
@@ -441,7 +446,7 @@ save::Bundle ExploreSaver::map_bundle(const json::object& opts_in) const {
         if (over) ov["arrows"] = save::arrows_json(*arrows, f);
         else if (r.vectors && arrows) ov["vectors"] = json::array{save::vectors_json(*arrows, f)};
         if (flow) ov["flow"] = save::flow_json(*flow, own_frame ? f : mf);
-        if (voids) ov["voids"] = save::voids_json(*voids, mf);
+        if (voids) ov["voids"] = save::voids_json(*voids, mark ? &mark->over : nullptr, mf);
         if (crit) ov["critical"] = save::critical_json(*crit, mf);
         if (!marks->empty()) {
             json::array over_it;
@@ -458,20 +463,6 @@ save::Bundle ExploreSaver::map_bundle(const json::object& opts_in) const {
 }
 
 namespace {
-
-// a grid panel's voids (one pixel per unit of its extent, y down from its top) in its data frame, as voids_json
-// gives the map's
-json::object grid_voids_json(const ex::Overlay& ov, const std::array<double, 4>& e, double width, bool dark) {
-    VoidLayer v;
-    for (const auto& c : ov.circles) v.outlines.push_back({c.x, c.y, c.rx, c.ry, 0.0, false});
-    for (const auto& c : ov.ellipses) v.outlines.push_back({c.x, c.y, c.rx, c.ry, c.angle, false});
-    for (const auto& c : ov.dashed) v.outlines.push_back({c.x, c.y, c.rx, c.ry, 0.0, true});
-    for (auto& r : v.outlines) r.width = width, r.dark = dark;
-    for (const auto& m : ov.marks) v.marks.push_back({m.x, m.y, m.own});
-    save::Frame f;
-    f.w = std::max(e[1] - e[0], 1e-300), f.h = std::max(e[3] - e[2], 1e-300), f.ext = e;
-    return save::voids_json(v, f);
-}
 
 json::object write_grid(const std::string& folder, const json::object& opts, const GridResult& g);
 
@@ -532,8 +523,7 @@ json::object write_grid(const std::string& folder, const json::object& opts, con
             {"overlay", json::object{{"vectors", sp.vectors < 0 ? json::array{} : json::array{save::vectors_json(g.vectors[size_t(sp.vectors)], f)}},
                                      {"contours", save::contours_json(mine, sp.levels, f)},
                                      {"labels", save::labels_json(sp.labels, f, sp.log)},
-                                     {"voids", sp.voids ? json::value(grid_voids_json(*sp.voids, sp.ext, sp.void_line, sp.void_dark))
-                                                        : json::value(nullptr)}}},
+                                     {"voids", save::voids_json(sp.voids, nullptr, f)}}},
             {"step", sp.step}});
     }
     b["panels"] = panels;
@@ -585,18 +575,7 @@ json::object write_grid(const std::string& folder, const json::object& opts, con
             b["pixel_vectors"] = vectors;
         }
         // each panel's voids clipped to its tile, and the nested zoom's squares and lines (picture pixels, y down)
-        if (!full.voids.outlines.empty() || !full.voids.marks.empty()) {
-            json::array rings, marks;
-            for (const auto& r : full.voids.outlines) {
-                json::array to{r.x, r.y, r.rx, r.ry, r.angle, r.dashed, json::array{r.clip.x(), r.clip.y(), r.clip.width(), r.clip.height()}};
-                if (r.width != 1 || r.dark) to.push_back(r.width), to.push_back(r.dark);
-                rings.push_back(to);
-            }
-            for (const auto& d : full.voids.marks)
-                marks.push_back(json::array{d.x, d.y, d.own,
-                                            json::array{d.clip.x(), d.clip.y(), d.clip.width(), d.clip.height()}});
-            b["pixel_voids"] = json::object{{"rings", rings}, {"marks", marks}};
-        }
+        if (!full.voids.shapes.empty() || !full.voids.marks.empty()) b["pixel_voids"] = void_layer_json(full.voids, QTransform());
         if (full.links) {
             json::array rects, lines;
             for (const auto& r : full.links->rects) rects.push_back(json::array{r[0], r[1], r[2], r[3]});

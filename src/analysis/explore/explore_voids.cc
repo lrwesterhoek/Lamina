@@ -145,6 +145,8 @@ DrawnEllipsoids drawn_ellipsoids(const json::object& res) {
     return d;
 }
 
+bool fits_well(const DrawnEllipsoids& d, size_t k) { return d.ok[k] && !(d.semi[k][0] / d.semi[k][2] > kEllMaxAxisRatio); }
+
 std::vector<bool> ellipsoid_sample(const json::object& res, const DrawnEllipsoids& d) {
     const size_t n = d.ok.size();
     bool has_deep = false;
@@ -152,8 +154,7 @@ std::vector<bool> ellipsoid_sample(const json::object& res, const DrawnEllipsoid
     if (!has_deep || res.at("deep").is_null()) deep = bools(res, "distinct", n);
     std::vector<int64_t> cand;
     for (size_t i = 0; i < n; i++) {
-        const bool needle = d.semi[i][0] / d.semi[i][2] > kEllMaxAxisRatio;    // NaN compares false
-        if (deep[i] && d.ok[i] && !needle) cand.push_back(int64_t(i));
+        if (deep[i] && fits_well(d, i)) cand.push_back(int64_t(i));
     }
     const auto delta = nums(res, "delta", n);
     std::vector<Vec3> c(n);
@@ -366,90 +367,28 @@ std::vector<Mark> void_marks(const std::vector<Vec3>& c, const std::vector<doubl
     return out;
 }
 
-const std::vector<double>& sphere_radii(const VoidCatalogue& c, bool largest) { return largest ? c.r_largest : c.r_v; }
-
-std::string sphere_name(const VoidCatalogue& c, bool largest) { return !largest ? "R_v" : c.early ? "R_ell" : "δ = −0.8 radius"; }
-
-std::vector<int64_t> void_rows(const VoidCatalogue& c, const std::string& radius, double lo, double hi) {
-    const bool ell = radius == "_r_ell", largest = radius == "largest";
-    const auto& keep = ell ? c.shown_ell : largest ? c.shown_largest : c.shown;
-    const auto& r = ell ? c.drawn.r : radius == "_r_eff" ? c.r_eff : sphere_radii(c, largest);
+std::vector<int64_t> void_rows(const std::vector<bool>& sample, const std::vector<double>& radius, double lo, double hi) {
     std::vector<int64_t> out;
-    for (size_t i = 0; i < keep.size(); i++) {
-        bool k = keep[i];
-        if (lo > 0) k = k && r[i] >= lo;
-        if (hi > 0) k = k && r[i] <= hi;
-        if (k) out.push_back(int64_t(i));
-    }
+    for (size_t i = 0; i < sample.size(); i++)
+        if (sample[i] && (!(lo > 0) || radius[i] >= lo) && (!(hi > 0) || radius[i] <= hi)) out.push_back(int64_t(i));
     return out;
 }
 
-VoidSet void_set(const VoidCatalogue& c, const std::vector<int64_t>& rows, const std::string& shape, bool dashed) {
+VoidSet void_set(const VoidCatalogue& c, const std::vector<int64_t>& rows) {
     VoidSet v;
-    v.rows = rows;
-    v.box = c.box;
-    v.shape = shape;
-    v.periodic = c.periodic;
-    v.cell = c.cell;
-    const auto& r = sphere_radii(c, shape == "largest");
-    for (int64_t k : rows) {
-        v.centres.push_back(c.centres[size_t(k)]);
-        v.r_v.push_back(r[size_t(k)]);
-        const Mat3& M = c.drawn.M[size_t(k)];
-        v.M.push_back(M);
-        Vec3 reach{};
-        for (int i = 0; i < 3; i++)
-            reach[size_t(i)] = std::sqrt(M[size_t(i * 3)] * M[size_t(i * 3)] + M[size_t(i * 3 + 1)] * M[size_t(i * 3 + 1)] +
-                                         M[size_t(i * 3 + 2)] * M[size_t(i * 3 + 2)]);
-        v.reach.push_back(reach);
-    }
-    if (dashed) {
-        std::vector<double> o;
-        for (int64_t k : rows) o.push_back(shape == "ellipsoid" ? c.r_v[size_t(k)] : c.r_eff[size_t(k)]);
-        v.other = o;
-    }
+    v.rows = rows, v.box = c.box;
+    for (int64_t k : rows) v.centres.push_back(c.centres[size_t(k)]), v.M.push_back(c.drawn.M[size_t(k)]);
     return v;
 }
 
-Overlay void_overlay(const VoidSet* v, int axis, double position, std::array<int, 2> rest, std::array<double, 2> lo,
+Overlay void_overlay(const VoidSet& v, int axis, double position, std::array<int, 2> rest, std::array<double, 2> lo,
                      std::array<double, 2> hi, double n0, double n1, double half, bool periodic) {
     Overlay out;
-    if (!v || v->rows.empty()) return out;
-    auto row = [&](int64_t k) { return v->rows[size_t(k)]; };
-    if (v->shape == "ellipsoid") {
-        for (auto e : void_ellipses(v->centres, v->M, v->box, axis, position, rest, lo, hi, n0, n1, periodic)) {
-            e.k = row(e.k);
-            out.ellipses.push_back(e);
-        }
-        for (auto m : void_marks(v->centres, std::vector<double>(v->rows.size(), 0.0), v->box, axis, position, rest, lo,
-                                 hi, n0, n1, half, periodic)) {
-            m.k = row(m.k);
-            out.marks.push_back(m);
-        }
-    } else {
-        for (auto c : void_circles(v->centres, v->r_v, v->box, axis, position, rest, lo, hi, n0, n1, periodic)) {
-            c.k = row(c.k);
-            out.circles.push_back(c);
-        }
-    }
-    if (v->other)
-        for (auto c : void_circles(v->centres, *v->other, v->box, axis, position, rest, lo, hi, n0, n1, periodic)) {
-            c.k = row(c.k);
-            out.dashed.push_back(c);
-        }
-    return out;
-}
-
-Overlay void_overlay_mpc(const VoidSet* v, int axis, double position, std::array<int, 2> rest,
-                         std::array<double, 2> lo, std::array<double, 2> hi, double half, bool periodic) {
-    const double u0 = lo[0], v0 = lo[1], u1 = hi[0], v1 = hi[1];
-    Overlay ov = void_overlay(v, axis, position, rest, lo, hi, u1 - u0, v1 - v0, half, periodic);
-    Overlay out;
-    for (const auto& c : ov.circles) out.circles.push_back({u0 + c.x, v1 - c.y, c.rx, c.rx, c.k});
-    for (const auto& c : ov.dashed) out.dashed.push_back({u0 + c.x, v1 - c.y, c.rx, c.rx, c.k});
-    for (const auto& e : ov.ellipses) out.ellipses.push_back({u0 + e.x, v1 - e.y, e.rx, e.ry, -e.angle, e.k});
-    for (const auto& m : ov.marks) out.marks.push_back({u0 + m.x, v1 - m.y, m.k, m.own});
-    (void)v0;
+    if (v.rows.empty()) return out;
+    out.ellipses = void_ellipses(v.centres, v.M, v.box, axis, position, rest, lo, hi, n0, n1, periodic);
+    out.marks = void_marks(v.centres, std::vector<double>(v.rows.size(), 0.0), v.box, axis, position, rest, lo, hi, n0, n1, half, periodic);
+    for (auto& e : out.ellipses) e.k = v.rows[size_t(e.k)];
+    for (auto& m : out.marks) m.k = v.rows[size_t(m.k)];
     return out;
 }
 
@@ -466,8 +405,7 @@ std::array<double, 3> scale_ellipse(double rx, double ry, double angle, double k
     return {std::sqrt(std::max(w[1], 0.0)), std::sqrt(std::max(w[0], 0.0)), std::atan2(U[3], U[1]) * 180.0 / M_PI};
 }
 
-std::optional<int64_t> outline_pick(double x, double y, const std::vector<Circle>& circles,
-                                    const std::vector<Ellipse>& ellipses, const std::vector<Mark>& marks,
+std::optional<int64_t> outline_pick(double x, double y, const std::vector<Ellipse>& ellipses, const std::vector<Mark>& marks,
                                     double mark_radius) {
     std::optional<std::pair<double, int64_t>> best;
     auto test = [&](double cx, double cy, double rx, double ry, double a, int64_t k) {
@@ -476,7 +414,6 @@ std::optional<int64_t> outline_pick(double x, double y, const std::vector<Circle
         const double p = dx * std::cos(a) + dy * std::sin(a), q = -dx * std::sin(a) + dy * std::cos(a);
         if ((p / rx) * (p / rx) + (q / ry) * (q / ry) <= 1.0 && (!best || rx * ry < best->first)) best = {rx * ry, k};
     };
-    for (const auto& c : circles) test(c.x, c.y, c.rx, c.ry, 0.0, c.k);
     for (const auto& e : ellipses) test(e.x, e.y, e.rx, e.ry, e.angle * M_PI / 180.0, e.k);
     if (best) return best->second;
     std::optional<std::pair<double, int64_t>> near;
@@ -485,17 +422,6 @@ std::optional<int64_t> outline_pick(double x, double y, const std::vector<Circle
         if (r2 <= mark_radius * mark_radius && (!near || r2 < near->first)) near = {r2, m.k};
     }
     if (near) return near->second;
-    return std::nullopt;
-}
-
-std::optional<int64_t> void_at(const std::vector<Circle>& circles, double x, double y) {
-    std::optional<std::pair<double, int64_t>> best;
-    for (const auto& c : circles) {
-        if (c.rx <= 0 || c.ry <= 0) continue;
-        const double p = (x - c.x) / c.rx, q = (y - c.y) / c.ry;
-        if (p * p + q * q <= 1.0 && (!best || c.rx < best->first)) best = {c.rx, c.k};
-    }
-    if (best) return best->second;
     return std::nullopt;
 }
 
@@ -588,16 +514,6 @@ std::string void_line(const VoidCatalogue& c, int64_t k, const std::vector<std::
     std::string t = "<b>void " + std::to_string(k) + "</b>";
     for (const auto& [name, r] : radii) t += " · " + name + " " + (std::isnan(r) ? "none" : f2(r) + " Mpc");
     return std::isnan(c.delta[size_t(k)]) ? t : t + " · " + depth_text(c.delta[size_t(k)]);
-}
-
-std::string void_line(const VoidCatalogue& c, int64_t k, const std::string& shape, bool dashed) {
-    const size_t i = size_t(k);
-    const bool ellipsoids = shape == "ellipsoid", largest = shape == "largest";
-    std::vector<std::pair<std::string, double>> radii;
-    if (ellipsoids) radii.emplace_back("R_ell", c.drawn.r[i]);
-    if (!ellipsoids || dashed) radii.emplace_back(sphere_name(c, largest), sphere_radii(c, largest)[i]);
-    if (!ellipsoids && dashed) radii.emplace_back("R_eff", c.r_eff[i]);
-    return void_line(c, k, radii);
 }
 
 std::string voids_applicable(const OutputSet* o) {

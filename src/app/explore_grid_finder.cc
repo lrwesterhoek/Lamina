@@ -162,10 +162,11 @@ PanelFinder::Tasks panel_tasks(const std::shared_ptr<const GridRequest>& q) {
         auto t = std::make_shared<PanelFinder::Task>();
         t->q = q, t->p = *p;
         t->key = address(p->out.get()) + p->field + "|" + p->shows() + "|" + q->gradient + "|" + (stack ? p->hires->data : "") + "|" +
-                 key_of({double(stack ? p->hires->k : -1), double(at), double(q->axis), double(p->thickness), q->smooth_mpc,
-                         double(q->smooth3d), double(cube), cube ? p->clip : 0.0, double(cube && p->log)});
+                 key_of({double(stack ? p->hires->k : -1), double(at), double(q->axis_of(*p)), double(p->thickness), q->smoothing(*p),
+                         double(q->in_3d(*p)), double(cube), cube ? p->clip : 0.0, double(cube && p->log)});
         if (stack && q->part) t->key += key_of({(*q->part)[0], (*q->part)[1], (*q->part)[2], (*q->part)[3]});
         if (p->versus) t->key += "|versus " + address(p->versus.get()) + key_of({p->least_mpc, double(folds(*p))});
+        if (p->ground) t->key += "|table " + address(p->ground->cells.get());
         const std::string level = p->level && has_place(*q, *p) && o.has(p->level->field) ? p->level->field : "";
         if (!level.empty()) t->key += "|level " + level;
         try {
@@ -174,8 +175,8 @@ PanelFinder::Tasks panel_tasks(const std::shared_ptr<const GridRequest>& q) {
                 for (const auto& f : ex::source_files(*p->versus, p->field, q->gradient)) t->file += f + "|";
         } catch (const std::exception&) {            // (a stack gone: find_panel says what is shown instead)
         }
-        t->computes = !stack && (q->smooth3d || p->thickness > 1 || o.computes_mean_field(p->field, q->gradient));
-        if (!stack && !p->versus && level.empty() && o.dim == 3 && q->axis == 2 && !o.computes_mean_field(p->field, q->gradient)) t->window = t->file + std::to_string(at / 32);
+        t->computes = !stack && (q->in_3d(*p) || p->thickness > 1 || o.computes_mean_field(p->field, q->gradient));
+        if (!stack && !p->versus && level.empty() && o.dim == 3 && q->axis_of(*p) == 2 && !o.computes_mean_field(p->field, q->gradient)) t->window = t->file + std::to_string(at / 32);
         const auto same = std::find_if(out.begin(), out.end(), [&](const auto& x) { return x && x->key == t->key; });
         out.back() = same != out.end() ? *same : t;
     }
@@ -202,7 +203,7 @@ PanelFinder::Tasks coarse_tasks(const PanelFinder::Tasks& own) {
         t->key = "coarse|" + own[k]->key;
         std::vector<std::shared_ptr<const ex::OutputSet>> copies;
         for (const auto& x : two) {
-            copies.push_back(q.coarse(q, x, grid_index(*x.out, q.axis, has_place(q, x) ? x.place->centre[size_t(q.axis)] : q.position, q.rel)));
+            copies.push_back(q.coarse(q, x, grid_index(*x.out, q.axis_of(x), has_place(q, x) ? x.place->centre[size_t(q.axis_of(x))] : q.position, q.rel)));
             if (!copies.back()) break;
             know(*copies.back());
             for (const auto& f : ex::source_files(*copies.back(), p.field, q.gradient)) t->file += f + "|";
@@ -226,12 +227,15 @@ std::string but_slice(const GridRequest& q) {
         }
         s += address(p->out.get()) + p->field + "|" + p->shows() + "|" + p->cmap + "|" + (p->hires ? p->hires->data : "") + "|" +
              key_of({double(p->log), p->clip, double(p->thickness), p->fixed ? p->fixed->first : NAN, p->fixed ? p->fixed->second : NAN});
+        if (p->ground) s += "table " + address(p->ground->cells.get());
+        if (p->smooth) s += "smooth " + key_of({*p->smooth});
+        if (p->lines) s += "lines " + key_of({double(*p->lines)});
         if (p->versus) s += "versus " + address(p->versus.get()) + key_of({p->least_mpc});
         if (p->level) s += "level " + p->level->field + key_of({p->level->value});
         if (has_place(q, *p)) {
             std::array<double, 3> c = p->place->centre;
-            c[size_t(q.axis)] -= q.position;
-            s += "place " + key_of({c[0], c[1], c[2], p->place->half});
+            if (q.axis_of(*p) == q.axis) c[size_t(q.axis)] -= q.position;
+            s += "place " + key_of({c[0], c[1], c[2], p->place->half, double(p->place->axis)});
         }
     }
     return s;

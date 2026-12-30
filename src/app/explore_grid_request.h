@@ -15,7 +15,7 @@
 #include "../analysis/explore/explore_data.h"
 #include "../analysis/explore/explore_nested.h"
 #include "../analysis/explore/explore_view.h"
-#include "../analysis/explore/explore_voids.h"
+#include "explore_void_draw.h"
 #include "../analysis/explore/vector_field.h"
 #include "explore_canvas_strokes.h"
 
@@ -57,6 +57,7 @@ struct GridPlace {
     std::array<double, 3> centre{0, 0, 0};             // Mpc, in the box; along the slice's axis the slice's place
     double half = 0;                                   // half its side (Mpc); its cells are whole ones, the point in the middle one
     std::array<double, 3> frame{0, 0, 0};              // taken off a panel's vectors: the velocity they are seen from (their unit)
+    int axis = -1;                                     // of its own slice (-1: the request's)
 };
 struct GridLevel {                                     // the line where another field has this value
     std::string field;
@@ -71,7 +72,7 @@ struct GridPanelSpec {
     bool log = false;
     double clip = 0;
     std::optional<GridHires> hires;                    // the map's slice stack (the map's own output, a field it holds)
-    std::shared_ptr<const explore::VoidSet> voids;     // its own catalogue's voids as drawn (null: none)
+    std::shared_ptr<const VoidLook> voids;             // its own catalogue's voids as drawn (null: none)
     std::shared_ptr<const GridEvaluated> evaluated;    // a nested zoom square's evaluation
     bool zoom_wait = false;                            // ... on its way
     int64_t thickness = 1;                             // the slab averaged along the axis, in its cells
@@ -80,12 +81,14 @@ struct GridPanelSpec {
     std::optional<GridPlace> place;                    // (none: the request's)
     std::optional<GridLevel> level;                    // a line on it
     std::string title;                                 // ('': what the panels differ in)
-    double void_line = 1;                              // its voids' lines, of the usual width (wider ones are dark on arrows' white)
     // the difference of 'out' from this output (log10 of the ratio, both smoothed by at least 'least_mpc'; of the number of
     // streams, in which of the two matter has folded), and the key its colours share with others' (none: by its output and field)
     std::shared_ptr<const explore::OutputSet> versus;
     double least_mpc = 0;
     std::string key;
+    std::optional<double> smooth;                      // Mpc, in 3D (none: as the request's)
+    std::optional<bool> lines;                         // contour lines (none: as the request's)
+    std::shared_ptr<const explore::shapes::Shapes> ground;       // the density as this void table has it, smoothed
     std::string shows() const { return vectors ? explore::kVectors : component; }      // as the Component menu names it
     void streams_look() { cmap = "streams", log = false, fixed = explore::kStreamRange; }     // a flat colour for each count
 };
@@ -121,6 +124,10 @@ struct GridRequest {
     std::function<void(GridRequest&)> prepare;           // the worker's first step: what the panels show that takes a file to know
     std::string stem;                   // the saved figure's file name says this of it ('': the layout, the slice)
     bool after_first = false;           // ... after its first panel's output (several outputs or fields), and the slice
+    int axis_of(const GridPanelSpec& p) const { return p.place && p.place->axis >= 0 ? p.place->axis : axis; }
+    double smoothing(const GridPanelSpec& p) const { return p.smooth.value_or(smooth_mpc); }
+    bool in_3d(const GridPanelSpec& p) const { return p.smooth || smooth3d; }
+    bool lined(const GridPanelSpec& p) const { return p.lines.value_or(contours); }
 };
 
 // the line under the picture: the place along its two axes, the cell ('': none) and the value there

@@ -486,7 +486,7 @@ void GridPanel::gz_attach(GridRequest& q) {
     };
     for (size_t k = 1; k < q.panels.size(); k++) {
         auto& p = q.panels[k];
-        if (!p || (kind == "view" && (plain_ || p->thickness > 1))) continue;
+        if (!p || p->ground || (kind == "view" && (plain_ || p->thickness > 1))) continue;         // (a void table's density is smooth however large)
         const GzJob& j = *jobs[k];
         const auto hit = gz_find(j);
         const bool made = hit && hit->shot->exact == (kind == "exact") && hit->shot->region.res == j.res;

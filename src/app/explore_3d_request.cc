@@ -261,7 +261,7 @@ bool View3DPanel::preset_wanted(const ps::Preset& p, Request3D& q, bool back) {
         const auto vs = voids();
         if (close_ && close_->key != vs->key) {              // (of another catalogue: the void at that place, if there is one)
             resumed_ = back;
-            const auto same = chose_ ? std::nullopt : ps::void_at(*vs->cat, close_->centre, close_->box);
+            const auto same = chose_ ? std::nullopt : ps::void_at(*vs->look->cat, close_->centre, close_->box);
             if (!same || !go_to(*same)) whole_box();
             return false;
         }
@@ -269,17 +269,17 @@ bool View3DPanel::preset_wanted(const ps::Preset& p, Request3D& q, bool back) {
         if (inside && !close_) {             // the void inspected, else the one with the most voids inside
             row = vs->picked;
             if (!row) {
-                const auto* g = group_there(q.preset.table, c.out, vs->cat, -1);
+                const auto* g = group_there(q.preset.table, c.out, vs->look->cat, -1);
                 if (!g) return cannot("finding the voids inside…");      // group_there asks again
                 if (g->row >= 0) row = g->row;
             }
             if (!row)
-                if (const auto top = ps::largest_voids(*vs->cat, 1); !top.empty()) row = top[0];
+                if (const auto top = ps::largest_voids(*vs->look->cat, 1); !top.empty()) row = top[0];
             if (!row) return cannot("no voids here");
         }
         if (inside) {                        // its window is that of the voids inside it
             const auto at = row ? row : std::optional<int64_t>(close_->row);
-            if (!group_there(q.preset.table, c.out, vs->cat, *at)) return cannot("finding the voids inside…");
+            if (!group_there(q.preset.table, c.out, vs->look->cat, *at)) return cannot("finding the voids inside…");
             if (close_ && close_->of != window_of(*at)) row = at;
         }
         if (row) {

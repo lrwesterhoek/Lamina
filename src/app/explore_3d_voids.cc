@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <optional>
 #include <string>
 #include <utility>
@@ -18,10 +17,12 @@
 #include <QSignalBlocker>
 
 #include "../analysis/explore/explore_data.h"
+#include "../analysis/explore/explore_view.h"
 #include "../analysis/explore/presets3d.h"
 #include "../analysis/explore/view3d.h"
 #include "explore_3d_make.h"
 #include "explore_3d_voids.h"
+#include "explore_void_draw.h"
 #include "explore_rows.h"
 #include "explore_tab.h"
 #include "text.h"
@@ -35,8 +36,8 @@ namespace ps = lamina::explore::presets;
 
 namespace {
 
-constexpr double kMarkCells = 1.5;           // a void without an ellipsoid: a sphere of this many cells (its mark)
-constexpr double kOneVoidReach = 1.75;       // the flow out of one void: the window's half side, in the void's radii
+constexpr double kOneVoidReach = 1.75;       // about one void: the window's half side, in the void's radii
+constexpr double kShapeReach = 1.3;          // ... of one drawn in its own shape at least, in its longest half axis
 
 }  // namespace
 
@@ -52,10 +53,9 @@ QComboBox* VoidMenu::combo() {
 std::string VoidMenu::key(const std::vector<Line>& first, const VoidSource3D* of, std::optional<int64_t> also) {
     std::string key;
     if (of) {
-        uint64_t rows = 1469598103934665603ULL;        // (of which voids, not only how many: FNV-1a)
-        for (const int64_t k : of->rows) rows = (rows ^ uint64_t(k)) * 1099511628211ULL;
-        key = of->key + "|" + (of->ellipsoids ? "e" : of->largest ? "l" : "s") + "|" + std::to_string(of->rows.size()) + "|" + std::to_string(rows);
-        if (also && std::find(of->rows.begin(), of->rows.end(), *also) == of->rows.end()) key += "|" + std::to_string(*also);
+        const auto& rows = of->look->rows;
+        key = of->key + "|" + std::to_string(reinterpret_cast<uintptr_t>(of->look.get()));
+        if (also && std::find(rows.begin(), rows.end(), *also) == rows.end()) key += "|" + std::to_string(*also);
     }
     for (const Line& l : first) key += "|" + ss(l.text);
     return key;
@@ -70,9 +70,9 @@ void VoidMenu::set(QComboBox* box, std::vector<Line> first, const VoidSource3D* 
     }
     beginResetModel();
     key_ = std::move(now);
-    first_ = std::move(first), cat_ = of ? of->cat : nullptr, rows_ = of ? of->rows : std::vector<int64_t>();
-    if (cat_ && also && std::find(rows_.begin(), rows_.end(), *also) == rows_.end()) rows_.push_back(*also);
-    ellipsoids_ = of && of->ellipsoids, largest_ = of && of->largest, sorted_ = false;
+    first_ = std::move(first), look_ = of ? of->look : nullptr, rows_ = of ? of->look->rows : std::vector<int64_t>();
+    if (look_ && also && std::find(rows_.begin(), rows_.end(), *also) == rows_.end()) rows_.push_back(*also);
+    sorted_ = false;
     endResetModel();
     box->setCurrentIndex(at());
     const QFontMetrics fm = box->fontMetrics();      // (a line is read in full)
@@ -108,19 +108,18 @@ std::string VoidMenu::longest() const {                         // the first of 
     int most = 0;
     in_order();
     for (const int64_t k : rows_) {
-        const double r = radius(k);
-        const int n = digits(double(k)) + (std::isfinite(r) ? 20 + digits(r) : 12) + (std::isfinite(cat_->delta[size_t(k)]) ? 20 : 0) + (cat_->delta[size_t(k)] < 0 ? 3 : 0);
+        const double r = radius(k), delta = look_->cat->delta[size_t(k)];
+        const int n = digits(double(k)) + (std::isfinite(r) ? 20 + digits(r) : 12) + (std::isfinite(delta) ? 20 : 0) + (delta < 0 ? 3 : 0);
         if (n > most) most = n, at = k;
     }
     return at < 0 ? "" : line(at);
 }
 
 std::string VoidMenu::line(int64_t k) const {
-    const double r = radius(k);
-    char b[48];
-    std::snprintf(b, sizeof b, "%s %.2f Mpc", ellipsoids_ ? "R_ell" : ex::sphere_name(*cat_, largest_).c_str(), r);
-    std::string t = "void " + std::to_string(k) + " · " + (std::isfinite(r) ? b : ellipsoids_ ? "no ellipsoid" : "no " + ex::sphere_name(*cat_, largest_));
-    if (std::isfinite(cat_->delta[size_t(k)])) t += " · " + ex::depth_text(cat_->delta[size_t(k)]);
+    const double r = radius(k), delta = look_->cat->delta[size_t(k)];
+    const std::string name = size_name(*look_);
+    std::string t = "void " + std::to_string(k) + " · " + (std::isfinite(r) ? name + fmt(" %.2f Mpc", r) : "no " + name);
+    if (std::isfinite(delta)) t += " · " + ex::depth_text(delta);
     return t;
 }
 
@@ -169,13 +168,13 @@ bool View3DPanel::eventFilter(QObject* w, QEvent* e) {
 void View3DPanel::fill_list(bool now) {
     const auto vs = voids ? voids() : std::nullopt;
     const auto* p = shown_ ? ps::find(preset()) : nullptr;
-    const bool any = vs && !vs->rows.empty(), one = p && p->of == ps::Of::inside, asked = !voids_wanted || voids_wanted();
+    const bool any = vs && !vs->look->rows.empty(), one = p && p->of == ps::Of::inside, asked = !voids_wanted || voids_wanted();
     const std::string none = !any && asked && void_state ? void_state() : "";
     // the void closed up on (of voids found another way: none of the menu's)
     const bool here = close_ && vs && close_->key == vs->key;
     auto* menu = static_cast<VoidMenu*>(void_->model());
     std::vector<VoidMenu::Line> first;
-    if (any && one) first.push_back({QString("%1 voids: choose one").arg(vs->rows.size()), std::nullopt});
+    if (any && one) first.push_back({QString("%1 voids: choose one").arg(vs->look->rows.size()), std::nullopt});
     else first.push_back({"Whole box", VoidMenu::kWhole});
     if (asked && !none.empty()) first.push_back({qs(sentence(none.substr(0, none.find(": tick")))), std::nullopt});
     if (!asked || (!any && voids_stopped && voids_stopped())) first.push_back({"Find the voids", VoidMenu::kFind});
@@ -186,9 +185,9 @@ void View3DPanel::fill_list(bool now) {
     menu->set(void_, std::move(first), of, also, [&] { return here ? menu->place(close_->row) : close_ ? -1 : none.empty() ? 0 : 1; });
 }
 
-// the voids over the volume or the planes: as the map draws them (ellipsoids or spheres of R_v); in the whole box
-// every periodic image that reaches into it, in a close-up those reaching into its cube at their image
-// nearest the void looked at. Voids not ticked: that one alone
+// the voids: on the planes as the map draws them, over the volume the outlines of their ellipsoids (of one without: of a
+// sphere of its volume). In the whole box every periodic image that reaches into it, in a close-up those reaching into its
+// cube at their image nearest the void looked at. Voids not ticked: that one alone
 void View3DPanel::build_voids() {
     fill_list();
     const auto vs = shown_ && res_ && !res_->built && voids ? voids() : std::nullopt;     // (a preset has its own shapes)
@@ -199,56 +198,44 @@ void View3DPanel::build_voids() {
         buttons();
         return;
     }
-    const auto& c = *vs->cat;
-    std::vector<int64_t> rows = vs->ticked ? vs->rows : std::vector<int64_t>();
+    const auto& c = *vs->look->cat;
+    std::vector<int64_t> rows = vs->ticked ? vs->look->rows : std::vector<int64_t>();
     if (here && std::find(rows.begin(), rows.end(), close_->row) == rows.end()) rows.push_back(close_->row);
-    const double mark = kMarkCells * (c.cell > 0 ? c.cell : c.box / std::max<int64_t>(c.n_grid, 1));
+    std::shared_ptr<const VoidLook> look = vs->look;
+    if (rows != look->rows) {
+        auto own = std::make_shared<VoidLook>(*look);
+        own->rows = rows;
+        look = std::move(own);
+    }
     Voids3D v;
-    v.box = c.box, v.periodic = c.periodic;
     std::vector<double> reach;
     std::vector<view3d::V3> centres;
     std::vector<view3d::M3> Ms;
-    std::vector<std::string> labels;
-    std::vector<double> reff;
+    std::vector<size_t> of;
     for (int64_t k : rows) {
         const size_t K = size_t(k);
         view3d::M3 M;
-        double r;
-        std::string label;
-        if (!vs->ellipsoids) {
-            r = ex::sphere_radii(c, vs->largest)[K];
-            M = view3d::sphere_matrix(r);
-            label = "void " + std::to_string(k) + " · " + ex::sphere_name(c, vs->largest) + " " + fmt("%.2f", r) + " Mpc";
-        } else if (c.drawn.ok[K]) {
-            const auto& m9 = c.drawn.M[K];
+        double r = look->radius[K];
+        if (c.drawn.ok[K] && std::isfinite(look->fitted[K])) {
+            const auto m9 = look->fit(k);
             M = {{{m9[0], m9[1], m9[2]}, {m9[3], m9[4], m9[5]}, {m9[6], m9[7], m9[8]}}};
-            r = c.drawn.semi[K][0];
-            label = "void " + std::to_string(k) + " · a, b, c = " + fmt("%.2f", c.drawn.semi[K][0]) + ", " +
-                    fmt("%.2f", c.drawn.semi[K][1]) + ", " + fmt("%.2f", c.drawn.semi[K][2]) + " Mpc";
+            r = look->semi(k)[0];
         } else {
-            M = view3d::sphere_matrix(mark);
-            r = mark;
-            label = "void " + std::to_string(k) + " · no ellipsoid";
+            M = view3d::sphere_matrix(r);
         }
         if (!std::isfinite(r)) continue;
-        centres.push_back(c.centres[K]);
-        Ms.push_back(M);
-        reach.push_back(r);
-        labels.push_back(label);
-        v.rows.push_back(int(k));
-        reff.push_back(vs->ellipsoids ? c.r_v[K] : c.r_eff[K]);
+        centres.push_back(c.centres[K]), Ms.push_back(M), reach.push_back(r), of.push_back(K);
     }
     const auto lo = res_->lo, hi = res_->hi;
-    if (close_ && v.periodic) centres = view3d::nearest_images(centres, close_->centre, v.box);
+    if (close_ && c.periodic) centres = view3d::nearest_images(centres, close_->centre, c.box);
     // the images that reach into the window: in a close-up the nearest one; in the whole box every one
     std::vector<view3d::V3> shifts{{0, 0, 0}};
-    if (!close_ && v.periodic && v.box > 0)
+    if (!close_ && c.periodic && c.box > 0)
         for (int i = -1; i <= 1; i++)
             for (int j = -1; j <= 1; j++)
                 for (int k = -1; k <= 1; k++)
-                    if (i || j || k) shifts.push_back({i * v.box, j * v.box, k * v.box});
-    std::vector<int> rows_out;
-    std::vector<double> reff_out;
+                    if (i || j || k) shifts.push_back({i * c.box, j * c.box, k * c.box});
+    const bool shaded = look->by != VoidLook::By::none;
     for (const auto& s : shifts) {
         const bool home = s == view3d::V3{0, 0, 0};
         std::vector<view3d::V3> moved(centres.size());
@@ -257,19 +244,41 @@ void View3DPanel::build_voids() {
         const auto keep = view3d::in_window(moved, reach, lo, hi);
         for (size_t i = 0; i < moved.size(); i++) {
             if (!keep[i] && !(home && !close_)) continue;    // the catalogue's own place always (whole box)
-            v.centres.push_back(moved[i]);
-            v.M.push_back(Ms[i]);
-            v.labels.push_back(labels[i]);
-            rows_out.push_back(v.rows[i]);
-            reff_out.push_back(reff[i]);
+            const size_t K = of[i];
+            v.centres.push_back(moved[i]), v.M.push_back(Ms[i]), v.rows.push_back(int(K));
+            v.labels.push_back("void " + std::to_string(K) + " · " + size_name(*look) + fmt(" %.2f Mpc", look->radius[K]));
+            if (shaded) {
+                const auto rgb = ex::shapes::colour(look->scale, look->value[K]);
+                v.colours.emplace_back(rgb[0], rgb[1], rgb[2]);
+            }
         }
     }
-    v.rows = rows_out;
-    if (vs->dashed) v.r_eff = reff_out;
+    if (!volume_style()) cut_planes(v, vs->look, *look);
+    if (shaded) v.keys.push_back(shade_key(*look));
     v3_->selected = vs->picked ? std::optional<int>(int(*vs->picked)) : std::nullopt;
     v3_->focus = close_.has_value();
     v3_->set_voids(std::move(v));
     buttons();
+}
+
+// what each plane cuts of them (some ms each: one that stands where it stood keeps its own)
+void View3DPanel::cut_planes(Voids3D& v, const std::shared_ptr<const VoidLook>& of, const VoidLook& look) {
+    const auto& lut = ex::lut(res_->req.c.cmap);
+    const bool light = *std::min_element(lut.begin(), lut.begin() + 3) > 200;
+    for (int a = 0; a < 3; a++) {
+        const auto& pl = res_->planes[size_t(a)];
+        if (!pl) continue;
+        SliceGeom g;
+        g.axis = a, g.position = pl->pos, g.rest = view3d::rest_axes(a), g.lo = pl->lo2, g.hi = pl->hi2;
+        g.n0 = pl->img.width(), g.n1 = pl->img.height(), g.half = 0.5 * look.cat->box / double(std::max<int64_t>(res_->req.c.out->n, 1));
+        PlaneCut& had = cuts_[size_t(a)];
+        if (had.of != of || had.plane != pl || had.rows != look.rows) {
+            VoidsOnMap on = voids_on(look, g, light);
+            on.layer.keys.clear(), on.layer.marks.clear();
+            had = {of, pl, look.rows, std::make_shared<const VoidLayer>(std::move(on.layer))};
+        }
+        v.cuts[size_t(a)] = had.layer;
+    }
 }
 
 // in the whole box's picture of a preset: the voids or clusters that it shows, not drawn, but outlined under the mouse
@@ -280,7 +289,7 @@ void View3DPanel::quiet_voids() {
         return;
     }
     Voids3D v;
-    v.quiet = true, v.box = out_ ? out_->length()[0] : 0, v.periodic = out_ && out_->wraps();
+    v.quiet = true;
     for (const auto& s : b->places) {
         v.centres.push_back(s.centre), v.M.push_back(view3d::sphere_matrix(s.radius));
         v.rows.push_back(int(s.row)), v.labels.emplace_back();
@@ -291,7 +300,7 @@ void View3DPanel::quiet_voids() {
 
 // (the picture may be of the preset or the catalogue before)
 std::optional<int> View3DPanel::row_at(double x, double y) const {
-    const auto row = v3_->sphere_at(x, y);
+    const auto row = v3_->void_at(x, y);
     const auto& drawn = v3_->voids();
     if (!row || !drawn) return std::nullopt;              // (none now: of the picture that is about to go)
     if (!drawn->quiet) return row;
@@ -299,7 +308,7 @@ std::optional<int> View3DPanel::row_at(double x, double y) const {
     const auto vs = voids ? voids() : std::nullopt;
     const auto& of = res_->req.preset;
     const bool its = of.id == preset() && out_ && of.out->root == out_->root &&
-                     (clusters() ? *row < cluster_->count() : vs && of.voids && of.voids->sigma == vs->cat->sigma && of.voids->size() == vs->cat->size());
+                     (clusters() ? *row < cluster_->count() : vs && of.voids && of.voids->sigma == vs->look->cat->sigma && of.voids->size() == vs->look->cat->size());
     return its ? row : std::nullopt;
 }
 
@@ -314,21 +323,23 @@ void View3DPanel::select(int64_t row) {
 std::optional<std::pair<view3d::V3, view3d::V3>> View3DPanel::around(int64_t row) const {
     const auto vs = voids ? voids() : std::nullopt;
     const auto c = context ? context() : std::nullopt;
-    if (!vs || row < 0 || size_t(row) >= vs->cat->size() || !c || !c->out) return std::nullopt;
-    const auto& cat = *vs->cat;
+    if (!vs || row < 0 || size_t(row) >= vs->look->cat->size() || !c || !c->out) return std::nullopt;
+    const auto& cat = *vs->look->cat;
     const size_t K = size_t(row);
     const ex::OutputSet& o = *c->out;
-    const double ball = ex::sphere_radii(cat, vs->largest)[K];
-    const double reach = vs->ellipsoids && cat.drawn.ok[K] ? cat.drawn.semi[K][0] : ball;
+    const double own = std::isfinite(vs->look->radius[K]) ? vs->look->radius[K] : cat.r_v[K];
+    const double longest = cat.drawn.ok[K] ? vs->look->semi(row)[0] : own, reach = std::isfinite(longest) ? std::max(longest, own) : own;
     const bool one = own_window();
-    double r = one ? ps::void_radius(cat, row) : vs->ellipsoids ? cat.drawn.r[K] : ball;
+    double r = one ? ps::void_radius(cat, row) : own;
+    const bool shape = shape_window() && vs->look->shapes && vs->look->shapes->has(row);
+    if (shape) r = std::fmax(r, vs->look->shapes->radius[K]);
     if (!std::isfinite(r)) r = reach;
     if (!std::isfinite(r)) return std::nullopt;
     const auto len = o.length(), L = o.lo();
     const double cell = std::min({len[0], len[1], len[2]}) / double(o.n);
     auto [lo, hi] = view3d::close_up_window(cat.centres[K], r, cell, cat.box, std::isfinite(reach) ? reach : 0.0);
     if (one) {
-        const double half = std::min(kOneVoidReach * r, 0.5 * len[0]);
+        const double half = std::min(std::max(kOneVoidReach * r, shape && std::isfinite(longest) ? kShapeReach * longest : 0.0), 0.5 * len[0]);
         for (size_t a = 0; a < 3; a++) lo[a] = cat.centres[K][a] - half, hi[a] = cat.centres[K][a] + half;
         if (const auto it = groups_.find(window_of(row)); it != groups_.end() && it->second.hi[0] > it->second.lo[0]) {
             const auto& g = it->second;          // (all of the void with those inside it)
@@ -347,6 +358,12 @@ bool View3DPanel::own_window() const {
     return p && (p->of == ps::Of::one_void || p->of == ps::Of::inside);
 }
 
+// ... that holds the void's own shape (not the flow out of it, which starts within a sphere)
+bool View3DPanel::shape_window() const {
+    const auto* p = shown_ ? ps::find(preset()) : nullptr;
+    return p && p->of == ps::Of::one_void && std::string_view(p->id) != "flow";
+}
+
 bool View3DPanel::close_up(std::optional<int64_t> row) {
     if (!row || !shown_) return false;
     if (clusters()) aside_.reset(), preset_->setCurrentIndex(0);     // (a void's window is not a cluster's)
@@ -359,17 +376,17 @@ bool View3DPanel::make_window(int64_t row) {
     if (!window) return false;
     const auto [lo, hi] = *window;
     const auto vs = voids();
-    const auto& cat = *vs->cat;
+    const auto& cat = *vs->look->cat;
     const size_t K = size_t(row);
     const auto c = context();
     const ex::OutputSet& o = *c->out;
     const auto len = o.length(), L = o.lo();
     const bool one = own_window();
     if (!close_) box_index_ = index_;
-    double small = ex::sphere_radii(cat, vs->largest)[K];     // the void's smallest radius: where its shells start
-    if (vs->ellipsoids && cat.drawn.ok[K])
-        small = std::min({cat.drawn.semi[K][0], cat.drawn.semi[K][1], cat.drawn.semi[K][2]});
+    double small = std::isfinite(vs->look->radius[K]) ? vs->look->radius[K] : cat.r_v[K];      // the void's smallest radius: where its shells start
+    if (const auto a = vs->look->semi(row); cat.drawn.ok[K] && std::isfinite(a[2])) small = std::min({a[0], a[1], a[2]});
     close_ = Close{row, cat.centres[K], lo, hi, small, vs->key, one, one && groups_.count(window_of(row)) ? window_of(row) : "", cat.box};
+    close_->shape = shape_window() && vs->look->shapes;
     for (int a = 0; a < 3; a++) {
         const int64_t i = int64_t(std::floor((cat.centres[K][size_t(a)] - L[size_t(a)]) / (len[size_t(a)] / double(o.n))));
         index_[size_t(a)] = ((i % o.n) + o.n) % o.n;
@@ -397,8 +414,8 @@ void View3DPanel::keep_void() {
     if (!close_ && !back) return;
     const Close c = close_ ? *close_ : *aside_;
     const bool inside = p && p->of == ps::Of::inside;        // (its window needs its table: preset_wanted)
-    if (!back && c.one == own_window() && (inside || c.of.empty())) return;
     const auto vs = voids ? voids() : std::nullopt;
+    if (!back && c.one == own_window() && c.shape == (shape_window() && vs && vs->look->shapes) && (inside || c.of.empty())) return;
     if (!vs) return;                             // (being found: the request comes again)
     aside_.reset();
     if (vs->key == c.key && make_window(c.row)) v3_->fly_to(close_->lo, close_->hi);

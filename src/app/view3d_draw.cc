@@ -10,32 +10,27 @@
 #include <set>
 #include <tuple>
 
+#include "explore_void_draw.h"
+
 namespace lamina::app {
 
 const QColor kBack3D(26, 27, 31);            // white outlines read on it
-const QColor kSelected3D(255, 196, 64);
+const QColor kSelected3D(255, 150, 60);
 
 namespace {
 const QColor kHovered(120, 220, 255);
 const QColor kEdge(12, 12, 14);              // the dark edge under an outline: it reads over a bright plane
 const QColor kDim(120, 122, 128);            // a close-up's neighbours
-const QColor kQuiet(165, 190, 205);          // the voids over the volume: a thin, cool line apart from its colours
+const QColor kQuiet(165, 190, 205);          // the others: a thin, cool line apart from the volume's colours
 constexpr size_t kCrowdVoids = 40;           // more voids (not a close-up): faint fills and dots
 constexpr double kCrowdDotPx = 1.8;
 constexpr double kCrowdTuned = 250;
-int crowd_fill(bool volume) { return volume ? 8 : 20; }
-int crowd_line(bool volume) { return volume ? 90 : 0; }
+constexpr int kCrowdFill = 8, kCrowdLine = 90;
 
 QColor with_alpha(const QColor& c, int a) { return QColor(c.red(), c.green(), c.blue(), std::clamp(a, 0, 255)); }
 QTransform ellipse_t(const v3::Ellipse& e) { return QTransform(e.u[0], e.u[1], e.v[0], e.v[1], e.x[0], e.x[1]); }
 const QRectF kUnit(-1.0, -1.0, 2.0, 2.0);
 v3::V3 column(const v3::M3& M, int i) { return {M[0][size_t(i)], M[1][size_t(i)], M[2][size_t(i)]}; }
-
-struct Cut3D {                               // where a void cuts a plane (texture pixels), its screen ellipse in perspective
-    v3::Cut c;
-    bool dashed = false;
-    std::optional<v3::Ellipse> screen;
-};
 
 // a segment's part inside the rectangle (Liang-Barsky), none when it misses
 std::optional<std::array<v3::V2, 2>> clip(const std::array<v3::V2, 2>& s, double x0, double y0, double x1, double y1) {
@@ -103,8 +98,21 @@ void draw_lines(QPainter& p, const Look3D& s, const Plane3D& pl, const QRectF& r
     p.restore();
 }
 
-void draw_quad(QPainter& p, const Look3D& s, const v3::Quad& q, const std::array<QTransform, 3>& Ts,
-               const std::array<std::vector<Cut3D>, 3>& cuts, Placed3D& placed) {
+// the voids that a plane cuts, on the part 'rect' of it: the one selected stands out, the rest faded
+void draw_cuts(QPainter& p, const Look3D& s, const VoidLayer& cuts, const QRectF& rect, const QTransform& T) {
+    QPainterPath part;
+    part.addRect(rect);
+    p.save();
+    p.setTransform(QTransform());
+    p.setClipPath(T.map(part));                  // (cut in front of the eye)
+    const VoidPaint how{T, T.mapRect(rect).intersected(QRectF(0, 0, s.cam.width, s.cam.height)), s.line, !s.fast};
+    const auto paint = s.fast ? paint_void_lines : paint_void_shapes;       // (turned: tints and arrows once it rests)
+    paint(p, cuts, how);
+    if (s.selected) paint(p, chosen_void(cuts, *s.selected), how);
+    p.restore();
+}
+
+void draw_quad(QPainter& p, const Look3D& s, const v3::Quad& q, const std::array<QTransform, 3>& Ts, Placed3D& placed) {
     const int a = q.axis;
     const Plane3D& pl = *s.planes[size_t(a)];
     const auto tr = v3::texture_rect(q, pl.lo2, pl.hi2, pl.img.width(), pl.img.height());
@@ -120,62 +128,7 @@ void draw_quad(QPainter& p, const Look3D& s, const v3::Quad& q, const std::array
     p.drawImage(rect, pl.img, rect);
     if (!pl.lines.empty() && !s.fast) draw_lines(p, s, pl, rect, T);
     p.setOpacity(1.0);
-    std::vector<const Cut3D*> inside, crossing;
-    for (const auto& c : cuts[size_t(a)]) {
-        const double hx = std::hypot(c.c.L[0][0], c.c.L[0][1]), hy = std::hypot(c.c.L[1][0], c.c.L[1][1]);
-        const QRectF box(c.c.x - hx, c.c.y - hy, 2 * hx, 2 * hy);
-        if (rect.contains(box)) inside.push_back(&c);
-        else if (rect.intersects(box)) crossing.push_back(&c);
-    }
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setBrush(Qt::NoBrush);
-    std::optional<QPainterPath> quad;
-    for (int g = 0; g < 2; g++) {
-        const auto& group = g == 0 ? inside : crossing;
-        const bool clip = g == 1;
-        if (group.empty()) continue;
-        if (s.cam.perspective) {
-            if (clip && !quad) {                 // the quad's outline on the screen (cut in front of the eye first)
-                quad = QPainterPath();
-                const v3::T9 t9{T.m11(), T.m12(), T.m13(), T.m21(), T.m22(), T.m23(), T.m31(), T.m32(), T.m33()};
-                const auto outline = v3::screen_polygon(t9, {rect.x(), rect.y(), rect.width(), rect.height()}, s.cam.width, s.cam.height);
-                if (!outline.empty()) {
-                    QPolygonF poly;
-                    for (const auto& pt : outline) poly << QPointF(pt[0], pt[1]);
-                    quad->addPolygon(poly);
-                    quad->closeSubpath();
-                }
-            }
-            if (clip && quad->isEmpty()) continue;
-            p.setTransform(QTransform());
-            if (clip) p.setClipPath(*quad);
-            else p.setClipping(false);
-        } else {
-            p.setTransform(T);
-            if (clip) p.setClipRect(rect);
-            else p.setClipping(false);
-        }
-        for (const Cut3D* c : group) {
-            if (c->screen) {
-                if (!c->screen->ok()) continue;
-                p.setTransform(ellipse_t(*c->screen));
-            } else {
-                p.setTransform(QTransform(c->c.L[0][0], c->c.L[1][0], c->c.L[0][1], c->c.L[1][1], c->c.x, c->c.y) * T);
-            }
-            const auto st = c->dashed ? Qt::DashLine : Qt::SolidLine;
-            const int row = c->c.row;
-            const bool dim = s.focus && row != s.selected.value_or(-1) && row != s.hovered.value_or(-1);
-            if (dim) {
-                p.setPen(pen3d(kDim, s.line, st));
-                p.drawEllipse(kUnit);
-            } else {
-                p.setPen(pen3d(kEdge, 2.2 * s.line, st));
-                p.drawEllipse(kUnit);
-                p.setPen(pen3d(s.selected && row == *s.selected ? kSelected3D : QColor("white"), 1.1 * s.line, st));
-                p.drawEllipse(kUnit);
-            }
-        }
-    }
+    if (s.voids && s.voids->cuts[size_t(a)]) draw_cuts(p, s, *s.voids->cuts[size_t(a)], rect, T);
     p.restore();
     placed.planes.push_back({a, T, rect});
 }
@@ -211,21 +164,7 @@ void draw_sections(QPainter& p, const Look3D& s, size_t k, const v3::Ellipse& ou
     p.restore();
 }
 
-// its sphere of the effective radius, dashed
-void draw_reff(QPainter& p, const Look3D& s, size_t k, const QColor& colour) {
-    if (!s.voids->r_eff) return;
-    const double r = (*s.voids->r_eff)[k];
-    if (!(std::isfinite(r) && r > 0)) return;
-    const v3::Ellipse e = v3::outline_ellipse(s.cam, s.voids->centres[k], v3::sphere_matrix(r));
-    if (!e.ok()) return;
-    p.save();
-    p.setTransform(ellipse_t(e));
-    p.setBrush(Qt::NoBrush);
-    p.setPen(pen3d(colour, s.line, Qt::DashLine));
-    p.drawEllipse(kUnit);
-    p.restore();
-}
-
+// over the volume
 void draw_void(QPainter& p, const Look3D& s, size_t k, const v3::Ellipse& e) {
     const auto& v = *s.voids;
     const double x = e.x[0], y = e.x[1];
@@ -236,47 +175,35 @@ void draw_void(QPainter& p, const Look3D& s, size_t k, const v3::Ellipse& e) {
         return;
     const bool sel = s.selected && row == *s.selected, hov = s.hovered && row == *s.hovered;
     if (v.quiet && !(sel || hov)) return;
-    const bool dim = s.focus && !(sel || hov);
-    const bool quiet = s.volume && !(sel || hov || dim);
-    const QColor colour = sel ? kSelected3D : hov ? kHovered : dim ? kDim : quiet ? kQuiet : QColor("white");
+    const QColor colour = sel ? kSelected3D : hov ? kHovered : s.focus ? kDim : v.colours.empty() ? kQuiet : v.colours[k];
     p.setRenderHint(QPainter::Antialiasing, true);
+    p.save();
+    p.setTransform(ellipse_t(e));
     if (s.crowded() && !(sel || hov)) {          // many voids: a faint fill and its centre's dot
-        p.save();
         p.setPen(Qt::NoPen);
-        p.setTransform(ellipse_t(e));
         const double fade = std::min(1.0, kCrowdTuned / std::max<double>(double(v.rows.size()), 1));
-        p.setBrush(with_alpha(colour, std::max(2, int(std::lround(crowd_fill(s.volume) * fade)))));
+        p.setBrush(with_alpha(colour, std::max(2, int(std::lround(kCrowdFill * fade)))));
         p.drawEllipse(kUnit);
-        int line = int(std::lround(crowd_line(s.volume) * fade));
-        line = crowd_line(s.volume) ? std::max(line, 30) : 0;
-        if (line) {
-            p.setBrush(Qt::NoBrush);
-            p.setPen(pen3d(with_alpha(colour, line), s.line));
-            p.drawEllipse(kUnit);
-            p.setPen(Qt::NoPen);
-        }
+        p.setBrush(Qt::NoBrush);
+        p.setPen(pen3d(with_alpha(colour, std::max(30, int(std::lround(kCrowdLine * fade)))), s.line));
+        p.drawEllipse(kUnit);
+        p.setPen(Qt::NoPen);
         p.setTransform(QTransform());
         p.setBrush(with_alpha(colour, 200));
         p.drawEllipse(QPointF(x, y), kCrowdDotPx, kCrowdDotPx);
         p.restore();
         return;
     }
-    p.save();
-    p.setTransform(ellipse_t(e));
-    if (dim || quiet) {
-        p.setBrush(Qt::NoBrush);
+    p.setBrush(Qt::NoBrush);
+    if (!(sel || hov)) {
         p.setPen(pen3d(colour, s.line));
         p.drawEllipse(kUnit);
         p.restore();
-        if (quiet) draw_reff(p, s, k, colour);
         return;
     }
-    if (sel || hov) {
-        p.setPen(Qt::NoPen);
-        const int alpha = !s.volume ? (sel ? 60 : 45) : (sel ? 24 : 18);
-        p.setBrush(with_alpha(colour, alpha));
-        p.drawEllipse(kUnit);
-    }
+    p.setPen(Qt::NoPen);
+    p.setBrush(with_alpha(colour, sel ? 24 : 18));
+    p.drawEllipse(kUnit);
     p.setBrush(Qt::NoBrush);
     if (!s.fast) {
         p.setPen(pen3d(kEdge, 3.0 * s.line));
@@ -289,7 +216,6 @@ void draw_void(QPainter& p, const Look3D& s, size_t k, const v3::Ellipse& e) {
         if (sel) draw_sections(p, s, k, e, colour, {0, 1, 2});
         else draw_sections(p, s, k, e, colour, {0});
     }
-    draw_reff(p, s, k, colour);
 }
 
 // the void selected, seen through the planes
@@ -323,8 +249,8 @@ void draw_edges(QPainter& p, const Look3D& s, const std::array<v3::V3, 8>& corne
     }
 }
 
-// the planes, cut where they cross, and the voids among them by their distance
-void draw_planes(QPainter& p, const Look3D& s, const std::vector<v3::Ellipse>& outline, Placed3D& placed) {
+// the planes, cut where they cross
+void draw_planes(QPainter& p, const Look3D& s, Placed3D& placed) {
     v3::V3 pos;
     std::array<bool, 3> shown{};
     for (int a = 0; a < 3; a++) {
@@ -332,37 +258,14 @@ void draw_planes(QPainter& p, const Look3D& s, const std::vector<v3::Ellipse>& o
         pos[size_t(a)] = shown[size_t(a)] ? s.planes[size_t(a)]->pos : -1e300;
     }
     const auto quads = v3::plane_quads(s.lo, s.hi, pos, shown);
-    const std::vector<v3::V3> centres = s.voids ? s.voids->centres : std::vector<v3::V3>{};
-    const auto order = v3::paint_order(quads, centres, s.cam, pos, s.lo, s.hi);
     std::array<QTransform, 3> T;
-    std::array<std::vector<Cut3D>, 3> cuts;
     for (int a = 0; a < 3; a++) {
         const auto& pl = s.planes[size_t(a)];
         if (!pl) continue;
         const v3::T9 t9 = v3::texture_transform(a, pl->pos, pl->lo2, pl->hi2, pl->img.width(), pl->img.height(), s.cam);
         T[size_t(a)] = QTransform(t9[0], t9[1], t9[2], t9[3], t9[4], t9[5], t9[6], t9[7], t9[8]);
-        if (!s.voids || s.fast) continue;
-        const auto& v = *s.voids;                    // where the voids cut this plane
-        std::vector<v3::M3> spheres;
-        if (v.r_eff)
-            for (double r : *v.r_eff) spheres.push_back(v3::sphere_matrix(std::isfinite(r) ? r : 0.0));
-        for (int dashed = 0; dashed < 2; dashed++) {
-            if (dashed && !v.r_eff) continue;
-            const auto cs = v3::plane_cuts(v.centres, dashed ? spheres : v.M, v.box, a, pl->pos, pl->lo2, pl->hi2,
-                                           pl->img.width(), pl->img.height(), v.periodic);
-            std::vector<std::optional<v3::Ellipse>> scr(cs.size());
-            if (s.cam.perspective) scr = v3::cut_images(t9, cs);
-            for (size_t i = 0; i < cs.size(); i++) {
-                Cut3D c{cs[i], dashed == 1, scr[i]};
-                c.c.row = v.rows[size_t(cs[i].row)];     // the arrays' index -> the catalogue's row
-                cuts[size_t(a)].push_back(c);
-            }
-        }
     }
-    for (const auto& o : order) {
-        if (!o.sphere) draw_quad(p, s, quads[size_t(o.index)], T, cuts, placed);
-        else draw_void(p, s, size_t(o.index), outline[size_t(o.index)]);
-    }
+    for (const auto& o : v3::paint_order(quads, {}, s.cam, pos, s.lo, s.hi)) draw_quad(p, s, quads[size_t(o.index)], T, placed);
     std::reverse(placed.planes.begin(), placed.planes.end());
 }
 }  // namespace
@@ -407,7 +310,7 @@ Placed3D draw3d(QPainter& p, const Look3D& s, const QImage& volume) {
             for (const auto& o : order) draw_void(p, s, o.second, outline[o.second]);
         }
     } else {
-        draw_planes(p, s, outline, placed);
+        draw_planes(p, s, placed);
     }
     draw_edges(p, s, corners, hidden, false);
     if (!s.volume) draw_xray(p, s, outline);

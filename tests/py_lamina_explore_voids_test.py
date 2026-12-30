@@ -1,8 +1,8 @@
 """The Explore map's voids (src/analysis/explore/explore_voids.cc, `lamina explore voids`) against stored answers
 (tests/golden/answers/py_lamina_explore_voids_test.json.xz, _answers.py): for a real 'lamina voids --json' catalogue of a made-up
 grid and for made-up catalogues (rows without an ellipsoid, no eigenvalues, a non-periodic region, no 'deep', needles,
-extrema), the ellipsoids drawn at half the depth, the ellipsoid sample, every slice's outlines (spheres, ellipsoid
-sections, dashed radii, centre marks; image pixels and a saved figure's Mpc frame) within a Sizes range, picks, the
+extrema), the ellipsoids drawn at half the depth, the ellipsoid sample, every slice's ellipsoid
+sections and centre marks within a Sizes range, picks, the
 field extrema drawn with them, stretched ellipses and the inspector's texts.
 Usage:  python3 tests/py_lamina_explore_voids_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
@@ -103,12 +103,10 @@ def requests(path, rng, box):
         lo0 = rng.uniform(-0.2, 0.3) * box
         span = rng.uniform(0.3, 1.0) * box
         lo1 = rng.uniform(-0.2, 0.3) * box
-        shape = str(rng.choice(["ellipsoid", "sphere"]))
         n0, n1 = int(rng.integers(64, 700)), int(rng.integers(64, 700))
         slices.append({"axis": axis, "position": float(rng.uniform(-0.1, 1.1) * box), "lo": [lo0, lo1],
                        "hi": [lo0 + span, lo1 + span * rng.uniform(0.7, 1.3)], "n0": n0, "n1": n1,
-                       "half": float(rng.uniform(0.2, 2.0)), "shape": shape, "dashed": bool(rng.random() < 0.5),
-                       "radius": str(rng.choice(["", "_r_v", "_r_ell"])) or None,
+                       "half": float(rng.uniform(0.2, 2.0)),
                        "rmin": float(rng.choice([0.0, 0.0, 3.0])), "rmax": float(rng.choice([0.0, 10.0])),
                        "field": str(rng.choice(["density", "divergence", "streams", "hidden_streams"])),
                        "picks": rng.uniform(0, max(n0, n1), (25, 2)).tolist()})
@@ -162,8 +160,8 @@ def t_voids(tmp):
     assert not any("error" in g for g in got), [g.get("error") for g in got]
     for (p, _b), g in zip(cats, got):
         answers.hold(p.stem, outline(g), 1e-6 if p.stem == "catalogue" else 1e-9)         # (the search's own sums in the real one)
-    n_out = sum(len(s["overlay"][k]) for g in got for s in g["slices"] for k in ("circles", "ellipses", "marks", "dashed"))
-    picks = sum(p[0] is not None for g in got for s in g["slices"] for p in s["picks"])
+    n_out = sum(len(s[k]) for g in got for s in g["slices"] for k in ("ellipses", "marks"))
+    picks = sum(p is not None for g in got for s in g["slices"] for p in s["picks"])
     return (f"{len(cats)} catalogues (the real one: {len(got[0]['ok'])} minima, {sum(got[0]['shown_ell'])} drawn as "
             f"ellipsoids), {n_out} outlines and marks, {picks} picks hit")
 
@@ -272,8 +270,8 @@ def t_memory(tmp):
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
-    answers.check("a real and five made-up catalogues: drawn ellipsoids, the ellipsoid sample, every slice's outlines in pixels "
-                  "and Mpc, picks, extrema, stretched ellipses (lamina explore voids)", lambda: t_voids(TMP), required=True)
+    answers.check("a real and five made-up catalogues: drawn ellipsoids, the ellipsoid sample, every slice's outlines, "
+                  "picks, extrema, stretched ellipses (lamina explore voids)", lambda: t_voids(TMP), required=True)
     words.check("the inspector's texts of a void", lambda: t_words(TMP), required=True)
     answers.check("the block size for a void search", lambda: t_applicable(TMP), required=True)
     words.check("a void search's time, from the searches before", lambda: t_search_time(TMP), windows=None, required=True)

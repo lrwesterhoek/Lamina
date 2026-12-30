@@ -75,6 +75,7 @@ bool mass_velocity(const PointFields& f, size_t i, int dim, double* out);
 inline constexpr int64_t kPointZoomMax = int64_t(4096) * 4096;     // points per zoom (a 4096² hi-res slice's)
 struct PointZoomPlan {
     int dim = 3, axis = 2;
+    double box = 0;                          // a side of the box (Mpc)
     std::array<int, 2> rest{0, 1};
     int64_t n0 = 1, n1 = 1, k = 1, i0 = 0;  // the pixels (square), the slab's cells from i0
     int sub = 2;                             // points per pixel along each side; 1 when that would pass the cap

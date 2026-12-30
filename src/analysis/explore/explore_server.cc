@@ -333,6 +333,7 @@ PointZoomPlan point_zoom_plan(const OutputSet& o, const ZoomRegion& z, int sub) 
         return p;
     }
     const bool flat = o.dim == 2;
+    p.box = o.length()[0];
     p.axis = flat ? 2 : z.axis;
     p.rest = flat ? std::array<int, 2>{0, 1} : z.rest;
     const auto cells = zoom_cells(z);
@@ -541,8 +542,10 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s, const PointZo
         return left;
     };
     std::vector<int32_t> R, C;                       // the first pass's rows and columns
-    // (not where the partitions don't all fit in memory: it would read them all from the disk once more)
-    if (calls.coarse && total >= 4 * kCoarsePoints && s.resident >= s.n_partitions) {
+    // (where the partitions don't all fit in memory it would read them all from the disk once more: only of a small part of the box,
+    // which needs few, and whose streams are to be known before more is asked for)
+    const bool small = std::max(p.e0[1] - p.e0[0], p.e1[1] - p.e1[0]) < 0.25 * p.box;
+    if (total >= 4 * kCoarsePoints && (s.resident < s.n_partitions ? small : bool(calls.coarse))) {
         int64_t step = 4;
         while (uint64_t((n0 / step + 1) * (n1 / step + 1) * of_pixel) > kCoarsePoints && step < std::max(n0, n1)) step *= 2;
         const auto spread = [step](int64_t n) {
@@ -564,12 +567,18 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s, const PointZo
     // (partitions that do not all fit in memory: each request reads its own from the disk, so few large ones)
     uint64_t least = s.resident < s.n_partitions ? kLargest : uint64_t(1) << 16;
     uint64_t most = least;                           // points of the next request
+    // (every stream at a point is a record of 32 bytes, and a cluster's core has a thousand: no request brings more of them than
+    // this, going by the most crowded one so far. What a small part of the box holds is found out with a small one)
+    constexpr uint64_t kRecords = uint64_t(1) << 26;
+    double records = 0;                              // at a point
+    if (small) most = std::min(most, kCoarsePoints);
     const auto next_part = [&] {
         ZoomPart part;
         while (block < blocks.size() && !blocks[block].pixels()) block++;
         if (block == blocks.size()) return part;
         const ZoomPart& of = blocks[block];
-        const size_t room = !R.empty() && block == 0 ? size_t(of.pixels()) : size_t(std::max<uint64_t>(1, most / uint64_t(of_pixel)));
+        const uint64_t at_once = records > 0 ? std::min(most, uint64_t(double(kRecords) / records)) : most;
+        const size_t room = !R.empty() && block == 0 ? size_t(of.pixels()) : size_t(std::max<uint64_t>(1, at_once / uint64_t(of_pixel)));
         const size_t rows = std::min(std::max<size_t>(1, room / of.cols.size()), col ? 1 : of.rows.size() - row);
         const size_t cols = std::min(rows > 1 ? of.cols.size() : room, of.cols.size() - col);
         part.rows.assign(of.rows.begin() + std::ptrdiff_t(row), of.rows.begin() + std::ptrdiff_t(row + rows));
@@ -613,17 +622,22 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s, const PointZo
     s.ask(now.points);
     ZoomPart next = next_part();
     for (bool first = !R.empty(); now.pixels() > 0; first = false) {
-        const PointFields q = s.answer();
+        const PointFields q = s.answer(false);
         const auto t1 = std::chrono::steady_clock::now();
         const uint64_t points = uint64_t(now.pixels() * of_pixel);
         measured(points, std::chrono::duration<double>(t1 - t0).count());
+        if (first && q.offsets.size() == size_t(points) + 1) {              // (its most crowded row)
+            const size_t w = size_t(points) / now.rows.size();
+            for (size_t i = 0; i < now.rows.size(); i++) records = std::max(records, double(q.offsets[(i + 1) * w] - q.offsets[i * w]) / double(w));
+        }
+        records = std::max(records, double(q.stream_density.size()) / double(points));
         done += points;
         if (calls.between) calls.between();
         if (calls.progress && !calls.progress(done, total)) throw Cancelled();
         t0 = std::chrono::steady_clock::now();
         s.ask(next.points);
         take(now, q);
-        if (first) calls.coarse(coarse_picture());
+        if (first && calls.coarse) calls.coarse(coarse_picture());
         now = std::move(next);
         next = next_part();
     }

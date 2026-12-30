@@ -135,6 +135,7 @@ and 0, false, no and off turn a switch off (`LAMINA_NO_PRELOAD=0` leaves the pre
 | `LAMINA_AUTO_MINN` | PS-DTFE: below this many particles one domain unless a split is clearly faster | 2e6 |
 | `LAMINA_AUTO_PTS_N`, `LAMINA_AUTO_PTS_VEL_GRAD`, `LAMINA_AUTO_PTS_BOXMEAN` | the points the auto-tuner budgets for and `--list-outputs` counts, their velocity gradients, their streams over the whole box | the file's |
 | `LAMINA_DEPOSIT_THREADS`, `LAMINA_PTS_THREADS` | threads of a partition's deposit, of the point evaluation | the cores left |
+| `LAMINA_POINT_RECORDS_GB` | memory for the streams of one request of a point server: more points than fit are taken in parts | a sixth of what is free |
 | `LAMINA_SNAPSHOT_STREAM` | `0`: PS-DTFE and DTFE read a snapshot's datasets whole instead of straight into the particle list (the same particles, more memory) | on |
 | `LAMINA_STREAM_ROWS` | the particles of a snapshot PS-DTFE and DTFE read at a time | 2097152 |
 | `LAMINA_PARTICLE_STORE_GB` | the most of the particle store's copies on disk at a time (PS-DTFE: a round, the initial positions come on top; standard DTFE, whose store is one file, does without it where it needs more), in GB | the disk's room |
@@ -170,6 +171,7 @@ The app's own (a switch is off unless the default says otherwise):
 | `LAMINA_BACKGROUND` | `1`: `lamina` runs on a lower priority (macOS: at the utility class) with at most 4 threads, as Explore starts its searches ahead | off |
 | `LAMINA_FLOW_N` | the cells a side of the flow lines' quick grid | 256 |
 | `LAMINA_PAINT_TIMES` | `1` prints each overlay's drawing time | off |
+| `LAMINA_STEP_LOG` | `1` says each step of `--explore-steps` as it starts | off |
 | `LAMINA_NO_PROGRAM_BUILD` | `1`: `scripts/gui.sh` does not rebuild `./PS-DTFE` and `./DTFE` when they are older than `./lamina` | off |
 
 Test hooks, set only by the suites: `LAMINA_TEST_EXACT_R3D=1` (the exact deposit clips with r3d instead of the projection),

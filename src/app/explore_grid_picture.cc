@@ -51,7 +51,7 @@ struct Diff {
 };
 
 std::string quantity(const GridPanelSpec& p, const std::string& gradient) {
-    return p.out->field_key(p.field) + "|" + p.shows() + "|" + p.out->gradient_family(p.field, gradient);
+    return p.out->field_key(p.field) + "|" + p.shows() + "|" + p.out->gradient_family(p.field, gradient) + (p.ground ? "|smoothed" : "");
 }
 
 Diff differences(const std::vector<std::optional<GridPanelSpec>>& ps, const std::string& gradient) {
@@ -77,7 +77,7 @@ std::string panel_label(const GridPanelSpec& p, const Diff& d, const std::string
     std::vector<std::string> parts;
     if (d.outs.size() > 1) parts.push_back((d.sims.size() > 1 ? w + " · " : "") + (t.empty() ? w : t) + tag);
     if (d.quantities.size() > 1)
-        parts.push_back(o.field_label(p.field, o.gradient_family(p.field, gradient)) + ex::component_suffix(p.shows()));
+        parts.push_back((p.ground ? "smoothed " : "") + o.field_label(p.field, o.gradient_family(p.field, gradient)) + ex::component_suffix(p.shows()));
     std::string s;
     for (const auto& x : parts) s += (s.empty() ? "" : "\n") + x;
     return s.empty() ? (t.empty() ? w : t) : s;
@@ -327,7 +327,7 @@ struct GridPicture {
     void lay_tiles();
     void draw_panel(size_t k);
     std::shared_ptr<const PanelTile> coloured(Item& it) const;
-    std::optional<ex::Overlay> panel_voids(const Item& it, GridPanelInfo& info, int x0, int y0);
+    VoidLayer panel_voids(const Item& it, GridPanelInfo& info, int x0, int y0);
     GridSavePanel saved(const Item& it, const std::string& label, int x0, int y0) const;
     void zoom_links();
     void save_title();
@@ -369,7 +369,7 @@ Item GridPicture::placed(size_t k) {
     const FoundPanel& f = found.at(k);
     it.idx = panel_index(q, *p);
     it.about = has_place(q, *p);
-    it.rest = rest_of(o.dim == 2 ? 2 : q.axis, o.dim);
+    it.rest = rest_of(o.dim == 2 ? 2 : q.axis_of(*p), o.dim);
     it.ext = f.ext;
     it.hires = f.hires, it.whole = !f.hires;
     it.cube = f.cube;
@@ -434,7 +434,7 @@ void GridPicture::square_of_step(Item& it, size_t k) {
             it.region = ev.region;
         } else {
             it.take(sampled(reg, std::min(z->res, 1024)));
-            it.shown = p->zoom_wait ? "pending" : "magnified";
+            it.shown = p->ground ? "smoothed" : p->zoom_wait ? "pending" : "magnified";
             it.region = reg;
         }
         it.whole = false;
@@ -612,7 +612,7 @@ void GridPicture::draw_panel(size_t k) {
         if (it.step > 0) {
             label += ex::zoom_label_tail(it.region, it.shown, true);
             saved_label += ex::zoom_label_tail(it.region, it.shown, false);
-            if (q.smooth_mpc > 0 && (it.shown == "point" || it.shown == "exact")) label += " · not smoothed", saved_label += " · not smoothed";
+            if (q.smoothing(it.p) > 0 && (it.shown == "point" || it.shown == "exact")) label += " · not smoothed", saved_label += " · not smoothed";
         }
     }
     if (!it.stand_in.empty()) label += it.stand_in == "coarse" ? " · coarse" : " · reading…";
@@ -629,18 +629,18 @@ void GridPicture::draw_panel(size_t k) {
     if (it.about) info.place = it.p.place;
     if (z || (q.part && !info.place)) info.region = it.region;
     if (it.cells) info.cells = std::array<int64_t, 4>{(*it.cells)[0], (*it.cells)[1], (*it.cells)[2], (*it.cells)[3]};
-    auto mpc_voids = panel_voids(it, info, x0, y0);
+    auto its_voids = panel_voids(it, info, x0, y0);
     r.panels.push_back(info);
     r.shown++;
     r.save.push_back(saved(it, saved_label, x0, y0));
-    r.save.back()->voids = std::move(mpc_voids);
+    r.save.back()->voids = std::move(its_voids);
 }
 
 // a panel's tile in its colours (null: its vectors are drawn over white); and the key of its contour lines
 std::shared_ptr<const PanelTile> GridPicture::coloured(Item& it) const {
     const std::string tile_key = it.pl->id + key_of({double(TW), double(TH), double(it.hires)});
     const std::string on_range = key_of({it.lo, it.hi, double(it.log), double(it.sym), it.p.clip});
-    if (q.contours && !it.p.versus && ct::why_not(it.p.field, it.p.cmap).empty())
+    if (q.lined(it.p) && !it.p.versus && ct::why_not(it.p.field, it.p.cmap).empty())
         it.lines_key = "lines|" + tile_key + on_range +
                        key_of({double(it.p.out->wraps() && it.whole), double(q.detail)});
     auto c = it.vf ? nullptr : g_grid_memo.get<PanelTile>("rgb|" + tile_key + on_range + it.p.cmap);
@@ -674,28 +674,32 @@ std::shared_ptr<const PanelTile> GridPicture::coloured(Item& it) const {
     return c;
 }
 
-// its voids over its tile, clipped to it; given in Mpc for a saved picture
-std::optional<ex::Overlay> GridPicture::panel_voids(const Item& it, GridPanelInfo& info, int x0, int y0) {
-    if (!it.p.voids || it.p.out->dim != 3 || it.stand_in == "before") return std::nullopt;
-    const int axis = q.axis;
+// its voids over its tile, clipped to it
+VoidLayer GridPicture::panel_voids(const Item& it, GridPanelInfo& info, int x0, int y0) {
+    VoidLayer mine;
+    if (!it.p.voids || it.p.out->dim != 3 || it.stand_in == "before") return mine;
     const ex::OutputSet& o = *it.p.out;
-    const double pos = o.lo()[size_t(axis)] + (double(it.idx) + 0.5) * o.length()[size_t(axis)] / double(o.n);
-    const double half = 0.5 * double(info.thickness) * o.length()[size_t(axis)] / double(o.n);
-    const std::array<double, 4> e{it.ext[0] + it.origin[0], it.ext[1] + it.origin[0], it.ext[2] + it.origin[1], it.ext[3] + it.origin[1]};
-    const ex::Overlay ov = ex::void_overlay(it.p.voids.get(), axis, pos, it.rest, {e[0], e[2]}, {e[1], e[3]},
-                                            double(TW), double(TH), half, it.p.voids->periodic);
-    const QRectF clip(x0, y0, TW, TH);
-    const size_t before = r.voids.outlines.size();
-    for (const auto& c : ov.circles) r.voids.outlines.push_back({x0 + c.x, y0 + c.y, c.rx, c.ry, 0.0, false, clip});
-    for (const auto& c : ov.ellipses)
-        r.voids.outlines.push_back({x0 + c.x, y0 + c.y, c.rx, c.ry, c.angle, false, clip});
-    for (const auto& c : ov.dashed) r.voids.outlines.push_back({x0 + c.x, y0 + c.y, c.rx, c.ry, 0.0, true, clip});
-    for (size_t i = before; i < r.voids.outlines.size(); i++)
-        r.voids.outlines[i].width = it.p.void_line, r.voids.outlines[i].dark = it.vf && it.p.void_line > 1;
-    for (const auto& m : ov.marks) r.voids.marks.push_back({x0 + m.x, y0 + m.y, m.own, clip});
-    info.voids = int(ov.circles.size() + ov.ellipses.size() + ov.dashed.size());
-    return ex::void_overlay(it.p.voids.get(), axis, pos, it.rest, {e[0], e[2]}, {e[1], e[3]}, e[1] - e[0], e[3] - e[2], half,
-                            it.p.voids->periodic);
+    const size_t axis = size_t(q.axis_of(it.p));
+    SliceGeom g;
+    g.axis = int(axis), g.rest = it.rest;
+    g.position = o.lo()[axis] + (double(it.idx) + 0.5) * o.length()[axis] / double(o.n);
+    g.half = 0.5 * double(info.thickness) * o.length()[axis] / double(o.n);
+    g.lo = {it.ext[0] + it.origin[0], it.ext[2] + it.origin[1]}, g.hi = {it.ext[1] + it.origin[0], it.ext[3] + it.origin[1]};
+    g.n0 = double(TW), g.n1 = double(TH);
+    const auto& empty = ex::lut(it.p.cmap);
+    const bool light = it.vf || *std::min_element(empty.begin(), empty.begin() + 3) > 200;
+    add_tile(mine, voids_on(*it.p.voids, g, light).layer, QRectF(x0, y0, TW, TH));
+    info.voids = int(mine.shapes.size());
+    const bool keyed = std::any_of(r.voids.keys.begin(), r.voids.keys.end(), [](const auto& k) { return !k.label.isEmpty(); });
+    VoidLayer all = mine;
+    for (auto& k : all.keys)
+        if (keyed) k.label.clear();
+    std::erase_if(all.keys, [](const auto& k) { return k.label.isEmpty() && !(k.speed > 0); });
+    r.voids.shapes.insert(r.voids.shapes.end(), all.shapes.begin(), all.shapes.end());
+    r.voids.arrows.insert(r.voids.arrows.end(), all.arrows.begin(), all.arrows.end());
+    r.voids.marks.insert(r.voids.marks.end(), all.marks.begin(), all.marks.end());
+    r.voids.keys.insert(r.voids.keys.end(), all.keys.begin(), all.keys.end());
+    return mine;
 }
 
 // what a saved picture draws of a panel
@@ -732,7 +736,6 @@ GridSavePanel GridPicture::saved(const Item& it, const std::string& label, int x
     sp.x0 = x0, sp.y0 = y0;
     if (!it.p.evaluated || it.step <= 0) sp.of_n = it.plane_n, sp.of_ext = it.plane_ext;
     sp.index = it.idx, sp.hires = it.hires;
-    sp.void_line = it.p.void_line, sp.void_dark = it.vf && it.p.void_line > 1;
     sp.step = it.step;
     sp.zoom_shown = it.shown;
     sp.region = it.region;
@@ -808,7 +811,7 @@ void GridPicture::colour_bar() {
             if (it->pl) ranges.emplace(it->lo, it->hi);
         }
     const bool one = quantities.size() == 1 && ranges.size() == 1;
-    if (one || std::any_of(items.begin(), items.end(), [](const auto& it) { return it && it->pl && !it->p.key.empty(); })) {
+    if (one || (!z && std::any_of(items.begin(), items.end(), [](const auto& it) { return it && it->pl && !it->p.key.empty(); }))) {
         for (const auto& it : items)
             if (it && it->pl && (one || !it->p.key.empty())) {
                 const ex::OutputSet& o = *it->p.out;
@@ -982,6 +985,10 @@ GridResult draw_grid(const GridRequest& q, const std::vector<FoundPanel>& found,
     if (q.shared || q.merged) g.share_ranges();
     const double t_range = ms() - t_planes;
     g.lay_tiles();
+    std::vector<std::shared_ptr<const VoidLook>*> looks;
+    for (auto& it : g.items)
+        if (it && it->p.voids) looks.push_back(&it->p.voids);
+    one_scale(looks);
     for (size_t k = 0; k < g.items.size(); k++) g.draw_panel(k);
     if (q.zoom) g.zoom_links();
     g.save_title();

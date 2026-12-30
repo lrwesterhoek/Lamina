@@ -48,6 +48,9 @@ struct HitSink
         if ( n == 0 ) return;
         if ( buf.size() < FLUSH_BYTES ) buf.shrink_to_fit();
         std::lock_guard<std::mutex> lock( g_pe.mergeMutex );
+        if ( g_pe.recordLimit > 0. and double( g_pe.ctx.nRecs + n ) * double( sizeof(uint32_t) + g_pe.ctx.layout.bytes ) > g_pe.recordLimit )
+            g_pe.full = true;
+        if ( g_pe.full ) throw TooManyStreams();     // (the server takes fewer points at once: servePoints)
         g_pe.ctx.recBlocks.push_back( std::move(buf) );
         g_pe.ctx.recBlockPart.push_back( part );
         g_pe.ctx.nRecs += n;

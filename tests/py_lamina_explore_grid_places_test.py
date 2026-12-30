@@ -2,9 +2,9 @@
 explore_grid_request.h: GridPlace, GridLevel), on a small run made here: eight snapshots of voids that move and grow, one over
 the box's edge, two of which merge and one of which is filled again.
   * Void through time: at most six redshifts, evenly in the scale factor, the one shown among them; each panel centred on
-    the void where it is then (the known tracks), one window; the values are the grids' own cells, wrapped (numpy), also of
-    a slab, smoothed and with the slice moved; the circle's radius holds a fifth of the mean density (numpy), none where
-    the void never was so empty; the line lies where the number of streams is 2; "merged" and "collapsed";
+    the void where it is then (the known tracks), one window; the values are the density smoothed in 3D, between the cells'
+    centres, over the box's edge (scipy), also with the slice moved; of a slab and at another smoothing the grids' own cells;
+    the void's shape there ends where the smoothed contrast is half its centre's (scipy); "merged" and "collapsed";
   * One void, six fields: the same cells of each; the arrows are the density-weighted block means less the void's own
     velocity (numpy); the fixed ranges, from 1.5 f a H worked out here;
   * the readout says the true place and value of a cell beyond the box's edge;
@@ -179,14 +179,18 @@ def places(name, dump):
     half = {p["place"]["half"] for p in panels}
     assert len(half) == 1 and fig["slice"] is None, (half, fig["slice"])
     half = half.pop()
-    m = round(2 * half / CELL)
-    assert m % 2 == 1 and abs(m * CELL - 2 * half) < 1e-9, half
     for p, q in zip(panels, fig["panels"]):
         axis = "xyz".index((set("xyz") - {q["names"][0][0], q["names"][1][0]}).pop())
         rest = [i for i in range(3) if i != axis]
         c = np.array(p["place"]["centre"])
-        first = [round((c[i] - half) / CELL) for i in rest]
-        assert p["cells"] == [first[0], first[0] + m, first[1], first[1] + m] and p["index"] == int(c[axis] // CELL) % N, (p, first)
+        m = p["n0"]                               # (of a table's smoothed density its 1024 cells a side, otherwise the grid's cells)
+        cell = CELL if m == round(2 * half / CELL) else BOX / 1024
+        assert m == round(2 * half / cell) and (cell < CELL or m % 2 == 1), (half, m)
+        start = np.array([(c[i] - half) / cell for i in rest])
+        if abs(2 * half / cell - m) < 1e-6:       # (whole cells: from the nearest on)
+            start = np.round(start)
+        first, ends = (np.floor(x + 1e-6).astype(int).tolist() for x in (start, start + 2 * half / cell))
+        assert p["cells"] == [first[0], ends[0], first[1], ends[1]] and p["index"] == int(c[axis] // CELL) % N, (p, first)
         np.testing.assert_allclose(q["ext"], [-half, half, -half, half], atol=1e-9)
         assert q["names"] == [f"{'xyz'[i]} − {'xyz'[i]}ᵥ" for i in rest], q["names"]
         out.append((p, q, axis, first, m, c))
@@ -201,36 +205,57 @@ def enclosed(k, centre, r):
     return map_coordinates(F[k]["den"], ((np.asarray(centre) + r * u) / CELL - 0.5).T, order=1, mode="grid-wrap").mean()
 
 
-def streams_on_line(q, k, axis, index, c):
-    """The number of streams along a panel's line, between the cells' centres."""
+SMOOTH, SIGMA = 2.0, 1.17                   # Mpc: the smoothing the fates of this box are found at, and its voids
+
+
+def smoothed(k, sigma, field="den"):
+    x = field if isinstance(field, np.ndarray) else F[k][field]
+    g = np.exp(-0.5 * (sigma * 2 * np.pi * np.fft.fftfreq(N, CELL)) ** 2)
+    return np.fft.ifftn(np.fft.fftn(x) * g[:, None, None] * g[:, None] * g).real
+
+
+def seen(cube, p, q, axis, c):
+    """A smoothed density at the places of a panel's pixels, as 'values' has them."""
     from scipy.ndimage import map_coordinates
+    n, half = q["n0"] if "n0" in q else p["n0"], q["ext"][1]
+    t = ((np.arange(n) + 0.5) / n * 2 - 1) * half
     rest = [i for i in range(3) if i != axis]
-    layer = [x for x in q["overlay"]["contours"] if x["level"] is None]
-    assert len(layer) == 1 and layer[0]["lines"], [x["level"] for x in q["overlay"]["contours"]]
-    pts = np.concatenate([np.array(x) for x in layer[0]["lines"]]) + [c[i] for i in rest]
-    inner = np.abs(pts - [c[i] for i in rest]).max(1) < q["ext"][1] - CELL
-    return map_coordinates(np.take(F[k]["streams"], index, axis), (pts[inner] / CELL - 0.5).T, order=1, mode="grid-wrap")
+    x = [None] * 3
+    x[axis] = np.full((n, n), (p["index"] + 0.5) * CELL)
+    x[rest[0]], x[rest[1]] = np.meshgrid(c[rest[0]] + t, c[rest[1]] + t, indexing="ij")
+    return map_coordinates(cube, np.stack(x) / CELL - 0.5, order=3, mode="grid-wrap")
+
+
+def shape_there(q, cube, p, axis, c, own=None):
+    """A panel's one void (its centre 'own', that of the panel unless given): its shape's edge lies where the smoothed contrast is half
+    the least one in it. Its area (Mpc^2)."""
+    from scipy.ndimage import map_coordinates
+    (v,) = q["overlay"]["voids"]["shapes"]
+    assert v["chosen"], v
+    pts = np.array(v["line"], float).reshape(-1, 3)[:, 1:]            # (each: move or line, and to where)
+    rest = [i for i in range(3) if i != axis]
+    x = np.zeros((3, len(pts)))
+    x[axis], x[rest[0]], x[rest[1]] = (p["index"] + 0.5) * CELL, pts[:, 0] + c[rest[0]], pts[:, 1] + c[rest[1]]
+    inner = np.abs(pts).max(1) < q["ext"][1] - CELL
+    delta = map_coordinates(cube, x / CELL - 0.5, order=3, mode="grid-wrap")[inner] - 1
+    ball = near(np.stack([(np.indices((N, N, N))[i] + 0.5) * CELL - (c if own is None else own)[i] for i in range(3)], -1))
+    least = cube[(ball ** 2).sum(-1) < 9].min() - 1
+    assert len(delta) > 20 and np.median(np.abs(delta / (0.5 * least) - 1)) < 0.02, (np.median(delta), 0.5 * least)
+    return 0.5 * abs(np.sum(pts[:, 0] * np.roll(pts[:, 1], 1) - pts[:, 1] * np.roll(pts[:, 0], 1)))
 
 
 # ------------------------------------------------------------------------------------------------- the checks
 def followed(page, name, v, shown=7):
-    """A page of 'Void through time' about void v: where it is at each redshift, its cells, its circle, the line."""
+    """A page of 'Void through time' about void v: where it is at each redshift, its density, its shape."""
     d = page["grid"]
     a = [A[at_snap(p)] for p in d["panels"]]
     for p, q, axis, first, m, c in places(name, page):
         k = at_snap(p)
         # (its deepest point after smoothing, on the grid's cells)
         assert np.abs(near(c - track(v, A[k]))).max() <= 1.6 * CELL, (v, A[k], c, track(v, A[k]))
-        np.testing.assert_array_equal(values(name, d["panels"].index(p)), cut(F[k]["den"], axis, p["index"], first, m))
-        rings = q["overlay"]["voids"]["rings"] if q["overlay"]["voids"] else []
-        assert rings or A[k] < 0.65, A[k]
-        if not rings:                                               # (nowhere as empty as a fifth of the mean, or in no more than a cell)
-            assert enclosed(k, c, CELL) > 0.19, (A[k], enclosed(k, c, CELL))
-        else:
-            (x, y, r, *_), = rings
-            assert abs(x) < 1e-6 and abs(y) < 1e-6 and abs(enclosed(k, c, r) - 0.2) < 0.012, (A[k], x, y, r, enclosed(k, c, r))
-        on = streams_on_line(q, k, axis, p["index"], c)
-        assert len(on) > 8 and np.abs(on - 2).max() < 1e-4, np.abs(on - 2).max()
+        cube = smoothed(k, SMOOTH)
+        np.testing.assert_allclose(values(name, d["panels"].index(p)), seen(cube, p, q, axis, c), rtol=0.02)
+        shape_there(q, cube, p, axis, c)
     return a
 
 
@@ -238,7 +263,7 @@ def t_time():
     """Void through time: the largest void that lives, the redshifts, its places, a slab, smoothing, another slice and axis."""
     from scipy.ndimage import gaussian_filter
     out = steps(TIME, {"dump": True}, bundle("t0"), {"set": {"thickness": 3}}, {"dump": True}, bundle("t1"),
-                {"set": {"thickness": 1, "smooth": 2.0}}, {"dump": True}, bundle("t2"), {"set": {"smooth": 0.0}}, {"step": {"index": 3}}, {"dump": True}, bundle("t3"),
+                {"set": {"thickness": 1, "smooth": 3.0}}, {"dump": True}, bundle("t2"), {"set": {"smooth": SMOOTH}}, {"step": {"index": 3}}, {"dump": True}, bundle("t3"),
                 {"set": {"axis": 2}}, {"dump": True}, bundle("t4"), {"set": {"snap": 4}}, {"dump": True}, bundle("t5"))
     first, slab, smooth, moved, turned, sixth = dumps(out)
     g = first["grid"]
@@ -247,23 +272,24 @@ def t_time():
     # six, evenly in the scale factor: the snapshot nearest to each of 0.25, 0.4, .. 1
     assert a == [0.25, 0.4, 0.52, 0.7, 0.85, 1.0], a
     assert g["labels"] == ["z = 3.00", "z = 1.50", "z = 0.92", "z = 0.43", "z = 0.18", "z = 0.00"], g["labels"]
-    r = saved("t0")["panels"][5]["overlay"]["voids"]["rings"][0][2]
-    assert f"void of radius {r:.1f} Mpc at z = 0.00" in g["title"] and g["title"].endswith("line at 2 streams"), g["title"]
+    r = float(re.search(r"void of radius ([\d.]+) Mpc at z = 0.00$", g["title"])[1])
+    assert abs(enclosed(7, g["panels"][5]["place"]["centre"], r) - 0.2) < 0.02, (r, enclosed(7, g["panels"][5]["place"]["centre"], r))
     assert abs(g["panels"][0]["place"]["half"] - 2 * r) <= CELL, (g["panels"][0]["place"], r)
     lo, hi = ({p[k] for p in g["panels"]} for k in ("lo", "hi"))
     assert len(lo) == len(hi) == 1, (lo, hi)
-    for page, name, of in ((slab, "t1", lambda d, i: np.mean([np.roll(d, 1 - j, 0) for j in range(3)], 0)),
-                           (smooth, "t2", lambda d, i: np.stack([gaussian_filter(p, 2.0 / CELL, mode="wrap", truncate=4.0) for p in d])),
-                           (moved, "t3", lambda d, i: d)):
+    flat = lambda d, s: np.stack([gaussian_filter(p, s / CELL, mode="wrap", truncate=4.0) for p in d])      # noqa: E731
+    for page, name, of in ((slab, "t1", lambda d: flat(np.mean([np.roll(d, 1 - j, 0) for j in range(3)], 0), SMOOTH)), (smooth, "t2", lambda d: flat(d, 3.0))):
         for j, (p, q, axis, start, m, c) in enumerate(places(name, page)):
             k = at_snap(p)
-            np.testing.assert_allclose(values(name, j), cut(of(F[k]["den"], p["index"]), axis, p["index"], start, m), rtol=1e-6)
+            np.testing.assert_allclose(values(name, j), cut(of(F[k]["den"]), axis, p["index"], start, m), rtol=1e-6)
+    for j, (p, q, axis, _, _, c) in enumerate(places("t3", moved)):
+        np.testing.assert_allclose(values("t3", j), seen(smoothed(at_snap(p), SMOOTH), p, q, axis, c), rtol=0.02)
     step = [(q["index"] - p["index"]) % N for p, q in zip(g["panels"], moved["grid"]["panels"])]
     assert step == [3] * 6 and "x − xᵥ = +3.8 Mpc" in moved["grid"]["title"], (step, moved["grid"]["title"])
     assert followed(turned, "t4", HEIR) == a and saved("t4")["panels"][0]["names"] == ["x − xᵥ", "y − yᵥ"], turned["grid"]["title"]
     # another snapshot: the same void, that snapshot among the panels
     a = followed(sixth, "t5", HEIR)
-    assert a == [0.25, 0.4, 0.6, 0.7, 0.85, 1.0] and "at z = 0.00 " in sixth["grid"]["title"], (a, sixth["grid"]["title"])
+    assert a == [0.25, 0.4, 0.6, 0.7, 0.85, 1.0] and "at z = 0.00" in sixth["grid"]["title"], (a, sixth["grid"]["title"])
     return f"r = {r:.2f} Mpc"
 
 
@@ -283,20 +309,25 @@ def t_picked():
     followed(edge, "p0", EDGE)
     p = edge["grid"]["panels"][0]
     scale = edge["grid"]["size"][2] / p["n0"]
-    i, j = (p["cells"][0] + int(3 // scale)) % N, (p["cells"][3] - 1 - int(3 // scale)) % N
-    want = f"y = {(i + 0.5) * CELL:.3f}, z = {(j + 0.5) * CELL:.3f} Mpc   ·   cell ({p['index']}, {i}, {j})   ·   "
+    pixel = 2 * p["place"]["half"] / p["n0"]
+    at = [(p["cells"][0] + int(3 // scale) + 0.5) * pixel % BOX, (p["cells"][3] - 0.5 - int(3 // scale)) * pixel % BOX]
+    want = f"y = {at[0]:.3f}, z = {at[1]:.3f} Mpc   ·   "
     assert readout["readout"].startswith(want), (readout["readout"], want)
-    assert abs(float(readout["readout"][len(want):]) - F[0]["den"][p["index"], i, j]) < 1e-4, readout["readout"]
-    assert p["cells"][0] < 0 or p["cells"][1] > N or p["cells"][3] > N, p["cells"]           # (over the edge)
+    q = saved("p0")["panels"][0]
+    there = np.load(TMP / "p0" / q["values"])[p["n0"] - 1 - int(3 // scale), int(3 // scale)]
+    assert abs(float(readout["readout"][len(want):]) / there - 1) < 1e-3, (readout["readout"], there)
+    assert p["cells"][0] < 0 or max(p["cells"]) * p["place"]["half"] * 2 / p["n0"] > BOX, p["cells"]           # (over the edge)
     for page, name, v, word in ((guest, "p1", GUEST, "merged"), (filled, "p2", FILLED, "collapsed")):
         labels = page["grid"]["labels"]
         assert [word in x for x in labels] == [False] * 4 + [True] * 2, labels
         for p, q, axis, first, m, c in places(name, page):          # (where its own matter is, also when it is no void)
             assert np.abs(near(c - track(v, A[at_snap(p)]))).max() <= 1.6 * CELL, (word, c)
-    rings = saved("p1")["panels"][5]["overlay"]["voids"]["rings"]
-    x, y, r = rings[0][:3]                                          # the void it is part of now: that one's own centre
-    assert np.hypot(x - (track(HEIR, 1) - track(GUEST, 1))[1], y) < 3 * CELL and r > 8, rings
-    assert not saved("p2")["panels"][5]["overlay"]["voids"], "a circle about a void that is filled"
+    (x, y, *_), = saved("p1")["panels"][5]["overlay"]["voids"]["marks"]          # the void it is part of now: that one's own centre
+    assert np.hypot(x - (track(HEIR, 1) - track(GUEST, 1))[1], y) < 3 * CELL, (x, y)
+    p, q, axis, _, _, c = places("p1", guest)[5]
+    assert shape_there(q, smoothed(7, SMOOTH), p, axis, c, track(HEIR, 1)) > 0, q["overlay"]["voids"]
+    left = saved("p2")["panels"][5]["overlay"]["voids"]
+    assert not left or not (left["shapes"] or left["marks"]), f"a shape about a void that is filled: {str(left)[:300]}"
 
 
 def t_job():
@@ -344,23 +375,23 @@ def rate(a):
 
 def six_page(page, name, v, k):
     """A page of 'One void, six fields': the void's cells of each field, the arrows in its own frame, the ranges."""
-    den = F[k]["den"]
-    most, r = rate(A[k]), saved(name)["panels"][0]["overlay"]["voids"]["rings"][0][2]
+    den = smoothed(k, SIGMA)
+    most, r = rate(A[k]), float(re.search(r"void of radius ([\d.]+) Mpc", page["grid"]["title"])[1])
     to_kms = np.sqrt(A[k])
     shown = places(name, page)
     assert [p["field"] for p, *_ in shown] == ["density", "streams", "velocity", "divergence", "shear", "vorticity"], shown
     c = np.array(shown[0][5])
     assert np.abs(near(c - track(v, A[k]))).max() <= 1.6 * CELL and abs(enclosed(k, c, r) - 0.2) < 0.02, (c, r, enclosed(k, c, r))
     s = np.moveaxis(F[k]["velShear"], -1, 0)
-    cubes = {0: den, 1: F[k]["streams"], 3: F[k]["velDiv"] * to_kms,
-             4: np.sqrt(s[0] ** 2 + s[3] ** 2 + (s[0] + s[3]) ** 2 + 2 * (s[1] ** 2 + s[2] ** 2 + s[4] ** 2)) * to_kms}
+    cubes = {0: den, 1: smoothed(k, SIGMA, "streams"), 3: smoothed(k, SIGMA, "velDiv") * to_kms,
+             4: smoothed(k, SIGMA, np.sqrt(s[0] ** 2 + s[3] ** 2 + (s[0] + s[3]) ** 2 + 2 * (s[1] ** 2 + s[2] ** 2 + s[4] ** 2))) * to_kms}
     for i, (p, q, axis, first, m, _) in enumerate(shown):
-        assert q["overlay"]["voids"]["rings"][0][:3] == saved(name)["panels"][0]["overlay"]["voids"]["rings"][0][:3], i
+        shape_there(q, den, p, axis, c)
         if i in cubes:
-            np.testing.assert_allclose(values(name, i), cut(cubes[i], axis, p["index"], first, m), rtol=1e-6)
+            np.testing.assert_allclose(values(name, i), cut(cubes[i], axis, p["index"], first, m), rtol=5e-3, atol=5e-3 * np.abs(cubes[i]).max())
     p, q, axis, first, m, _ = shown[5]
-    ratio = values(name, 5) / cut(np.linalg.norm(F[k]["velVort"], axis=-1), axis, p["index"], first, m)
-    assert ratio.std() < 1e-5 * ratio.mean(), "the vorticity's cells are others"
+    ratio = values(name, 5) / cut(smoothed(k, SIGMA, np.linalg.norm(F[k]["velVort"], axis=-1)), axis, p["index"], first, m)
+    assert ratio.std() < 5e-3 * ratio.mean(), "the vorticity's cells are others"
     # the frame: the mean velocity of the cells within half the radius
     p, q, axis, first, m, _ = shown[2]
     x = near(np.stack([(np.indices((N, N, N))[i] + 0.5) * CELL - c[i] for i in range(3)], -1))
@@ -369,7 +400,7 @@ def six_page(page, name, v, k):
     assert np.linalg.norm(frame) > 200 * to_kms, frame                         # (the whole box moves)
     # the arrows: each block's mean by density, less the frame; their length by the range's top
     rest = [i for i in range(3) if i != axis]
-    u, w = (cut(F[k]["vel"][..., i] * to_kms, axis, p["index"], first, m) - p["place"]["frame"][i] for i in rest)
+    u, w = (cut(smoothed(k, SIGMA, F[k]["vel"][..., i]) * to_kms, axis, p["index"], first, m) - p["place"]["frame"][i] for i in rest)
     rho = cut(den, axis, p["index"], first, m)
     (arrows,) = q["overlay"]["vectors"]
     ax, ay, au, av = (np.array(arrows[i]) for i in "xyuv")
@@ -386,7 +417,8 @@ def six_page(page, name, v, k):
     np.testing.assert_allclose(size[speed > 1], np.median(size), rtol=1e-3)
     # the ranges, fixed
     got = [(p["lo"], p["hi"]) for p, *_ in shown]
-    np.testing.assert_allclose(got[1:], [(0, 12), (0, 2 * r * most / 3), (-most, most)] + 2 * [(np.log10(most) - 1.5, np.log10(most) + 1)], rtol=2e-3)
+    np.testing.assert_allclose(got[1:], [(0, 12), (0, 2 * r * most / 3), (-most, most)] + 2 * [(np.log10(most) - 1.5, np.log10(most) + 1)],
+                               rtol=2e-3 + 0.05 / r)                               # (the title's radius has one decimal)
     return most
 
 
@@ -440,12 +472,12 @@ def t_drawn():
     rgb = rgb[e // 2::e, e // 2::e]
     for j, p in enumerate(page["grid"]["panels"]):
         k, c = at_snap(p), np.array(p["place"]["centre"])
-        v = np.log10(cut(F[k]["den"], 0, p["index"], (p["cells"][0], p["cells"][2]), m)).T[::-1]
-        want = 255 * colormaps["magma"](np.clip((v - p["lo"]) / (p["hi"] - p["lo"]), 0, 1))[..., :3]
+        v = np.log10(seen(smoothed(k, SMOOTH), p, {"ext": [0, p["place"]["half"]]}, 0, c)).T[::-1]
+        want = 255 * colormaps["gray_r"](np.clip((v - p["lo"]) / (p["hi"] - p["lo"]), 0, 1))[..., :3]
         got = rgb[j // 3 * m:(j // 3 + 1) * m, j % 3 * m:(j % 3 + 1) * m]
         d = np.abs(got - want).max(-1)
-        # (the line at 2 streams is drawn over them)
-        assert np.median(d) <= 3 and (d <= 4).mean() > 0.35, (j, np.median(d), (d <= 4).mean())
+        # (the contour lines are drawn over them)
+        assert np.median(d) <= 3 and (d <= 4).mean() > 0.6, (j, np.median(d), (d <= 4).mean())
 
 
 def t_kept():
@@ -455,7 +487,7 @@ def t_kept():
     out = steps(before, {"dump": True}, bundle("k0"), TIME, {"dump": True}, SIX, {"dump": True}, {"set": {"grid_preset": ""}}, {"dump": True}, bundle("k1"),
                 TIME, {"set": {"grid_1_1": 0}}, {"dump": True}, *clicked(EDGE, 1.0), {"set": {"view": "grid"}}, TIME, {"dump": True}, {"state": True},
                 {"select": str(BARE)}, {"dump": True}, {"select": str(LONE)}, SIX, {"dump": True}, bundle("k2"),
-                {"set": {"grid_preset": ""}}, {"set": {"view": "map"}}, {"set": {"field": "shear", "component": "magnitude", "index": int(VOIDS[HEIR][0][0] // CELL)}}, {"dump": True}, bundle("k3"))
+                {"set": {"grid_preset": ""}}, {"set": {"view": "map"}}, {"set": {"field": "shear", "component": "magnitude", "smooth": SIGMA, "smooth3d": True, "index": int(VOIDS[HEIR][0][0] // CELL)}}, {"dump": True}, bundle("k3"))
     was, time, six, none, hand, kept, bare, lone, shear = dumps(out)
     rows = lambda x: [r[-1] for r in x["grid"]["rows"]] + [r[3] for r in x["grid"]["rows"]]          # noqa: E731
     assert time["grid"]["layout"] == six["grid"]["layout"] == "2x3" and rows(six) != rows(time) != rows(was), rows(time)
@@ -531,7 +563,7 @@ def t_left():
     assert made == [(1, 1), (1, 0)], made
 
 
-check("Void through time: places, cells, circles and the line at 2 streams", t_time)
+check("Void through time: places, the smoothed density, the void's shape at each redshift", t_time)
 check("voids clicked on the map: over the edge, merged, collapsed", t_picked)
 check("stopped for a job, chosen again", t_job)
 check("what it waits for", t_waits)

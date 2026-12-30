@@ -38,9 +38,11 @@ SIM = TMP / "data" / "Waves-Dark"
 ROOT = SIM / "snapdir_000" / "ps_output"
 BARE = TMP / "bare" / "ps_output"
 WAVES = TMP / "waves" / "snap.hdf5"
-IDS = ["skeleton", "classes", "streams", "voids", "folds", "halos", "flow"]
-NAMES = ["Caustic skeleton", "Walls, filaments, nodes", "Multi-stream web", "Voids", "Folds in voids", "Halos",
-         "Flow out of voids"]
+IDS = ["skeleton", "classes", "streams", "voids", "bodies", "depths", "around", "stretch", "folds", "halos", "flow"]
+NAMES = ["Caustic skeleton", "Walls, filaments, nodes", "Multi-stream web", "Voids", "Separate voids", "Depth of voids", "Surroundings of voids",
+         "Expansion of voids", "Folds in voids", "Halos", "Flow out of voids"]
+OWN = ("bodies", "depths", "around", "stretch", "folds")      # (those that draw the voids' own shapes)
+TREE_SMOOTH, TREE = 1.2, TMP / "tree.hdf5"       # Mpc: the table of the voids' own shapes
 CORNER = np.dtype([("x", "<f4", 3), ("n", "u1", 4), ("c", "u1", 4)])
 LINE = np.dtype([("a", "<f4", 3), ("b", "<f4", 3), ("ca", "u1", 4), ("cb", "u1", 4)])
 BALL = np.dtype([("x", "<f4", 3), ("r", "<f4"), ("c", "u1", 4)])
@@ -154,9 +156,31 @@ def lamina(*args, stdin=None):
     return p.stdout
 
 
+def tree():
+    if not TREE.exists():
+        lamina("void-tree", f"{ROOT}.a_den", "-o", TREE, "--smooth-mpc", TREE_SMOOTH, "--cells", 128)
+    return str(TREE)
+
+
+def centred():
+    """The four voids with their centres where that table has them (as the app's catalogue has: the least density after smoothing)."""
+    import h5py
+    with h5py.File(tree(), "r") as f:
+        x, delta = f["pos_mpc"][()], f["delta"][()]
+    rows = [int(np.argmin(np.where(np.linalg.norm(near(x - v[:3]), axis=1) < 3, delta, 9))) for v in VOIDS]
+    return {"voids": [[*map(float, x[k]), float(v[3])] for k, v in zip(rows, VOIDS)], "deltas": [float(delta[k]) for k in rows]}
+
+
+def smoothed():
+    """The density contrast of the box at the table's smoothing."""
+    from scipy.ndimage import gaussian_filter
+    rho = np.fromfile(ROOT.with_name("ps_output.a_den"), "<f4").reshape(N, N, N).astype(float)
+    return gaussian_filter(rho / rho.mean(), TREE_SMOOTH / (BOX / N), mode="wrap", truncate=6) - 1
+
+
 def preset(pid, root=ROOT, **more):
     r = {"op": "preset", "id": pid, "output": str(root), "lo": [0, 0, 0], "hi": [BOX] * 3, "detail": 128,
-         "voids": [[*map(float, v)] for v in VOIDS], **more}
+         **({**centred(), "table": tree()} if root == ROOT and pid in OWN else {"voids": [[*map(float, v)] for v in VOIDS]}), **more}
     out = json.loads(lamina("explore", "volume", "--dir", root.parent, stdin=json.dumps([r])))
     out = out["results"] if isinstance(out, dict) and "results" in out else out
     return out[0]
@@ -431,20 +455,24 @@ def t_flow():
 
 
 def t_folds_and_classes():
-    """Folds: a sphere for each void, the streams inside; the classes and the streams: their fields and names."""
+    """Folds: the own shape of each void, the streams inside; the classes and the streams: their fields and names."""
     r, c, _, _, _ = shapes("folds")
-    d = np.array([np.linalg.norm(near(c["x"] - v[:3]), axis=1) - v[3] for v in VOIDS])
-    assert np.abs(d).min(0).max() < 0.1 and (c["n"][:, 3] == 255).all() and r["note"] == "the 4 largest voids", np.abs(d).min(0).max()
+    on_edges(c)
+    assert (c["n"][:, 3] == 255).all() and r["note"] == "the 4 largest voids", r["note"]
     r = preset("streams")
     assert r["field"] == "streams", r
-    # the volumes, against scipy's: the streams' logarithm fading out over 0.6 of a cell at a sphere, the classes' numbers
+    # the volumes, against scipy's: the streams' logarithm fading out over a tenth of the contrast at a void's edge, the classes' numbers
     from scipy.ndimage import gaussian_filter
-    h = BOX / N
+    h, delta = BOX / N, smoothed()
     p = (np.indices((N, N, N)).reshape(3, -1).T + 0.5) * h
-    inside = np.max([np.clip((v[3] - np.linalg.norm(near(p - v[:3]), axis=1)) / (0.6 * h) + 0.5, 0, 1) for v in VOIDS], 0).reshape(N, N, N)
+    inside = np.zeros((N, N, N))
+    for v in VOIDS:
+        level = 0.5 * least(delta, v)
+        own = (np.linalg.norm(near(p - v[:3]), axis=1) < 1.4 * v[3]).reshape(N, N, N)
+        inside = np.maximum(inside, own * np.clip((level - delta) / (0.1 * abs(level)), 0, 1))
     folds = inside * np.log10(gaussian_filter(STREAMS.astype(float), 0.7, mode="wrap", truncate=6))
     r, v, step = volume("folds")
-    assert v.shape == (N, N, N) and np.abs(v - folds).max() < step + 0.01 and v.max() > 0.3, (np.abs(v - folds).max(), step)
+    assert v.shape == (N, N, N) and np.abs(v - folds).max() < step + 0.03 and v.max() > 0.3, (np.abs(v - folds).max(), step)
     r, v, step = volume("classes")
     assert [k["text"] for k in r["key"]] == ["Walls", "Filaments", "Nodes"], r
     classes = gaussian_filter(KIND.astype(float), 0.8, mode="wrap", truncate=6)
@@ -458,19 +486,60 @@ def t_folds_and_classes():
         assert v.shape == part.shape and np.abs(v - part)[edge].max() < step + 0.02, (pid, np.abs(v - part)[edge].max(), step)
 
 
+def least(delta, v):
+    """The contrast at a void's centre."""
+    from scipy.ndimage import map_coordinates
+    x = (np.array(v[:3]) + np.stack(np.meshgrid(*[np.arange(-2, 2.01, 0.5)] * 3), -1).reshape(-1, 3)) / (BOX / N) - 0.5
+    return map_coordinates(delta, x.T, order=3, mode="grid-wrap").min()
+
+
+def on_edges(c, voids=VOIDS):
+    """Each corner lies where the smoothed contrast is half that at the centre of the void it is near (between cells as wide as
+    the smoothing: to 8%). The void of each."""
+    from scipy.ndimage import map_coordinates
+    delta = smoothed()
+    d = np.array([np.linalg.norm(near(c["x"] - v[:3]), axis=1) / v[3] for v in voids])
+    of = d.argmin(0)
+    level = np.array([0.5 * least(delta, v) for v in voids])[of]
+    here = map_coordinates(delta, (c["x"].astype(float) / (BOX / N) - 0.5).T, order=3, mode="grid-wrap")
+    assert set(of) == set(range(len(voids))) and np.percentile(np.abs(here / level - 1), 99) < 0.08, (set(of), np.percentile(np.abs(here / level - 1), (50, 99)))
+    return of
+
+
+def t_own_shapes():
+    """Each void's own body: where it ends, one colour each; those of the separate voids differ where two meet, those of the depth
+    and the surroundings go by the scale; the arrows of the expansion from each centre along where its matter moves apart."""
+    for pid in ("bodies", "depths", "around"):
+        r, c, t, _, _ = shapes(pid)
+        of = on_edges(c)
+        assert r["note"] == "the 4 largest voids" and len(t) > 1000 and abs(r["smoothing"] - TREE_SMOOTH) < 1e-6, (r["note"], len(t), r["smoothing"])
+        ink = [np.unique(c["c"][of == k][:, :3], axis=0) for k in range(len(VOIDS))]
+        assert all(len(x) == 1 for x in ink), (pid, ink)
+        assert (r.get("bar") is None) == (pid == "bodies"), (pid, r.get("bar"))
+        if pid == "depths":              # (from the darkest, the deepest)
+            deep = centred()["deltas"]
+            b = r["bar"]
+            for x, y in zip(deep, ink):
+                want = np.array(b["colours"][int(round(255 * np.clip((x - b["lo"]) / (b["hi"] - b["lo"]), 0, 1)))])
+                assert np.abs(want - y[0]).max() < 12, (x, want, y)
+    r, c, _, l, _ = shapes("stretch")
+    assert "4 largest voids" in r["note"] and [k["text"] for k in r["key"]] == ["Expands"], (r["note"], r["key"])
+    ends = np.array([np.linalg.norm(near(l["a"] - v[:3]), axis=1) for v in np.array(centred()["voids"])]).min(0)
+    assert len(l) >= 3 * 2 * len(VOIDS) and ends.min() < 0.1, (len(l), ends.min())
+    d = near(l["b"] - l["a"]).astype(float)
+    assert (np.linalg.norm(d, axis=1) > 0).all()
+    # one alone: its own body and those of its neighbours, the arrows of it alone
+    r, c, _, l, _ = shapes("stretch", row=1)
+    assert np.linalg.norm(near(l["a"] - VOIDS[1][:3]), axis=1).max() < 2 * VOIDS[1][3], r["note"]
+    r = preset("depths", row=1)
+    assert r["scene"]["triangles"] > 200 and r["bar"], r
+
+
 def t_one_row():
-    """A void outside the largest, chosen: its folds are there, beside the largest others; the flow is that of the one alone."""
-    many = [[*map(float, v)] for v in VOIDS] + [[30.0, 30.0, 5.0, 2.0]]
-    r, c, _, _, _ = shapes("folds", voids=many, row=4)
-    assert r["note"] == "void 4 and the 4 largest others", r
-    assert (np.linalg.norm(near(c["x"] - np.array(many[4][:3])), axis=1) < 2.4).any(), r
-    # one without the radius the others are picked by ("raw08"): its own, by the void's other radius
-    known = [[*v, v[3]] for v in many]
-    known[4][4] = None
-    r, c, _, _, _ = shapes("folds", voids=known, row=4)
-    assert r["note"] == "void 4 and the 4 largest others", r
-    d = np.linalg.norm(near(c["x"] - np.array(many[4][:3])), axis=1)
-    assert np.abs(d - 2.0).min() < 0.05 and (np.abs(d - 2.0) < 0.05).sum() > 100, np.abs(d - 2.0).min()
+    """One void chosen: its folds alone, the flow that of the one alone."""
+    r, c, _, _, _ = shapes("folds", row=2)
+    on_edges(c, VOIDS[2:3])
+    assert r["note"] == "" and np.linalg.norm(near(c["x"] - VOIDS[2][:3]), axis=1).max() < 1.4 * VOIDS[2][3], r
     r, _, _, l, _ = shapes("flow", row=2)
     d = np.linalg.norm(near(l["a"] - VOIDS[2][:3]), axis=1)
     assert (d < 0.5 * VOIDS[2][3]).sum() > 100 and [k["text"] for k in r["key"]][::2] == ["Walls", "Halos"] and r["note"] == "", (d.min(), r["key"], r["note"])
@@ -540,7 +609,7 @@ def t_gpu():
     if env is None:
         raise Skip("no X display and no Xvfb")
     f = TMP / "scenes.json"
-    rs = [{"id": p, "root": str(ROOT.parent), "output": str(ROOT), "lo": [0, 0, 0], "hi": [BOX] * 3, "detail": 128, "voids": [[*map(float, v)] for v in VOIDS], "row": row,
+    rs = [{"id": p, "root": str(ROOT.parent), "output": str(ROOT), "lo": [0, 0, 0], "hi": [BOX] * 3, "detail": 128, **centred(), "row": row, "table": tree(),
            "cam_before": {"yaw": 50, "pitch": -20, "width": 360, "height": 300, "scale": 4.0, "target": [30, 30, 30]},
            "cam": {"yaw": -35, "pitch": 25, "width": 360, "height": 300}, "fit": 0.92, "width": 360, "height": 300,
            "back": [0.1, 0.1, 0.12], "out": str(TMP / f"{p}{row}.gpu"), "quick": quick} for p, row in [*((p, 0) for p in IDS), ("flow", -1)] for quick in (False, True)]
@@ -587,20 +656,21 @@ def t_menu():
     st += [{"set": {"view3d_void": 1}}, {"wait3d": 120000, "dump": True}, {"set": {"view3d_void": 0}}, {"wait3d": 120000, "dump": True},
            {"set": {"view3d_preset": "The map's field"}}, {"wait3d": 60000, "dump": True}]
     d = dumps(steps(*st, env={"LAMINA_RHI": "none"}))
-    assert d[0]["presets"][:8] == ["The map's field"] + NAMES, d[0]["presets"]               # (the later ones: tests of their own)
+    n = 1 + len(NAMES)
+    assert d[0]["presets"][:n] == ["The map's field"] + NAMES, d[0]["presets"]               # (the later ones: tests of their own)
     assert d[0]["preset"] == "" and "built" not in d[0], d[0]
-    for v, pid, name in zip(d[1:8], IDS, NAMES):
+    for v, pid, name in zip(d[1:n], IDS, NAMES):
         assert v["preset"] == pid and v["built"]["id"] == pid and v["settled"] and name in v["title"], (pid, v)
         assert not v["close"], v
         assert all(len(b[0]) < 5 for b in v["range"]["boxes"]), (pid, v["range"])      # (short numbers: 1.74, not 1.7378)
-    one = d[8]
+    one = d[n]
     half = 0.5 * (one["hi"][0] - one["lo"][0])
     middle = [0.5 * (a + b) for a, b in zip(one["lo"], one["hi"])]
     big = VOIDS[0]
     assert np.abs(near(np.array(middle) - big[:3])).max() < 2.5 and 1.0 < half / big[3] < 2.0, (middle, half)
-    assert one["close"] and one["built"]["key"] != d[7]["built"]["key"] and one["void"].startswith("void "), one
-    whole, last = d[9:]
-    assert whole["preset"] == "flow" and not whole["close"] and whole["void"] == "Whole box" and whole["built"] == d[7]["built"], whole
+    assert one["close"] and one["built"]["key"] != d[n - 1]["built"]["key"] and one["void"].startswith("void "), one
+    whole, last = d[n + 1:]
+    assert whole["preset"] == "flow" and not whole["close"] and whole["void"] == "Whole box" and whole["built"] == d[n - 1]["built"], whole
     assert last["preset"] == "" and not last["close"] and last["tf"] == d[0]["tf"], (last["tf"], d[0]["tf"])
 
 
@@ -842,13 +912,13 @@ def t_saved():
 def t_greyed():
     """A run without streams, classes, halos and initial conditions: what needs them is greyed, with the reason."""
     d = dumps(steps({"set": {"view3d_toggle": True}}, {"wait3d": 60000, "dump": True}, env={"LAMINA_RHI": "none"}, root=BARE))[0]
-    assert d["presets"][:8] == ["The map's field", "Caustic skeleton (needs the snapshot)", "Walls, filaments, nodes (needs PS-DTFE's caustic classes)",
-                                "Multi-stream web (needs PS-DTFE's streams)", "Voids", "Folds in voids (needs PS-DTFE's streams)",
+    assert d["presets"][:1 + len(NAMES)] == ["The map's field", "Caustic skeleton (needs the snapshot)", "Walls, filaments, nodes (needs PS-DTFE's caustic classes)",
+                                "Multi-stream web (needs PS-DTFE's streams)", "Voids", "Separate voids", "Depth of voids", "Surroundings of voids", "Expansion of voids", "Folds in voids (needs PS-DTFE's streams)",
                                 "Halos (needs a group catalogue)", "Flow out of voids"], d["presets"]
 
 
 if __name__ == "__main__":
-    for t in (t_waves, t_corner, t_swallowtail, t_threads_and_missing, t_refused, t_wide_smoothing, t_voids, t_halos, t_flow, t_folds_and_classes, t_one_row,
+    for t in (t_waves, t_corner, t_swallowtail, t_threads_and_missing, t_refused, t_wide_smoothing, t_voids, t_halos, t_flow, t_folds_and_classes, t_own_shapes, t_one_row,
               t_nothing_there, t_command, t_why_not, t_gpu, t_menu, t_own_look_and_state, t_follows, t_void_kept, t_beside_the_map, t_ics_chosen, t_beside_a_run, t_saved, t_greyed):
         check(t.__name__, t)
     raise SystemExit(summary())

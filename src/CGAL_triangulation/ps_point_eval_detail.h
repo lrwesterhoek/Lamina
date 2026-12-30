@@ -250,10 +250,13 @@ struct Context
 // The state the point evaluation and the servers share, ONE instance (g_pe, defined in ps_point_eval.cc). The partition
 // tag of the calling thread (g_curPartition, ps_point_eval.cc) is thread_local and so stays a variable of its own; the
 // servers' own state (the protocol channel, the composite server) is ps_serve.cc's g_serve.
+struct TooManyStreams {};                                 // thrown by the workers of a request at 'recordLimit'
 struct PointEvalState
 {
     Context ctx;                                          // points, records, outputs (psPointEvalInit re-arms it)
     std::mutex mergeMutex;                                // guards ctx.recBlocks while workers hand over their blocks
+    double recordLimit = 0.;                              // bytes the records of a server's request may take (0: any)
+    bool   full = false;                                  // ... which they have reached (also under mergeMutex)
     std::vector<Cell_handle> const *cellList = nullptr;   // candidate cells of one '--serve' request (a server's
                                                           // cell index), or null: every finite cell
 };

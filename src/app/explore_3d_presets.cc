@@ -33,6 +33,7 @@
 #include "explore_missing.h"
 #include "explore_save.h"
 #include "explore_tables.h"
+#include "explore_void_draw.h"
 #include "text.h"
 
 namespace lamina::app {
@@ -302,7 +303,7 @@ ps::Request View3DPanel::preset_request(const std::shared_ptr<const ex::OutputSe
     if (const auto it = smooth_of_.find(ps::smoothing_name(r.id)); it != smooth_of_.end()) r.smoothing = it->second;
     if (const auto* p = ps::find(r.id); p && p->voids)
         if (const auto vs = voids ? voids() : std::nullopt) {
-            r.voids = vs->cat;
+            r.voids = vs->look->cat;
             if (close_ && close_->key == vs->key) r.row = close_->row;      // (a row of that catalogue)
         }
     if (r.smoothing > 0) {
@@ -315,11 +316,11 @@ ps::Request View3DPanel::preset_request(const std::shared_ptr<const ex::OutputSe
 std::string View3DPanel::window_of(int64_t row) const {
     const auto* p = ps::find(preset());
     const auto vs = voids ? voids() : std::nullopt;
-    if (!p || std::string(p->table) != "tree" || !vs || row < 0 || size_t(row) >= vs->cat->size() || !out_) return "";
+    if (!p || std::string(p->table) != "tree" || !vs || row < 0 || size_t(row) >= vs->look->cat->size() || !out_) return "";
     ps::Request q = preset_request(out_);
     const ex::FieldFile* f = out_->file("density");
     if (!f) return "";
-    return group_key(ex::tables::tree_file(f->path, ps::table_smoothing(q), ex::tables::kCells), *vs->cat, row);
+    return group_key(ex::tables::tree_file(f->path, ps::table_smoothing(q), ex::tables::kCells), *vs->look->cat, row);
 }
 
 }  // namespace lamina::app

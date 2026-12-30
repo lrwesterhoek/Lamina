@@ -7,6 +7,7 @@
 
 #include <QImage>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPointF>
 #include <QRect>
 #include <QRectF>
@@ -77,6 +78,9 @@ struct OverlayOpts {
 // The overlays in points: 'm' maps the axes' unit (um applied to the data frame) to points; 'axes' the
 // axes' rectangle (the keys' place)
 Scene overlay_scene(const boost::json::object* ov, const UnitMap& um, const DMap& m, const QRectF& axes, const OverlayOpts& o);
+
+// a void's centre: a dot on the map's own layer, a ring elsewhere; 'k': painter's units a point
+void mark_centre(QPainter& g, const QPointF& at, const QPainterPath& o, bool own, double k);
 
 // the overlays as a picture of the axes' device pixels: drawn in horizontal bands side by side (each band paints what
 // crosses it, clipped to its rows), then put together. 'ppt' = device pixels per point, 'origin' = the device pixel

@@ -78,7 +78,8 @@ public:
     PointFields evaluate(const std::vector<double>& pts);
     // ... in two halves: the request handed over, its answer read (one at a time; the caller is free while the server works)
     void ask(const std::vector<double>& pts);
-    PointFields answer();
+    // 'places' false: without the streams' vertices and initial places (gigabytes where there are thousands of streams)
+    PointFields answer(bool places = true);
     int dim = 3;
     bool phase_space = true;
     double scale_factor = 1.0;                 // the snapshot's a (Header/Time) for evaluate(); 1 without one

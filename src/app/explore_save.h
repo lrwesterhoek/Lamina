@@ -131,7 +131,7 @@ json::array labels_json(const std::vector<ContourLabel>& labels, const Frame& f,
 json::object arrows_json(const ArrowLayer& a, const Frame& f);
 // a map's vectors (painted arrows): each one's place, extent and colour, their shafts' width, the part they are cut to
 json::object vectors_json(const ArrowLayer& a, const Frame& f);
-json::object voids_json(const VoidLayer& v, const Frame& f);
+json::object voids_json(const VoidLayer& v, const VoidLayer* chosen, const Frame& f);      // 'chosen': the void chosen, over them (null: none)
 json::array critical_json(const CritLayer& c, const Frame& f);
 json::object flow_json(const FlowLayer& fl, const Frame& f);    // the flow layer is in fractions of the picture
 json::object marks_json(const MarkLayer& m, const Frame& f);    // as the marks are

@@ -303,9 +303,9 @@ Slice slice_of(const explore::VoidCatalogue& ec, const VoidCatalogue& cat, const
         s.marks.push_back(ec.centres[k][size_t(rest[1])]);
         s.mark_rows.push_back(int64_t(k));
     }
-    const explore::Overlay ov = explore::void_overlay_mpc(&vs, d, s.pos, rest, wlo, whi, 0.0, ec.periodic);
+    const explore::Overlay ov = explore::void_overlay(vs, d, s.pos, rest, wlo, whi, ec.box, ec.box, 0.0, ec.periodic);      // (y down)
     for (const auto& e : ov.ellipses) {
-        s.ellipses.insert(s.ellipses.end(), {e.x, e.y, 2.0 * e.rx, 2.0 * e.ry, e.angle});
+        s.ellipses.insert(s.ellipses.end(), {wlo[0] + e.x, whi[1] - e.y, 2.0 * e.rx, 2.0 * e.ry, -e.angle});
         s.ellipse_rows.push_back(e.k);
     }
     return s;
@@ -326,7 +326,7 @@ void write_sections(TableWriter& tw, const CatalogueResult& cr, int64_t n, int t
         if (ec.shown_ell[k]) rows.push_back(int64_t(k));
         n_deep += ec.deep[k];
     }
-    const explore::VoidSet vs = explore::void_set(ec, rows, "ellipsoid", false);
+    const explore::VoidSet vs = explore::void_set(ec, rows);
     std::vector<double> centres, extent;
     for (int a = 0; a < 3; a++)
         for (int64_t i = 0; i < n; i++) centres.push_back(lo[size_t(a)] + (double(i) + 0.5) * ec.cell);

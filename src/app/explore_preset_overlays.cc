@@ -42,8 +42,8 @@ size_t tide_ink(double part) { return part < 0.25 ? 0 : part < 0.5 ? 1 : part < 
 constexpr double kBarsAcross = 36;         // the bars' places over the larger side of what is shown
 constexpr double kLongest = 1.25;          // of the distance between two of them: the bar of a strong tide (mk::Tides::strong)
 constexpr double kMost = 1.5;              // ... and of any
-constexpr double kVoidSize = 3.5;          // the preset's smallest void, in smoothing lengths of the tides
-constexpr double kVoidsCut = 6;            // ... smaller where a slice would cut fewer of them than this
+constexpr double kVoidSize = 2.5;          // the preset's smallest void, in smoothing lengths of the tides
+constexpr double kVoidsCut = 14;            // ... smaller where a slice would cut fewer of them than this
 constexpr int kPauseMs = 400;              // a smoothing stepped through: made once it stands still
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -53,11 +53,11 @@ double round_down(double x) {
     const double p = std::pow(10.0, std::floor(std::log10(x)));
     return (x >= 5 * p ? 5 : x >= 2 * p ? 2 : 1) * p;
 }
-// the smallest sphere shown with tides smoothed so much: large enough to stand in such a field; where voids are smaller
+// the smallest void shown with tides smoothed so much: large enough to stand in such a field; where voids are smaller
 // (early on, a small box) so large that a slice cuts kVoidsCut of them
-double least_void(double smoothing, const ex::VoidCatalogue* c) {
+double least_void(double smoothing, const VoidLook* v) {
     const double large = std::round(kVoidSize * smoothing);
-    return c ? std::min(large, ex::presets::least_radius(*c, kVoidsCut)) : large;
+    return v ? std::min(large, least_size(*v, kVoidsCut)) : large;
 }
 }  // namespace
 
@@ -516,15 +516,15 @@ void MapPresets::add_overlay_presets(std::vector<ViewPreset>& to) {
     };
     p.place = [this]() -> ViewPreset::Placed { return c_.marks_->note("skeleton"); };
     to.push_back(p);
-    p.id = "tides", p.name = "Tides around voids", p.voids = true;
+    p.id = "tides", p.name = "Tides around voids", p.voids = p.ground = true;
     p.why = [this]() -> std::string { return c_.marks_->tides_why(); };
     p.settings = [this] {
-        return json::object{{"field", "density"}, {"compare", 0}, {"~cmap", "gray_r"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.1}, {"~smooth", 0.0},
-                            {"~void_shape", "largest"}, {"~void_rmin", least_void(c_.marks_->tides_smoothing(), c_.voids_->shown_catalogue().get())}, {"voids", true}, {"tides", true}};
+        return joined(joined(void_ground(c_.voids_->sigma()), voids_drawn("shape", "none", "none")), {{"~contours", false}, {"voids", true}, {"tides", true}});
     };
     p.place = [this]() -> ViewPreset::Placed {            // the voids are found, or are those of another output
-        preset_again("void_rmin", json::value(least_void(c_.marks_->tides_smoothing(), c_.voids_->shown_catalogue().get())));
-        return c_.marks_->note("tides");
+        const auto look = c_.voids_->look();
+        preset_again("void_rmin", least_void(c_.marks_->tides_smoothing(), look.get()));
+        return {c_.marks_->note("tides"), look && look->coming};
     };
     to.push_back(std::move(p));
 }

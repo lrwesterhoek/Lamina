@@ -15,6 +15,7 @@
 
 #include "../analysis/explore/explore_voids.h"
 #include "explore_3d_ui.h"
+#include "explore_void_draw.h"
 
 class QComboBox;
 
@@ -42,14 +43,13 @@ public:
 private:
     static std::string key(const std::vector<Line>& first, const VoidSource3D* of, std::optional<int64_t> also);
     std::string longest() const;
-    double radius(int64_t k) const { return (ellipsoids_ ? cat_->drawn.r : explore::sphere_radii(*cat_, largest_))[size_t(k)]; }
+    double radius(int64_t k) const { return look_->radius[size_t(k)]; }
     std::string line(int64_t k) const;
     void in_order() const;
     std::string key_ = "-";
     std::vector<Line> first_;
-    std::shared_ptr<const explore::VoidCatalogue> cat_;
+    std::shared_ptr<const VoidLook> look_;       // (null: no voids)
     mutable std::vector<int64_t> rows_;
-    bool ellipsoids_ = true, largest_ = false;
     mutable bool sorted_ = false;
 };
 

@@ -467,7 +467,15 @@ def t_computed_refused():
 
 
 def catalogue():
-    return Voids(LAMINA, RUN, SIG, TMP / "cache" / "lamina")
+    """The voids, each ellipsoid at its void's own volume."""
+    cat = Voids(LAMINA, RUN, SIG, TMP / "cache" / "lamina")
+    cat.own()
+    return cat
+
+
+def reach(cat, k):
+    """How far a void's outline in the view reaches from its centre: its ellipsoid's longest half axis, else a sphere of its volume."""
+    return cat.semi[k][0] if np.isfinite(cat.semi[k][0]) else cat.radius[k]
 
 
 def t_voids():
@@ -481,7 +489,7 @@ def t_voids():
     # the menu's lines before the voids: why there is none to choose, by the Voids overlay's own state
     words.say("3D view, the Void menu without a void", [" / ".join(t for t in x["view3d"]["void_first"] if not t.startswith("void ")) for x in dumps(d)])
     cat = catalogue()
-    C, semi = cat.centres, cat.semi
+    C = cat.centres
     places = v["void_places"]
     rows = sorted({p[0] for p in places})
     assert rows and v["void_rows"] == len(rows), v.get("void_rows")
@@ -491,14 +499,14 @@ def t_voids():
         assert np.allclose(s, np.round(s), atol=1e-9) and np.all(np.abs(np.round(s)) <= 1), (row, xyz, C[row])
         if np.any(np.round(s) != 0):
             images += 1
-            r = semi[row][0]
+            r = reach(cat, row)
             assert np.all(np.array(xyz) + r >= 0) and np.all(np.array(xyz) - r <= BOX), (row, xyz, r)
     for row in rows:                                    # its own place always
         assert any(p[0] == row and np.allclose(p[1:], C[row]) for p in places), row
     # every image that reaches in is drawn
     want = 0
     for row in rows:
-        r = semi[row][0]
+        r = reach(cat, row)
         for sh in np.array(np.meshgrid([-1, 0, 1], [-1, 0, 1], [-1, 0, 1])).T.reshape(-1, 3):
             if not sh.any():
                 continue
@@ -537,12 +545,12 @@ def t_voids():
         assert np.all(np.abs(np.array(xyz) - C[edge]) <= BOX / 2 + 1e-9), (row, xyz)
     assert not b["close"] and np.allclose(b["window"], [[0, 0, 0], [BOX] * 3]), b["window"]
     # another choice of sizes made on the map, as many voids but others: the 3D page's menu has those drawn
-    r = cat.r_v
+    r = cat.radius
     r = np.sort(r[np.isfinite(r)])[::-1]
     show, menu = ({"set": {"view3d_toggle": True}}, {"wait3d": 120000, "dump": True}), {"popup": "view3d_void"}
-    d = steps({"set": {"voids": True, "void_sigma": SIG, "view3d_style": "planes", "void_shape": "sphere", "void_depth": 0.0,
+    d = steps({"set": {"voids": True, "void_sigma": SIG, "view3d_style": "planes", "void_shape": "shape", "void_depth": 0.0,
                        "void_rmin": (r[1] + r[2]) / 2}}, *show, menu,
-              {"set": {"view3d_toggle": False}}, {"set": {"void_rmin": (r[3] + r[4]) / 2}}, {"set": {"void_rmax": (r[1] + r[2]) / 2}}, *show, menu)
+              {"set": {"view3d_toggle": False}}, {"set": {"void_rmin": r[6] - 0.1}}, {"set": {"void_rmax": (r[4] + r[5]) / 2}}, *show, menu)
     drawn = [{p[0] for p in x["view3d"]["void_places"]} for x in dumps(d)]
     menus = [{int(re.search(r"void (\d+)", t)[1]) for t in x["items"] if t != "Whole box"} for x in d if "items" in x]
     assert menus == drawn and len(drawn[0]) == len(drawn[1]) == 2 and drawn[0] != drawn[1], (menus, drawn)
@@ -748,12 +756,12 @@ def t_shells():
     assert d[0]["contours_enabled"] and not d[1]["contours_enabled"], "the tick acts where there are shells only"
     # a close-up: from the void's own minimum, within its basin
     cat = catalogue()
-    big = int(np.argmax(cat.r_v))
+    big = int(np.nanargmax(cat.radius))
     d = dumps(steps({"set": {"voids": True, "void_sigma": SIG, "contours": True}}, {"set": {"view3d_toggle": True}},
                     {"wait3d": 120000}, {"set": {"view3d_void": {"data": big}}},
                     {"wait3d": 120000, "dump": True},
                     # (to and fro before the contours of the first are found)
-                    *({"set": {"view3d_lo": k}, "no_wait": True} for k in (300, 500, 300, 500, 300)), {"wait3d": 120000, "dump": True},
+                    *({"set": {"view3d_lo": k}, "no_wait": True} for k in (800, 900, 800, 900, 800)), {"wait3d": 120000, "dump": True},
                     {"set": {"view3d_void": 0}}, {"wait3d": 120000, "dump": True}, env=e))
     a, moved, b = (x["view3d"] for x in d)
     s3, there = a.get("shells"), moved.get("shells")
@@ -773,7 +781,7 @@ def t_greyed():
     d = [outline(x["controls"]) + outline(x["view"]) for x in steps(
         {"set": everything}, {"widgets": True}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000}, {"widgets": True},
         {"set": {"view3d_style": "planes"}}, {"wait3d": 60000}, {"widgets": True},
-        {"set": {"view3d_void": {"data": 0}}}, {"wait3d": 60000}, {"widgets": True},
+        {"set": {"view3d_void": {"data": int(np.nanargmax(catalogue().radius))}}}, {"wait3d": 60000}, {"widgets": True},
         {"set": {"view3d_void": 0}}, {"set": {"field": "density", "view3d_style": "volume"}}, {"wait3d": 120000}, {"widgets": True},
         {"set": {"field": "velocity", "view3d_toggle": False}}, {"widgets": True}) if "controls" in x]
     rows = [{} for _ in d]

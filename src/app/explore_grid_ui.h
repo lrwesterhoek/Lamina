@@ -91,7 +91,7 @@ public:
     ~GridPanel() override;
 
     // a panel's voids: its own catalogue's, or null (off, not applicable, asked for)
-    std::function<std::shared_ptr<const explore::VoidSet>(std::shared_ptr<const explore::OutputSet>)> panel_voids;
+    std::function<std::shared_ptr<const VoidLook>(std::shared_ptr<const explore::OutputSet>)> panel_voids;
     // the figure grid, or the nested zoom, in the map's place. The nested zoom as it was left; 'zoomed' (the regions
     // zoomed on the map, in order) gives its squares when they are others than those it began with
     void open(bool nested, const std::vector<explore::Square>& zoomed = {});

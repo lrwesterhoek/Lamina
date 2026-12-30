@@ -953,12 +953,13 @@ static std::optional<GridResult> so_far(const GridRequest& asked, std::vector<Fo
     q.contours = false;
     for (size_t k = 0; k < found.size(); k++) {
         if (!q.panels[k]) continue;
+        q.panels[k]->lines = false;
         if (found[k].pl) {
             found[k].range_waits = q.cube_range && !q.panels[k]->fixed && !q.panels[k]->versus && !found[k].cube && found[k].stand_in.empty();
             continue;
         }
         found[k].stand_in = "nothing";
-        found[k].ext = plane_box(*q.panels[k]->out, q.axis);
+        found[k].ext = plane_box(*q.panels[k]->out, q.axis_of(*q.panels[k]));
         const auto& p = was && k < before.size() ? was->panels[k] : q.panels[k];
         if (!was || !p || k >= before.size() || !before[k].pl) {
             if (q.zoom) return std::nullopt;                      // (its squares are drawn on all of its panels)
@@ -1138,7 +1139,7 @@ void GridPanel::show_picture(std::shared_ptr<GridResult> r) {
             }
             // (panels that follow something each have a slice of their own)
             const bool apart = std::any_of(r->req.panels.begin(), r->req.panels.end(), [&](const auto& p) {
-                return p && p->place && std::fabs(p->place->centre[size_t(r->req.axis)] - r->req.position) > 0.51 * p->out->cell(r->req.axis);
+                return p && p->place && (r->req.axis_of(*p) != r->req.axis || std::fabs(p->place->centre[size_t(r->req.axis)] - r->req.position) > 0.51 * p->out->cell(r->req.axis));
             });
             if (!nested_)
                 state_->setText(qs(fmt("%d panel%s", n, n == 1 ? "" : "s") +
@@ -1188,7 +1189,7 @@ void GridPanel::look_ahead(const GridResult& now) {
             for (auto& p : b.panels) {
                 if (!p) continue;
                 if (p->hires) p->hires->k = b.stack_k;
-                if (p->place) {                              // (moves with the slice, a panel at another redshift too)
+                if (p->place && b.axis_of(*p) == b.axis) {   // (moves with the slice, a panel at another redshift too)
                     double& c = p->place->centre[a];
                     const double lo = p->out->lo()[a], len = p->out->length()[a];
                     c += b.position - q.position;
@@ -1230,7 +1231,7 @@ std::string GridPanel::readout(int x, int y) const {
     const double v = (*p.plane)[size_t(at[0] * p.n1 + at[1])];
     std::array<double, 2> place{};
     std::array<int64_t, 3> cell{0, 0, 0};
-    if (p.dim == 3) cell[size_t(r.req.axis)] = p.index;
+    if (p.dim == 3) cell[size_t(3 - (p.names[0][0] - 'x') - (p.names[1][0] - 'x'))] = p.index;      // (the axis across it)
     std::array<int64_t, 2> own{0, 0};
     for (size_t j = 0; j < 2; j++) {             // the centre of the plane's own cell there
         const double lo = p.of_ext[2 * j], len = p.of_ext[2 * j + 1] - lo;
@@ -1242,7 +1243,8 @@ std::string GridPanel::readout(int x, int y) const {
         cell[size_t(p.names[j][0] - 'x')] = own[j];
     }
     std::string where;
-    if (p.of_n[0] && p.hires) where = fmt("stack cell (%lld, %lld)", (long long)own[0], (long long)own[1]);
+    if (r.req.panels[k] && r.req.panels[k]->ground) where = "";         // (values between the cells)
+    else if (p.of_n[0] && p.hires) where = fmt("stack cell (%lld, %lld)", (long long)own[0], (long long)own[1]);
     else if (p.of_n[0]) where = fmt("cell (%lld, %lld", (long long)cell[0], (long long)cell[1]) + (p.dim == 3 ? ", " + std::to_string(cell[2]) + ")" : ")");
     const GridPanelSpec* two = !r.req.zoom && r.req.panels[k] && r.req.panels[k]->versus ? &*r.req.panels[k] : nullptr;
     return readout_text(p.names[0][0], place[0], p.names[1][0], place[1], p.box, where,
@@ -1331,7 +1333,7 @@ json::object GridPanel::dump() const {
             if (p->place) {
                 const GridPlace& at = *p->place;
                 o["place"] = json::object{{"centre", json::array{at.centre[0], at.centre[1], at.centre[2]}}, {"half", at.half},
-                                          {"frame", json::array{at.frame[0], at.frame[1], at.frame[2]}}};
+                                          {"frame", json::array{at.frame[0], at.frame[1], at.frame[2]}}, {"axis", at.axis}};
                 o["level_lines"] = p->level_lines;
             }
             panels.push_back(o);
@@ -1358,7 +1360,7 @@ json::object GridPanel::dump() const {
         json::array vectors;                      // each panel of vectors' arrows, how many and their blocks (picture pixels)
         for (const auto& a : r.vectors) vectors.push_back(json::array{int64_t(a.x.size()), a.spacing});
         d["vectors"] = vectors;
-        d["void_outlines"] = int64_t(r.voids.outlines.size());
+        d["void_shapes"] = int64_t(r.voids.shapes.size());
         d["void_marks"] = int64_t(r.voids.marks.size());
         if (r.links) {
             json::array rects, lines;

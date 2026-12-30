@@ -138,6 +138,15 @@ std::optional<int64_t> void_at(const VoidCatalogue& c, const std::array<double, 
 // of the mean, of the ellipsoids' mean radii
 void add_largest(VoidCatalogue& c);
 
+// the clusters of an output to choose from, the heaviest first: of its group catalogue, or the densest peaks of its density;
+// kept for the last output asked for. Throws (lamina::Cancelled when 'progress' was)
+struct Cluster {
+    V3 centre{0, 0, 0};
+    double radius = 0, mass = 0;                 // R200c (comoving Mpc) and M200c (Msun)
+};
+std::vector<Cluster> clusters(const std::shared_ptr<const OutputSet>& o, vol::Progress* progress = nullptr);
+std::string cluster_line(const std::vector<Cluster>& all, size_t k);           // the k-th, as a menu says it
+
 // what 'inside' shows of a void (row -1: of the one with the most voids inside it): its row, and the part of the box they
 // take (lo = hi: none). Reads the void table: not on the window's thread
 struct Inside {

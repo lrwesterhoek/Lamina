@@ -669,7 +669,9 @@ def t_qt_void():
     voids = app(*grid, {"set": {"axis": 1}}, *({"set": {"index": i}, "dump": True} for i in range(m)))
     cell, best = BOX / m, None
     for v in voids:
-        for x, y, rx, ry, _a, k in v["voids"]["overlay"]["ellipses"]:
+        for s in v["voids"]["overlay"]["shapes"]:
+            (x0, y0, x1, y1), x, y, k = s["box"], s["x"], s["y"], s["void"]
+            rx, ry = 0.5 * max(x1 - x0, y1 - y0), 0.5 * min(x1 - x0, y1 - y0)
             if 1.5 < ry and rx < 5 and 4 < x < m - 4 and 4 < y < m - 4 and (best is None or rx > best[0]):
                 best = (rx, v["map"]["index"], x, y, k)
     assert best, "no void of that size: the made-up density changed"

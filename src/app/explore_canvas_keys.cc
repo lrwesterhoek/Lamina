@@ -23,7 +23,9 @@
 #include <QStringList>
 
 #include "../analysis/explore/explore_view.h"
+#include "explore_canvas_paint.h"
 #include "explore_canvas_strokes.h"
+#include "explore_void_draw.h"
 #include "overlay_style.h"
 #include "text.h"
 
@@ -92,13 +94,26 @@ void MapCanvas::draw_links(QPainter& p, const QRectF& t) {
     p.restore();
 }
 
-// the chosen void's outlines once more, thicker, and its number: in the middle, above or below a small outline, and always
-// in view
+// how low the keys in the picture's top-right corner reach that the voids' come under
+double MapCanvas::keys_height() const {
+    const QFontMetricsF fm(font());
+    double h = in_.flow && !in_.flow->key_label.isEmpty() ? 2 * fm.height() + 22 : 0;
+    size_t lines = 0;
+    for (const auto& m : *in_.over) lines += m.key.size();
+    return lines ? h + (fm.height() + 2) * double(lines) + 14 : h;
+}
+
+// the chosen void over the others, the rest faded, and its number: in its emptiest place, above or below it where it is small
 void MapCanvas::draw_void_mark(QPainter& p, const QRectF& t) {
-    if (!void_mark_ || !in_.voids || no_mark_) return;
+    if (!in_.voids) return;
     const QRectF f = ofull(t);
     const double s = f.width() / ow();
-    auto at = [&](double x, double y) { return QPointF(f.left() + x * s, f.top() + y * s); };
+    QTransform to;
+    to.translate(f.left(), f.top());
+    to.scale(s, s);
+    if (void_mark_ && !void_mark_->over.shapes.empty()) paint_void_shapes(p, void_mark_->over, {to, t, 1, true});
+    if (!in_.voids->keys.empty()) paint_void_keys(p, *in_.voids, t, to, keys_height());
+    if (!void_mark_ || no_mark_) return;
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
     QFont font = p.font();
@@ -106,45 +121,28 @@ void MapCanvas::draw_void_mark(QPainter& p, const QRectF& t) {
     if (font.pointSizeF() > 0) font.setPointSizeF(font.pointSizeF() * 1.25);
     const QFontMetricsF fm(font);
     const double tw = fm.horizontalAdvance(void_mark_->text), th = fm.capHeight();
-    // (dark where the others are, and still the thickest)
-    const bool dark = std::any_of(in_.voids->outlines.begin(), in_.voids->outlines.end(), [](const auto& o) { return o.dark; });
-    const QColor edge = dark ? QColor(255, 255, 255, 210) : QColor(0, 0, 0, 190), ink = dark ? Qt::black : Qt::white;
-    const double thick = dark ? 4.6 : 3.4;
     auto number = [&](QPointF c) {
         const double dx = tw / 2 + 5, dy = th / 2 + 5;
         c.setX(std::clamp(c.x(), t.left() + dx, std::max(t.left() + dx, t.right() - dx)));
         c.setY(std::clamp(c.y(), t.top() + dy, std::max(t.top() + dy, t.bottom() - dy)));
         QPainterPath path;
         path.addText(c.x() - tw / 2, c.y() + th / 2, font, void_mark_->text);
-        p.strokePath(path, QPen(edge, 3.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p.fillPath(path, ink);
+        p.strokePath(path, QPen(QColor(0, 0, 0, 190), 3.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.fillPath(path, Qt::white);
     };
-    const bool solid = std::any_of(void_mark_->outlines.begin(), void_mark_->outlines.end(), [](const auto& o) { return !o.dashed; });
-    for (const auto& o : void_mark_->outlines) {
-        const Qt::PenStyle st = o.dashed ? look::kScreenDash : Qt::SolidLine;
-        const QPointF c = at(o.x, o.y);
-        p.save();
-        p.translate(c);
-        p.rotate(o.angle);
-        p.setBrush(Qt::NoBrush);
-        for (const QPen& pen : {QPen(edge, o.dashed ? 3.6 : thick + 2, st), QPen(ink, o.dashed ? 2.0 : thick, st)}) {
-            p.setPen(pen);
-            p.drawEllipse(QPointF(0, 0), o.rx * s, o.ry * s);
-        }
-        p.restore();
-        if (o.dashed && solid) continue;                     // (its number stands in the other outline)
-        const double a = o.angle * M_PI / 180.0, rx = o.rx * s, ry = o.ry * s;
-        const double hx = std::hypot(rx * std::cos(a), ry * std::sin(a)), hy = std::hypot(rx * std::sin(a), ry * std::cos(a));
-        if (!QRectF(c.x() - hx, c.y() - hy, 2 * hx, 2 * hy).intersects(t)) continue;
-        const bool small = std::min(rx, ry) < std::max(tw, 2 * th);
-        const bool dot = std::any_of(void_mark_->marks.begin(), void_mark_->marks.end(),
-                                     [&](const auto& m) { return QLineF(at(m.x, m.y), c).length() < th + 6; });
-        const double beside = hy + th / 2 + 6, room = c.y() - beside - th / 2 - 5 - t.top();
-        number(small ? QPointF(c.x(), c.y() + (room < 0 ? beside : -beside)) : dot ? QPointF(c.x(), c.y() - th / 2 - 8) : c);
+    for (const VoidShape& o : void_mark_->over.shapes) {
+        const QRectF r = to.mapRect(o.area.boundingRect());
+        if (!r.intersects(t)) continue;
+        const QPointF c = to.map(o.middle);
+        const bool small = std::min(r.width(), r.height()) < 1.6 * std::max(tw, 2 * th);
+        const bool dot = std::any_of(void_mark_->over.marks.begin(), void_mark_->over.marks.end(),
+                                     [&](const auto& m) { return QLineF(to.map(QPointF(m.x, m.y)), c).length() < th + 6; });
+        const double beside = th / 2 + 6, room = r.top() - beside - th / 2 - 5 - t.top();
+        number(small ? QPointF(r.center().x(), room < 0 ? r.bottom() + beside : r.top() - beside) : dot ? QPointF(c.x(), c.y() - th / 2 - 8) : c);
     }
-    if (void_mark_->outlines.empty())
-        for (const auto& m : void_mark_->marks) {
-            const QPointF c = at(m.x, m.y);
+    if (void_mark_->over.shapes.empty())
+        for (const auto& m : void_mark_->over.marks) {
+            const QPointF c = to.map(QPointF(m.x, m.y));
             if (t.contains(c)) number(QPointF(c.x(), c.y() - th / 2 - 8));
         }
     p.restore();

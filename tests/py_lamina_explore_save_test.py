@@ -620,7 +620,7 @@ def t_voids_csv():
     res = json.loads(pr.stdout.strip().splitlines()[-1])
     first = int(np.nonzero(res["distinct"])[0][0])
     at = int(np.floor(np.asarray(res["centres_mpc"], float).reshape(-1, 3)[first][0] / (50.0 / 32))) % 32
-    d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": 3.2, "void_shape": "sphere"}},
+    d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": 3.2}},
               {"set": {"index": at}},
               {"save": {"path": str(out / "m.png")}}, {"save": {"path": str(out / "only.csv"), "how": "voids"}},
               {"dump": True}, dirs=(root.parent,))
@@ -633,16 +633,18 @@ def t_voids_csv():
     rows = list(csv.reader(io.StringIO(body)))
     cols = rows[0]
     assert cols[:5] == ["void", "x_mpc", "y_mpc", "z_mpc", "r_v_mpc"], cols
-    assert cols[-5:] == ["ell_a_mpc", "ell_b_mpc", "ell_c_mpc", "r_ell_mpc", "r_v_raw08_mpc"], cols
+    assert cols[-10:] == ["ell_a_mpc", "ell_b_mpc", "ell_c_mpc", "r_ell_mpc", "r_v_raw08_mpc", "r_shape_mpc", "r_basin_mpc", "wall_over_centre", "delta_3r", "c_over_a"], cols
     ov = d[-1]["voids"]["overlay"]
-    drawn = sorted({int(o[-1]) for kind in ("circles", "dashed", "ellipses") for o in ov[kind]}
-                   | {int(m[2]) for m in ov["marks"]})
+    drawn = sorted({s["void"] for s in ov["shapes"]} | {int(m[2]) for m in ov["marks"]})
     assert [int(r[0]) for r in rows[1:]] == drawn, ([r[0] for r in rows[1:]], drawn)
     cen = np.asarray(res["centres_mpc"], float).reshape(-1, 3)
     for r in rows[1:]:
         assert np.allclose([float(v) for v in r[1:4]], cen[int(r[0])], rtol=1e-5), (r, cen[int(r[0])])
         raw = res["raw08_mpc"][int(r[0])]
-        assert r[-1] == "" if raw is None else abs(float(r[-1]) / raw - 1) < 1e-5, (r[-1], raw)
+        at = cols.index("r_v_raw08_mpc")
+        assert r[at] == "" if raw is None else abs(float(r[at]) / raw - 1) < 1e-5, (r[at], raw)
+        shape, basin, wall, around, short = (float(v) for v in r[at + 1:])
+        assert 0 < shape < basin and wall > 1 and -1 < around and 0 < short <= 1, r
     return f"{len(rows) - 1} voids, columns {len(cols)}"
 
 

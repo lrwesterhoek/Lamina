@@ -22,6 +22,7 @@ import numpy as np
 from _answers import Answers
 from _app_golden import draw_figure, plain_env
 from _harness import REPO, Skip, check, setup, summary
+from _void_slices import Voids
 
 TMP = Path(setup("lamina_explore_marks_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -29,6 +30,7 @@ APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 answers = Answers("py_lamina_explore_marks_test", TMP)
 NP, N, BOX, H0 = 48, 96, 60.0, 0.6774            # particles and cells a side
+SIGMA = 10 * BOX / 512                           # Mpc: the voids' standard smoothing
 SIM = TMP / "data" / "Waves-Dark"
 ROOT, EARLY = (SIM / f"snapdir_{k:03d}" / "ps_output" for k in (1, 0))
 BARE, SMALL, SHAPES, FLAT = (TMP / "data" / d / "ps_output" for d in ("Bare", "Small", "Shapes", "Flat"))
@@ -333,55 +335,58 @@ def t_tides():
     assert abs(apart - BOX / 108) < 1e-6 and 36 ** 2 <= len(x) <= 39 ** 2, (apart, len(x), view)       # 36 over what is shown, always
     assert np.allclose(np.mod(x * 108 / BOX, 1), 0.5, atol=1e-5), "the bars' places move with the view"
     assert sum(last["marks"]["tides"]["lines"]) == len(x), last["marks"]["tides"]
-    light, dark = ([r[6:] for r in marks(name)[3]["panels"][0]["overlay"]["voids"]["rings"]] for name in ("tides0", "dark"))
-    assert light and all(r == [2, True] for r in light), light                               # the voids dark on a light map, wider
-    assert dark and not any(dark), dark                                                     # and white on a dark one
+    light, dark = ({v["light"] for v in marks(name)[3]["panels"][0]["overlay"]["voids"]["shapes"]} for name in ("tides0", "dark"))
+    assert (light, dark) == ({True}, {False}), (light, dark)                                # dark on a light map, white on a dark one
 
 
-def largest(root):
-    """The spheres of lamina's distinct voids out to where the mean density inside is a fifth of the cosmic one, the largest first,
-    each 0.8 times their two radii or more from those before it: rows, radii, centres."""
-    c = json.loads(lamina("voids", f"{root}.a_den", "--json", "--cache-dir", TMP / "voids").splitlines()[-1])
-    r = np.array([np.nan if x is None else x for x in c["raw08_mpc"]], float)
-    x, rows = np.array(c["centres_mpc"]), []
-    for k in np.argsort(-np.nan_to_num(r), kind="stable"):
-        d = np.abs(x[rows] - x[k])
-        if r[k] > 0 and c["distinct"][k] and (np.linalg.norm(np.minimum(d, BOX - d), axis=-1) >= 0.8 * (r[k] + r[rows])).all():
-            rows.append(int(k))
-    return rows, r, x
+def own_voids(root):
+    """The voids of an output as the app has them, and which of them stand apart (lamina's), with the radii of their own shapes."""
+    v = Voids(LAMINA, root, SIGMA, TMP / "voids" / "cache")
+    v.own()
+    apart = json.loads(v.path.read_text().strip().splitlines()[-1])["distinct"]
+    return v, {k: v.radius[k] for k in range(len(apart)) if apart[k] and np.isfinite(v.radius[k])}
+
+
+def least_size(radii, most):
+    """The preset's smallest void: 'most', or so small that a slice cuts 14 (a void of radius r is cut by 2 r / BOX of them)."""
+    slices, least = 0, most
+    for x in sorted(radii, reverse=True):
+        if slices >= 14:
+            break
+        slices, least = slices + 2 * x / BOX, np.floor(2 * x) / 2
+    return min(least, most)
 
 
 def t_void_sizes():
-    """The preset's voids: the largest spheres of delta = -0.8 that hardly overlap, as large as lets a slice cut six (the same matter
-    at half the size, eight times over: smaller ones); a radius typed stays; those of the ellipsoids where most are not so empty."""
+    """The preset's voids: the large ones in their own shapes, out to so small that a slice cuts 14 (the same matter at half the
+    size, eight times over: smaller ones); a radius typed stays; shown early on too."""
     d = dumps(steps({"set": {"map_preset": "tides"}}, {"dump": True}, {"set": {"axis": 2, "index": 70}}, {"dump": True}, {"select": str(SMALL)}, {"dump": True},
                     {"set": {"void_rmin": 3.0}}, {"dump": True}, {"set": {"void_rmin": 5.0}}, {"select": str(ROOT)}, {"dump": True}, {"select": str(EARLY)}, {"dump": True}))
     assert all(x["presets"]["on"] == "tides" and row(x, "tides")["smoothing"] == 2.3 for x in d), [x["presets"]["on"] for x in d]
     first, other, small, few, typed, early = [x["voids"] for x in d]
     assert not any(v["overlay"]["ellipses"] for v in (first, other, small, few, typed, early)), "ellipsoids"
-    cut = []
-    for (v, root), at in zip(((first, ROOT), (other, ROOT), (small, SMALL), (typed, ROOT)), (d[0], d[1], d[2], d[4])):
-        (rows, r, x), axis, index = largest(root), at["map"]["axis"], at["map"]["index"]
-        assert set(v["rows"]) <= set(rows) and len(v["rows"]) == sum(r[k] >= min(r[j] for j in v["rows"]) - 1e-9 for k in rows), (v["rows"], rows)
-        if v is not typed:
-            across = 2 * r[v["rows"]].sum() / BOX
-            assert 6 <= across < 9 or v is not small and len(v["rows"]) == len(rows), across     # (the slices' mean number of them)
-        off = np.abs(x[:, axis] - (index + 0.5) * BOX / N)
-        want = {k: np.sqrt(r[k] ** 2 - h ** 2) * N / BOX for k in v["rows"] if (h := min(off[k], BOX - off[k])) < r[k]}
-        got = {c[4]: c[2] for c in v["overlay"]["circles"]}
-        assert got.keys() <= want.keys() and all(abs(got[k] - want[k]) < 1e-3 for k in got) and all(want[k] < 2 for k in want.keys() - got.keys()), (got, want)
-        cut.append(len(got))
-    for v, root, least in ((few, SMALL, 3), (typed, ROOT, 5)):
-        rows, r, _ = largest(root)
-        assert set(v["rows"]) == {k for k in rows if r[k] >= least} != set(rows), (least, len(v["rows"]), len(rows))
-    assert early["rows"] and early["overlay"]["circles"], early["note"]
-    assert [v["shape"] for v in (first, small, early)] == ["largest spheres of δ = −0.8"] * 2 + ["largest spheres of R_ell"], (first["shape"], early["shape"])
-    # a click on one: the radius of its circle in the line under the map and in its details
-    (cx, cy, _, _, k), r = max(first["overlay"]["circles"], key=lambda c: c[2]), largest(ROOT)[1]
-    d = dumps(steps({"set": {"map_preset": "tides"}}, {"click": [cx, cy]}, {"dump": True}))[0]
-    assert d["void_chosen"]["line"].startswith(f"<b>void {k}</b> · δ = −0.8 radius {r[k]:.2f} Mpc"), d["void_chosen"]
-    assert f"{r[k]:.2f} Mpc (δ = −0.8, unsmoothed density)" in d["voids"]["info"], d["voids"]["info"]
-    return f"{len(first['rows'])} and {len(small['rows'])} voids, {cut} on the slices"
+    here = {root: own_voids(root) for root in (ROOT, SMALL)}
+    sizes = {root: least_size(radii.values(), round(2.5 * 2.3)) for root, (_, radii) in here.items()}
+    seen = []
+    for (v, root, least), at in zip(((first, ROOT, 0), (other, ROOT, 0), (small, SMALL, 0), (few, SMALL, 3), (typed, ROOT, 5)), d):
+        voids, radii = here[root]
+        least = least or sizes[root]
+        assert set(v["rows"]) == {k for k, x in radii.items() if x >= least} and v["shape"] == "own shapes", (least, len(v["rows"]), v["shape"])
+        plane, = voids.own([{"axis": at["map"]["axis"], "position": (at["map"]["index"] + 0.5) * BOX / N, "n": 512}])
+        areas = {k: x for k, x in plane["areas"].items() if k in v["rows"]}
+        got = {x["void"] for x in v["overlay"]["shapes"]}
+        assert got <= areas.keys() and all(x < 3 for k, x in areas.items() if k not in got), (got, areas)
+        seen.append(len(got))
+    assert min(seen) > 3, seen
+    assert early["rows"] and early["overlay"]["shapes"] and early["shape"] == "own shapes", early["note"]
+    # a click on one: the radius of its shape in the line under the map and in its details
+    v, radii = here[ROOT]
+    k = max((x["void"] for x in first["overlay"]["shapes"]), key=radii.get)
+    rest, c = AXES[d[0]["map"]["axis"]], v.centres[k]
+    d = dumps(steps({"set": {"map_preset": "tides"}}, {"click": [c[rest[0]] * N / BOX, N - c[rest[1]] * N / BOX]}, {"dump": True}))[0]
+    assert d["void_chosen"]["line"].startswith(f"<b>void {k}</b>") and f"{radii[k]:.2f} Mpc" in d["void_chosen"]["line"], (d["void_chosen"], radii[k])
+    assert f"{radii[k]:.2f} Mpc" in d["voids"]["info"], d["voids"]["info"]
+    return f"{len(first['rows'])} and {len(small['rows'])} voids, {seen} on the slices"
 
 
 def t_which_way():
@@ -436,9 +441,9 @@ def t_presets_and_state():
               {"dump": True}, {"set": {"map_preset": ""}}, {"dump": True}, {"set": {"map_preset": "tides"}}, {"set": {"tides_smooth": 5.0}},
               {"dump": True}, {"state": True}, {"set": {"tides": False}}, {"dump": True})
     was, one, two, none, mine, ended = dumps(d)
-    assert look(one) == ("gray_r", True, 0, False, True, False) and look(two) == ("gray_r", True, 0, True, False, True), (look(one), look(two))
+    assert look(one) == ("gray_r", True, 0, False, True, False) and look(two) == ("gray_r", True, 1.17, True, False, True), (look(one), look(two))
     assert look(none) == look(was) and none["mark_layers"] == 0 and none["presets"]["on"] is None, (look(none), look(was))
-    assert ended["presets"]["on"] is None and ended["mark_layers"] == 0 and look(ended) == ("gray_r", True, 0, True, False, False), look(ended)
+    assert ended["presets"]["on"] is None and ended["mark_layers"] == 0 and look(ended) == ("gray_r", True, 1.17, True, False, False), look(ended)
     assert mine["presets"]["on"] == "tides" and row(mine, "tides")["smoothing"] == 5.0, row(mine, "tides")
     state = next(x["state"] for x in d if "state" in x)
     assert state["marks"] == {"skeleton": {"on": False, "smoothing": None}, "tides": {"on": True, "smoothing": 5.0}}, state["marks"]
@@ -451,7 +456,7 @@ def t_presets_and_state():
     assert was["map"]["compared"] and not on["map"]["compared"] and on["mark_layers"] == 1, (on["presets"]["on"], on["mark_layers"])
     assert none["map"]["compared"] and none["mark_layers"] == 0, none["map"]["compared"]
     d = dumps(steps({"set": {"compare": str(EARLY)}}, {"set": {"map_preset": "tides"}}, {"dump": True}))[-1]
-    assert not d["map"]["compared"] and d["mark_layers"] == 1 and d["voids"]["overlay"]["circles"], (d["mark_layers"], d["voids"])
+    assert not d["map"]["compared"] and d["mark_layers"] == 1 and d["voids"]["overlay"]["shapes"], (d["mark_layers"], d["voids"])
 
 
 def t_lost_meanwhile():

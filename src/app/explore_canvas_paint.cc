@@ -15,11 +15,24 @@
 #include <QPolygonF>
 #include <QSizeF>
 
+#include "explore_void_draw.h"
 #include "overlay_style.h"
 
 namespace lamina::app {
 
+namespace {
+QTransform laid(const QRectF& f, double s) {
+    QTransform to;
+    to.translate(f.left(), f.top());
+    to.scale(s, s);
+    return to;
+}
+}  // namespace
+
+void paint_under_lines(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRectF& f, double s) { paint_void_tints(p, voids, {laid(f, s), t, 1, true}); }
+
 void paint_voids(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRectF& f, double s) {
+    paint_void_edges(p, voids, {laid(f, s), t, 1, true});
     auto at = [&](double x, double y) { return QPointF(f.left() + x * s, f.top() + y * s); };
     auto off = [&](const QPointF& c, double r) {
         return c.x() + r < t.left() || c.x() - r > t.right() || c.y() + r < t.top() || c.y() - r > t.bottom();
@@ -28,29 +41,11 @@ void paint_voids(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRe
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setBrush(Qt::NoBrush);
     const QColor edge(0, 0, 0, 170), amber = look::amber();
-    auto ring = [&](const VoidLayer::Ring& o, const std::array<QPen, 2>& pens) {
-        p.save();
-        p.translate(at(o.x, o.y));
-        if (o.angle != 0) p.rotate(o.angle);
-        for (const QPen& pen : pens) {
-            p.setPen(pen);
-            p.drawEllipse(QPointF(0, 0), o.rx * s, o.ry * s);
-        }
-        p.restore();
-    };
-    // a grid panel's outline stays inside its tile
+    // a grid panel's stays inside its tile
     auto clip = [&](const QRectF& c) {
         if (!c.isNull()) p.setClipRect(QRectF(at(c.left(), c.top()), QSizeF(c.width() * s, c.height() * s)),
                                        Qt::IntersectClip);
     };
-    for (const auto& o : voids.outlines) {
-        if (off(at(o.x, o.y), std::max(o.rx, o.ry) * s + 4)) continue;
-        const Qt::PenStyle st = o.dashed ? look::kScreenDash : Qt::SolidLine;
-        p.save();
-        clip(o.clip);
-        ring(o, {QPen(o.dark ? QColor(255, 255, 255, 170) : edge, 1.4 + 1.2 * o.width, st), QPen(QColor(o.dark ? Qt::black : Qt::white), 1.2 * o.width, st)});
-        p.restore();
-    }
     for (const auto& m : voids.marks) {
         const QPointF c = at(m.x, m.y);
         if (off(c, 8)) continue;
@@ -67,7 +62,11 @@ void paint_voids(QPainter& p, const VoidLayer& voids, const QRectF& t, const QRe
     }
     p.setBrush(Qt::NoBrush);
     for (const auto& o : voids.regions)
-        if (!off(at(o.x, o.y), std::max(o.rx, o.ry) * s + 4)) ring(o, {QPen(edge, 2.4, look::kScreenDots), QPen(amber, 1.2, look::kScreenDots)});
+        if (!off(at(o.x, o.y), std::max(o.rx, o.ry) * s + 4))
+            for (const QPen& pen : {QPen(edge, 2.4, look::kScreenDots), QPen(amber, 1.2, look::kScreenDots)}) {
+                p.setPen(pen);
+                p.drawEllipse(at(o.x, o.y), o.rx * s, o.ry * s);
+            }
     for (const auto& m : voids.points) {
         const QPointF c = at(m.x, m.y);
         if (off(c, 8)) continue;

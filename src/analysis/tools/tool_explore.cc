@@ -36,6 +36,8 @@
 #include "../voids/critical.h"
 #include "../explore/explore_voids.h"
 #include "../explore/explore_view.h"
+#include "../explore/void_shapes.h"
+#include "../voids/void_tables.h"
 #include "tools.h"
 #include "../base/util.h"
 #include "../explore/vector_field.h"
@@ -1074,13 +1076,6 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
     }
 }
 
-json::array circles_json(const std::vector<ex::Circle>& v, bool mpc = false) {   // mpc: (u, v, r, k)
-    json::array a;
-    for (const auto& c : v)
-        a.push_back(mpc ? json::array{num_out(c.x), num_out(c.y), num_out(c.rx), c.k}
-                        : json::array{num_out(c.x), num_out(c.y), num_out(c.rx), num_out(c.ry), c.k});
-    return a;
-}
 json::array ellipses_json(const std::vector<ex::Ellipse>& v) {
     json::array a;
     for (const auto& e : v)
@@ -1092,22 +1087,57 @@ json::array marks_json(const std::vector<ex::Mark>& v) {
     for (const auto& m : v) a.push_back(json::array{num_out(m.x), num_out(m.y), m.k, m.own});
     return a;
 }
-json::object overlay_json(const ex::Overlay& o, bool mpc = false) {
-    return json::object{{"circles", circles_json(o.circles, mpc)},
-                        {"dashed", circles_json(o.dashed, mpc)},
-                        {"ellipses", ellipses_json(o.ellipses)},
-                        {"marks", marks_json(o.marks)}};
+
+ex::VoidCatalogue catalogue_of(const std::string& path) {
+    std::string text = read_text(path);
+    const size_t nl = text.find_last_not_of("\n");          // the last line: the JSON
+    text = text.substr(0, nl == std::string::npos ? 0 : nl + 1);
+    text = text.substr(text.rfind('\n') == std::string::npos ? 0 : text.rfind('\n') + 1);
+    return ex::read_catalogue(parse_json(text).as_object());
+}
+
+// the voids of a 'lamina void-tree' table in their own shapes (void_shapes.h), those of a catalogue where one is given: what they are,
+// and which of them each pixel of these planes is in (-1: none)
+json::value shapes_one(const json::object& r, const std::string& table) {
+    namespace sh = ex::shapes;
+    const auto tree = ex::tables::read_tree(table);
+    const json::value* path = r.if_contains("catalogue");
+    const auto s = path && path->is_string() ? sh::shapes(catalogue_of(std::string(path->as_string())), tree) : sh::shapes(tree, {0, 0, 0});
+    if (!s) return json::object{{"error", "no voids"}};
+    json::array of, planes;
+    for (const int32_t v : s->of) of.push_back(v);
+    if (const json::value* pv = r.if_contains("planes"); pv && pv->is_array())
+        for (const auto& one : pv->as_array()) {
+            const json::object& q = one.as_object();
+            const int axis = int(num_in(q.at("axis")));
+            const int64_t n = int64_t(num_in(q.at("n")));
+            const bool wall = q.contains("wall") && q.at("wall").as_bool();
+            const std::array<double, 2> lo{0, 0}, hi{s->box, s->box};
+            std::vector<double> in(size_t(n * n), -1);
+            json::array low;
+            int64_t twice = 0;
+            for (const auto& p : sh::cut(*s, wall ? sh::Edge::wall : sh::Edge::half, std::vector<bool>(s->size(), true), axis, num_in(q.at("position")),
+                                         ex::rest_axes(axis), lo, hi, double(n), double(n))) {
+                low.push_back(json::array{p.k, num_out(p.low[0]), num_out(p.low[1]), num_out(p.area)});
+                for (int64_t y = 0; y < n; y++)
+                    for (int64_t x = 0; x < n; x++)
+                        if (sh::inside(p, double(x) + 0.5, double(y) + 0.5)) twice += in[size_t(y * n + x)] >= 0, in[size_t(y * n + x)] = double(p.k);
+            }
+            planes.push_back(json::object{{"in", nums_out(in)}, {"twice", twice}, {"pieces", low}});
+        }
+    return json::object{{"of", of}, {"level", nums_out(s->level)}, {"radius", nums_out(s->radius)}, {"whole", nums_out(s->whole)},
+                        {"wall", nums_out(s->wall)}, {"around", nums_out(s->around)}, {"round", nums_out(s->round)}, {"planes", planes}};
 }
 
 json::value voids_one(const json::object& r) {
     try {
+        if (const json::value* t = r.if_contains("table"); t && t->is_string()) return shapes_one(r, std::string(t->as_string()));
         const json::value* path = r.if_contains("catalogue");
         if (!path || !path->is_string()) return json::object{{"error", "no catalogue"}};
-        std::string text = read_text(std::string(path->as_string()));
-        const size_t nl = text.find_last_not_of("\n");      // the last line: the JSON
-        text = text.substr(0, nl == std::string::npos ? 0 : nl + 1);
-        text = text.substr(text.rfind('\n') == std::string::npos ? 0 : text.rfind('\n') + 1);
-        const ex::VoidCatalogue c = ex::read_catalogue(parse_json(text).as_object());
+        ex::VoidCatalogue c = catalogue_of(std::string(path->as_string()));
+        const auto times = nums_in(r.if_contains("times"));         // (each ellipsoid that many times as large)
+        for (size_t k = 0; k < std::min(times.size(), c.size()); k++)
+            for (double& x : c.drawn.M[k]) x *= times[k];
         json::array semi, ok, rr, shown_ell, shown, info_s, info_l, ell;
         for (size_t i = 0; i < c.size(); i++) {
             semi.push_back(nums_out(std::vector<double>(c.drawn.semi[i].begin(), c.drawn.semi[i].end())));
@@ -1127,42 +1157,30 @@ json::value voids_one(const json::object& r) {
                     const json::value* v = s.if_contains(k);
                     return v && !v->is_null() ? num_in(*v) : d;
                 };
-                auto text_of = [&](const char* k, const char* d) {
-                    const json::value* v = s.if_contains(k);
-                    return v && v->is_string() ? std::string(v->as_string()) : std::string(d);
-                };
                 const int axis = int(get("axis", 2));
                 const auto lo = nums_in(s.if_contains("lo")), hi = nums_in(s.if_contains("hi"));
                 const std::array<double, 2> lo2{lo.at(0), lo.at(1)}, hi2{hi.at(0), hi.at(1)};
                 const auto rest = ex::rest_axes(axis);
                 const double pos = get("position", 0), n0 = get("n0", 100), n1 = get("n1", 100), half = get("half", 0.5);
-                const std::string shape = text_of("shape", "ellipsoid");
-                const std::string radius = text_of("radius", shape == "ellipsoid" ? "_r_ell" : "_r_v");
-                const auto rows = ex::void_rows(c, radius, get("rmin", 0), get("rmax", 0));
-                const json::value* dv = s.if_contains("dashed");
-                const ex::VoidSet set = ex::void_set(c, rows, shape, dv && dv->is_bool() && dv->as_bool());
-                const ex::Overlay ov = ex::void_overlay(&set, axis, pos, rest, lo2, hi2, n0, n1, half, set.periodic);
-                const ex::Overlay om = ex::void_overlay_mpc(&set, axis, pos, rest, lo2, hi2, half, set.periodic);
+                const auto rows = ex::void_rows(c.shown_ell, c.drawn.r, get("rmin", 0), get("rmax", 0));
+                const ex::Overlay ov = ex::void_overlay(ex::void_set(c, rows), axis, pos, rest, lo2, hi2, n0, n1, half, c.periodic);
                 json::array rows_j, picks;
                 for (int64_t k : rows) rows_j.push_back(k);
                 if (const json::value* pv = s.if_contains("picks"); pv && pv->is_array())
                     for (const auto& p : pv->as_array()) {
                         const auto xy = nums_in(&p);
-                        std::vector<ex::Circle> outl = ov.circles;
-                        outl.insert(outl.end(), ov.dashed.begin(), ov.dashed.end());
-                        const auto k = ex::outline_pick(xy.at(0), xy.at(1), outl, ov.ellipses, ov.marks, 3.0);
-                        const auto k2 = ex::void_at(ov.circles, xy.at(0), xy.at(1));
-                        picks.push_back(json::array{k ? json::value(*k) : json::value(nullptr),
-                                                    k2 ? json::value(*k2) : json::value(nullptr)});
+                        const auto k = ex::outline_pick(xy.at(0), xy.at(1), ov.ellipses, ov.marks, 3.0);
+                        picks.push_back(k ? json::value(*k) : json::value(nullptr));
                     }
                 json::value extrema = nullptr;
-                if (auto e = ex::extrema_items(c, text_of("field", ""), axis, pos, rest, lo2, hi2, n0, n1, half,
-                                               set.periodic))
-                    extrema = json::object{{"regions", circles_json(e->regions)}, {"points", marks_json(e->points)}};
-                json::array reach;
-                for (const auto& v : set.reach) reach.push_back(nums_out(std::vector<double>(v.begin(), v.end())));
-                slices.push_back(json::object{{"rows", rows_j}, {"overlay", overlay_json(ov)}, {"mpc", overlay_json(om, true)},
-                                              {"picks", picks}, {"extrema", extrema}, {"reach", reach}});
+                const json::value* field = s.if_contains("field");
+                if (auto e = ex::extrema_items(c, field && field->is_string() ? std::string(field->as_string()) : "", axis, pos, rest, lo2, hi2, n0, n1, half, c.periodic)) {
+                    json::array regions;
+                    for (const auto& r : e->regions) regions.push_back(json::array{num_out(r.x), num_out(r.y), num_out(r.rx), num_out(r.ry), r.k});
+                    extrema = json::object{{"regions", regions}, {"points", marks_json(e->points)}};
+                }
+                slices.push_back(json::object{{"rows", rows_j}, {"ellipses", ellipses_json(ov.ellipses)}, {"marks", marks_json(ov.marks)},
+                                              {"picks", picks}, {"extrema", extrema}});
             }
         json::array scale;
         if (const json::value* sv = r.if_contains("scale"); sv && sv->is_array())

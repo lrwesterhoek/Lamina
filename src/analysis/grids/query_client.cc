@@ -318,7 +318,7 @@ void QueryServer::ask(const std::vector<double>& pts) {
     asked_ = n;
 }
 
-PointFields QueryServer::answer() {
+PointFields QueryServer::answer(bool places) {
     const int d = dim;
     const uint64_t n = std::exchange(asked_, 0);
     PointFields out;
@@ -348,6 +348,10 @@ PointFields QueryServer::answer() {
     arr(out.velocity, uint64_t(d) * n);
     arr(out.dispersion, nd * n);
     arr(out.streams, n);
+    const auto pass = [&](uint64_t bytes) {
+        std::vector<char> gone(size_t(std::min<uint64_t>(bytes, kChunk * 8)));
+        for (uint64_t c; bytes; bytes -= c) read_or_fail(gone.data(), size_t(c = std::min<uint64_t>(bytes, gone.size())), "closed its output mid-reply");
+    };
     const uint32_t f = flags;
     if (f & F_CAUSTIC) arr(out.caustic, n), out.has_caustic = true;
     if (f & F_DEN_GRAD) arr(out.density_gradient, uint64_t(d) * n), out.has_density_gradient = true;
@@ -355,15 +359,19 @@ PointFields QueryServer::answer() {
     if (f & F_PER_STREAM) {
         out.per_stream = true;
         arr(out.offsets, n + 1);
-        std::vector<double> rec;
-        arr(rec, uint64_t(1 + d) * R);
         out.stream_density.resize(size_t(R));
         out.stream_velocity.resize(size_t(R * uint64_t(d)));
-        for (uint64_t r = 0; r < R; r++) {
-            out.stream_density[size_t(r)] = rec[size_t(r * uint64_t(1 + d))];
-            for (int c = 0; c < d; c++) out.stream_velocity[size_t(r * uint64_t(d) + uint64_t(c))] = rec[size_t(r * uint64_t(1 + d) + 1 + uint64_t(c))];
+        std::vector<double> rec;                 // (a part at a time: they can be gigabytes)
+        for (uint64_t r0 = 0; r0 < R; r0 += kChunk) {
+            const uint64_t m = std::min(kChunk, R - r0);
+            arr(rec, uint64_t(1 + d) * m);
+            for (uint64_t r = 0; r < m; r++) {
+                out.stream_density[size_t(r0 + r)] = rec[size_t(r * uint64_t(1 + d))];
+                for (int c = 0; c < d; c++) out.stream_velocity[size_t((r0 + r) * uint64_t(d) + uint64_t(c))] = rec[size_t(r * uint64_t(1 + d) + 1 + uint64_t(c))];
+            }
         }
-        if (f & F_IDS) arr(out.stream_ids, uint64_t(d + 1) * R), out.has_ids = true;
+        if ((f & F_IDS) && places) arr(out.stream_ids, uint64_t(d + 1) * R), out.has_ids = true;
+        else if (f & F_IDS) pass(sizeof(out.stream_ids[0]) * uint64_t(d + 1) * R);
         if (f & F_DEN_GRAD) arr(out.stream_density_gradient, uint64_t(d) * R);
     }
     if (f & F_SCALAR) {
@@ -372,7 +380,8 @@ PointFields QueryServer::answer() {
         arr(out.scalar, uint64_t(n_scalar) * n);
         if (f & F_PER_STREAM) arr(out.stream_scalar, uint64_t(n_scalar) * R);
     }
-    if (f & F_LAGRANGIAN) arr(out.stream_lagrangian, uint64_t(d) * R), out.has_lagrangian = true;
+    if ((f & F_LAGRANGIAN) && places) arr(out.stream_lagrangian, uint64_t(d) * R), out.has_lagrangian = true;
+    else if (f & F_LAGRANGIAN) pass(8 * uint64_t(d) * R);
     if (scale_factor != 1.0) {
         const double s = std::sqrt(scale_factor);
         for (double& v : out.velocity) v *= s;

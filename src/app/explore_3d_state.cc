@@ -31,6 +31,7 @@
 #include "explore_3d_make.h"
 #include "explore_3d_shells.h"
 #include "explore_tab.h"
+#include "explore_void_draw.h"
 #include "text.h"
 #include "view3d_draw.h"
 #include "view3d_ui.h"
@@ -202,8 +203,8 @@ json::object View3DPanel::dump() const {
     const auto& cam = v3_->cam;
     d["camera"] = json::object{{"target", json::array{cam.target[0], cam.target[1], cam.target[2]}}, {"scale", cam.scale},
                                {"yaw", cam.yaw}, {"pitch", cam.pitch}};
-    if (const auto vs = voids ? voids() : std::nullopt; close_ && vs && size_t(close_->row) < vs->cat->size()) {
-        const auto& x = vs->cat->centres[size_t(close_->row)];
+    if (const auto vs = voids ? voids() : std::nullopt; close_ && vs && size_t(close_->row) < vs->look->cat->size()) {
+        const auto& x = vs->look->cat->centres[size_t(close_->row)];
         d["close_void"] = json::array{close_->row, x[0], x[1], x[2]};         // (where the voids shown now have that row)
     }
     json::array list;

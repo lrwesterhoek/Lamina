@@ -122,25 +122,49 @@ The presets:
 - **Expanding and collapsing**: the velocity divergence, red where the matter spreads and blue where it closes in, as bright
   as the matter is dense.
 - **Density and streams**: one colour for each stream count, as bright as the matter is dense.
-- **Flow out of voids**: streamlines inside the largest voids of the slice, each in that void's own rest frame. The circles
-  have the δ = −0.8 radius. *Void*, or a click on a circle, goes to one void, with the streamlines around it too.
-- **Tides around voids**: the density in greys with the largest voids, as circles, and the axes of tidal compression. The
-  tides are smoothed twice as much as the voids. Both come from the same density, so part of the agreement is built in.
+- **Voids**, **Basins of voids**, **Depth**, **Surroundings** and **Expansion of voids**: the density smoothed as the
+  voids were found in it, in greys, with its contour lines and the voids in their own shapes, in one colour or shaded by
+  what the preset is named after. *Expansion of voids* has the arrows of that name too.
+- **Flow out of voids**: streamlines inside the largest voids of the slice, each in that void's own rest frame.
+- **Tides around voids**: the same density with the largest voids and the axes of tidal compression. The tides are smoothed
+  twice as much as the voids. Both come from the same density, so part of the agreement is built in.
+
+*Void* under the preset, or a click on the map, goes to one void: it stands out, the others step back. With *Flow out of
+voids* the streamlines around it are drawn too. *Whole slice* shows them all again.
 
 ### Overlays
 
 **Voids** are the minima of the density at the voids' own smoothing. Click one for its details. Under the map, *Go to its
 centre* shows the slice through it and *Close up* also magnifies the map around it.
 
+*Voids* chooses how they are drawn:
+
+- **Own shapes**: the basin around each centre, out to where the smoothed contrast is half its centre's. A shallow basin
+  that is no void of its own counts to the void behind its lowest wall.
+- **Whole basins**: the same from wall to wall.
+- **Ellipsoids**: the axis ratios come from the curvature of the density at the minimum, the volume is that of the own
+  shape.
+
+*Void arrows* draws the axes of the ellipsoid (*shape*), whose lengths go as 1/√λ of that curvature, or how the void's
+matter moves along the axes of its mean velocity gradient, seen from the void (*expansion*): outwards where it empties,
+inwards where it is squeezed. *Void shading* colours the voids by their depth, their size, the density of their lowest
+wall over that of the centre, the mean contrast within three radii (*surroundings*), the shortest axis over the longest
+(*roundness*) or the mean velocity divergence (*expansion*).
+
+The voids follow the contours of the density they were found in; *Show the smoothed density* puts it on the map.
+
+A void's details, and the tables, have these sizes:
+
+- **R** is the radius of the sphere with the volume of its own shape.
 - **R_v** is the first radius where the mean density on a sphere around the minimum is back at the cosmic mean.
-- **The δ = −0.8 radius** is where the mean density inside the sphere rises through a fifth of the cosmic mean: the
-  unsmoothed density for the circles, a void's details also give it for the smoothed one. *Largest spheres of δ = −0.8*
-  leaves out a void that lies for a good part in a larger one. Early on, while most voids are not that empty, R_ell takes its
-  place.
-- **The ellipsoid** has its shape from the curvature of the density at the minimum. It ends where a curve of that shape
-  has risen to half the minimum's depth. **R_ell** is the radius of the sphere with its volume.
-- **R_eff** is R_ell in the void catalogue, which has it only for ellipsoids that the grid resolves and that are not too long.
-- **Dotted circles** on a map of the streams: the largest ball in each single-stream region.
+- **The δ = −0.8 radius** is where the mean density inside the sphere, unsmoothed or smoothed, rises through a fifth of the
+  cosmic mean.
+- **R_ell** is the radius of the sphere with the volume of the fitted ellipsoid, which ends where a curve of its shape has
+  risen to half the minimum's depth.
+- **R_eff** is R_ell in the void catalogue, which has it only for ellipsoids that the grid resolves and that are not too
+  long.
+
+**Dotted circles** on a map of the streams are the largest ball in each single-stream region.
 
 **Critical points** are the minima, saddles and maxima of the smoothed field.
 
@@ -184,21 +208,27 @@ read, the grid shows the ones that are there, and in place of the others their l
 The presets fill the grid with one page:
 
 - **Void through time**: the density around one void at redshifts spread over its run, each panel centred on where the
-  void is then.
-  The thin line encloses two streams or more. After it is *merged* or *collapsed*, the panel follows the void's own matter.
+  void is then, smoothed alike, with the void's own shape there. After it is *merged* or *collapsed*, the panel follows the
+  void's own matter.
 - **One void, six fields**: density, stream count, velocity in the void's own rest frame, divergence, shear and vorticity.
   At one redshift the colours mean the same for every void; only those of the velocity grow with its radius. Those of the
   divergence end at that of a void without matter.
+- **One void from three sides**: cut across x, y and z, in the smoothed density and under it in the full one.
+- **Largest voids**: each about its own centre, on one scale and in the same colours.
+- **Voids at four smoothings**: the slice smoothed as much as the voids, and 1.5, 2 and 3 times as much, each with the voids
+  found in it.
+- **Smoothed and full density**: the density the voids were found in beside the full one, of the slice or of one void.
 - **Cosmic web definitions**: the density beside its voids, walls, filaments and nodes by three definitions. The *caustic
-  class* counts the axes along which the matter there has collapsed, the *fold class* those along which it has crossed other
-  matter, and the *NEXUS+ class* goes by the shape of the density, so by its smoothing lengths and thresholds
-  ([more](running.md#node-filament-wall-or-void-from-the-density-nexus)). Each title gives the share of the box that is void.
+  class* counts the axes along which the matter there has collapsed, the *fold class* those along which it has crossed
+  other matter, and the *NEXUS+ class* goes by the shape of the density, so by its smoothing lengths and thresholds
+  ([more](running.md#node-filament-wall-or-void-from-the-density-nexus)). Each title gives the share of the box that is
+  void.
 - **Cosmologies at equal growth**: the output beside one from the same initial conditions with another cosmology, at
   the redshift where the matter has had as much linear growth. The third column shows the ratio of the smoothed
   densities, and what has folded (two streams or more) in one of the two only.
 
-The first two show the void chosen on the map, else a large one. Their axes give the distance from its centre in comoving
-Mpc. The circle has the δ = −0.8 radius; a void not yet that empty has none.
+Those about one void show the one chosen under *Void* or on the map, else a large one. Their axes give the distance from its centre
+in comoving Mpc.
 
 ### Zoom
 
@@ -221,15 +251,20 @@ builds it with the run. For an output of curved cells, point values and streams 
 
 The presets set the zoom and the map:
 
-- **Lowest wall between voids**: the slice through the lowest point of a wall (the cross), with the centres of the voids at
-  its two sides (the dots). The title compares the smoothed density there with that at the centre of the void whose lowest
-  way to a deeper one it is. *Next* goes to a higher wall. Left out are walls that do not stand out from the particles'
-  noise, and voids that no one slice shows together, as those across the box's edge.
+- **Lowest wall between voids**: the slice through the lowest point of a wall (the cross), with the centres of the voids
+  at its two sides (the dots) and their basins. The title compares the smoothed density there with that at the centre of
+  the void whose lowest way to a deeper one it is. *Next* goes to a higher wall. Left out are walls that do not stand out
+  from the particles' noise, and voids that no one slice shows together, as those across the box's edge.
+- **Into the lowest wall**: a nested zoom from that slice to the wall and to its lowest point.
+- **One void up close**: the full density around a void, its own shape over it.
+- **Into a void**: a nested zoom from the whole slice to a void and to its middle.
+- **Into a cluster** and **Streams in a cluster**: nested zooms into one of the heaviest clusters, which *Cluster*
+  chooses, in the density and in the stream count.
 - **Wall in phase space**: the stream count around a wall of the chosen void, else of the largest. Under it, along the
   dashed line, the velocity of every stream in the void's own rest frame, in the colour of its density. Grey marks three
   streams or more. Drag the line to move it.
 - **Box, void, wall, fold**: a nested zoom from the whole slice to the chosen void, else to a large one, to the largest wall
-  inside it by the stream count, and to the densest place at that wall's edge. The circle is the sphere of R_v. *Evaluate*
+  inside it by the stream count, and to the densest place at that wall's edge. The void has its own shape. *Evaluate*
   gives the point values. A click on the box or the void chooses the void there.
 
 ### 3D
@@ -252,13 +287,17 @@ on one in *Folds in voids*, *Flow out of voids* and *Flow into clusters*:
 - **Walls, filaments, nodes**: the matter that has collapsed along one, two or three directions.
 - **Multi-stream web**: the number of streams.
 - **Voids**: the surfaces where the smoothed density is a fifth of the mean.
-- **Folds in voids**: the streams inside the δ = −0.8 radius of the largest voids.
+- **Separate voids**: each in its own shape, neighbours in other colours. One void is shown between its neighbours.
+- **Depth**, **Surroundings** and **Expansion of voids**: the same shapes, coloured by the contrast at the centre, by the
+  mean contrast within three radii, or by the mean velocity divergence, with arrows along the axes in which the void's
+  matter moves.
+- **Folds in voids**: the streams inside the largest voids.
 - **Halos**: the heaviest, coloured by their mass.
 - **Flow out of voids**: lines along the velocity from the largest voids, each in its own rest frame. One void is shown with
   its skeleton and halos too.
-- **Flow into clusters**: lines along the velocity towards the heaviest halos, each in its own rest frame, coloured by the infall
-  speed (peculiar: without the Hubble flow). They end at R₂₀₀c, the clear sphere. Without a group catalogue the densest
-  peaks take the halos' place.
+- **Flow into clusters**: lines along the velocity towards the heaviest halos, each in its own rest frame, coloured by the
+  infall speed (peculiar: without the Hubble flow). They end at R₂₀₀c, the clear sphere. Without a group catalogue the
+  densest peaks take the halos' place.
 - **Formation time of walls**: the skeleton's walls, coloured by the redshift at which their matter first folded in linear
   theory. The bright edge is folding now.
 - **Fate of voids**: the deep part of every void at this redshift, coloured by what it is at the *Later* one: lives on

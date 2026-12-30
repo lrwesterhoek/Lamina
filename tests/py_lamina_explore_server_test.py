@@ -472,16 +472,16 @@ def t_qt_void():
     rho = np.exp(1.3 * f / f.std())
     (rho / rho.mean()).astype(np.float32).tofile(d / "ps_output.a_den")
     (d / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "input_file": str(own), "mpc_unit": 1000.0, "box_mpc": [0, 40] * 3}))
-    at = ({"open": str(d / "ps_output.a_den")}, {"set": {"field": "density", "axis": 2, "index": 12}}, {"set": {"voids": True}})
-    v = app(*at, {"dump": True})[0]["voids"]["overlay"]
-    ell = [[*e[:2], e[2] + 0.5, e[3] + 0.5, np.radians(e[4]), e[5]] for e in v["ellipses"]]
-
-    def inside(x, y):
-        return [k for cx, cy, rx, ry, a, k in ell if (((x - cx) * np.cos(a) + (y - cy) * np.sin(a)) / rx) ** 2
-                + (((y - cy) * np.cos(a) - (x - cx) * np.sin(a)) / ry) ** 2 < 1]
+    show = ({"open": str(d / "ps_output.a_den")}, {"set": {"field": "density", "axis": 2}}, {"set": {"voids": True}})
     cells = [(i + 0.5, j + 0.5) for i in range(2, N - 2) for j in range(2, N - 2)]
-    hit = next(c for c in cells if any(np.hypot(c[0] - e[0], c[1] - e[1]) < 0.8 and min(e[2], e[3]) > 2 for e in ell))
-    free = next(c for c in cells if not inside(*c) and all(np.hypot(c[0] - m[0], c[1] - m[1]) > 3 for m in v["marks"]))
+    for index, x in zip(range(0, N, 3), app(*show, *({"set": {"index": k}, "dump": True} for k in range(0, N, 3)))):      # (a slice with a place in a void, and one outside them all)
+        v = x["voids"]["overlay"]
+        boxes = [s["box"] for s in v["shapes"]]
+        hit = next((c for c in cells if any(np.hypot(c[0] - s["x"], c[1] - s["y"]) < 0.8 and s["points"] > 12 for s in v["shapes"])), None)
+        free = next((c for c in cells if not any(b[0] - 0.5 < c[0] < b[2] + 0.5 and b[1] - 0.5 < c[1] < b[3] + 0.5 for b in boxes) and all(np.hypot(c[0] - m[0], c[1] - m[1]) > 3 for m in v["marks"])), None)
+        if hit and free:
+            break
+    at = (*show, {"set": {"index": index}})
     alone, out, both, table = app(*at, {"click": hit, "dump": True}, {"click": free, "dump": True}, {"click": hit, "dump": True},
                                   {"press": "streams_close", "dump": True})
     assert alone["void_chosen"]["line"] and alone["server"]["phase"] == "stopped" and not alone["server"]["answer"], alone["server"]

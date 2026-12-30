@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "../analysis/explore/explore_nested.h"
-#include "../analysis/explore/explore_voids.h"
 #include "explore_canvas_strokes.h"
 #include "explore_layers.h"
 #include "explore_grid_planes.h"
@@ -28,7 +27,7 @@ struct GridPanelInfo {                  // per panel shown (tests, the readout)
     bool hires = false;                 // on the map's slice stack
     int64_t thickness = 1;              // its slab's cells
     int64_t n0 = 0, n1 = 0;             // its plane's cells (after a zoom's crop)
-    int voids = 0;                      // outlines drawn (circles, ellipses, dashed)
+    int voids = 0;                      // the parts of voids drawn
     int step = -1;                      // a nested zoom's step
     std::string zoom_shown;             // point, exact, magnified, pending ('' the plain crop)
     std::string stand_in;               // its plane is still being read: 'coarse' (its coarse copy's shown), 'before' (the
@@ -55,9 +54,7 @@ struct GridSavePanel {                 // what a saved figure draws of one panel
     std::optional<double> hubble;
     size_t contours_begin = 0, contours_end = 0;    // its contour layers in GridResult::contours
     int vectors = -1;                               // its arrows in GridResult::vectors
-    std::optional<explore::Overlay> voids;          // its voids in the panel's own pixels (1 per Mpc of the extent)
-    double void_line = 1;                           // ... their lines (GridPanelSpec's)
-    bool void_dark = false;
+    VoidLayer voids;                                // its voids, in the picture's pixels
     int step = -1;                                  // a nested zoom's step
     std::string zoom_shown;
     explore::Square region{0, 1, 0, 1};

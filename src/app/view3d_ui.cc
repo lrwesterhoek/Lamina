@@ -12,6 +12,7 @@
 
 #include "../analysis/explore/explore_view.h"
 #include "explore_canvas.h"
+#include "explore_void_draw.h"
 #include "quiet_work.h"
 #include "text.h"
 
@@ -173,9 +174,7 @@ void View3D::fly_to(const v3::V3& lo, const v3::V3& hi, int ms) {
     anim_.start();
 }
 
-std::optional<int> View3D::sphere_at(double x, double y) const { return v3::outline_at(frame_.placed.outlines, x, y); }
-
-std::optional<View3D::PlanePoint> View3D::point_at(double x, double y) const {
+std::optional<std::pair<int, QPointF>> View3D::plane_at(double x, double y) const {
     for (const auto& d : frame_.placed.planes) {
         bool ok = false;
         const QTransform inv = d.T.inverted(&ok);
@@ -183,20 +182,35 @@ std::optional<View3D::PlanePoint> View3D::point_at(double x, double y) const {
         const double w = inv.m13() * x + inv.m23() * y + inv.m33();
         if (w <= 0.0) continue;                  // this line of sight meets the plane behind the eye
         const QPointF p((inv.m11() * x + inv.m21() * y + inv.m31()) / w, (inv.m12() * x + inv.m22() * y + inv.m32()) / w);
-        if (!d.rect.contains(p)) continue;
         const Plane3D& pl = *frame_.look.planes[size_t(d.axis)];
-        const int col = int(std::floor(p.x())), row = int(std::floor(p.y()));
-        if (col < 0 || col >= pl.vw || row < 0 || row >= pl.vh) continue;
-        const auto r = v3::rest_axes(d.axis);
-        PlanePoint out;
-        out.axis = d.axis;
-        out.xyz[size_t(d.axis)] = pl.pos;
-        out.xyz[size_t(r[0])] = pl.lo2[0] + (col + 0.5) / pl.vw * (pl.hi2[0] - pl.lo2[0]);
-        out.xyz[size_t(r[1])] = pl.hi2[1] - (row + 0.5) / pl.vh * (pl.hi2[1] - pl.lo2[1]);
-        out.value = pl.values[size_t(col) * size_t(pl.vh) + size_t(pl.vh - 1 - row)];
-        return out;
+        if (d.rect.contains(p) && p.x() >= 0 && p.x() < pl.vw && p.y() >= 0 && p.y() < pl.vh) return std::pair{d.axis, p};
     }
     return std::nullopt;
+}
+
+std::optional<int> View3D::void_at(double x, double y) const {
+    if (frame_.look.volume) return v3::outline_at(frame_.placed.outlines, x, y);
+    const auto& of = frame_.look.voids;
+    const auto at = of ? plane_at(x, y) : std::nullopt;
+    if (!at || !of->cuts[size_t(at->first)]) return std::nullopt;
+    for (const VoidShape& s : of->cuts[size_t(at->first)]->shapes)
+        if (s.area.contains(at->second)) return int(s.k);
+    return std::nullopt;
+}
+
+std::optional<View3D::PlanePoint> View3D::point_at(double x, double y) const {
+    const auto at = plane_at(x, y);
+    if (!at) return std::nullopt;
+    const Plane3D& pl = *frame_.look.planes[size_t(at->first)];
+    const int col = int(at->second.x()), row = int(at->second.y());
+    const auto r = v3::rest_axes(at->first);
+    PlanePoint out;
+    out.axis = at->first;
+    out.xyz[size_t(at->first)] = pl.pos;
+    out.xyz[size_t(r[0])] = pl.lo2[0] + (col + 0.5) / pl.vw * (pl.hi2[0] - pl.lo2[0]);
+    out.xyz[size_t(r[1])] = pl.hi2[1] - (row + 0.5) / pl.vh * (pl.hi2[1] - pl.lo2[1]);
+    out.value = pl.values[size_t(col) * size_t(pl.vh) + size_t(pl.vh - 1 - row)];
+    return out;
 }
 
 std::string View3D::drawn_by() const {
@@ -284,11 +298,10 @@ std::string View3D::view_key() const {
 }
 
 // ... and what is drawn with it. (A void the mouse is over is drawn over the volume's picture, by the window's thread:
-// see paintEvent; among the planes it has its place in depth)
+// see paintEvent)
 std::string View3D::marks_key() const {
     char b[128];
-    std::snprintf(b, sizeof b, "%d|%d|%d|%d|%.4g|%s", marks_serial_, selected.value_or(-1),
-                  style != "volume" ? hover_row.value_or(-1) : -1, focus ? 1 : 0, plane_opacity, style.c_str());
+    std::snprintf(b, sizeof b, "%d|%d|%d|%.4g|%s", marks_serial_, selected.value_or(-1), focus ? 1 : 0, plane_opacity, style.c_str());
     return b;
 }
 
@@ -305,7 +318,7 @@ Look3D View3D::look() const {
     if (save_ratio > 0) s.line = std::max(1.0, save_ratio / std::max(1.0, devicePixelRatioF()));
     s.voids = voids_;
     s.selected = selected;
-    if (!s.volume || save_ratio > 0) s.hovered = hover_row;
+    if (s.volume && save_ratio > 0) s.hovered = hover_row;
     s.focus = focus;
     return s;
 }
@@ -396,6 +409,10 @@ void View3D::Texts::draw(QPainter& p, const v3::Camera& c, const Placed3D& at) c
     triad(p, c);
     scale(p, c);
     if (volume) shells(p);
+    if (!voids || voids->keys.empty()) return;
+    VoidLayer about;
+    about.keys = voids->keys;
+    paint_void_keys(p, about, QRectF(0, 0, w, h), {}, 0);
 }
 
 void View3D::Texts::shells(QPainter& p) const {

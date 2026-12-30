@@ -17,6 +17,7 @@
 #include "../base/cancel.h"
 #include "../base/expansion.h"
 #include "explore_data.h"
+#include "void_shapes.h"
 
 namespace lamina {
 class BlockReader;
@@ -149,7 +150,8 @@ std::array<double, 3> frame_motion(const std::shared_ptr<const OutputSet>& o, co
 std::vector<std::array<double, 3>> frame_motions(const std::shared_ptr<const OutputSet>& o, const std::vector<Frame>& of,
                                                  Progress* prog = nullptr);      // the last ones are kept
 
-// voids, each in its own frame (the mean velocity within half its radius) and seen inside its own sphere alone (Mpc)
+// voids, each in its own frame (the mean velocity within half its radius) and seen inside itself alone: its sphere (Mpc),
+// or the shape of its own (void_shapes.h)
 struct Sphere {
     std::array<double, 3> centre{0, 0, 0};
     double radius = 0;
@@ -160,6 +162,13 @@ class Spheres {
 public:
     Spheres() = default;
     explicit Spheres(std::vector<Sphere> of);
+    struct Own {
+        std::shared_ptr<const shapes::Shapes> shapes;
+        shapes::Edge edge = shapes::Edge::half;
+        std::vector<int64_t> rows;       // which of them each sphere is
+    };
+    Spheres(std::vector<Sphere> of, Own own);
+    const Own* own() const { return own_ ? own_.get() : nullptr; }
     bool empty() const { return !of_; }
     size_t size() const { return of_ ? of_->size() : 0; }
     const Sphere& operator[](size_t k) const { return (*of_)[k]; }
@@ -168,6 +177,7 @@ public:
 
 private:
     std::shared_ptr<const std::vector<Sphere>> of_;
+    std::shared_ptr<const Own> own_;
     std::string key_;
 };
 
@@ -267,14 +277,17 @@ Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::
                              int count, const FlowGrid* dense = nullptr, const std::array<double, 3>& motion = {0, 0, 0},
                              const std::function<bool(Pt)>& within = {}, double apart = 0);
 
-// what a slice cuts of voids: circles, the periodic images' too; where two overlap, a point is in the one it lies deeper in
+// what a slice cuts of voids: circles, the periodic images' too; where two overlap, a point is in the one it lies deeper
+// in. Or their own shapes, which do not
 class SliceVoids {
 public:
     SliceVoids(const Spheres& voids, const OutputSet& o, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi);
     struct Cut {
         size_t of = 0;                    // which void
-        Pt at{};                          // the circle's centre in the slice
-        double off2 = 0, r2 = 0, reach = 0;      // the slice's distance from the void's centre, the sphere's radius (squared); the circle's
+        Pt lo{}, hi{};                    // where it lies in the slice
+        double reach = 0;                 // the circle's radius, or that of a circle of its area
+        Pt at{};                          // the circle's centre
+        double off2 = 0, r2 = 0;          // the slice's distance from the void's centre, the sphere's radius (squared)
     };
     const std::vector<Cut>& cuts() const { return cuts_; }
     int at(Pt p) const;                   // of cuts() (-1: in none)
@@ -283,6 +296,9 @@ public:
 private:
     Spheres voids_;
     std::vector<Cut> cuts_;
+    std::vector<shapes::Piece> pieces_;   // of each cut, its own shape: in units of 'unit_' from the window's top left corner
+    Pt corner_{};
+    double unit_ = 1;
 };
 std::vector<Pt> seed_points(Pt lo, Pt hi, int count, uint64_t rng_seed = 0);
 std::vector<double> lift(const std::vector<Pt>& seeds, int d, int axis, std::array<int, 2> rest, double position);

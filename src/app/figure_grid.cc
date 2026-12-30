@@ -13,6 +13,7 @@
 #include <QBrush>
 #include <QColor>
 #include <QImage>
+#include <QPaintEngine>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
@@ -24,6 +25,7 @@
 #include "../analysis/explore/explore_view.h"
 #include "../analysis/base/json_get.h"
 #include "explore_save.h"
+#include "explore_void_draw.h"
 #include "figure_overlays.h"
 #include "figure_page.h"
 #include "figure_panel.h"
@@ -805,50 +807,21 @@ void grid_pixels(const std::string& folder, const json::object& b, const json::o
         oo.arrows = oo.voids = oo.critical = false;
         contours = overlay_scene(&ov, UnitMap{}, DMap{0, double(iw), double(ih), 0, axes}, axes, oo);
     }
-    // the voids, squares and lines in picture pixels (y down); 'snapped': Agg's pixel snapping of straight lines
+    // the panels' voids in picture pixels, each clipped to its tile (Qt writes no clipping in an SVG)
+    const VoidLayer v = pv ? void_layer_of(*pv) : VoidLayer();
+    const auto how = [&](const QPainter& g) { return VoidPaint{QTransform(), QRectF(0, 0, iw, ih), 0.7 * ppt, !(g.paintEngine() && g.paintEngine()->type() == QPaintEngine::SVG)}; };
+    // ... over the contour lines their edges, the squares and lines (y down); 'snapped': Agg's pixel snapping of straight lines
     auto marks = [&](QPainter& g, bool snapped) {
         g.setRenderHint(QPainter::Antialiasing);
-        const QRectF all(0, 0, iw, ih);
-        if (pv) {                                      // the panels' voids, each clipped to its tile
-            auto clip_of = [&](const json::value& v) {
-                const auto c = nums(v);
-                return c.size() >= 4 ? QRectF(c[0], c[1], c[2], c[3]).intersected(all) : all;
-            };
-            if (const json::array* rs = arr(*pv, "rings"))
-                for (const auto& rv : *rs) {
-                    if (!rv.is_array() || rv.as_array().size() < 7) continue;
-                    const auto& r = rv.as_array();
-                    const double x = num(r[0]), y = num(r[1]), rx = num(r[2]), ry = num(r[3]), a = num(r[4]);
-                    const bool dashed = truthy(&r[5]), dark = r.size() > 8 && truthy(&r[8]);
-                    const double width = r.size() > 7 ? num(r[7]) : 1;
-                    g.save();
-                    g.setClipRect(clip_of(r[6]), Qt::IntersectClip);
-                    g.translate(x, y);
-                    g.rotate(-a);
-                    for (int pass = 0; pass < 2; pass++) {
-                        QPen pen(pass ? QColor(dark ? Qt::black : Qt::white) : grey(dark ? 1 : 0, 0.65), (0.7 * width + (pass ? 0 : 0.9)) * ppt, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
-                        if (dashed) pen.setDashPattern(look::dashes(look::kDash));
-                        g.setPen(pen);
-                        g.setBrush(Qt::NoBrush);
-                        s_ellipse(g, QPointF(0, 0), rx, ry);
-                    }
-                    g.restore();
-                }
-            if (const json::array* ms = arr(*pv, "marks"))
-                for (const auto& mv : *ms) {
-                    if (!mv.is_array() || mv.as_array().size() < 4) continue;
-                    const auto& m = mv.as_array();
-                    const QPainterPath o = marker_path('o', look::kCentrePt * ppt);
-                    const QPointF at(num(m[0]), num(m[1]));
-                    g.save();
-                    g.setClipRect(clip_of(m[3]), Qt::IntersectClip);
-                    g.setBrush(truthy(&m[2]) ? QBrush(Qt::white) : QBrush());
-                    g.setPen(QPen(grey(0, 0.65), 1.6 * ppt));
-                    draw_marker(g, at, o, false);
-                    g.setPen(QPen(Qt::white, 0.7 * ppt));
-                    draw_marker(g, at, o, false);
-                    g.restore();
-                }
+        if (pv) {
+            paint_void_edges(g, v, how(g));
+            const QPainterPath o = marker_path('o', look::kCentrePt * ppt);
+            for (const auto& m : v.marks) {
+                g.save();
+                if (!m.clip.isNull()) g.setClipRect(m.clip, Qt::IntersectClip);
+                mark_centre(g, QPointF(m.x, m.y), o, m.own, ppt);
+                g.restore();
+            }
         }
         if (links) {                                   // the nested zoom's squares and lines
             const double lw = num(*links, "lw", 1.0) * ppt;
@@ -892,6 +865,10 @@ void grid_pixels(const std::string& folder, const json::object& b, const json::o
         pixels_vector(img, fmt, out, [&](QPainter& g, const QRectF&, bool) {
             g.save();
             g.setClipRect(axes);
+            g.save();
+            g.scale(72 / kFullDpi, 72 / kFullDpi);
+            paint_void_tints(g, v, how(g));
+            g.restore();
             if (contours) contours->draw(g, axes);
             g.scale(72 / kFullDpi, 72 / kFullDpi);
             marks(g, false);
@@ -900,6 +877,10 @@ void grid_pixels(const std::string& folder, const json::object& b, const json::o
         return;
     }
     img = img.convertToFormat(QImage::Format_RGB32);
+    if (pv) {
+        QPainter g(&img);
+        paint_void_tints(g, v, how(g));
+    }
     if (contours) {
         QRect where;
         const QImage layer = overlay_picture(*contours, axes, ppt, QPointF(0, 0), where);

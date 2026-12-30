@@ -58,8 +58,8 @@ namespace {
 MapRequest panel_map(const GridRequest& q, const GridPanelSpec& p, int64_t index) {
     MapRequest m;
     m.out = p.out, m.field = p.field, m.component = p.component, m.vectors = p.vectors, m.gradient = q.gradient;
-    m.axis = p.out->dim == 2 ? 2 : q.axis, m.index = index, m.thickness = p.thickness;
-    if (!ex::is_class_field(p.field)) m.smooth_mpc = q.smooth_mpc, m.smooth3d = q.smooth3d && p.thickness <= 1;
+    m.axis = p.out->dim == 2 ? 2 : q.axis_of(p), m.index = index, m.thickness = p.thickness;
+    if (!ex::is_class_field(p.field)) m.smooth_mpc = q.smoothing(p), m.smooth3d = q.in_3d(p) && p.thickness <= 1;
     m.log = p.log, m.symmetric = p.out->diverging(p.field, p.component);
     m.clip = p.clip, m.range_mode = "cube";
     return m;
@@ -222,7 +222,7 @@ void ExploreControls::grid_shown(std::shared_ptr<GridResult> r) {
     if (r->lines_pending && !first_look_) first_look_ = std::chrono::steady_clock::now();
     view_->canvas->set_panel_vectors(r->vectors, r->prep);
     view_->canvas->set_overlay_frame(std::nullopt);
-    if (r->voids.outlines.empty() && r->voids.marks.empty()) view_->canvas->set_voids(std::nullopt);
+    if (r->voids.shapes.empty() && r->voids.marks.empty()) view_->canvas->set_voids(std::nullopt);
     else view_->canvas->set_voids(r->voids);     // each panel's own, clipped to its tile
     view_->canvas->set_critical(std::nullopt);
     view_->canvas->set_flow(nullptr);

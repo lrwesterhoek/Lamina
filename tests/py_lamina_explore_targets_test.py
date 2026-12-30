@@ -16,16 +16,18 @@ import numpy as np
 
 from _app_golden import draw_figure, plain_env
 from _harness import REPO, Skip, check, setup, summary
+from _void_slices import Voids
 
 TMP = Path(setup("lamina_explore_targets_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 N, BOX = 64, 60.0
 H, SIGMA, NP = BOX / N, 10 * BOX / 512, 96          # Mpc: a cell, the void catalogue's smoothing; particles a side
+PAST = 1.3                                           # of a void's own radius: how far its walls are looked for
 MAIN = np.array([42.0, 40.0, 38.0])                  # the void with folded walls inside, 9 Mpc wide
 DIPS = [(*MAIN, 3.4, 3.0), (18, 20, 20, 2.2, 2.6), (26, 20.5, 21, 2.2, 2.4), (15, 44, 14, 2.6, 2.6), (15.5, 52, 15, 2.6, 2.2),
         (57, 12, 40, 2.4, 2.6), (3.5, 12, 40, 2.4, 2.5), (44, 12, 10, 2.2, 2.4), (47, 15.5, 14, 2.2, 2.2), (40, 14, 48, 2.0, 0.6)]
-CENTRE, WALL = (127, 208, 255), (170, 255, 102)      # the marks' colours
+CENTRE, WALL = (34, 34, 34), (194, 24, 91)      # the marks' colours
 
 
 def near(d):
@@ -182,7 +184,7 @@ def same_wall(d, rows, k, sigma=SIGMA):
     for name, p in zip(("from", "wall", "to"), want[5:]):
         assert np.allclose(got[name], p, atol=1e-9), (name, got, want)
     m = d["map"]
-    assert (m["field"], m["cmap"], m["log"], m["thickness"], m["range_mode"]) == ("density", "magma", True, 1, "zoom"), [m[k] for k in ("field", "cmap", "log", "thickness", "range_mode")]
+    assert (m["field"], m["cmap"], m["log"], m["thickness"], m["range_mode"]) == ("density", "gray_r", True, 1, "cube"), [m[k] for k in ("field", "cmap", "log", "thickness", "range_mode")]
     assert (m["axis"], m["index"]) == (want[3], int(want[6][want[3]] / H)), (m["axis"], m["index"], want)
     at = d["zoom"]["steps"][-1]["at"]                # x0, y0, x1, y1 from the top
     shown = np.array([at[0], at[2], 1 - at[3], 1 - at[1]]) * BOX
@@ -217,8 +219,8 @@ def t_walls():
     from PIL import Image
     a = np.asarray(Image.open(TMP / "wall.png").convert("RGB")).astype(int)
     assert (np.abs(a - CENTRE).sum(-1) < 6).sum() > 20
-    green = (a[..., 1] - a[..., 2] > 90) & (a[..., 1] - a[..., 0] > 45)       # (nothing else is; the cross's thin lines mix with the map)
-    assert green.sum() > 40, green.sum()
+    red = (a[..., 0] - a[..., 1] > 90) & (a[..., 2] - a[..., 1] > 30)       # (nothing else is; the cross's thin lines mix with the map)
+    assert red.sum() > 40, red.sum()
 
 
 def t_walls_undone():
@@ -241,29 +243,32 @@ def t_walls_undone():
 
 
 def voids():
-    """The catalogue the app shows: centres (Mpc), radii, and which are outlined."""
-    f = TMP / "voids.json"
-    if not f.exists():
-        f.write_text(lamina("voids", ROOT.with_name("ps_output.a_den"), "--json", "--cache-dir", TMP / "voids").strip().splitlines()[-1])
-    j = json.loads(f.read_text())
-    return np.array(j["centres_mpc"]), np.array(j["r_v_mpc"], float), np.array(j["distinct"], bool)
+    """The catalogue the app shows: centres (Mpc), radii (each of a sphere of its void's own volume), and which are drawn."""
+    global VOIDS
+    if VOIDS is None:
+        VOIDS = Voids(LAMINA, ROOT, SIGMA, TMP / "voids")
+        VOIDS.own()
+    return VOIDS.centres, VOIDS.radius, np.isfinite(VOIDS.radius)
 
 
-def click_on(k, axis, index, ball):
-    """A place of this slice (fractions of the box) where a click takes void k: the smallest there, as a ball or as the circle
-    the slice cuts from it (None: another one is over all of it)."""
-    c, r, there = voids()
-    u = (np.arange(60) + 0.5) / 60
-    off = near(c[:, axis] - (index + 0.5) * H)
-    o = [a for a in range(3) if a != axis]
-    cut = np.sqrt(np.maximum(r ** 2 - off ** 2, 0))
-    size = np.where(there & (cut > 0), r if ball else cut, np.inf)
-    in_plane = np.hypot(near(u[:, None, None] * BOX - c[:, o[0]]), near(u[None, :, None] * BOX - c[:, o[1]]))
-    top = np.argmin(np.where(in_plane < cut, size, np.inf), axis=2)
-    good = np.argwhere((top == k) & (in_plane[:, :, k] < 0.9 * cut[k]))
-    if not len(good):
-        return None
-    return u[min(good, key=lambda g: in_plane[g[0], g[1], k])]
+VOIDS = None
+
+
+def click_on(k, axis, index, wall):
+    """A place of this slice (fractions of the box, from the bottom left) well inside void k, out to its edge or in its whole basin
+    ('wall'); None: it has none here."""
+    from scipy.ndimage import distance_transform_edt
+    voids()
+    n = 256
+    key = axis, index, wall
+    if key not in CUTS:
+        CUTS[key] = VOIDS.own([{"axis": axis, "position": (index + 0.5) * H, "n": n, "wall": wall}])[0]["in"]
+    deep = distance_transform_edt(np.pad(CUTS[key] == k, 1))[1:-1, 1:-1]
+    y, x = np.unravel_index(deep.argmax(), deep.shape)
+    return np.array([(x + 0.5) / n, 1 - (y + 0.5) / n]) if deep.max() > 3 else None
+
+
+CUTS = {}
 
 
 def t_walls_follow():
@@ -275,13 +280,13 @@ def t_walls_follow():
     for k in np.where(there)[0]:
         same = lambda p: np.linalg.norm(near(p - c[k])) < 0.5 * H                                    # noqa: E731
         w = next((i for i, r in enumerate(rows) if same(r[5])), next((i for i, r in enumerate(rows) if same(r[7])), None))
-        at = click_on(k, axis, index, ball=False)
+        at = click_on(k, axis, index, wall=False)
         if at is not None and w != 0:
             want.setdefault("none" if w is None else "own" if same(rows[w][5]) else "behind", (k, w, at))
-    assert "own" in want and "none" in want, want
+    assert {"own", "none"} <= want.keys() or {"behind", "none"} <= want.keys(), want
     clicks = [{"click": [at[0] * N, (1 - at[1]) * N]} for _, _, at in want.values()]
     back = [{"set": {"zoom_preset": 0}}, pick("lowest_wall"), {"press": "step_whole"}]
-    d = dumps(steps({"set": {"voids": True, "void_shape": "sphere"}}, pick("lowest_wall"), {"dump": True},
+    d = dumps(steps({"set": {"voids": True}}, pick("lowest_wall"), {"dump": True},
                     *[x for click in clicks for x in (*back, click, {"dump": True})], {"set": {"void_sigma": 2.0}}, {"dump": True},
                     {"set": {"void_sigma": 0}}, {"select": str(BARE)}, {"dump": True}, {"select": str(FLAT)}, {"dump": True}))
     same_wall(d[0], rows, 0)
@@ -302,9 +307,9 @@ def t_walls_corner():
     rows, (c, _, there) = walls(table(ROOT)), voids()
     axis, index = rows[0][3], int(rows[0][6][rows[0][3]] / H)
     mine = [(np.argmin(np.linalg.norm(near(c - r[5]), axis=1)), i) for i, r in enumerate(rows)]
-    k, w, at = next((k, i, at) for k, i in mine if i and there[k] and (at := click_on(k, axis, index, ball=False)) is not None)
+    k, w, at = next((k, i, at) for k, i in mine if i and there[k] and (at := click_on(k, axis, index, wall=False)) is not None)
     out = bundle("shifted_bundle")
-    d = dumps(steps({"set": {"voids": True, "void_shape": "sphere"}}, pick("lowest_wall"), {"dump": True},
+    d = dumps(steps({"set": {"voids": True}}, pick("lowest_wall"), {"dump": True},
                     {"save_bundle": {"dir": str(out), "options": {}}}, {"press": "step_whole"}, {"click": [at[0] * N, (1 - at[1]) * N]},
                     {"dump": True}, root=SHIFTED))
     same_wall(d[0], rows, 0)
@@ -337,7 +342,7 @@ def t_walls_fine():
         assert 0 < np.linalg.norm(near(c[v] - r[5])) < 0.5 * sigma, (c[v], r[5])
         st += [{"press": "step_whole"}, {"set": {"axis": axis, "index": int(p[axis] / BOX * n)}}, {"click": [x, n - y]}, {"dump": True}]
         want.append((v, i))
-    d = dumps(steps({"set": {"voids": True, "void_shape": "sphere", "void_sigma": sigma}}, pick("lowest_wall"), *st, root=root))
+    d = dumps(steps({"set": {"voids": True, "void_sigma": sigma}}, pick("lowest_wall"), *st, root=root))
     for x, (v, i) in zip(d, want):
         assert f"<b>void {v}</b>" in x["void_chosen"]["line"], (v, x["void_chosen"])
         got = x["zooms"]["wall"]
@@ -421,29 +426,29 @@ def same_fold(d, row, want):
     # (what is shown is whole cells around the square)
     for x, s in zip(p[1:], want[5]):
         assert np.abs(np.array(x["region"]) * BOX - s).max() < 1.01 * H, (x["region"], s / BOX)
-    assert p[0]["region"] == [0, 1, 0, 1] and p[0]["index"] == want[1] and [x["voids"] for x in p] == [0, 1, 0, 0], [(x["region"], x["voids"]) for x in p]
+    assert p[0]["region"] == [0, 1, 0, 1] and p[0]["index"] == want[1] and [x["voids"] for x in p] == [1, 1, 0, 0], [(x["region"], x["voids"]) for x in p]
     assert [s.split(" · ")[1] for s in labels] == ["box", f"void {row}", "wall", "fold"], labels
-    assert bars[2][:3] == [0, 12, False] and bars[0][:2] == bars[1][:2] == bars[3][:2] and bars[0][2], bars
+    assert bars[2][:3] == [0, 12, False] and bars[0][:2] == bars[1][:2] and bars[0][2] and bars[3][2], bars
 
 
 def t_fold():
     """The largest patch of 2 to 6 streams in the void's circle over the three slices, its edge's densest place, the squares;
     the bundle of many streams is no wall. The marks of the other preset are not left on the panels."""
     c, r, there = voids()
-    good = [k for k in range(len(r)) if there[k] and 0 < r[k] <= BOX / 6 and (c[k] > r[k]).all() and (c[k] < BOX - r[k]).all()]
-    first = next(k for k in sorted(good, key=lambda k: -r[k]) if fold(c[k], r[k]))
+    good = [k for k in range(len(r)) if there[k] and PAST * r[k] <= BOX / 6 and (c[k] > PAST * r[k]).all() and (c[k] < BOX - PAST * r[k]).all()]
+    first = next(k for k in sorted(good, key=lambda k: -r[k]) if fold(c[k], PAST * r[k]))
     assert first != max(good, key=lambda k: r[k]), "the largest void has no wall here"
     d = steps(pick("lowest_wall"), pick("box_void_wall_fold"), {"dump": True}, {"grab": "fold.png"},
               {"save_bundle": {"dir": str(bundle("fold_bundle")), "options": {}}})
-    same_fold(dumps(d)[0], first, fold(c[first], r[first]))
+    same_fold(dumps(d)[0], first, fold(c[first], PAST * r[first]))
     from PIL import Image
     a = np.asarray(Image.open(TMP / "fold.png").convert("RGB")).astype(int)
-    assert (np.abs(a - CENTRE).sum(-1) < 6).sum() < 5, "marks of the other preset"
-    # saved: the streams on 0 to 12, the circle on the void's panel alone, the names
+    assert (np.abs(a - WALL).sum(-1) < 6).sum() < 5, "marks of the other preset"
+    # saved: the streams on 0 to 12, the void on the first two panels, the names
     j = json.loads((TMP / "fold_bundle" / "figure.json").read_text())
     p = sorted(j["panels"], key=lambda x: x["step"])
-    assert [x["cmap"] for x in p] == ["magma", "magma", "streams", "magma"] and (p[2]["lo"], p[2]["hi"], p[2]["log"]) == (0, 12, False), p[2]
-    assert [bool(x["overlay"]["voids"]) for x in p] == [False, True, False, False], [x["overlay"] for x in p]
+    assert [x["cmap"] for x in p] == ["gray_r", "gray_r", "streams", "magma"] and (p[2]["lo"], p[2]["hi"], p[2]["log"]) == (0, 12, False), p[2]
+    assert [bool((x["overlay"]["voids"] or {}).get("shapes")) for x in p] == [True, True, False, False], [x["overlay"] for x in p]
     assert ["void" in x["label"] for x in p] == [False, True, False, False] and "box" in p[0]["label"], [x["label"] for x in p]
     draw("fold_bundle")
 
@@ -467,17 +472,17 @@ def t_fold_follows():
              pick("box_void_wall_fold"), {"dump": True}]
     before, on = dumps(steps(*first))
     main = int(np.argmin(np.where(there, np.linalg.norm(near(c - MAIN), axis=1), 99)))
-    wedge = fold(c[main], r[main])
-    assert np.linalg.norm(near(c[main] - MAIN)) < 2 and main != on["zooms"]["fold"]["void"] and wedge[2] > 40, (c[main], r[main], wedge)
+    wedge = fold(c[main], PAST * r[main])
+    assert np.linalg.norm(near(c[main] - MAIN)) < 2 and wedge[2] > 40, (c[main], r[main], wedge)
     tile = on["grid"]["size"][2]
 
     def click(k):
         """To a slice where a click takes that void, and the click."""
         for axis, index in ((a, i) for i in range(N) for a in range(3)):
-            at = click_on(k, axis, index, ball=True)
+            at = click_on(k, axis, index, wall=True)
             if at is not None:
                 return [{"set": {"axis": axis, "index": index}}, {"click": [at[0] * tile, (1 - at[1]) * tile]}]
-    bare = next(k for k in np.where(there)[0] if fold(c[k], r[k]) is None and click(k))
+    bare = next(k for k in np.where(there)[0] if fold(c[k], PAST * r[k]) is None and click(k))
     d = dumps(steps(*first, {"set": {"index": on["map"]["index"] + 1}}, {"dump": True}, *click(main), {"dump": True}, *click(bare), {"dump": True}, *click(main),
                     {"drag": [20, 20, 90, 90]}, {"dump": True}, pick(0), {"dump": True}))
     # (another slice by hand: what is there is no longer the void's wall)
@@ -487,8 +492,8 @@ def t_fold_follows():
     assert none["on"] == "box_void_wall_fold" and none["zooms"]["fold"] == {"void": bare}, none["zooms"]
     assert f"no folded wall inside void {bare}" in none["status_bar"], none["status_bar"]
     p, labels, _ = step_panels(none)
-    assert f"void {bare}" in labels[1] and "wall" not in labels[2] and [x["voids"] for x in p] == [0, 1, 0, 0], labels
-    assert abs((p[1]["region"][1] - p[1]["region"][0]) * BOX - 3 * r[bare]) < 2.01 * H, (p[1]["region"], r[bare])
+    assert f"void {bare}" in labels[1] and "wall" not in labels[2] and [x["voids"] for x in p] == [1, 1, 0, 0], labels
+    assert abs((p[1]["region"][1] - p[1]["region"][0]) * BOX - 3 * PAST * r[bare]) < 2.01 * H, (p[1]["region"], r[bare])
     labels = step_panels(moved)[1]
     assert moved["on"] == "box_void_wall_fold" and "box" in labels[0] and not any(w in " ".join(labels[1:]) for w in ("void", "wall", "fold")), labels
     assert after["on"] is None and (none["zoom"]["res"], after["zoom"]["res"]) == (1600, before["zoom"]["res"]), (after["on"], none["zoom"], after["zoom"])

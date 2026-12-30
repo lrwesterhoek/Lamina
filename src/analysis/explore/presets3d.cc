@@ -24,6 +24,7 @@
 #include "../base/ndfilter.h"
 #include "../grids/smooth3d.h"
 #include "../base/util.h"
+#include "void_scene.h"
 
 namespace lamina::explore::presets {
 
@@ -108,7 +109,11 @@ const std::vector<Preset>& all() {
         {"classes", "Walls, filaments, nodes", false, false},
         {"streams", "Multi-stream web", false, false},
         {"voids", "Voids", false, false},
-        {"folds", "Folds in voids", true, false},
+        {"bodies", "Separate voids", true, false, Of::one_void, "tree"},
+        {"depths", "Depth of voids", true, false, Of::one_void, "tree"},
+        {"around", "Surroundings of voids", true, false, Of::one_void, "tree"},
+        {"stretch", "Expansion of voids", true, false, Of::one_void, "tree"},
+        {"folds", "Folds in voids", true, false, Of::one_void, "tree"},
         {"halos", "Halos", false, false},
         {"flow", "Flow out of voids", true, true, Of::one_void},
         {"cluster", "Flow into clusters", false, false, Of::cluster},
@@ -123,6 +128,10 @@ const Preset* find(const std::string& id) {
         if (id == p.id) return &p;
     return nullptr;
 }
+
+namespace {
+bool of_catalogue(const Preset& p) { return std::string(p.table) == "tree" && p.of != Of::inside; }      // (the table of its own voids)
+}  // namespace
 
 bool own_window(const Request& q) {
     const Preset* p = find(q.id);
@@ -150,7 +159,7 @@ std::string why_not(const std::string& id, const std::shared_ptr<const OutputSet
     if (id == "fates") return tables::no_particles(o.file("density")->path).empty() ? "" : "needs the snapshot's particles";
     if (id == "classes") return o.has("caustic_class") ? "" : "needs PS-DTFE's caustic classes";
     if (id == "halos") return has_catalogue(o) ? "" : "needs a group catalogue";
-    if (id == "flow" || id == "cluster") return o.has("velocity") ? "" : "needs the velocity";
+    if (id == "flow" || id == "cluster" || id == "stretch") return o.has("velocity") ? "" : "needs the velocity";
     if (id == "skeleton" || id == "ages") {
         std::string why;
         return skel::inputs(o, ics, ic_roots, &why) ? "" : why;
@@ -172,6 +181,10 @@ std::vector<std::string> needs(const std::string& id) {
         {"classes", {"density", "caustics"}},
         {"streams", {"streams"}},
         {"voids", {"density"}},
+        {"bodies", {"density"}},
+        {"depths", {"density"}},
+        {"around", {"density"}},
+        {"stretch", {"density", "velocity"}},
         {"folds", {"density", "streams"}},
         {"halos", {"density"}},
         {"flow", {"density", "velocity"}},
@@ -192,6 +205,7 @@ std::optional<Smoothing> smoothing_of(const Request& q) {
         if (!in) return std::nullopt;
         return Smoothing{skel::default_smoothing(*in), std::ceil(10 * skel::least_smoothing(*in)) / 10};
     }
+    if (of_catalogue(*p)) return std::nullopt;
     const double L = q.out->length()[0];
     if (*p->table && q.out->box) {                       // (the table made ahead, also on a coarse grid)
         const double own = q.id == "fates" ? tables::fates_smoothing(L) : tables::inside_smoothing(L);
@@ -203,6 +217,7 @@ std::optional<Smoothing> smoothing_of(const Request& q) {
 
 double table_smoothing(const Request& q) {
     const Preset* p = find(q.id);
+    if (p && of_catalogue(*p)) return q.voids && q.voids->sigma > 0 ? q.voids->sigma : q.out ? standard_sigma(*q.out) : 0;
     const auto range = p && *p->table ? smoothing_of(q) : std::nullopt;
     return !range ? 0 : q.smoothing > 0 ? std::max(q.smoothing, range->least) : range->value;
 }
@@ -239,6 +254,9 @@ Request request_of(const boost::json::object& j, const std::shared_ptr<const Out
         if (!raw08.empty()) c->raw["raw08_mpc"] = raw08;
         const auto lo = out->lo();
         c->shown = shown, c->box = out->length()[0], c->lo.assign(lo.begin(), lo.end());
+        c->cell = out->cell(0), c->delta.assign(c->size(), -1.0);
+        if (const auto* d = j.if_contains("deltas"))
+            for (size_t k = 0; k < c->size(); k++) c->delta[k] = num(d->as_array().at(k));
         q.voids = c;
     }
     return q;
@@ -322,7 +340,7 @@ std::vector<int64_t> largest_voids(const VoidCatalogue& c, int most, int64_t fir
 
 double least_radius(const VoidCatalogue& c, double cut) {
     std::vector<double> r;
-    for (const int64_t k : void_rows(c, "largest", 0, 0)) r.push_back(c.r_largest[size_t(k)]);
+    for (const int64_t k : void_rows(c.shown_largest, c.r_largest, 0, 0)) r.push_back(c.r_largest[size_t(k)]);
     std::sort(r.begin(), r.end(), std::greater<>());
     double slices = 0, least = std::numeric_limits<double>::infinity();
     for (const double x : r) {
@@ -520,47 +538,31 @@ std::vector<Sphere> spheres_of(const Request& q, int most, Built& b) {
     return out;
 }
 
-// the streams inside the spheres, one stream outside
-std::shared_ptr<const vol::Prepared> folds_volume(const Request& q, const std::vector<Sphere>& spheres, Progress* progress) {
+// the streams inside these voids' own shapes, one stream outside
+std::shared_ptr<const vol::Prepared> folds_volume(const Request& q, const shapes::Shapes& voids, const std::vector<int64_t>& rows, Progress* progress) {
     stage(progress, "averaging");
     vol::Average a = vol::average_window(q.out, "streams", "", q.lo, q.hi, q.detail, progress);
-    const auto box = periodic_of(*q.out);
-    V3 h;
-    for (size_t k = 0; k < 3; k++) h[k] = (a.hi[k] - a.lo[k]) / double(a.shape[k]);
-    const double soft = 0.6 * std::min({h[0], h[1], h[2]});
-    // (four grids side by side would be 17 bytes a cell: the share inside a sphere in one byte, the rest in place)
+    std::vector<uint8_t> drawn(voids.size(), 0);
+    for (const int64_t k : rows) drawn[size_t(k)] = 1;
+    scene::Values delta;                             // the contrast they were found in, between the cells
+    const int64_t m = voids.cells->m;
+    delta.v = voids.cells->delta, delta.shape = {m, m, m}, delta.lo = voids.lo;
+    for (size_t k = 0; k < 3; k++) delta.hi[k] = voids.lo[k] + voids.box;
+    // (four grids side by side would be 17 bytes a cell: the share inside a void in one byte, the rest in place)
     std::vector<uint8_t> in(size_t(a.size()), 0);
-    for (const Sphere& s : spheres) {                // each image of it that reaches the window
-        int from[3], to[3];
-        const double r = s.r + soft;
-        for (size_t k = 0; k < 3; k++) {
-            const double L = box.side[k];
-            from[k] = L > 0 ? int(std::ceil((a.lo[k] - s.c[k] - r) / L)) : 0;
-            to[k] = L > 0 ? int(std::floor((a.hi[k] - s.c[k] + r) / L)) : 0;
-        }
-        for (int i = from[0]; i <= to[0]; i++)
-            for (int j = from[1]; j <= to[1]; j++)
-                for (int k = from[2]; k <= to[2]; k++) {
-                    const V3 c{s.c[0] + i * box.side[0], s.c[1] + j * box.side[1], s.c[2] + k * box.side[2]};
-                    int64_t u[3], v[3];
-                    for (size_t d = 0; d < 3; d++) {
-                        u[d] = std::max<int64_t>(0, int64_t(std::floor((c[d] - r - a.lo[d]) / h[d])));
-                        v[d] = std::min<int64_t>(a.shape[d], int64_t(std::ceil((c[d] + r - a.lo[d]) / h[d])) + 1);
-                    }
-                    if (u[0] >= v[0]) continue;
-                    vol::parallel_for(v[0] - u[0], [&](int64_t x0) {
-                        const int64_t x = x0 + u[0];
-                        for (int64_t y = u[1]; y < v[1]; y++)
-                            for (int64_t z = u[2]; z < v[2]; z++) {
-                                const double p = a.lo[0] + (double(x) + 0.5) * h[0] - c[0], e = a.lo[1] + (double(y) + 0.5) * h[1] - c[1],
-                                             f = a.lo[2] + (double(z) + 0.5) * h[2] - c[2];
-                                const double t = std::clamp((s.r - std::sqrt(p * p + e * e + f * f)) / soft + 0.5, 0.0, 1.0);
-                                uint8_t& to_cell = in[size_t((x * a.shape[1] + y) * a.shape[2] + z)];
-                                to_cell = std::max(to_cell, uint8_t(std::lround(255 * t)));
-                            }
-                    }, progress);
-                }
-    }
+    vol::parallel_for(a.shape[0], [&](int64_t x) {
+        size_t to = size_t(x * a.shape[1] * a.shape[2]);
+        for (int64_t y = 0; y < a.shape[1]; y++)
+            for (int64_t z = 0; z < a.shape[2]; z++, to++) {
+                const int64_t at[3] = {x, y, z};
+                V3 p;
+                for (size_t k = 0; k < 3; k++) p[k] = a.lo[k] + (double(at[k]) + 0.5) * (a.hi[k] - a.lo[k]) / double(a.shape[k]);
+                const int64_t v = shapes::at(voids, p);
+                if (v < 0 || !drawn[size_t(v)]) continue;
+                const double level = voids.level[size_t(v)];
+                in[to] = uint8_t(std::lround(255 * std::clamp((level - delta.at(p)) / (0.1 * std::fabs(level)), 0.0, 1.0)));
+            }
+    }, progress);
     // (sheets a cell thick show the cells' steps: less than a cell of smoothing takes them away)
     Grid<float> g;
     g.dim = 3, g.n0 = a.shape[0], g.n1 = a.shape[1], g.n2 = a.shape[2];
@@ -860,10 +862,6 @@ double add_outflow(scene::Builder& b, const Request& q, const std::vector<Sphere
 }
 
 // ----------------------------------------------------------------------------------------------- the flow into clusters
-struct Cluster {
-    V3 centre{0, 0, 0};
-    double radius = 0, mass = 0;                 // R200c (comoving Mpc) and M200c (Msun)
-};
 // the clusters to choose from, the heaviest first; 'halos': the group catalogue's heavy enough to be drawn near one of them
 struct Clusters {
     std::vector<Cluster> list;
@@ -1327,6 +1325,17 @@ std::shared_ptr<const Clusters> clusters_of(const Request& q, Progress* progress
 }
 }  // namespace
 
+std::vector<Cluster> clusters(const std::shared_ptr<const OutputSet>& o, vol::Progress* progress) {
+    Request q;
+    q.id = "cluster", q.out = o;
+    std::tie(q.lo, q.hi) = whole(*o);
+    return clusters_of(q, progress)->list;
+}
+
+std::string cluster_line(const std::vector<Cluster>& all, size_t k) {
+    return std::to_string(k + 1) + " · " + mass_text(all[k].mass) + " · R₂₀₀c " + fixed(all[k].radius, 2) + " Mpc";
+}
+
 std::shared_ptr<const Built> kept(const Request& q) {
     return find(q.id) && q.out ? kept_as(key_of(settled(q))) : nullptr;
 }
@@ -1397,7 +1406,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress, const 
         if (list.empty()) throw std::runtime_error("no clusters here");
         if (known->peaks) say(cosmology_note(cosmology(o)));
         for (size_t i = 0; i < list.size(); i++)
-            r->clusters.push_back(std::to_string(i + 1) + " · " + mass_text(list[i].mass) + " · R₂₀₀c " + fixed(list[i].radius, 2) + " Mpc");
+            r->clusters.push_back(cluster_line(list, i));
         r->cluster = std::clamp(q.cluster, 0, int(list.size()));
         r->field = "density";
         const auto colours = ramp({{0, {42, 85, 255}}, {0.4, {57, 198, 255}}, {0.75, {255, 224, 112}}, {1, {255, 90, 48}}});
@@ -1470,12 +1479,21 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress, const 
         if (tri.empty()) say("nowhere below a fifth of the mean density at " + fmt_g(q.smoothing, 3) + " Mpc");
         else r->key.push_back({{77, 158, 255}, "A fifth of the mean density"});
     } else if (q.id == "folds") {
-        const auto voids = spheres_of(q, kLargestVoids, *r);
+        const auto voids = own_shapes(q);
+        r->smoothing = voids->sigma;
+        const auto rows = q.row >= 0 ? std::vector<int64_t>{q.row} : largest_shapes(q, *voids, kLargestVoids);
+        if (q.row < 0) name_voids(q, *voids, rows, *r);
         r->field = "streams", r->volume_bar = true;
-        r->volume = folds_volume(q, voids, progress);
+        r->volume = folds_volume(q, *voids, rows, progress);
         r->look.lo = std::log10(1.15), r->look.hi = std::log10(5.0), r->look.opacity = 0.95, r->look.gamma = 0.7, r->look.shade = true;
         r->look.colours = ramp({{0, {255, 122, 42}}, {0.45, {255, 174, 60}}, {0.85, {255, 229, 138}}, {1, {255, 244, 205}}});
-        for (const Sphere& s : voids) b.sphere(s.c, s.r, scene::rgba(128, 199, 255, 0.32));
+        volume_there();
+        add_glass(b, q, *voids, rows, {150, 205, 255}, q.row >= 0 ? 0.6 : 0.4, progress);
+    } else if (of_catalogue(*p)) {
+        r->field = "density", r->look = web(0.05, {0.75, 0.75, 0.78}, 3, 80);
+        r->volume = field_volume(q, "density", progress);
+        volume_there();
+        add_voids(b, q, *r, progress);
     } else if (q.id == "halos") {
         r->field = "density", r->look = web(0.10, {0.42, 0.50, 0.72}, 1.5, 60);
         r->volume = field_volume(q, "density", progress);

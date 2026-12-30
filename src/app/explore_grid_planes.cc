@@ -271,7 +271,7 @@ bool has_place(const GridRequest& q, const GridPanelSpec& p) { return p.place &&
 int64_t panel_index(const GridRequest& q, const GridPanelSpec& p) {
     if (p.versus && p.versus->n < p.out->n) return grid_index(*p.versus, q.axis, q.position, q.rel);
     const bool own = has_place(q, p) && !(p.versus && p.versus->n != p.out->n);
-    return grid_index(*p.out, q.axis, own ? p.place->centre[size_t(q.axis)] : q.position, q.rel);
+    return grid_index(*p.out, q.axis_of(p), own ? p.place->centre[size_t(q.axis_of(p))] : q.position, q.rel);
 }
 
 std::vector<GridPanelSpec> of_outputs(const GridPanelSpec& p) {
@@ -283,8 +283,10 @@ std::vector<GridPanelSpec> of_outputs(const GridPanelSpec& p) {
 
 namespace {
 
+constexpr int64_t kGroundSide = 1024;            // a void table's density: the cells along a side at least, so that a part of it stays smooth
+
 double plane_sigma(const GridRequest& q, const GridPanelSpec& p) {
-    return ex::class_cmap(p.field, p.component, p.out->dim).empty() ? p.out->smooth_cells(q.smooth_mpc) : 0.0;
+    return ex::class_cmap(p.field, p.component, p.out->dim).empty() ? p.out->smooth_cells(q.smoothing(p)) : 0.0;
 }
 
 }  // namespace
@@ -292,7 +294,7 @@ double plane_sigma(const GridRequest& q, const GridPanelSpec& p) {
 std::string grid_plane_key(const GridRequest& q, const GridPanelSpec& p, int64_t idx) {
     const ex::OutputSet& o = *p.out;
     return "plane|grid|" + address(p.out.get()) + p.field + "|" + p.shows() + "|" + q.gradient + "|" +
-           key_of({double(o.dim == 2 ? 2 : q.axis), double(idx), double(p.thickness), plane_sigma(q, p), double(q.smooth3d)}) +
+           key_of({double(o.dim == 2 ? 2 : q.axis_of(p)), double(idx), double(p.thickness), plane_sigma(q, p), double(q.in_3d(p))}) + (p.ground ? "table " + address(p.ground->cells.get()) : "") +
            files_now(ex::source_files(o, p.field, q.gradient)) + (p.vectors ? files_now(ex::source_files(o, "density")) : "");
 }
 
@@ -301,18 +303,21 @@ namespace {
 // ... that plane, smoothed
 std::shared_ptr<const PanelPlane> grid_plane(const GridRequest& q, const GridPanelSpec& p, int64_t idx) {
     const ex::OutputSet& o = *p.out;
-    const int axis = o.dim == 2 ? 2 : q.axis;
+    const int axis = o.dim == 2 ? 2 : q.axis_of(p);
     const double sigma = plane_sigma(q, p);
     const std::string key = grid_plane_key(q, p, idx);
     if (auto kept = g_grid_memo.get<PanelPlane>(key)) return kept;
     if (p.vectors)
-        return keep_vectors(key, ex::vector_field(o, p.field, axis, idx, sigma, q.gradient, p.thickness, std::nullopt, q.smooth3d), {}, p.out);
+        return keep_vectors(key, ex::vector_field(o, p.field, axis, idx, sigma, q.gradient, p.thickness, std::nullopt, q.in_3d(p)), {}, p.out);
     ex::Plane pl;
-    if (p.thickness > 1) {
+    if (p.ground) {
+        pl.n0 = pl.n1 = std::max(o.n, kGroundSide);
+        pl.v = ex::shapes::density_plane(*p.ground, axis, o.lo()[size_t(axis)] + (double(idx) + 0.5) * o.cell(axis), pl.n0);
+    } else if (p.thickness > 1) {
         pl = ex::slab_plane(o, p.field, axis, idx, p.thickness, p.component, q.gradient);
         ex::smooth(pl, sigma, o.wraps());
     } else {
-        pl = ex::map_plane(o, p.field, axis, idx, p.component, q.gradient, sigma, q.smooth3d);
+        pl = ex::map_plane(o, p.field, axis, idx, p.component, q.gradient, sigma, q.in_3d(p));
     }
     return keep_plane(key, held(std::move(pl.v)), pl.n0, pl.n1, {}, p.out);
 }
@@ -322,16 +327,16 @@ std::shared_ptr<const PanelPlane> grid_plane(const GridRequest& q, const GridPan
 std::shared_ptr<const PanelPlane> versus_plane(const GridRequest& q, const GridPanelSpec& p, int64_t idx) {
     const ex::OutputSet& o = *p.out;
     // (a Gaussian after another: their widths' squares add up)
-    const double more = std::sqrt(std::max(0.0, p.least_mpc * p.least_mpc - q.smooth_mpc * q.smooth_mpc));
+    const double more = std::sqrt(std::max(0.0, p.least_mpc * p.least_mpc - q.smoothing(p) * q.smoothing(p)));
     const auto two = of_outputs(p);
     if (p.versus->n == o.n) {
         const auto a = grid_plane(q, two[0], idx), b = grid_plane(q, two[1], idx);
         return difference_plane(*a, *b, folds(p), o.smooth_cells(more), o.wraps());
     }
-    const int axis = o.dim == 2 ? 2 : q.axis;
+    const int axis = o.dim == 2 ? 2 : q.axis_of(p);
     const int64_t m = std::min(o.n, p.versus->n), thick = std::max<int64_t>(1, std::llround(double(p.thickness * m) / double(o.n)));
     const auto coarse = [&](const ex::OutputSet& from, const std::shared_ptr<const ex::OutputSet>& held_by) {
-        const double sigma = from.smooth_cells(q.smooth_mpc, m);
+        const double sigma = from.smooth_cells(q.smoothing(p), m);
         const std::string key = "plane|coarse|" + address(&from) + p.field + "|" + p.component + "|" +
                                 key_of({double(axis), double(idx), double(thick), sigma, double(m)}) + files_now(ex::source_files(from, p.field, q.gradient));
         if (auto kept = g_grid_memo.get<PanelPlane>(key)) return kept;
@@ -348,15 +353,15 @@ std::shared_ptr<const PanelPlane> versus_plane(const GridRequest& q, const GridP
 FoundPanel find_panel(const GridRequest& q, const GridPanelSpec& p, const std::function<void(const FoundPanel&)>& plane) {
     FoundPanel f;
     const ex::OutputSet& o = *p.out;
-    const int axis = o.dim == 2 ? 2 : q.axis;
+    const int axis = o.dim == 2 ? 2 : q.axis_of(p);
     const int64_t idx = panel_index(q, p);
     const std::array<int, 2> rest = rest_of(axis, o.dim);
-    const std::array<double, 4> box = plane_box(o, q.axis);
+    const std::array<double, 4> box = plane_box(o, axis);
     f.ext = box;
     if (p.hires && o.dim == 3 && !has_place(q, p)) {        // the map's hi-res slice stack, as the map shows it (smoothed in 2D, in Mpc)
         try {
             const std::string key = "plane|stack|" + address(p.out.get()) + p.hires->data + "|" + p.field + "|" +
-                                    p.shows() + "|" + key_of({double(p.hires->k), double(axis), q.smooth_mpc}) +
+                                    p.shows() + "|" + key_of({double(p.hires->k), double(axis), q.smoothing(p)}) +
                                     files_now(ex::stack_files(p.hires->data, p.field));
             auto pl = g_grid_memo.get<PanelPlane>(key);
             if (!pl) {
@@ -366,14 +371,14 @@ FoundPanel find_panel(const GridRequest& q, const GridPanelSpec& p, const std::f
                 const double c0 = (g.e0[1] - g.e0[0]) / double(std::max<int64_t>(1, h.plane.n0));
                 const double c1 = (g.e1[1] - g.e1[0]) / double(std::max<int64_t>(1, h.plane.n1));
                 std::function<void(ex::Plane&)> smooth;
-                if (q.smooth_mpc > 0 && c0 > 0 && c1 > 0) {
+                if (q.smoothing(p) > 0 && c0 > 0 && c1 > 0) {
                     const auto lo = o.lo(), len = o.length();
                     auto whole = [&](int a, const std::array<double, 2>& e) {
                         const double L = len[size_t(a)];
                         return o.box && std::abs(e[0] - lo[size_t(a)]) < 1e-6 * L &&
                                std::abs(e[1] - lo[size_t(a)] - L) < 1e-6 * L;
                     };
-                    smooth = [s0 = q.smooth_mpc / c0, s1 = q.smooth_mpc / c1,
+                    smooth = [s0 = q.smoothing(p) / c0, s1 = q.smoothing(p) / c1,
                               wrap = o.wraps() && whole(g.rest[0], g.e0) && whole(g.rest[1], g.e1)](ex::Plane& x) {
                         ex::smooth2_fft(x, s0, s1, wrap, ex::kSmoothFftAbove);
                     };
@@ -404,7 +409,7 @@ FoundPanel find_panel(const GridRequest& q, const GridPanelSpec& p, const std::f
         lamina::stop_if_cancelled();
     }
     const bool cube = q.cube_range && !p.fixed && !p.versus;
-    const bool with_plane = cube && !plane && !f.hires && p.thickness <= 1 && !q.smooth3d && o.dim == 3 &&
+    const bool with_plane = cube && !plane && !f.hires && p.thickness <= 1 && !q.in_3d(p) && o.dim == 3 &&
                             o.computes_mean_field(p.field, q.gradient);
     if (with_plane) f.cube = q.cube_range(q, p, idx, true);
     if (p.versus) f.pl = versus_plane(q, p, idx);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -46,9 +47,10 @@ struct Extent {
         return w;
     }
 };
-// Of each basin, where its cells below its level lie, in cells from the image of its centre given in 'at' (its cell)
+// Of each body, where the cells of its basins ('body' of each: -1 none) that are 'in' it lie, in cells from the image of its centre
+// given in 'at' (its cell)
 template <class F>
-std::vector<Extent> extents(const Cells& c, const std::vector<I3>& at, const F& in, Progress* progress) {
+std::vector<Extent> extents(const Cells& c, const std::vector<int32_t>& body, const std::vector<I3>& at, const F& in, Progress* progress) {
     const int64_t m = c.m, parts = std::min<int64_t>(m, 16);
     std::vector<Extent> out(at.size());
     std::mutex lock;
@@ -57,8 +59,10 @@ std::vector<Extent> extents(const Cells& c, const std::vector<I3>& at, const F& 
         for (int64_t i = p * m / parts; i < (p + 1) * m / parts; i++)
             for (int64_t j = 0; j < m; j++)
                 for (int64_t k = 0; k < m; k++) {
-                    const size_t q = size_t((i * m + j) * m + k), row = size_t(c.label[q]);
-                    if (!in(row, c.delta[q])) continue;
+                    const size_t q = size_t((i * m + j) * m + k);
+                    const int32_t b = body[size_t(c.label[q])];
+                    if (b < 0 || !in(size_t(b), c.delta[q])) continue;
+                    const size_t row = size_t(b);
                     const int64_t x[3] = {i, j, k};
                     for (size_t a = 0; a < 3; a++)       // (a basin is less than half a box wide)
                         own[row].add(a, int32_t(x[a] + m * std::llround(double(at[row][a] - x[a]) / double(m))));
@@ -217,20 +221,23 @@ std::vector<double> levels(const tables::Fates& f) {
     return level;
 }
 
-std::vector<Body> alone(const tables::Fates& f, const V3& corner, const std::vector<double>& level, double cell, Progress* progress) {
+namespace {
+// 'body' says which body a basin is part of (-1: none), 'at' where each body's middle is (Mpc from the corner)
+std::vector<Body> below(const Cells& cells, double box, const std::vector<int32_t>& body, const std::vector<V3>& middle, const V3& corner,
+                        const std::vector<double>& level, double cell, Progress* progress) {
     int64_t step = 1;
-    while (f.cells.m % (2 * step) == 0 && f.box / double(f.cells.m) * double(2 * step) <= cell) step *= 2;
+    while (cells.m % (2 * step) == 0 && box / double(cells.m) * double(2 * step) <= cell) step *= 2;
     Cells joined;
-    if (step > 1) joined = coarser(f.cells, step, progress);
-    const Cells& c = step > 1 ? joined : f.cells;
+    if (step > 1) joined = coarser(cells, step, progress);
+    const Cells& c = step > 1 ? joined : cells;
     const int64_t m = c.m;
-    const double h = f.box / double(m);
+    const double h = box / double(m);
     std::vector<I3> at;
-    for (const auto& p : f.pos) at.push_back(cell_of(p, {0, 0, 0}, h));
-    const auto where = extents(c, at, [&](size_t v, float d) { return double(d) < level[v]; }, progress);
-    std::vector<Body> out(f.size());
-    if (progress) progress->done = 0, progress->total = int64_t(f.size());
-    vol::parallel_for(int64_t(f.size()), [&](int64_t row) {
+    for (const auto& p : middle) at.push_back(cell_of(p, {0, 0, 0}, h));
+    const auto where = extents(c, body, at, [&](size_t v, float d) { return double(d) < level[v]; }, progress);
+    std::vector<Body> out(middle.size());
+    if (progress) progress->done = 0, progress->total = int64_t(out.size());
+    vol::parallel_for(int64_t(out.size()), [&](int64_t row) {
         const size_t v = size_t(row);
         Body& b = out[v];
         b.row = row;
@@ -245,7 +252,7 @@ std::vector<Body> alone(const tables::Fates& f, const V3& corner, const std::vec
                 const int64_t line = (wrap(w.lo[0] + i, m) * m + wrap(w.lo[1] + j, m)) * m;
                 for (int64_t k = 0; k < w.n[2]; k++, q++) {
                     const size_t from = size_t(line + wrap(w.lo[2] + k, m));
-                    own[q] = c.label[from] == row ? 1.f : 0.f, rho[q] = float(double(c.delta[from]) - level[v]);
+                    own[q] = body[size_t(c.label[from])] == row ? 1.f : 0.f, rho[q] = float(double(c.delta[from]) - level[v]);
                     if (own[q] > 0 && rho[q] < 0) inside++;
                     if (k && (rho[q] < 0) != (rho[q - 1] < 0)) slope += std::abs(double(rho[q]) - double(rho[q - 1])), crossed++;
                 }
@@ -260,8 +267,105 @@ std::vector<Body> alone(const tables::Fates& f, const V3& corner, const std::vec
             if (!b.tri.empty()) break;
         }
     }, progress, true);
-    out.erase(std::remove_if(out.begin(), out.end(), [](const Body& b) { return b.tri.empty(); }), out.end());
     return out;
+}
+}  // namespace
+
+std::vector<Body> alone(const tables::Fates& f, const V3& corner, const std::vector<double>& level, double cell, Progress* progress) {
+    std::vector<int32_t> own(f.size());
+    std::iota(own.begin(), own.end(), 0);
+    std::vector<Body> out = below(f.cells, f.box, own, f.pos, corner, level, cell, progress);
+    std::erase_if(out, [](const Body& b) { return b.tri.empty(); });
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------------- a catalogue's voids
+std::vector<Body> own_shapes(const shapes::Shapes& s, const std::vector<V3>& centre, const std::vector<int64_t>& rows, double cell, Progress* progress) {
+    std::vector<int32_t> place(s.size(), -1), body(s.of.size(), -1);
+    std::vector<V3> middle(rows.size());
+    std::vector<double> level(rows.size());
+    for (size_t i = 0; i < rows.size(); i++) {
+        const size_t k = size_t(rows[i]);
+        place[k] = int32_t(i), level[i] = s.level[k];
+        for (size_t a = 0; a < 3; a++) middle[i][a] = centre[k][a] - s.lo[a];
+    }
+    for (size_t b = 0; b < body.size(); b++) body[b] = s.of[b] >= 0 ? place[size_t(s.of[b])] : -1;
+    std::vector<Body> out = below(*s.cells, s.box, body, middle, s.lo, level, cell, progress);
+    for (size_t i = 0; i < out.size(); i++) out[i].row = rows[i];
+    return out;
+}
+
+std::vector<Border> borders(const shapes::Shapes& s) {
+    const Cells& c = *s.cells;
+    const int64_t m = c.m, parts = std::min<int64_t>(m, 16);
+    using Found = std::map<std::pair<int32_t, int32_t>, Border>;
+    Found all;
+    std::mutex lock;
+    const double h = s.box / double(m);
+    vol::parallel_for(parts, [&](int64_t p) {
+        Found own;
+        for (int64_t i = p * m / parts; i < (p + 1) * m / parts; i++)
+            for (int64_t j = 0; j < m; j++)
+                for (int64_t k = 0; k < m; k++) {
+                    const size_t q = size_t((i * m + j) * m + k);
+                    const int32_t here = s.of[size_t(c.label[q])];
+                    if (here < 0) continue;
+                    const int64_t next[3] = {((i + 1) % m * m + j) * m + k, (i * m + (j + 1) % m) * m + k, (i * m + j) * m + (k + 1) % m};
+                    for (size_t a = 0; a < 3; a++) {
+                        const int32_t there = s.of[size_t(c.label[size_t(next[a])])];
+                        if (there < 0 || there == here) continue;
+                        const double d = double(std::max(c.delta[q], c.delta[size_t(next[a])]));
+                        Border& b = own[{std::min(here, there), std::max(here, there)}];
+                        if (!b.faces++ || d < b.delta) {
+                            b.delta = d, b.at = {(double(i) + 0.5) * h, (double(j) + 0.5) * h, (double(k) + 0.5) * h};
+                            b.at[a] += 0.5 * h;
+                        }
+                    }
+                }
+        std::lock_guard<std::mutex> l(lock);
+        for (const auto& [of, b] : own) {
+            Border& to = all[of];
+            const int64_t faces = to.faces + b.faces;
+            // (of equal ones the first in the grid's order, whichever thread is first)
+            if (!to.faces || b.delta < to.delta || (b.delta == to.delta && b.at < to.at)) to = b;
+            to.faces = faces;
+        }
+    });
+    std::vector<Border> out;
+    for (auto& [of, b] : all) {
+        b.a = of.first, b.b = of.second;
+        for (size_t a = 0; a < 3; a++) b.at[a] += s.lo[a];
+        out.push_back(b);
+    }
+    return out;
+}
+
+namespace {
+// the first first, each unlike its neighbours', the one used least so far; 'there': false gets none (0)
+std::vector<int> unlike(const std::vector<std::set<int32_t>>& touch, const std::vector<bool>& there) {
+    std::vector<int> used(kColours, 0), colour(touch.size(), 0);
+    std::vector<bool> has(touch.size(), false);
+    for (size_t v = 0; v < touch.size(); v++) {
+        if (!there[v]) continue;
+        std::vector<int> cost(used);
+        for (int32_t o : touch[v])
+            if (has[size_t(o)]) cost[size_t(colour[size_t(o)])] += 1000;
+        colour[v] = int(std::min_element(cost.begin(), cost.end()) - cost.begin());
+        used[size_t(colour[v])]++, has[v] = true;
+    }
+    return colour;
+}
+}  // namespace
+
+std::vector<int> colours(const std::vector<int64_t>& rows, const std::vector<Border>& all) {
+    std::unordered_map<int64_t, int32_t> place;
+    for (size_t i = 0; i < rows.size(); i++) place[rows[i]] = int32_t(i);
+    std::vector<std::set<int32_t>> touch(rows.size());
+    for (const Border& b : all) {
+        const auto x = place.find(b.a), y = place.find(b.b);
+        if (x != place.end() && y != place.end()) touch[size_t(x->second)].insert(y->second), touch[size_t(y->second)].insert(x->second);
+    }
+    return unlike(touch, std::vector<bool>(rows.size(), true));
 }
 
 // ---------------------------------------------------------------------------------------------- a void with those inside it
@@ -382,12 +486,11 @@ Group group_of(const tables::Tree& t, const V3& corner, const Joined::Of& g) {
     out.level = 0.9 * rim, out.edge = 0.35 * rim;
     // where it lies
     const double h = t.box / double(t.cells.m);
-    std::vector<I3> at(t.size(), I3{0, 0, 0});
-    for (size_t i = 0; i < n; i++) at[size_t(g.rows[i])] = cell_of(out.at[i], corner, h);
-    const auto where = extents(t.cells, at, [&](size_t v, float d) { return place[v] >= 0 && double(d) < out.edge; }, nullptr);
+    std::vector<I3> at(n);
+    for (size_t i = 0; i < n; i++) at[i] = cell_of(out.at[i], corner, h);
     Extent all;
-    for (int64_t r : g.rows)
-        if (where[size_t(r)].any()) all.add(where[size_t(r)]);
+    for (const Extent& e : extents(t.cells, place, at, [&](size_t, float d) { return double(d) < out.edge; }, nullptr))
+        if (e.any()) all.add(e);
     for (size_t a = 0; a < 3 && all.any(); a++) out.lo[a] = corner[a] + h * all.lo[a], out.hi[a] = corner[a] + h * (all.hi[a] + 1);
     return out;
 }
@@ -564,17 +667,11 @@ Opened open(const tables::Tree& t, const V3& corner, const Group& g, Progress* p
         for (float& x : in) x = 0.4f - x;
         close(out.outer, std::move(in), w, 1, h, corner);
     }
-    // the colours: the largest first, each unlike its neighbours', the one used least so far
-    std::vector<int> used(kColours, 0), colour(nv, 0);
-    std::vector<uint8_t> has(nv, 0);
+    std::vector<bool> there(nv);
+    for (size_t v = 0; v < nv; v++) there[v] = !body[v].tri.empty();
+    const std::vector<int> colour = unlike(touch, there);
     for (size_t v = 0; v < nv; v++) {
-        if (body[v].tri.empty()) continue;
-        std::vector<int> cost(kColours, 0);
-        for (int32_t o : touch[v])
-            if (has[size_t(o)]) cost[size_t(colour[size_t(o)])] += 1000;
-        for (size_t k = 0; k < size_t(kColours); k++) cost[k] += used[k];
-        colour[v] = int(std::min_element(cost.begin(), cost.end()) - cost.begin());
-        used[size_t(colour[v])]++, has[v] = 1;
+        if (!there[v]) continue;
         out.colour.push_back(colour[v]);
         out.voids.push_back(std::move(body[v]));
         if (v == 0) continue;                    // (the deepest: its wall leads out of the group)

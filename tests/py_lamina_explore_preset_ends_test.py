@@ -38,6 +38,10 @@ VOIDS = [((40, 38, 36), 9.0), ((20, 20, 20), 7.0), ((22, 45, 12), 6.0), ((50, 10
 MENUS = {"map_preset": ("expansion", "density_streams", "void_flow", "tides"), "zoom_preset": ("lowest_wall", "box_void_wall_fold"),
          "grid_preset": ("void_through_time", "one_void_six_fields")}
 PRESETS = [(menu, name) for menu, names in MENUS.items() for name in names]
+# those that look at the voids' own shapes (here where all of the presets are tried)
+SHAPES = [(menu, name) for menu, names in {
+    "map_preset": ("voids", "void_basins", "void_depths", "void_surroundings", "void_expansion"), "zoom_preset": ("into_wall", "into_void", "void_close"),
+    "grid_preset": ("void_three_sides", "largest_voids", "void_smoothings", "smoothed_and_full")}.items() for name in names]
 NONE = {"set": {"map_preset": 0, "zoom_preset": 0, "grid_preset": 0}}
 VOID = {"set": {"map_void": 1}}                 # (the Void menu of Flow out of voids: the largest)
 NOTE = {"state": 1, "dump": True}
@@ -137,7 +141,7 @@ WAYS = {                                     # what was set before the preset
     "a zoom in a zoom, a fixed range there": [{"set": {"field": "density"}}, {"set": {"range_mode": "fixed"}}, {"set": {"vmin": "0.2", "vmax": "20"}},
                                               {"zoom_view": 2.0}, {"set": {"range_mode": "zoom"}}, {"zoom_view": 1.7}],
     "overlays on another field": [{"set": {"field": "divergence"}}, {"set": {"light": True, "contours": True, "vectors": True}},
-                                  {"set": {"voids": True, "void_shape": "sphere"}},
+                                  {"set": {"voids": True, "void_shape": "basin", "void_shade": "size"}},
                                   {"set": {"flow_mode": "stream", "flow_count": 16, "frame": "void"}}],
     "many particle paths, not shown": [{"set": {"flow_mode": "particles"}}, {"set": {"flow_count": 150}}, {"set": {"flow_mode": 0}}],
     "a page of the figure grid": [{"set": {"view": "grid"}}, {"set": {"grid_layout": 2}}, {"press": "grid_fill_f"}, {"set": {"grid_merge": True}}],
@@ -151,10 +155,10 @@ WAYS = {                                     # what was set before the preset
 def t_none():
     """Every preset and 'none' after each of the ways above."""
     for way, own in WAYS.items():
-        notes = app({"select": str(LATE)}, *own, NOTE, *(s for menu, name in PRESETS for s in ({"set": {menu: name}}, NOTE, NONE, NOTE)))
-        for k, (_, name) in enumerate(PRESETS):
+        notes = app({"select": str(LATE)}, *own, NOTE, *(s for menu, name in PRESETS + SHAPES for s in ({"set": {menu: name}}, NOTE, NONE, NOTE)))
+        for k, (_, name) in enumerate(PRESETS + SHAPES):
             on = notes[2 * k + 1]["presets"]
-            assert on["on"] == name and bool(on["zooms"]["line"]) == (name == "lowest_wall"), (way, name, on["on"], on["zooms"]["line"])
+            assert on["on"] == name and bool(on["zooms"]["line"]) == (name in ("lowest_wall", "into_wall")), (way, name, on["on"], on["zooms"]["line"])
             same(notes[0], notes[2 * k + 2], of=(way, name))
             nothing_left(notes[2 * k + 2], (way, name))
 
@@ -218,8 +222,8 @@ def t_lacking():
     for there in (PLAIN, FLAT):
         go, back = {"select": str(there)}, {"select": str(LATE)}
         notes = app(back, *own, go, NOTE, back, NOTE,
-                    *(s for menu, name in PRESETS for s in (*own, {"set": {menu: name}}, go, NONE, NOTE, back, NOTE)))
-        for k, (_, name) in enumerate(PRESETS):
+                    *(s for menu, name in PRESETS + SHAPES for s in (*own, {"set": {menu: name}}, go, NONE, NOTE, back, NOTE)))
+        for k, (_, name) in enumerate(PRESETS + SHAPES):
             for where in (0, 1):
                 same(notes[where], notes[2 * k + 2 + where], of=(there.name, name, "there" if where == 0 else "back"))
                 nothing_left(notes[2 * k + 2 + where], name)
@@ -321,11 +325,9 @@ def t_as_without():
         ("the figure grid, shown by hand", [rows("density", "streams"), {"set": {"field": "velocity"}}, see["grid"]], [tides, *walls],
          [see["grid"], early, see["map"]], [see["grid"]]),
         ("the figure grid at the whole slice", [{"set": {"field": "density"}}, {"zoom_view": 2.0}, see["grid"], {"press": "step_0"}], [tides, *walls, six], [], []),
-        # (the presets' own slices lie across y, the fold's across z)
-        ("a 2D output after the axis was turned", OWN, [six, times, walls[0]], [turned[0], turned[2], flat_, late], []),
-        ("... to x", OWN, [walls[1]], [turned[2], turned[0], flat_, late], []),
-        ("the axis turned", OWN, [six, times, walls[0]], [turned[0], turned[2]], []),
-        ("... to x", OWN, [walls[1]], [turned[2], turned[0]], []),
+        # (the presets' own slices lie across y, the fold's across x)
+        ("a 2D output after the axis was turned", OWN, [six, times, *walls], [turned[0], turned[2], flat_, late], []),
+        ("the axis turned", OWN, [six, times, *walls], [turned[0], turned[2]], []),
         ("... then an output of fewer cells", OWN, [six, times], [turned[0], turned[2], rough], [late]),
         ("the nested zoom, ended by a 2D output", [{"set": {"field": "divergence"}}, see["nested"]], walls[:1], [small, flat_, fine], []),
         ("the nested zoom of a zoom, ended on another output", [{"zoom_view": 2.0}, see["nested"]], walls, [fine, rough], [late, see["nested"]]),
@@ -510,23 +512,22 @@ check("a job in the middle, and the same preset chosen again", t_job)
 
 
 def t_void_chosen():
-    """The void chosen under a click before the preset is chosen again after it, also where the preset draws only others: the
-    tides' largest spheres; one that the preset chose itself goes with it."""
+    """The void chosen under a click before the preset is chosen again after it; one that the preset chose itself goes with it."""
     def chosen(note): return note["voids"]["info"].split("</b>")[0]
     st = [{"select": str(LATE)}, {"set": {"voids": True, "axis": 2}}, {"set": {"index": 4}}]
     tides, flow, wall = {"set": {"map_preset": "tides"}}, {"set": {"map_preset": "void_flow"}}, {"set": {"zoom_preset": "lowest_wall"}}
-    drawn = app(*st, NOTE)[0]["voids"]["overlay"]["ellipses"]
-    notes = app(*st, *(s for x, y, *_ in drawn for s in ({"click": [x, y]}, NOTE, tides, NOTE, NONE, NOTE)))
+    drawn = [(s["x"], s["y"]) for s in app(*st, NOTE)[0]["voids"]["overlay"]["shapes"]]
+    notes = app(*st, *(s for x, y in drawn for s in ({"click": [x, y]}, NOTE, tides, NOTE, NONE, NOTE)))
     was, on, none = ([chosen(x) for x in notes[k::3]] for k in range(3))
-    assert all(was) and none == was and "" in on, (was, on, none)
-    x, y = drawn[on.index("")][:2]
+    assert all(was) and none == was == on, (was, on, none)
+    x, y = drawn[0]
     notes = app(*st, {"click": [x, y]}, NOTE, tides, wall, NOTE, NONE, NOTE)
-    assert [chosen(x) for x in notes] == [was[on.index("")]] * 3, [chosen(x) for x in notes]
+    assert [chosen(x) for x in notes] == [was[0]] * 3, [chosen(x) for x in notes]
     was, on, wall_on, none = (chosen(x) for x in app(*st, NOTE, flow, VOID, NOTE, wall, NOTE, NONE, NOTE))
     assert not was and on and wall_on == on and not none, (was, on, wall_on, none)
     # (another of its menu, which the Sizes leave out: none has the one before)
-    few = [{"select": str(LATE)}, {"set": {"voids": True, "axis": 2}}, {"set": {"void_rmin": 8.0}}, {"set": {"index": 19}}]
-    (x, y, *_), = app(*few, NOTE)[0]["voids"]["overlay"]["ellipses"]
+    few = [{"select": str(LATE)}, {"set": {"voids": True, "axis": 2}}, {"set": {"void_rmin": 7.0}}, {"set": {"index": 19}}]
+    x, y = [(s["x"], s["y"]) for s in app(*few, NOTE)[0]["voids"]["overlay"]["shapes"]][0]
     was, on, none = (chosen(x) for x in app(*few, {"click": [x, y]}, NOTE, flow, {"set": {"map_void": 4}}, NOTE, NONE, NOTE))
     assert was and on and on != was and none == was, (was, on, none)
 
@@ -564,7 +565,7 @@ def t_void_and_sizes():
     """Flow out of voids where the Sizes leave none: the slice's voids are there. A void of its menu stays whatever they are set to, is
     found again at another smoothing and in the session after one that kept its place alone. 'none': the person's own Sizes."""
     on, sizes = {"set": {"map_preset": "void_flow"}}, {"set": {"void_rmax": 0.5, "void_depth": 3.0}}
-    rings = lambda x: len((x["voids"]["overlay"] or {}).get("circles", []))      # noqa: E731
+    rings = lambda x: len((x["voids"]["overlay"] or {}).get("shapes", []))      # noqa: E731
     was, all_, none = app({"select": str(LATE)}, {"set": {"voids": True, "axis": 2}}, {"set": {"index": 19}}, sizes, NOTE, on, NOTE, NONE, NOTE)
     assert rings(was) == 0 and rings(all_) > 0 and all_["flow"]["own_frames"], (rings(was), rings(all_))
     same(was, none)
