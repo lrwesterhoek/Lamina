@@ -301,6 +301,9 @@ def t_stack(tmp):
     verbose = subprocess.run([*argv[:-1], str(tmp / "another stack")], check=True, capture_output=True, text=True,
                              env={**env, "LAMINA_VERBOSE": "2"}).stdout.splitlines()
     assert [g["info"]["slices"] for g in lamina_progress(verbose) if "slices" in g["info"]][-1] == [16, 16], verbose
+    # (the memory that makes a stack go in several sweeps is another suite's: pointeval_stack_check.sh E7)
+    sweeps = [g["info"] for g in lamina_progress(["slices 0/16, sweep 2/5, ETA 3 min (about 12:05)", "slices 16/16, sweep 5/5", "slices 0/16, sweep 2"])]
+    assert [(g.get("slices"), bool(g.get("slices_eta"))) for g in sweeps] == [([0, 16], True), ([16, 16], False), (None, False)], sweeps
 
 
 def t_figures(tmp):

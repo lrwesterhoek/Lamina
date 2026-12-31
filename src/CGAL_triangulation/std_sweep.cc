@@ -58,6 +58,33 @@ void Cells::of(char const *const x, size_t const stride, size_t const m, uint32_
     }
 }
 
+std::string faultOf(size_t const number, float const *const position, double const (&lo)[3], double const (&length)[3], float const weight, float const *const velocity,
+                    int const components, float const *const scalar, int const scalars)
+{
+    std::string const who = "particle " + std::to_string( number ) + " (counted from 0, as they are read)";
+    char b[160];
+    bool inside = true, finite = true;
+    for (int d = 0; d < 3; ++d)
+    {
+        double const y = double( position[d] ) - lo[d];
+        inside = inside && y >= -length[d] && y <= 2. * length[d];
+        finite = finite && ( d >= components || std::isfinite( velocity[d] ) );
+    }
+    if ( !inside )
+    {
+        std::snprintf( b, sizeof b, " lies at (%g, %g, %g), more than the box's length outside the box", double( position[0] ), double( position[1] ), double( position[2] ) );
+        return who + b;
+    }
+    if ( !( weight > 0.f && std::isfinite( weight ) ) )
+    {
+        std::snprintf( b, sizeof b, " has the mass %g", double( weight ) );
+        return who + b;
+    }
+    if ( !finite ) return who + " has a velocity that is not a number";
+    for (int d = 0; d < scalars; ++d) finite = finite && std::isfinite( scalar[d] );
+    return finite ? "" : who + " has a scalar that is not a number";
+}
+
 namespace
 {
 double wallNow() { return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count(); }
@@ -72,6 +99,13 @@ double now()
 }
 
 struct Particle { double x[3]; float v[3], w; };   // (x from the box's corner, in the box)
+
+// Bin i of the unwrapped grid, of n round the box: which one it is, and how many turns away
+long wrapped(long const i, long const n, long &period)
+{
+    period = i >= 0 ? i / n : -( ( n - 1 - i ) / n );
+    return i - period * n;
+}
 
 // Where the particles of one layer of cells lie: the q-th of all in the order of the cells
 struct Records
@@ -95,10 +129,13 @@ public:
     };
     using Held = std::shared_ptr<Group const>;
 
-    Window(Input const &i, Cells const &c) : in( i ), cells( c ), source( *i.source ), slot( i.source->layers.size() - 1 ), groupOf( size_t( c.n[0] ) )
+    // (the tasks go from layer 'from' over 'layers' of them, round the box)
+    Window(Input const &i, Cells const &c, long const from, long const layers) : in( i ), cells( c ), source( *i.source ), slot( i.source->layers.size() - 1 ), groupOf( size_t( c.n[0] ) )
     {
         for (size_t g = 0; g < slot.size(); ++g)
             for (long l = source.layers[g]; l < source.layers[g + 1]; ++l) groupOf[size_t( l )] = g;
+        front = ahead = groupOf[size_t( from )];
+        for (long l = from + 1; l < from + layers; ++l) toCome += groupOf[size_t( l % c.n[0] )] != groupOf[size_t( ( l - 1 ) % c.n[0] )];
         reader = std::thread( [this] { readAhead(); } );
     }
     ~Window()
@@ -112,7 +149,7 @@ public:
     {
         size_t const g = groupOf[size_t( l )];
         std::unique_lock<std::mutex> lock( m );
-        if ( g == front && g + 1 < slot.size() ) { ++front; cv.notify_all(); }
+        if ( g == front && toCome > 0 ) { --toCome; front = ( front + 1 ) % slot.size(); cv.notify_all(); }
         for (;;)
         {
             if ( error ) std::rethrow_exception( error );
@@ -135,6 +172,7 @@ private:
     double bytes = 0.;              // of the groups held, and in the reading
     double all = 0.;                // ... and of every one that was read, again and again
     size_t front = 0, ahead = 0;    // the group that is read ahead of the tasks; the last one that was
+    size_t toCome = 0;              // the groups after 'front' that the tasks will come to
     bool ends = false;
     std::exception_ptr error;
     std::thread reader;
@@ -146,7 +184,7 @@ private:
         std::unique_lock<std::mutex> lock( m );
         for (;;)
         {
-            cv.wait( lock, [this] { return ends || error || ahead < front; } );
+            cv.wait( lock, [this] { return ends || error || ahead != front; } );
             if ( ends || error ) return;
             ahead = front;
             if ( !slot[ahead].held && !slot[ahead].reading ) read( ahead, lock );
@@ -192,7 +230,7 @@ private:
         for (size_t i = 0; i < n; ++i)
         {
             size_t const c = cell[i];
-            if ( c < c0 || c >= c1 || next[c - c0] >= source.start[c + 1] ) throw std::runtime_error( "the particles on disk are not those that were written" );
+            if ( c < c0 || c >= c1 || next[c - c0] >= source.start[c + 1] ) throw SourceLost{ "The particles that the run keeps on disk are not those that it wrote there: start it again, with '--particle-store' in a folder of another disk." };
             std::memcpy( G->records.get() + ( next[c - c0]++ - G->before ) * in.stride, raw.get() + i * in.stride, in.stride );
         }
         return G;
@@ -203,11 +241,24 @@ private:
 struct Bins : Cells
 {
     Input const &in;
-    std::vector<uint32_t> first, index;
+    std::vector<uint32_t> starts, index;
     uint32_t const *start = nullptr;        // by cell the number of its first particle, and that of all
     std::unique_ptr<Window> window;         // (the particles on disk)
+    double origin[3], perLength[3];         // the grid's corner from the box's, and its cells to a unit of length
+    long first[3], last[3];                 // the bins of the unwrapped grid whose particles the tasks are made of, last - 1 the last: once round the
+                                            // box at most
 
-    explicit Bins(Input const &i) : Cells( i.lo, i.length, double( i.n ) ), in( i ) {}
+    double reach = 0.;                      // of a part of the box: how far beyond it they lie
+
+    explicit Bins(Input const &i) : Cells( i.lo, i.length, double( std::max( i.n, i.inBox ) ) ), in( i )
+    {
+        for (int d = 0; d < 3; ++d)
+        {
+            origin[d] = i.window ? i.from[d] : 0.;
+            perLength[d] = double( i.grid[d] ) / ( i.window ? i.side[d] : i.length[d] );
+            first[d] = 0; last[d] = n[d];
+        }
+    }
     float const *at(size_t const i, size_t const what) const { return reinterpret_cast<float const*>( in.first + i * in.stride + what ); }
     // those of layer l; 'held' keeps them in memory
     Records records(long const l, Window::Held &held) const
@@ -229,10 +280,125 @@ struct Bins : Cells
     {
         if ( in.source )
         {
-            window.reset( new Window( in, *this ) );
             start = in.source->start.data();
+            around();
+            long period;
+            window.reset( new Window( in, *this, wrapped( first[0], n[0], period ), last[0] - first[0] ) );
             return;
         }
+        sort();
+        around();
+    }
+
+    // how many particles lie in the bins i, j, k0 .. k1 - 1 of the unwrapped grid (no more of them than go round the box)
+    size_t inRow(long const i, long const j, long const k0, long const k1) const
+    {
+        long period;
+        size_t const row = cell( wrapped( i, n[0], period ), wrapped( j, n[1], period ), 0 );
+        long const a = wrapped( k0, n[2], period ), b = a + k1 - k0;
+        return size_t( start[row + size_t( std::min( b, n[2] ) )] - start[row + size_t( a )] ) + ( b > n[2] ? start[row + size_t( b - n[2] )] - start[row] : 0u );
+    }
+
+    Near nearTo(uint32_t const *const starts)
+    {
+        start = starts;
+        Near N;
+        double const far = farthest( 0. );
+        N.reach = far + farthest( far );
+        for (int d = 0; d < 3; ++d)
+        {
+            long const a = long( std::floor( ( origin[d] - N.reach ) / width[d] - 1e-6 ) ), b = long( std::floor( ( origin[d] + in.side[d] + N.reach ) / width[d] + 1e-6 ) );
+            N.along[d].assign( size_t( n[d] ), 0 );
+            long period;
+            for (long i = a; i <= std::min( b, a + n[d] - 1 ); ++i) N.along[d][size_t( wrapped( i, n[d], period ) )] = 1;
+        }
+        return N;
+    }
+
+private:
+    // Of a part of the box: the tasks' bins, and the image of it that begins in the box after the first of them
+    void around()
+    {
+        if ( !in.window ) return;
+        double const far = reach = farthest( 0. );
+        for (int d = 0; d < 3; ++d)
+        {
+            origin[d] -= std::floor( ( origin[d] - far ) / period[d] ) * period[d];
+            first[d] = long( std::floor( ( origin[d] - far ) / width[d] - 1e-6 ) );
+            // (along x a tetrahedron goes with its lowest corner, which lies below the part's end if the tetrahedron meets it)
+            last[d] = std::min( first[d] + n[d], long( std::floor( ( origin[d] + in.side[d] + ( d == 0 ? 0. : far ) ) / width[d] + 1e-6 ) ) + 1 );
+        }
+    }
+
+    /* No tetrahedron that meets the part of the box, or comes as near to it as 'beyond', has a corner farther from there than this: twice
+       the radius of the largest ball without a particle that meets it (a larger sphere around a tetrahedron, shrunk towards a point that
+       this has in the part, would be one). A ball around a place in one bin has all of another in it whose far corner is no farther than
+       its radius: for each bin the nearest one with particles in it, by the squares of the distances along z, then y, then x. */
+    double farthest(double const beyond) const
+    {
+        double corner[3], side[3];
+        for (int d = 0; d < 3; ++d) { corner[d] = origin[d] - beyond; side[d] = in.side[d] + 2. * beyond; }
+        int const threads = std::max( 1, in.threads );
+        double radius = std::sqrt( width[0] * width[0] + width[1] * width[1] + width[2] * width[2] );
+        for (;;)
+        {
+            // the bins within the radius of the part, and how far from them the search goes: twice as far, or round the box
+            long lo[3], m[3], to[3];
+            for (int d = 0; d < 3; ++d)
+            {
+                lo[d] = long( std::floor( ( corner[d] - radius ) / width[d] ) );
+                m[d] = std::min( n[d], long( std::floor( ( corner[d] + side[d] + radius ) / width[d] ) ) + 1 - lo[d] );
+                to[d] = std::min( n[d] / 2, long( std::ceil( 2. * radius / width[d] ) ) );
+            }
+            auto const away = [&](long const steps, int const d) { double const l = double( std::labs( steps ) + 1 ) * width[d]; return float( l * l ); };
+            size_t const nz = size_t( m[2] ), rows = size_t( m[1] + 2 * to[1] );
+            std::vector<float> along( size_t( m[0] + 2 * to[0] ) * rows * nz ), across( size_t( m[0] + 2 * to[0] ) * size_t( m[1] ) * nz );
+            float const none = std::numeric_limits<float>::infinity();
+            ranges( size_t( m[0] + 2 * to[0] ), threads, [&](size_t const a, size_t const b)
+            {
+                for (size_t i = a; i < b; ++i)
+                {
+                    for (size_t j = 0; j < rows; ++j)
+                        for (long k = 0; k < m[2]; ++k)
+                        {
+                            float &best = along[( i * rows + j ) * nz + size_t( k )] = none;
+                            for (long u = 0; u <= to[2] && best == none; ++u)
+                                for (long const at : { k - u, k + u })
+                                    if ( inRow( lo[0] - to[0] + long( i ), lo[1] - to[1] + long( j ), lo[2] + at, lo[2] + at + 1 ) ) best = away( u, 2 );
+                        }
+                    for (long j = 0; j < m[1]; ++j)
+                        for (size_t k = 0; k < nz; ++k)
+                        {
+                            float &best = across[( i * size_t( m[1] ) + size_t( j ) ) * nz + k] = none;
+                            for (long u = 0; u <= to[1] && away( u, 1 ) < best; ++u)
+                                for (long const at : { j + to[1] - u, j + to[1] + u }) best = std::min( best, along[( i * rows + size_t( at ) ) * nz + k] + away( u, 1 ) );
+                        }
+                }
+            } );
+            std::mutex lock;
+            float most = 0.f;
+            ranges( size_t( m[0] ), threads, [&](size_t const a, size_t const b)
+            {
+                float top = 0.f;
+                for (size_t i = a; i < b; ++i)
+                    for (size_t c = 0; c < size_t( m[1] ) * nz; ++c)
+                    {
+                        float best = none;
+                        for (long u = 0; u <= to[0] && away( u, 0 ) < best; ++u)
+                            for (long const at : { long( i ) + to[0] - u, long( i ) + to[0] + u }) best = std::min( best, across[size_t( at ) * size_t( m[1] ) * nz + c] + away( u, 0 ) );
+                        top = std::max( top, best );
+                    }
+                std::lock_guard<std::mutex> const guard( lock );
+                most = std::max( most, top );
+            } );
+            double const found = most < none ? std::sqrt( double( most ) ) * ( 1. + 1e-6 ) : 2. * radius;
+            if ( found <= radius * ( 1. + 1e-5 ) ) return 2. * radius * ( 1. + 1e-5 );
+            radius = found;
+        }
+    }
+
+    void sort()
+    {
         size_t const nc = count(), layer = this->layer(), nl = size_t( n[0] );
         int const T = std::max( 1, in.threads );
         // by layers along x first, each thread a stretch of the particles, then each layer by its cells: every step keeps their order
@@ -266,9 +432,9 @@ struct Bins : Cells
                 item[next[l]++] = Item{ uint32_t( i ), uint32_t( size_t( cellOf( place( p[1], 1 ), 1 ) ) * size_t( n[2] ) + size_t( cellOf( place( p[2], 2 ), 2 ) ) ) };
             }
         } );
-        first.resize( nc + 1 );
-        first[nc] = uint32_t( in.n );
-        start = first.data();
+        starts.resize( nc + 1 );
+        starts[nc] = uint32_t( in.n );
+        start = starts.data();
         index.resize( in.n );
         std::atomic<size_t> layers{ 0 };
         stretches( [&](size_t, size_t, size_t)
@@ -279,7 +445,7 @@ struct Bins : Cells
                 std::fill( next.begin(), next.end(), 0u );
                 for (size_t k = layerFirst[l]; k < layerFirst[l + 1]; ++k) ++next[item[k].cell];
                 uint32_t sum = uint32_t( layerFirst[l] );
-                for (size_t c = 0; c < layer; ++c) { uint32_t const m = next[c]; first[l * layer + c] = next[c] = sum; sum += m; }
+                for (size_t c = 0; c < layer; ++c) { uint32_t const m = next[c]; starts[l * layer + c] = next[c] = sum; sum += m; }
                 for (size_t k = layerFirst[l]; k < layerFirst[l + 1]; ++k) index[next[item[k].cell]++] = item[k].particle;
             }
         } );
@@ -288,13 +454,17 @@ struct Bins : Cells
 
 struct Task
 {
-    long lo[3], hi[3];     // its box, in the bins' cells
+    long lo[3], hi[3];     // its box, in the bins' cells (of the unwrapped grid)
     size_t n;
 };
 
-// The box's slabs along x, some 26 mean spacings thick; the slab of the bins' cell 'at'
-long slabsOf(Bins const &B, double const spacing) { return std::max( 1L, std::min( B.n[0], std::lround( double( B.n[0] ) * B.width[0] / ( 26. * spacing ) ) ) ); }
-long slabAt(Bins const &B, long const slabs, long const at) { return ( ( at + 1 ) * slabs - 1 ) / B.n[0]; }
+// The tasks' slabs along x, some 26 mean spacings thick; the slab of the bins' cell 'at'
+long slabsOf(Bins const &B, double const spacing)
+{
+    long const m = B.last[0] - B.first[0];
+    return std::max( 1L, std::min( m, std::lround( double( m ) * B.width[0] / ( 26. * spacing ) ) ) );
+}
+long slabAt(Bins const &B, long const slabs, long const at) { return ( ( at - B.first[0] + 1 ) * slabs - 1 ) / ( B.last[0] - B.first[0] ); }
 
 // The box cut into slabs along x, each slab into boxes of at most 'most' particles
 void makeTasks(Bins const &B, double const spacing, size_t const most, int const threads, std::vector<Task> &tasks)
@@ -305,7 +475,7 @@ void makeTasks(Bins const &B, double const spacing, size_t const most, int const
     {
         size_t m = 0;
         for (long i = t.lo[0]; i < t.hi[0]; ++i)
-            for (long j = t.lo[1]; j < t.hi[1]; ++j) m += B.start[B.cell( i, j, t.hi[2] - 1 ) + 1] - B.start[B.cell( i, j, t.lo[2] )];
+            for (long j = t.lo[1]; j < t.hi[1]; ++j) m += B.inRow( i, j, t.lo[2], t.hi[2] );
         return m;
     };
     std::atomic<long> next{ 0 };
@@ -315,8 +485,9 @@ void makeTasks(Bins const &B, double const spacing, size_t const most, int const
         for (long s; ( s = next.fetch_add( 1 ) ) < slabs; )
         {
             Task all;
-            all.lo[0] = B.n[0] * s / slabs; all.hi[0] = B.n[0] * ( s + 1 ) / slabs;
-            for (int d = 1; d < 3; ++d) { all.lo[d] = 0; all.hi[d] = B.n[d]; }
+            long const m = B.last[0] - B.first[0];
+            all.lo[0] = B.first[0] + m * s / slabs; all.hi[0] = B.first[0] + m * ( s + 1 ) / slabs;
+            for (int d = 1; d < 3; ++d) { all.lo[d] = B.first[d]; all.hi[d] = B.last[d]; }
             all.n = inBox( all );
             std::vector<Task> todo( 1, all );
             while ( !todo.empty() )
@@ -337,8 +508,8 @@ void makeTasks(Bins const &B, double const spacing, size_t const most, int const
                 along.assign( size_t( m ), 0 );
                 for (long i = t.lo[0]; i < t.hi[0]; ++i)
                     for (long j = t.lo[1]; j < t.hi[1]; ++j)
-                        if ( ax < 2 ) along[size_t( ax == 0 ? i - t.lo[0] : j - t.lo[1] )] += B.start[B.cell( i, j, t.hi[2] - 1 ) + 1] - B.start[B.cell( i, j, t.lo[2] )];
-                        else for (long k = t.lo[2]; k < t.hi[2]; ++k) along[size_t( k - t.lo[2] )] += B.start[B.cell( i, j, k ) + 1] - B.start[B.cell( i, j, k )];
+                        if ( ax < 2 ) along[size_t( ax == 0 ? i - t.lo[0] : j - t.lo[1] )] += B.inRow( i, j, t.lo[2], t.hi[2] );
+                        else for (long k = t.lo[2]; k < t.hi[2]; ++k) along[size_t( k - t.lo[2] )] += B.inRow( i, j, k, k + 1 );
                 long const least = std::max( 1L, m / 4 );
                 size_t below = 0;
                 long cut = 0;
@@ -361,9 +532,9 @@ void makeTasks(Bins const &B, double const spacing, size_t const most, int const
 }
 
 // The first plane of the grid that task t and those after it can reach (they start at or above it)
-long firstPlane(std::vector<Task> const &tasks, size_t const t, Bins const &B, double const perLength)
+long firstPlane(std::vector<Task> const &tasks, size_t const t, Bins const &B)
 {
-    return std::max( 0L, long( std::floor( double( tasks[t].lo[0] ) * B.width[0] * perLength - 1e-6 ) ) );
+    return std::max( 0L, long( std::floor( ( double( tasks[t].lo[0] ) * B.width[0] - B.origin[0] ) * B.perLength[0] - 1e-6 ) ) );
 }
 
 // A bin with more particles than this is a crowded one: a task beside it begins with its rim, the particles within three of the
@@ -377,7 +548,7 @@ size_t shellPoints(Bins const &B, Task const &t, double const margin, bool const
 {
     long lo[3], hi[3];
     for (int d = 0; d < 3; ++d) { long const m = long( std::ceil( margin / B.width[d] ) ); lo[d] = t.lo[d] - m; hi[d] = t.hi[d] + m; }
-    auto const at = [](long const i, long const n) { long const r = i % n; return r < 0 ? r + n : r; };
+    auto const at = [](long const i, long const n) { long period; return wrapped( i, n, period ); };
     // how much of the bins i along axis d lies within r of the box
     auto const part = [&](long const i, int const d, double const r)
     {
@@ -438,9 +609,9 @@ struct Shell
             for (long j = corner[1]; j < corner[1] + dim[1]; ++j)
             {
                 long period;
-                size_t const row = B.cell( wrap( i, B.n[0], period ), wrap( j, B.n[1], period ), 0 );
+                size_t const row = B.cell( wrapped( i, B.n[0], period ), wrapped( j, B.n[1], period ), 0 );
                 bool const own = i >= t.lo[0] && i < t.hi[0] && j >= t.lo[1] && j < t.hi[1];
-                long k = wrap( corner[2], B.n[2], period );
+                long k = wrapped( corner[2], B.n[2], period );
                 for (long u = corner[2]; u < corner[2] + dim[2]; ++u, ++to)
                 {
                     to->place = ~0u;
@@ -463,11 +634,6 @@ struct Shell
         for (int d = 0; d < 3; ++d) { p.x[d] = B.place( x[d], d ) + shift[d]; p.v[d] = d < B.in.components ? v[d] : 0.f; }
         p.w = B.in.weightOfAll > 0.f ? B.in.weightOfAll : *reinterpret_cast<float const*>( record + B.in.weight );
     }
-    static long wrap(long const i, long const n, long &period)
-    {
-        period = i >= 0 ? i / n : -( ( n - 1 - i ) / n );
-        return i - period * n;
-    }
 
     // the number of the place that is the bin i, j, k (of the unwrapped grid)
     uint32_t bin(long const i, long const j, long const k)
@@ -486,7 +652,7 @@ struct Shell
             if ( !made.second ) return made.first->second;
         }
         long period[3];
-        long const at[3] = { wrap( i, B.n[0], period[0] ), wrap( j, B.n[1], period[1] ), wrap( k, B.n[2], period[2] ) };
+        long const at[3] = { wrapped( i, B.n[0], period[0] ), wrapped( j, B.n[1], period[1] ), wrapped( k, B.n[2], period[2] ) };
         double const shift[3] = { double( period[0] ) * B.period[0], double( period[1] ) * B.period[1], double( period[2] ) * B.period[2] };
         size_t const c = B.cell( at[0], at[1], at[2] ), a = B.start[c], m = B.start[c + 1] - a;
         uint32_t const its = uint32_t( place.size() );
@@ -577,9 +743,9 @@ struct Shell
             double const p = gap( i, 0 ), q = gap( j, 1 ), pq = p * p + q * q;
             if ( pq > margin * margin ) continue;
             long period;
-            size_t const row = B.cell( wrap( i, B.n[0], period ), wrap( j, B.n[1], period ), 0 );
+            size_t const row = B.cell( wrapped( i, B.n[0], period ), wrapped( j, B.n[1], period ), 0 );
             bool const own = i >= t.lo[0] && i < t.hi[0] && j >= t.lo[1] && j < t.hi[1];
-            long at = wrap( a[2], B.n[2], period );
+            long at = wrapped( a[2], B.n[2], period );
             for (long k = a[2]; k < b[2]; ++k, at = at + 1 < B.n[2] ? at + 1 : 0)
             {
                 if ( own && k >= t.lo[2] && k < t.hi[2] ) continue;
@@ -747,15 +913,15 @@ struct Shell
             if ( last < first ) continue;
             // (a box that is empty over long stretches: past them a row, or a bin, at a time)
             long period;
-            size_t const row = B.cell( wrap( i, B.n[0], period ), wrap( j, B.n[1], period ), 0 );
+            size_t const row = B.cell( wrapped( i, B.n[0], period ), wrapped( j, B.n[1], period ), 0 );
             auto const none = [&](long const k, long const n) { return B.start[row + size_t( k )] == B.start[row + size_t( k + n )]; };
-            long const start = wrap( first, B.n[2], period ), n = std::min( last - first + 1, B.n[2] ), one = std::min( n, B.n[2] - start );
+            long const start = wrapped( first, B.n[2], period ), n = std::min( last - first + 1, B.n[2] ), one = std::min( n, B.n[2] - start );
             if ( none( start, one ) && none( 0, n - one ) ) continue;
             bool const through = i >= c[0] && i < e[0] && j >= c[1] && j < e[1];
             long at = start;
             for (long k = first; k <= last; ++k, at = at + 1 < B.n[2] ? at + 1 : 0)
             {
-                if ( through && k >= c[2] && k < e[2] ) { k = e[2] - 1; at = wrap( k, B.n[2], period ); continue; }
+                if ( through && k >= c[2] && k < e[2] ) { k = e[2] - 1; at = wrapped( k, B.n[2], period ); continue; }
                 if ( none( at, 1 ) ) continue;
                 double const w = off( k, 2, from );
                 if ( u * u + v * v + w * w > reach ) continue;
@@ -819,7 +985,6 @@ struct Maker : Counts
         shell.clear( t );
         x.clear(); v.clear(); w.clear(); along.clear(); source.clear();
         x.reserve( 3 * t.n * 2 ); v.reserve( 3 * t.n * 2 ); w.reserve( t.n * 2 ); along.reserve( t.n * 2 );
-        double const none[3] = { 0., 0., 0. };
         auto const push = [&](Particle const &p)
         {
             x.insert( x.end(), p.x, p.x + 3 );
@@ -829,18 +994,27 @@ struct Maker : Counts
         };
         for (long i = t.lo[0]; i < t.hi[0]; ++i)
         {
-            Records const R = B.records( i, shell.held );
+            long turns[3];
+            long const layer = wrapped( i, B.n[0], turns[0] );
+            Records const R = B.records( layer, shell.held );
             for (long j = t.lo[1]; j < t.hi[1]; ++j)
             {
-                size_t const a = B.start[B.cell( i, j, t.lo[2] )], b = B.start[B.cell( i, j, t.hi[2] - 1 ) + 1];
-                for (size_t q = a; q < b; ++q)
-                {
-                    if ( q + 12 < b ) __builtin_prefetch( R.at( q + 12 ) + B.in.position );
-                    Particle p;
-                    Shell::fetch( B, R.at( q ), none, p );
-                    push( p );
+                size_t const row = B.cell( layer, wrapped( j, B.n[1], turns[1] ), 0 );
+                for (long k = t.lo[2], end; k < t.hi[2]; k = end)
+                {   // (a stretch of bins that lie in the box one after the other)
+                    long const at = wrapped( k, B.n[2], turns[2] );
+                    end = std::min( t.hi[2], k + B.n[2] - at );
+                    size_t const a = B.start[row + size_t( at )], b = B.start[row + size_t( at + end - k )];
+                    double const shift[3] = { double( turns[0] ) * B.period[0], double( turns[1] ) * B.period[1], double( turns[2] ) * B.period[2] };
+                    for (size_t q = a; q < b; ++q)
+                    {
+                        if ( q + 12 < b ) __builtin_prefetch( R.at( q + 12 ) + B.in.position );
+                        Particle p;
+                        Shell::fetch( B, R.at( q ), shift, p );
+                        push( p );
+                    }
+                    if ( B.in.scalars ) source.insert( source.end(), B.index.begin() + long( a ), B.index.begin() + long( b ) );
                 }
-                if ( B.in.scalars ) source.insert( source.end(), B.index.begin() + long( a ), B.index.begin() + long( b ) );
             }
         }
         int32_t const own = int32_t( w.size() );
@@ -858,9 +1032,11 @@ struct Maker : Counts
         t1 = now(); selectSec += t1 - t0; t0 = t1;
 
         T.build( x.data(), w.size(), box );
+        // (a bin's images begin at its wall but for the rounding of a coordinate)
+        for (int d = 0; B.in.window && d < 3; ++d) { lo[d] += 1e-9 * B.width[d]; hi[d] -= 1e-9 * B.width[d]; }
         flatDelaunay::Tessellation::Walls const home = T.walls( lo, hi );
         // (the outer tetrahedron's four numbers)
-        for (int k = 0; k < 4; ++k) { x.insert( x.end(), none, none + 3 ); v.insert( v.end(), 3, 0.f ); w.push_back( 0.f ); along.push_back( 0.f ); if ( B.in.scalars ) source.push_back( 0 ); }
+        for (int k = 0; k < 4; ++k) { x.insert( x.end(), 3, 0. ); v.insert( v.end(), 3, 0.f ); w.push_back( 0.f ); along.push_back( 0.f ); if ( B.in.scalars ) source.push_back( 0 ); }
         t1 = now(); delaunaySec += t1 - t0; t0 = t1;
 
         /* THE CERTIFICATE. Of the tetrahedra around the wanted vertices each one's sphere must be free of particles. One whose sphere is
@@ -964,7 +1140,7 @@ struct Maker : Counts
                     shell.inBox( l, h, centre, r2, seen[0], seen[1], g, reach, [&](size_t const q, double const far) { reach = far; which = q; found = true; } );
                     all = true;
                     for (int d = 0; d < 3; ++d) { all = all && centre[d] - r > l[d] && centre[d] + r < h[d]; seen[0][d] = l[d]; seen[1][d] = h[d]; }
-                    if ( m > 4. * most ) { if ( !found ) throw std::runtime_error( "a tetrahedron as large as the box" ); break; }
+                    if ( m > 4. * most ) { if ( !found ) throw std::runtime_error( "a tetrahedron larger than the box" ); break; }
                 }
             }
             if ( found ) ask( which );
@@ -1044,12 +1220,62 @@ struct Maker : Counts
         mesh.tet.resize( 4 * kept );
         mesh.tet.insert( mesh.tet.end(), flats.begin(), flats.end() );
         mass *= B.in.meanDensity / 24.;
-        mesh.x.resize( 3 * np );
-        double const f[3] = { double( B.in.grid[0] ) / B.in.length[0], double( B.in.grid[1] ) / B.in.length[1], double( B.in.grid[2] ) / B.in.length[2] };
-        for (size_t i = 0; i < np; ++i) for (int d = 0; d < 3; ++d) mesh.x[3 * i + size_t( d )] = x[3 * i + size_t( d )] * f[d] + meshDeposit::GENERIC[d];
+        double const asItLies[3] = { 0., 0., 0. };
+        toGrid( asItLies );
         mesh.v.swap( v );
         points += np - 4; cells += nc; tets += nTets; signs += T.signs;
         densitySec += now() - t0;
+    }
+
+    // The mesh's corners in cells of the grid, moved by 'shift' before
+    void toGrid(double const (&shift)[3])
+    {
+        size_t const np = x.size() / 3;
+        mesh.x.resize( 3 * np );
+        for (size_t i = 0; i < np; ++i)
+            for (int d = 0; d < 3; ++d) mesh.x[3 * i + size_t( d )] = ( x[3 * i + size_t( d )] + shift[d] - B.origin[d] ) * B.perLength[d] + meshDeposit::GENERIC[d];
+    }
+
+    /* f() for each image of the task's tetrahedra that meets the part of the box, with those of them in the mesh that do. (None from
+       below: the tasks begin so far before the part that no tetrahedron's image a period further down reaches it) */
+    std::vector<uint32_t> all;
+    template <class F> void eachImage(F &&f)
+    {
+        size_t const np = x.size() / 3, solid = kept;
+        double least[3] = { 1e300, 1e300, 1e300 };
+        for (uint32_t const p : mesh.tet) for (size_t d = 0; d < 3; ++d) least[d] = std::min( least[d], mesh.x[3 * size_t( p ) + d] );
+        long turns[3], k[3];
+        for (int d = 0; d < 3; ++d)
+        {
+            double const beyond = ( double( B.in.grid[d] ) - least[d] ) / ( B.period[d] * B.perLength[d] );
+            if ( !( beyond >= 0. ) ) return;
+            turns[d] = long( beyond );
+        }
+        all.swap( mesh.tet );
+        for (k[0] = 0; k[0] <= turns[0]; ++k[0]) for (k[1] = 0; k[1] <= turns[1]; ++k[1]) for (k[2] = 0; k[2] <= turns[2]; ++k[2])
+        {
+            if ( k[0] + k[1] + k[2] > 0 )
+            {   // (what the deposit of the last image added to the mesh goes)
+                double const shift[3] = { double( k[0] ) * B.period[0], double( k[1] ) * B.period[1], double( k[2] ) * B.period[2] };
+                toGrid( shift );
+                mesh.v.resize( 3 * np ); mesh.rho.resize( np ); mesh.more.resize( np * mesh.values );
+            }
+            mesh.tet.clear();
+            for (size_t i = 0; i < all.size(); i += 4)
+            {
+                if ( i == 4 * solid ) kept = mesh.tets();
+                bool meets = true;
+                for (int d = 0; d < 3 && meets; ++d)
+                {
+                    double a = 1e300, b = -1e300;
+                    for (size_t c = 0; c < 4; ++c) { double const y = mesh.x[3 * size_t( all[i + c] ) + size_t( d )]; a = std::min( a, y ); b = std::max( b, y ); }
+                    meets = b >= 0. && a <= double( B.in.grid[d] );
+                }
+                if ( meets ) mesh.tet.insert( mesh.tet.end(), &all[i], &all[i] + 4 );
+            }
+            if ( all.size() == 4 * solid ) kept = mesh.tets();
+            if ( !mesh.tet.empty() ) f();
+        }
     }
 
     // the circumsphere in double precision, and a bound of its error
@@ -1118,6 +1344,62 @@ struct Maker : Counts
     }
 };
 
+/* How much of a part of the box its tetrahedra fill, all together: 1 if none is missing and none counted twice. The volume of those that lie
+   inside, and of the others what the deposit cuts out of a grid whose one cell the part is. */
+class Filled
+{
+public:
+    Filled(Input const &i, int const threads) : in( i ), words( 1, 0 ), room( size_t( threads ) )
+    {
+        for (long &n : one.n) n = 1;
+        one.periodic = false;
+        one.fields = 1;
+        one.velocity = one.faces = false;
+        one.at.assign( 1, words.data() );
+        one.densityScale = std::ldexp( 1., 60 );
+        one.velocityScale = one.faceScale = one.momentumScale = 1.;
+        cut.reset( new meshDeposit::LinearDeposit( one, threads ) );
+    }
+    void add(int const thread, meshDeposit::Mesh const &m)
+    {
+        Room &R = room[size_t( thread )];
+        R.across.tet.clear();
+        double sum = 0.;
+        for (size_t i = 0; i < m.tet.size(); i += 4)
+        {
+            double const *p[4];
+            for (size_t c = 0; c < 4; ++c) p[c] = &m.x[3 * size_t( m.tet[i + c] )];
+            bool inside = true;
+            for (int c = 0; c < 4; ++c) for (int d = 0; d < 3; ++d) inside = inside && p[c][d] > 0. && p[c][d] < double( in.grid[d] );
+            if ( !inside ) { R.across.tet.insert( R.across.tet.end(), &m.tet[i], &m.tet[i] + 4 ); continue; }
+            double a[3], b[3], c[3];
+            for (int d = 0; d < 3; ++d) { a[d] = p[1][d] - p[0][d]; b[d] = p[2][d] - p[0][d]; c[d] = p[3][d] - p[0][d]; }
+            sum += a[0] * ( b[1] * c[2] - b[2] * c[1] ) + a[1] * ( b[2] * c[0] - b[0] * c[2] ) + a[2] * ( b[0] * c[1] - b[1] * c[0] );
+        }
+        R.inside += sum / 6. / ( double( in.grid[0] ) * double( in.grid[1] ) * double( in.grid[2] ) );
+        if ( R.across.tet.empty() ) return;
+        R.across.x.resize( m.x.size() );
+        for (size_t i = 0; i < m.x.size(); ++i) R.across.x[i] = m.x[i] / double( in.grid[i % 3] );
+        R.across.v.assign( m.x.size(), 0.f );
+        R.across.rho.assign( m.x.size() / 3, 1. );
+        cut->mesh( thread, R.across, 0 );
+    }
+    double share() const
+    {
+        double all = double( words[0] ) / one.densityScale;
+        for (Room const &R : room) all += R.inside;
+        return all;
+    }
+
+private:
+    struct Room { meshDeposit::Mesh across; double inside = 0.; };
+    Input const &in;
+    meshDeposit::Planes one;
+    std::vector<int64_t> words;
+    std::vector<Room> room;                 // each thread's
+    std::unique_ptr<meshDeposit::LinearDeposit> cut;
+};
+
 /* The planes of the grid that are in the making. A plane is one block of words; each is read twice, for itself and as the plane above
    the one before it. */
 struct Store
@@ -1144,7 +1426,7 @@ struct Store
         planes.at[size_t( u )] = p;
         most = std::max( most, ++held );
     }
-    // one of the plane's two readers is through: the last one gets it, to be set to zero for the pool
+    // one of the plane's two readers is through (the first plane of a part of the box has one: 'uses' of it begins at 1): the last one gets it, to be set to zero for the pool
     int64_t *used(long const u)
     {
         if ( ++uses[size_t( u )] < 2 ) return nullptr;
@@ -1156,17 +1438,17 @@ struct Store
 };
 } // namespace
 
+Near near(Input const &in, uint32_t const *const start) { return Bins( in ).nearTo( start ); }
+
 bool run(Input const &in, Row const &row, Progress const &progress, Report &R, std::string &why)
 {
     double const t0 = wallNow();
     R = Report();
-    if ( in.n < 10000 ) { why = "too few particles"; return false; }
-    if ( in.n >= size_t( 0xfffffff0u ) ) { why = "more than 2^32 particles"; return false; }
+    why = in.n == 0 ? "no particles" : tooMany( in.n );
+    if ( !why.empty() ) return false;
     double volume = 1.;
     for (int d = 0; d < 3; ++d) volume *= in.length[d];
-    double const spacing = std::cbrt( volume / double( in.n ) );
-    for (int d = 0; d < 3; ++d)
-        if ( !( in.length[d] > 20. * spacing ) || in.grid[d] < 2 ) { why = "a box too thin"; return false; }
+    double const spacing = std::cbrt( volume / double( std::max( in.n, in.inBox ) ) );
     int const threads = std::max( 1, in.threads );
     Bins B( in );
 
@@ -1176,13 +1458,14 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     else
     {
         std::mutex m;
-        bool good = true;
+        size_t bad = in.n;               // the first one that it cannot take
         Bins::ranges( in.n, threads, [&](size_t const a, size_t const b)
         {
             double top = 0., topScalar = 0.;
-            bool ok = true;
-            for (size_t i = a; i < b; ++i)
+            size_t mine = in.n;
+            for (size_t i = a; i < b && mine == in.n; ++i)
             {
+                bool ok = true;
                 float const *const p = B.at( i, in.position ), *const u = B.at( i, in.velocity ), q = in.weightOfAll > 0.f ? in.weightOfAll : *B.at( i, in.weight );
                 double s = 0.;
                 for (int d = 0; d < 3; ++d)
@@ -1196,14 +1479,19 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 double e = 0.;
                 for (int d = 0; d < in.scalars; ++d) e += std::fabs( double( B.at( i, in.scalar )[d] ) );
                 topScalar = std::max( topScalar, e );
-                ok = ok && std::isfinite( e );
+                if ( !( ok && std::isfinite( e ) ) ) mine = i;
             }
             std::lock_guard<std::mutex> const lock( m );
-            good = good && ok;
+            bad = std::min( bad, mine );
             vMost = std::max( vMost, top );
             sMost = std::max( sMost, topScalar );
         } );
-        if ( !good ) { why = "a particle without weight, outside the box or with a value that is not a number"; return false; }
+        if ( bad < in.n )
+        {
+            why = faultOf( bad, B.at( bad, in.position ), in.lo, in.length, in.weightOfAll > 0.f ? in.weightOfAll : *B.at( bad, in.weight ), B.at( bad, in.velocity ), in.components,
+                           B.at( bad, in.scalar ), in.scalars );
+            return false;
+        }
         for (size_t i = 0; i < in.n; ++i) massSum += double( in.weightOfAll > 0.f ? in.weightOfAll : *B.at( i, in.weight ) );
     }
     B.build();
@@ -1230,12 +1518,8 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         if ( largest > room and in.moreRoom ) room = in.moreRoom();
         if ( largest <= room ) break;
         if ( R.taskPoints >= 10000 ) continue;       // (smaller than some 5000 none gets by itself: one bin of a crowd)
-        if ( in.onlyWay ) break;
         R.wanted = largest;
-        char some[32];
-        std::snprintf( some, sizeof some, "%.2g", largest / gb::kMemory );
-        why = "its unevenly spread particles want a tessellation of " + std::string( some ) + " GB, more than the memory budget leaves";
-        return false;
+        break;
     }
     R.tasks = tasks.size();
 
@@ -1251,22 +1535,31 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     S.planes.densityFaces = in.cells.densityGradient ? S.planes.fields - ofScalars - 3 * int( in.cells.momentum ) - 3 : 0;
     int const doubles = doublesOf( in.centres, in.scalars );        // (behind the plane's words)
     long const nx = in.grid[0], ny = in.grid[1], nz = in.grid[2];
-    for (int d = 0; d < 3; ++d) S.planes.n[d] = in.grid[d];
-    size_t const cells = size_t( ny ) * size_t( nz ), words = size_t( S.planes.fields ) * cells;
+    // (a part of the box has a plane, a row and a column more, for the upper faces of its last cells)
+    for (int d = 0; d < 3; ++d) S.planes.n[d] = in.grid[d] + ( in.window && d > 0 ? 1 : 0 );
+    S.planes.periodic = !in.window;
+    long const deep = S.planes.n[2];
+    size_t const cells = size_t( ny ) * size_t( nz ), words = size_t( S.planes.fields ) * size_t( S.planes.n[1] ) * size_t( deep );
     S.words = words + size_t( doubles ) * cells;
-    S.planes.at.assign( size_t( 2 * nx + 4 ), nullptr );
+    S.planes.at.assign( size_t( in.window ? nx + 1 : 2 * nx + 4 ), nullptr );
     S.uses.assign( S.planes.at.size(), 0 );
+    if ( in.window ) S.uses[0] = 1;
+    double densest = 1e300, met = 0.;       // no density at a corner may be higher; the highest one there is
     {
         size_t crowd = 0;
         for (size_t c = 0; c < B.count(); ++c) crowd = std::max( crowd, size_t( B.start[c + 1] - B.start[c] ) );
-        double const cellVolume = volume / ( double( nx ) * double( ny ) * double( nz ) );
+        double cellVolume = volume / ( double( nx ) * double( ny ) * double( nz ) );
+        if ( in.window ) cellVolume = 1. / ( B.perLength[0] * B.perLength[1] * B.perLength[2] );
         double const one = ( massSum / double( in.n ) ) / ( in.meanDensity * cellVolume );
         double bins = 1.;
-        for (int d = 0; d < 3; ++d) bins *= std::ceil( double( B.n[d] ) / double( in.grid[d] ) ) + 3.;
-        double const top = one * ( bins <= 512. ? 256. * double( crowd ) : std::max( 256. * double( crowd ), double( in.n ) ) );
+        for (int d = 0; d < 3; ++d) bins *= std::ceil( in.window ? 1. / ( B.perLength[d] * B.width[d] ) : double( B.n[d] ) / double( in.grid[d] ) ) + 3.;
+        double top = one * ( bins <= 512. ? 256. * double( crowd ) : std::max( 256. * double( crowd ), double( in.n ) ) );
+        double const own = std::max( in.densest, std::ldexp( 1., 32 ) );
+        bool const finest = in.window && top > own;
+        if ( finest ) top = densest = own;
         S.planes.densityScale = std::ldexp( 1., 61 - std::max( 0, int( std::ceil( std::log2( std::max( 1., top ) ) ) ) ) );
         // (a face across the core of a halo has far more than the cell's mean)
-        S.planes.faceScale = std::ldexp( S.planes.densityScale, -10 );
+        S.planes.faceScale = std::ldexp( S.planes.densityScale, finest ? 0 : -10 );
         auto const wide = [](double const most) { return std::ldexp( 1., 60 - int( std::ceil( std::log2( std::max( most, 1e-30 ) ) ) ) ); };
         S.planes.velocityScale = wide( vMost );
         S.planes.momentumScale = std::ldexp( S.planes.densityScale * S.planes.velocityScale, -60 );
@@ -1282,15 +1575,17 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     if ( progress ) progress( 0, tasks.size() );
 
     meshDeposit::LinearDeposit deposit( S.planes, threads );
-    double const dx[3] = { double( nx ) / in.length[0], double( ny ) / in.length[1], double( nz ) / in.length[2] };
+    double const (&dx)[3] = B.perLength;
+    std::unique_ptr<Filled> filled( in.window ? new Filled( in, threads ) : nullptr );
     pointRaster::Planes centres;
     centres.at = S.planes.at.data();
     centres.from = words;
     centres.lanes = in.centres.velocity || in.centres.gradient ? 3 : 0;
     centres.slopes = in.centres.gradient;
+    centres.periodic = !in.window;
     for (int d = 0; d < 3; ++d)
     {
-        centres.n[d] = centres.cells[d] = d == 0 ? long( S.planes.at.size() ) : in.grid[d];
+        centres.n[d] = centres.cells[d] = d == 0 && !in.window ? long( S.planes.at.size() ) : in.grid[d];
         centres.first[d] = 0;
         centres.stride[d] = d == 0 ? 0 : d == 1 ? size_t( nz ) : 1;
         centres.perCell[d] = dx[d];
@@ -1319,8 +1614,9 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     std::vector<unsigned char> done( tasks.size(), 0 );
 
     /* The planes 0 .. early - 1 wait for the end: the last tasks' tetrahedra reach over the box's face into them (as the planes nx ..).
-       What such a one gives a plane beyond those is added to its words, or to its rows where they are handed out already (early .. gone - 1). */
-    long const early = std::min( nx, long( std::ceil( 10. * spacing * double( nx ) / in.length[0] ) ) + 4 );
+       What such a one gives a plane beyond those is added to its words, or to its rows where they are handed out already (early .. gone - 1).
+       A part of the box has none: whatever is left of the tasks reaches no plane below it, and its last plane has one above it. */
+    long const early = in.window ? 0 : std::min( nx, long( std::ceil( 10. * spacing * double( nx ) / in.length[0] ) ) + 4 );
     std::mutex m;
     std::condition_variable cv;
     size_t next = 0, front = 0, finished = 0;
@@ -1330,15 +1626,16 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     double inTasks = 0.;                       // ... and of all
     size_t const mostPlanes = in.mostPlanes ? in.mostPlanes : 2 * S.planes.at.size();
     long const slabs = slabsOf( B, spacing );
-    size_t const slabPlanes = size_t( nx / slabs + 1 );
+    size_t const slabPlanes = size_t( std::min( double( nx ), double( B.last[0] - B.first[0] ) * B.width[0] * dx[0] ) / double( slabs ) ) + 1;
+    auto const above = [&](long const u) { return in.window || u + 1 < nx ? u + 1 : 0; };
     std::deque<long> ready;                    // (from the first on: the copies of the grids are made of planes that lie together, grid_copies.h)
     size_t inHand = 0;                         // rows being handed out
     std::exception_ptr error;
     std::atomic<uint64_t> full{ 0 };
     enum { SWEEP, LAST, END } phase = SWEEP;
 
-    // The rows of a plane at y = j, from the words of the planes 'at' and 'above'
-    auto const cellRows = [&](Maker::RowRoom &to, long const j, int64_t const *const at, int64_t const *const above) -> Rows
+    // The rows of a plane at y = j, from the words of the planes 'at' and 'over'
+    auto const cellRows = [&](Maker::RowRoom &to, long const j, int64_t const *const at, int64_t const *const over) -> Rows
     {
         int const F = S.planes.fields, D = S.planes.densityFaces;
         bool const V = S.planes.velocity, G = S.planes.faces;
@@ -1353,7 +1650,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         to.scalarGradient.resize( size_t( in.cells.scalarGradient ? 3 * s * nz : 0 ) );
         uint64_t seen = 0;
         uint64_t const bias = uint64_t( 1 ) << 40;
-        int64_t const *const w = at + size_t( j ) * size_t( nz ) * size_t( F );
+        int64_t const *const w = at + size_t( j ) * size_t( deep ) * size_t( F );
         for (long k = 0; k < nz; ++k)
         {
             int64_t const d = w[k * F];
@@ -1367,11 +1664,11 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 for (size_t a = 0; a < part.lanes; ++a) to.scalar[size_t( k * s ) + part.first + a] = float( double( w[k * F + long( part.word + a )] ) / part.scale );
         if ( G || D || in.cells.scalarGradient )
         {
-            int64_t const *const up[3] = { above + size_t( j ) * size_t( nz * F ), at + size_t( j + 1 < ny ? j + 1 : 0 ) * size_t( nz * F ), w };
+            int64_t const *const up[3] = { over + size_t( j ) * size_t( deep * F ), at + size_t( j + 1 < S.planes.n[1] ? j + 1 : 0 ) * size_t( deep * F ), w };
             for (long k = 0; k < nz; ++k)
                 for (long b = 0; b < 3; ++b)
                 {
-                    long const k1 = b < 2 ? k : k + 1 < nz ? k + 1 : 0;
+                    long const k1 = b < 2 ? k : k + 1 < deep ? k + 1 : 0;
                     if ( G )
                         for (long a = 0; a < 3; ++a)
                             to.gradient[size_t( 9 * k + 3 * a + b )] = float( double( up[b][k1 * F + 4 + 3 * b + a] - w[k * F + 4 + 3 * b + a] ) * fV * dx[b] );
@@ -1431,11 +1728,40 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         return Rows{ to.density.data(), V ? to.velocity.data() : nullptr, G ? to.gradient.data() : nullptr, nullptr, nullptr,
                      s ? to.scalar.data() : nullptr, in.centres.scalarGradient ? to.scalarGradient.data() : nullptr };
     };
-    auto const handOut = [&](Maker &M, long const u, int64_t const *const at, int64_t const *const above, bool const add)
+    auto const handOut = [&](Maker &M, long const u, int64_t const *const at, int64_t const *const over, bool const add)
     {
         for (long j = 0; j < ny; ++j)
-            row( u, j, words ? cellRows( M.cellRow, j, at, above ) : Rows(),
+            row( u, j, words ? cellRows( M.cellRow, j, at, over ) : Rows(),
                  doubles ? centreRows( M.centreRow, u, j, reinterpret_cast<double const*>( at + words ), add ) : Rows(), add );
+    };
+    // Task t's tetrahedra into the planes that they reach
+    auto const place = [&](int const id, Maker &M, size_t const t)
+    {
+        double a = 1e300, b = -1e300, top = 0.;
+        for (uint32_t const p : M.mesh.tet) { double const y = M.mesh.x[3 * size_t( p )]; a = std::min( a, y ); b = std::max( b, y ); top = std::max( top, M.mesh.rho[p] ); }
+        // (no edge is longer than the box along any axis: a sphere through its ends would hold an image of one of them)
+        if ( !in.window && b >= double( 2 * nx + 1 ) ) throw std::runtime_error( "a tetrahedron larger than the box" );
+        if ( a > b ) return;
+        // (its box may touch the plane below its first one, which may be handed out already: nothing goes there)
+        long const first = std::max( firstPlane( tasks, t, B ), long( std::ceil( a ) ) - 1 ), last = std::min( long( std::floor( b ) ) + 1, long( S.planes.at.size() ) - 1 );
+        {
+            std::lock_guard<std::mutex> const lock( m );
+            met = std::max( met, top );
+            if ( met > densest ) return;       // (nothing is deposited any more: the tasks that are left tell how high they are)
+            for (long u = first; u <= last; ++u) S.make( u );
+        }
+        if ( filled ) filled->add( id, M.mesh );
+        double const asTheyAre[3] = { 1., 1., 1. };
+        if ( doubles ) rasters[size_t( id )].mesh( M.mesh, 0, M.mesh.tets(), asTheyAre );
+        for (size_t p = 0; p < centreParts.size(); ++p)
+        {
+            M.mesh.asVelocity( 3 * p, size_t( centreParts[p].lanes ), M.v );
+            M.mesh.v.swap( M.v );
+            pointRaster::Raster( centreParts[p], locks ).mesh( M.mesh, 0, M.mesh.tets(), asTheyAre );
+            M.mesh.v.swap( M.v );
+        }
+        M.mesh.tet.resize( 4 * M.kept );
+        if ( words ) deposit.mesh( id, M.mesh, first );
     };
     auto const work = [&](int const id)
     {
@@ -1473,13 +1799,13 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 long const u = ready.front();
                 ready.pop_front();
                 ++inHand;
-                int64_t const *const at = S.planes.at[size_t( u )], *const above = S.planes.at[size_t( u + 1 < nx ? u + 1 : 0 )];
+                int64_t const *const at = S.planes.at[size_t( u )], *const over = S.planes.at[size_t( above( u ) )];
                 lock.unlock();
                 double const t1 = now();
-                try { handOut( M, u, at, above, false ); }
+                try { handOut( M, u, at, over, false ); }
                 catch (...) { lock.lock(); if ( !error ) error = std::current_exception(); cv.notify_all(); return; }
                 lock.lock();
-                int64_t *const through[2] = { S.used( u ), S.used( u + 1 < nx ? u + 1 : 0 ) };
+                int64_t *const through[2] = { S.used( u ), S.used( above( u ) ) };
                 lock.unlock();
                 for (int64_t *const p : through) if ( p ) std::memset( p, 0, S.words * sizeof( int64_t ) );
                 M.rowSec += now() - t1;
@@ -1503,28 +1829,8 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                     sweepOnly::taskMade( long( t ) + 1, [&]()
                     { std::lock_guard<std::mutex> const look( m ); return error || ( running == 1 && ready.empty() && inHand == 0 && !mayStart() ); } );
                     double const t1 = now();
-                    double a = 1e300, b = -1e300;
-                    for (uint32_t const p : M.mesh.tet) { double const y = M.mesh.x[3 * size_t( p )]; a = std::min( a, y ); b = std::max( b, y ); }
-                    if ( b >= double( 2 * nx - 1 ) ) throw std::runtime_error( "a tetrahedron as large as the box" );
-                    if ( a <= b )
-                    {
-                        // (its box may touch the plane below its first one, which may be handed out already: nothing goes there)
-                        long const first = std::max( firstPlane( tasks, t, B, dx[0] ), long( std::ceil( a ) ) - 1 ), last = long( std::floor( b ) ) + 1;
-                        lock.lock();
-                        for (long u = first; u <= last; ++u) S.make( u );
-                        lock.unlock();
-                        double const asTheyAre[3] = { 1., 1., 1. };
-                        if ( doubles ) rasters[size_t( id )].mesh( M.mesh, 0, M.mesh.tets(), asTheyAre );
-                        for (size_t p = 0; p < centreParts.size(); ++p)
-                        {
-                            M.mesh.asVelocity( 3 * p, size_t( centreParts[p].lanes ), M.v );
-                            M.mesh.v.swap( M.v );
-                            pointRaster::Raster( centreParts[p], locks ).mesh( M.mesh, 0, M.mesh.tets(), asTheyAre );
-                            M.mesh.v.swap( M.v );
-                        }
-                        M.mesh.tet.resize( 4 * M.kept );
-                        if ( words ) deposit.mesh( id, M.mesh, first );
-                    }
+                    if ( in.window ) M.eachImage( [&] { place( id, M, t ); } );
+                    else place( id, M, t );
                     M.mesh.v.swap( M.v );
                     M.depositSec += now() - t1;
                     lock.lock();
@@ -1544,8 +1850,8 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 if ( progress ) progress( finished, tasks.size() );
                 // (up to the last task's, whichever ends last: which planes get the images' words in the file, and are rounded twice,
                 // does not depend on the clock)
-                long const floor = firstPlane( tasks, std::min( front, tasks.size() - 1 ), B, dx[0] ) - 1;
-                for (; out < std::min( floor, nx - 1 ); ++out)
+                long const floor = firstPlane( tasks, std::min( front, tasks.size() - 1 ), B ) - 1;
+                for (; out < std::min( floor, in.window ? nx : nx - 1 ); ++out)
                 {   // (planes that only tetrahedra from beyond the box's face reach have no words yet)
                     try { S.make( out ); S.make( out + 1 ); }
                     catch (...) { if ( !error ) error = std::current_exception(); break; }
@@ -1562,12 +1868,15 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 gone = out;
                 try
                 {
-                    for (long e = 0; e < nx; ++e)
+                    for (long e = out; in.window && e <= nx; ++e) S.make( e );
+                    for (long e = 0; !in.window && e < nx; ++e)
                     {
                         if ( e > early && e < gone ) continue;     // (plane 'early' has words in any case: it is the one above early - 1)
                         S.make( e );
-                        if ( int64_t const *const from = S.planes.at[size_t( nx + e )] )
+                        for (size_t p = size_t( nx + e ); p < S.planes.at.size(); p += size_t( nx ))
                         {
+                            int64_t const *const from = S.planes.at[p];
+                            if ( !from ) continue;
                             int64_t *const to = S.planes.at[size_t( e )];
                             for (size_t k = 0; k < words; ++k) to[k] += from[k];
                             double *const centre = reinterpret_cast<double*>( to + words );
@@ -1612,26 +1921,29 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     if ( error )
     {
         try { std::rethrow_exception( error ); }
-        catch (std::runtime_error const &e) { why = e.what(); return false; }
+        catch (std::runtime_error const &e) { why = e.what(); R.ownFault = true; return false; }
     }
+    if ( met > densest ) { R.densest = met; why = "a density beyond the range of its word"; return false; }
     // what reaches the planes handed out before the last task's own
-    std::vector<int64_t> const zero( gone > early ? S.words : 0, 0 );
-    for (long e = early; e < gone; ++e)
+    std::vector<int64_t> const zero( !in.window && gone > early ? S.words : 0, 0 );
+    for (long e = early; !in.window && e < gone; ++e)
     {
-        int64_t const *const from = S.planes.at[size_t( nx + e )], *const above = S.planes.at[size_t( nx + e + 1 )];
-        try { if ( from || above || ( doubles && !holes[size_t( e )].empty() ) ) handOut( *makers[0], e, from ? from : zero.data(), above ? above : zero.data(), true ); }
+        int64_t const *const from = S.planes.at[size_t( nx + e )], *const over = S.planes.at[size_t( nx + e + 1 )];
+        try { if ( from || over || ( doubles && !holes[size_t( e )].empty() ) ) handOut( *makers[0], e, from ? from : zero.data(), over ? over : zero.data(), true ); }
         catch (std::runtime_error const &x) { why = x.what(); return false; }
     }
-    if ( full.load() >> 62 != 0 ) { why = "a density beyond the range of its word"; return false; }
+    if ( full.load() >> 62 != 0 ) { why = "a density beyond the range of its word"; R.ownFault = true; return false; }
     for (long e = 0; e < long( holes.size() ); ++e)
-        if ( e < early || e >= gone ) missing += size_t( std::count( holes[size_t( e )].begin(), holes[size_t( e )].end(), 1 ) );
-    if ( missing > 0 ) { why = std::to_string( missing.load() ) + " cell centres in no tetrahedron"; return false; }
+        if ( in.window || e < early || e >= gone ) missing += size_t( std::count( holes[size_t( e )].begin(), holes[size_t( e )].end(), 1 ) );
+    if ( missing > 0 ) { why = std::to_string( missing.load() ) + " cell centres in no tetrahedron"; R.ownFault = true; return false; }
     double vol = 0., mass = 0.;
     for (size_t t = 0; t < tasks.size(); ++t) { vol += taskVolume[t]; mass += taskMass[t]; }
-    R.volumeError = vol / volume - 1.;
-    R.massError = mass / massSum - 1.;
+    R.volumeError = in.window ? filled->share() - 1. : vol / volume - 1.;
+    R.massError = in.window ? 0. : mass / massSum - 1.;
+    R.reach = B.reach;
     if ( !( std::fabs( R.volumeError ) < 1e-9 ) || !( std::fabs( R.massError ) < 1e-6 ) )
     {
+        R.ownFault = true;
         why = "the tetrahedra's volumes add up to the box's times 1 + " + std::to_string( R.volumeError ) + ", their mass to the particles' times 1 + "
               + std::to_string( R.massError );
         return false;

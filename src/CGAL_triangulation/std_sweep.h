@@ -18,8 +18,11 @@
    The tasks run in the order of x, so the planes of the grid come to an end one after the other: a plane is handed out and its words
    go back to the pool once no task that is left can reach it. The words are integers, so no byte depends on the number of threads.
 
-   Two sums tell that every tetrahedron was made once: the volumes add up to the box, the deposited mass to the particles' (check). The
-   centres tell it too: each has a tetrahedron. */
+   A PART OF THE BOX (Input::window): the tasks are made of the particles in it and around it, as far out as a tetrahedron that meets it
+   can have a corner (Bins::farthest), and their tetrahedra are deposited once for each image of them that meets it.
+
+   Two sums tell that every tetrahedron was made once: the volumes add up to the box, or inside the part to the part's, and of the whole
+   box the deposited mass to the particles' (check). The centres tell it too: each has a tetrahedron. */
 
 #ifndef STD_SWEEP_HEADER
 #define STD_SWEEP_HEADER
@@ -121,7 +124,12 @@ struct Input
     float weightOfAll = 0.f;             // (above zero: every particle's, and the records have none)
     Source const *source = nullptr;      // the particles are here, not at 'first' ...
     double sourceBytes = 0.;             // ... and the memory for those that are read
+    size_t inBox = 0;                    // of a part of the box: they are those of the cells near() it, of so many in the box (0: they are all)
     double lo[3], length[3];             // the periodic box
+    bool window = false;                 // the grid is not of all of it: from a corner, so far from the box's (which may lie beyond it), ...
+    double from[3] = { 0., 0., 0. }, side[3] = { 0., 0., 0. };      // ... and of these sides (no matter how long)
+    double densest = 0.;                 // its cells may be so small that the whole box's bound of their densities would leave no digits: this one
+                                         // instead (at least 2^32). A sweep that meets a higher density says no, and which (Report::densest: run it again with that)
     long grid[3];
     double meanDensity = 1.;             // the unit of the densities
     Fields cells, centres;
@@ -131,9 +139,22 @@ struct Input
     double taskBytes = 0.;               // the memory for the threads' tessellations: as many tasks at once as it holds. A sweep with one that is
                                          // larger (0: no limit) ...
     std::function<double()> moreRoom;    // ... asks this for the memory with everything gone that the run can do without, then goes on
-                                         // with smaller tasks, and says no where they don't help either ...
-    bool onlyWay = false;                // ... unless nothing else can make the grids: it makes the largest one alone, then
+                                         // with smaller tasks, and where they don't help either it makes the largest one alone (Report::wanted)
 };
+
+// The cells of the box whose particles the sweep of a part of it needs: those within reach of the tetrahedra that meet it, and of the spheres
+// around the tetrahedra at the corners of these. 'start': as Source's, of the whole box; in: the box and its part, inBox and threads
+struct Near
+{
+    std::vector<char> along[3];          // by cell along each axis
+    double reach = 0.;                   // how far beyond the part they lie
+    bool holds(long const i, long const j, long const k) const { return along[0][size_t( i )] && along[1][size_t( j )] && along[2][size_t( k )]; }
+};
+Near near(Input const &in, uint32_t const *start);
+
+// What keeps a particle from being taken: a place more than the box's length outside it, no weight, or a number that is none ("": nothing does)
+std::string faultOf(size_t number, float const *position, double const (&lo)[3], double const (&length)[3], float weight, float const *velocity, int components,
+                    float const *scalar = nullptr, int scalars = 0);
 
 // One row (all z) of a plane, null what is not asked for: the density, the velocity (3 to a cell), its gradient in the input's
 // units (9: [3 a + b] = d v_a / d x_b) and the density's (3), the density times the velocity (3), the scalars and their gradients (as the velocity's)
@@ -146,12 +167,15 @@ using Progress = std::function<void(size_t done, size_t of)>;
 struct Report
 {
     size_t taskPoints = 0;                      // the size of the tasks that it took
-    double wanted = 0.;                         // bytes: it says no for want of so much memory for one task
+    double wanted = 0.;                         // bytes: the largest task's, where it passes the memory for them all
+    bool ownFault = false;                      // it says no for what no particles should lead to
+    double densest = 0.;                        // (above zero: it says no, as this density lies above the bound of Input::densest)
     size_t tasks = 0, points = 0, cells = 0, tets = 0, looked = 0, rounds = 0, merged = 0, flat = 0;   // points: every task's, its shell's too
     flatDelaunay::Signs signs;                  // of all tessellations
     size_t tried = 0;                           // particles that the 'looked' searches around spheres held against them
     double selectSec = 0., delaunaySec = 0., certifySec = 0., densitySec = 0., depositSec = 0., rowSec = 0., planSec = 0.;
     double volumeError = 0., massError = 0.;   // relative (header: the two sums)
+    double reach = 0.;                          // of a part of the box: how far beyond it a tetrahedron that meets it may have a corner
     size_t planesHeld = 0;                      // the most planes at once
     double readBack = 0.;                       // particles on disk: how many times the lot of them was read
     double planeBytes = 0.;
@@ -161,6 +185,10 @@ struct Report
 // The particles of a task, and a thread's memory for one. The same in every run, as the last digits depend on it
 constexpr size_t taskPoints = 50000;
 constexpr double taskBytes = 105e6;
+constexpr size_t mostParticles = 0xffffffefu;         // (their numbers have 32 bits)
+// "", or why a sweep does not take so many
+inline std::string tooMany(size_t const n)
+{ return n <= mostParticles ? "" : "one sweep takes at most " + std::to_string( mostParticles ) + " particles, and these are " + std::to_string( n ); }
 // The planes in the making at once, of a grid of nx with the particles' mean spacing in cells along x: about 85 spacings of them when no
 // thread ever waits, 50 when the box's slabs (26 spacings) are made one after the other. At most the grid's, and those past the box's
 // face that the last tasks' tetrahedra reach (some 3 spacings)

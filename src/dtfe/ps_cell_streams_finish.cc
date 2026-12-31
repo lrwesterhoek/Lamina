@@ -29,15 +29,7 @@ static void psCellStreamsBegin(DTFE_State &state, User_options &userOptions)
         throwError( "LAMINA_CELL_STREAMS_JOIN is 'faces', 'vertices' or 'cubes', not '", join, "'." );
     S.faces = join != "cubes";
     S.vertices = join == "vertices";
-    if ( S.faces )
-    {
-        // the face labels come from the particle IDs: a reader without IDs leaves them 0, so number the particles
-        bool anyId = false;
-        if ( auto const &store = state.options.psParticleStore ) store->numbered = not store->anyID and store->N > 1;
-        for (Particle_data &p : state.particles) if ( p.particleID() != 0 ) { anyId = true; break; }
-        if ( !anyId && state.particles.size() > 1 )
-            for (size_t i = 0; i < state.particles.size(); ++i) state.particles[i].particleID() = uint64_t( i ) + 1;
-    }
+    if ( S.faces ) psCellStreamsNumber( state );
     size_t const N = state.options.psParticlesDeferred ? state.options.psPresetN : state.particles.size();
     double const n = std::cbrt( double( std::max<size_t>( N, 1 ) ) );
     double const lag = std::max( Env::real( "LAMINA_CELL_STREAMS_LAG", 0.5 ), 1e-3 );
@@ -105,7 +97,6 @@ static void psCellStreamsFinish(User_options &userOptions, Quantities *aQuantiti
                      "run ends with exit status 1.\n\n" << std::flush;
         return;
     }
-    uint64_t const nc = S.nc;
     int const adjMax = int( Env::integer( "LAMINA_CELL_STREAMS_ADJ", 2 ) );
     int const cap = userOptions.psCellStreams;
     int const nThreads = std::max( 1, omp_get_max_threads() );
@@ -124,106 +115,21 @@ static void psCellStreamsFinish(User_options &userOptions, Quantities *aQuantiti
     #pragma omp parallel
     {
         int const tid = omp_get_thread_num();
-        std::vector<int> parent, order;
-        std::vector<uint64_t> faceList;
-        std::vector<double> acc;
-        size_t capped = 0, mx = 0;
+        psCellStreams::Joiner join;
+        join.cap = size_t( cap );
+        join.adjacent = adjMax;
         #pragma omp for schedule(dynamic, 1024)
         for (long c = 0; c < long(gc); ++c)
         {
-            Rec *r = all.data() + start[c];
-            int k = int( start[c+1] - start[c] );
+            int const k = int( start[c+1] - start[c] );
             span[c] = { uint32_t(tid), out[tid].size() };
             if ( k == 0 ) continue;
-            std::sort( r, r + k, [](Rec const &a, Rec const &b) { return psCellStreams::lessKey( a.k, b.k ); } );
-            int w = 0;   // (one key from several threads, partitions or cache evictions: summed)
-            for (int i = 1; i < k; ++i)
-            {
-                if ( psCellStreams::sameKey( r[i].k, r[w].k ) )
-                {
-                    r[w].mass += r[i].mass; r[w].vol += r[i].vol;
-                    for (int j = 0; j < 3; ++j) r[w].mv[j] += r[i].mv[j];
-                }
-                else r[++w] = r[i];
-            }
-            k = w + 1;
-            parent.resize( k );
-            for (int i = 0; i < k; ++i) parent[i] = i;
-            auto find = [&](int i) { while ( parent[i] != i ) { parent[i] = parent[ parent[i] ]; i = parent[i]; } return i; };
-            auto unite = [&](int const i, int const j)
-            {
-                int const a = find( i ), b = find( j );
-                if ( a != b ) parent[ std::max( a, b ) ] = std::min( a, b );
-            };
-            if ( S.faces )
-            {
-                // tetrahedra of one orientation that share a face (the labels carry the orientation)
-                faceList.clear();
-                for (int i = 0; i < k; ++i)
-                    for (int f = 0; f < 4; ++f) faceList.push_back( ( uint64_t( r[i].k[f] ) << 32 ) | uint32_t( i ) );
-                std::sort( faceList.begin(), faceList.end() );
-                for (size_t q = 1; q < faceList.size(); ++q)
-                    if ( ( faceList[q] >> 32 ) == ( faceList[q-1] >> 32 ) )
-                        unite( int( uint32_t( faceList[q] ) ), int( uint32_t( faceList[q-1] ) ) );
-            }
-            else
-                for (int i = 0; i < k; ++i)
-                {
-                    uint64_t const key = ( uint64_t( r[i].k[0] ) << 32 ) | r[i].k[1];
-                    uint64_t const st = key >> 1, sg = key & 1;
-                    long const ix = long( st / ( nc * nc ) ), iy = long( ( st / nc ) % nc ), iz = long( st % nc );
-                    auto wrap = [&](long v) { v %= long( nc ); return uint64_t( v < 0 ? v + long( nc ) : v ); };
-                    for (int dx = -1; dx <= 1; ++dx)
-                        for (int dy = -1; dy <= 1; ++dy)
-                            for (int dz = -1; dz <= 1; ++dz)
-                            {
-                                int const off = std::abs( dx ) + std::abs( dy ) + std::abs( dz );
-                                if ( off == 0 || off > adjMax ) continue;
-                                uint64_t const nk = ( ( ( wrap( ix + dx ) * nc + wrap( iy + dy ) ) * nc + wrap( iz + dz ) ) << 1 ) | sg;
-                                if ( nk < key ) continue;   // each pair once, from its lower key
-                                uint32_t const want[4] = { uint32_t( nk >> 32 ), uint32_t( nk ), 0u, 0u };
-                                Rec const *f = std::lower_bound( r, r + k, want, [](Rec const &a, uint32_t const *v)
-                                                                 { return psCellStreams::lessKey( a.k, v ); } );
-                                if ( f != r + k && psCellStreams::sameKey( f->k, want ) ) unite( i, int( f - r ) );
-                            }
-                }
-            acc.assign( size_t(k) * 5, 0. );
-            double massSum = 0.;
-            for (int i = 0; i < k; ++i)
-            {
-                double *const s = &acc[ size_t( find( i ) ) * 5 ];
-                s[0] += r[i].mass; s[1] += r[i].vol; massSum += r[i].mass;
-                for (int j = 0; j < 3; ++j) s[2+j] += r[i].mv[j];
-            }
-            order.clear();
-            for (int i = 0; i < k; ++i) if ( parent[i] == i ) order.push_back( i );
-            std::sort( order.begin(), order.end(), [&](int const a, int const b)
-                       { return acc[5*a] != acc[5*b] ? acc[5*a] > acc[5*b] : a < b; } );
-            size_t const ns = order.size();
-            mx = std::max( mx, ns );
-            size_t const g = g0 + size_t( c );
+            size_t const g = g0 + size_t( c ), ns = join.cell( all.data() + start[c], k, double( aQuantities->density[g] ), cellVol, out[tid] );
             nStreams[g] = uint32_t( ns );
-            size_t const keep = std::min( ns, size_t( cap ) );
-            if ( ns > keep )
-            {
-                ++capped;
-                double *const last = &acc[ size_t( order[keep-1] ) * 5 ];
-                for (size_t q = keep; q < ns; ++q)
-                    for (int j = 0; j < 5; ++j) last[j] += acc[ size_t( order[q] ) * 5 + j ];
-            }
-            // the cell's own density, shared by the streams' masses (the deposit's normalization)
-            double const scale = massSum > 0. ? double( aQuantities->density[g] ) / massSum : 0.;
-            for (size_t q = 0; q < keep; ++q)
-            {
-                double const *const s = &acc[ size_t( order[q] ) * 5 ];
-                out[tid].push_back( float( s[0] * scale ) );
-                out[tid].push_back( float( s[1] / cellVol ) );
-                for (int j = 0; j < 3; ++j) out[tid].push_back( float( s[0] > 0. ? s[2+j] / s[0] : 0. ) );
-            }
-            kept[c] = uint32_t( keep );
+            kept[c] = uint32_t( std::min( ns, size_t( cap ) ) );
         }
         #pragma omp critical
-        { nCapped += capped; maxStreams = std::max( maxStreams, mx ); }
+        { nCapped += join.capped; maxStreams = std::max( maxStreams, join.most ); }
     }
     std::vector<Rec>().swap( all );
     for (size_t c = 0; c < gc; ++c)
@@ -304,7 +210,7 @@ static void psCellStreamsFinish(User_options &userOptions, Quantities *aQuantiti
     std::fclose( cf );
     double const secs = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
     std::string const joinText = S.faces ? ( S.vertices ? "joined by shared vertices" : "joined by shared faces" )
-                                         : "joined by neighbouring cubes of " + std::to_string( nc ) + "^3";
+                                         : "joined by neighbouring cubes of " + std::to_string( S.nc ) + "^3";
     message << "PS-DTFE per-stream records: " << pieces << " pieces as " << total << " (cell, "
             << ( S.faces ? "tetrahedron" : "Lagrangian cube" ) << ") records (" << total * sizeof(Rec) / gb::kMemory << " GB; "
             << joinText << "; " << S.nSlabs << " x slab(s) of "

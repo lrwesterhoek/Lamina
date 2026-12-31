@@ -102,11 +102,14 @@ run_program_suites() {
         step "every field and option of standard DTFE == stored grids and a brute force"; "$PY" tests/dtfe_fields_test.py --no-build
         step "every field and option of PS-DTFE == stored grids and a brute force"; "$PY" tests/ps_fields_test.py --no-build
         step "standard DTFE in one sweep == partition by partition"; "$PY" tests/dtfe_sweep_test.py --no-build
+        step "standard DTFE's sweep at its limits: few particles, thin boxes, crowds, bad input, a full disk, parts of the box"; "$PY" tests/dtfe_limits_test.py --no-build
+        step "NGP, CIC, TSC and PCS == the B-splines written out, all of the mass"; "$PY" tests/mass_schemes_test.py --no-build
         step "standard DTFE's particles on disk (--particle-store) == in memory"; "$PY" tests/dtfe_particle_store_test.py --no-build
         step "PS-DTFE: its own tessellation and shared faces == CGAL, tetrahedron by tetrahedron"; "$PY" tests/ps_flat_partition_test.py
         step "PS-DTFE: the fields at the cell centres (--point-values) == a search at each"; "$PY" tests/ps_point_values_test.py --no-build
         step "PS-DTFE: the exact averages in one sweep == partition by partition"; "$PY" tests/ps_grid_sweep_test.py --no-build
         step "PS-DTFE: values at points and kept tessellations from the sweep == partition by partition"; "$PY" tests/ps_sweep_points_test.py --no-build
+        step "PS-DTFE: periodic boxes of every kind in one sweep == a brute force"; "$PY" tests/ps_boxes_test.py --no-build
         step "what keeps a run off the sweep of the box, and a killed sweep"; "$PY" tests/sweep_only_test.py --no-build
     fi
     step "PS-DTFE --face-gradient (the mean flow: conservative, pancake folds, splits, window, dtfelib)"; tests/ps_face_gradient_check.sh --no-build

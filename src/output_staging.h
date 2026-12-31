@@ -153,6 +153,17 @@ inline void outputStageEnterRescueLocked(OutputStaging &s, char const *why)
                   "folder '%s' instead (nothing computed is lost).\n", s.outDir.c_str(), why, s.rescueDir.c_str() );
 }
 
+// A run that writes while it computes can write no more, says 'why': its files go to the rescue folder, this one
+inline std::string outputStageRescue(std::string const &outputFilename, std::string const &why)
+{
+    OutputStaging &s = outputStagingState();
+    std::lock_guard<std::mutex> lock( s.m );
+    s.name = outputFilename;
+    s.outDir = outputStageDirOf( outputFilename );
+    outputStageEnterRescueLocked( s, ( "takes no more of the run's files (" + why + ")" ).c_str() );
+    return s.rescueDir;
+}
+
 // the write phase starts: probe the output folder (waiting for it a while), else rescue
 inline void outputStageBegin(std::string const &outputFilename)
 {
@@ -162,7 +173,7 @@ inline void outputStageBegin(std::string const &outputFilename)
     s.committedOk = false;
     s.name = outputFilename;
     s.outDir = outputStageDirOf( outputFilename );
-    if ( outputStageDirWritable( s.outDir ) ) return;
+    if ( s.rescue or outputStageDirWritable( s.outDir ) ) return;
     double waitSec = 300.;
     waitSec = std::max( 0., Env::real( "LAMINA_OUTPUT_WAIT", waitSec ) );
     if ( waitSec > 0. )

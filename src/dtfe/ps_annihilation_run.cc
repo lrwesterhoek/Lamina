@@ -177,6 +177,7 @@ static void psAnnihilationRun(DTFE_State &state, User_options &userOptions, Box 
 {
     MESSAGE::Message message( userOptions.verboseLevel );
     psResolveWindow( state, userOptions );
+    if ( state.particles.empty() and not userOptions.psParticleStore ) throwError( "'--ps-annihilation': there are no particles." );
     if ( state.particles.empty() ) throwError( "'--ps-annihilation' needs all particles in memory ('--particle-store off')." );
     state.options.region = state.options.boxCoordinates;
     state.options.paddedBox = state.options.region;
@@ -199,7 +200,9 @@ static void psAnnihilationRun(DTFE_State &state, User_options &userOptions, Box 
     // the partitions as a sweep of planes has them (dtfe/ps_plane_sweep.cc), and the planes each reaches on every axis
     PSAnnihilationPartitions S( state, plan, bins, message );
     for (int k = 0; k < 2; ++k) S.wide[k] = S.n[S.across[k]];
-    if ( not ( S.meanMass > 0. ) or not ( S.spacing > 0. ) ) throwError( "'--ps-annihilation': no mean density." );
+    std::string bad = S.unfit();
+    if ( bad.empty() ) bad = S.check().fault;
+    if ( not bad.empty() ) throwError( "'--ps-annihilation': ", bad, "." );
     PSAnnihilationSweep sweep( userOptions, threads );
     pairSums::Grid const &G = sweep.grid;
     size_t const total = size_t( plan.total );
@@ -225,15 +228,18 @@ static void psAnnihilationRun(DTFE_State &state, User_options &userOptions, Box 
     // THE MEMORY: the particles, their bins, the tessellations being built; of the rest two fifths for a layer's tetrahedra, the
     // others for the tessellations that a later layer needs again
     std::string why;
-    double const N = double( state.particles.size() ), grown = std::pow( 1. + 6. * std::cbrt( double( plan.total ) / N ), 3. );
+    S.weigh();
+    double const N = double( state.particles.size() ), building = S.working();
     double const budget = autoTuneBudget( autoTunePhysicalRAM(), why ), particles = N * ( double( sizeof( Particle_data ) ) + 4. );
-    double const each = 220. * N / double( plan.total ) * grown, building = 800. * N / double( plan.total ) * grown * double( threads );
+    double all = 0.;                                           // (what the tessellations take while they wait)
+    for (PSPlaneSweep::Weight const &w : S.weight) all += 220. * w.points;
+    double const each = all / double( total );
     double const rest = std::max( 0., budget - particles - building );
     double const wide = std::max( 1., S.cells().spacing );       // (a tetrahedron's width in cells, about)
     sweep.perPlane = 2. * 6.8 * N / double( G.n[0] ) * wide * 1.3 * 150. * double( G.dims[1] ) / double( G.n[1] ) * double( G.dims[2] ) / double( G.n[2] );
     sweep.room = std::max( 0.4 * rest, 2e8 );
     double const keep = std::max( rest - sweep.room, 0. );
-    double const need = particles + building + std::min( sweep.room, 9. * sweep.perPlane ) + std::min( keep, each * double( total ) );
+    double const need = particles + building + std::min( sweep.room, 9. * sweep.perPlane ) + std::min( keep, all );
     runProgressSetPredicted( need );
     if ( userOptions.autoTuneReport )
     {
@@ -285,7 +291,7 @@ static void psAnnihilationRun(DTFE_State &state, User_options &userOptions, Box 
         #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
         for (long k = 0; k < long( build.size() ); ++k)
         {
-            try { part[build[size_t( k )]] = S.tessellate( int( build[size_t( k )] ) ); }
+            try { part[build[size_t( k )]] = S.tessellate( int( build[size_t( k )] ), 0 ); }
             catch (...)
             {
                 #pragma omp critical (psAnnihilationFailed)
@@ -297,7 +303,7 @@ static void psAnnihilationRun(DTFE_State &state, User_options &userOptions, Box 
         {
             if ( not part[p] ) throwError( "'--ps-annihilation': a partition cannot be tessellated (", S.refused, ")." );
             live += part[p]->bytes;
-            if ( not done[p] ) S.volumeSum += part[p]->F->lagVolume;
+            if ( not done[p] ) { S.volumeSum += part[p]->F->lagVolume; S.nMerged[p] = part[p]->F->nMerged; }
             done[p] = 1;
             ++made;
         }
@@ -340,7 +346,7 @@ static void psAnnihilationRun(DTFE_State &state, User_options &userOptions, Box 
     } );
     char line[200];
     std::snprintf( line, sizeof line, "\t %zu tessellations of %zu partitions, %.1f s\n", made, total, tessSec );
-    message << line << MESSAGE::Flush;
+    message << line << S.mergedLine() << MESSAGE::Flush;
     // every partition's own tetrahedra fill the period once
     if ( std::all_of( done.begin(), done.end(), [](char const c) { return c != 0; } ) )
     {

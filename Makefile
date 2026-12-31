@@ -230,9 +230,9 @@ ifneq ($(strip $(GMP_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(GMP_PATH))/include)
     LIBRARIES += $(call syslib,$(GMP_PATH))
 endif
+# (its headers alone, which CGAL reads: no program calls the library)
 ifneq ($(strip $(MPFR_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(MPFR_PATH))/include)
-    LIBRARIES += $(call syslib,$(MPFR_PATH))
 endif
 ifneq ($(strip $(HDF5_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(HDF5_PATH))/include)
@@ -292,7 +292,7 @@ COMPILE_FLAGS_PS = $(BASE_CFLAGS_PS) -std=c++17 -Wno-psabi -Wno-cpp -Wno-depreca
 # NOTE: no -lboost_system: Boost.System is header-only since Boost 1.69.
 # Boost's library names: plain, or tagged (Windows: MSYS2 names them -mt; Boost's own install adds the arch: -mt-x64)
 BOOST_SFX := $(if $(filter windows,$(PLATFORM)),$(firstword $(foreach x,-mt-x64 -mt,$(if $(wildcard $(BOOST_PATH)/lib/libboost_program_options$(x).dll.a $(BOOST_PATH)/lib/libboost_program_options$(x).a),$(x)))),)
-BASE_LIBS = -lboost_thread$(BOOST_SFX) -lboost_filesystem$(BOOST_SFX) -lboost_program_options$(BOOST_SFX) -lgsl -lgslcblas -lm -lgmp -lmpfr -lfftw3f -lfftw3
+BASE_LIBS = -lboost_thread$(BOOST_SFX) -lboost_filesystem$(BOOST_SFX) -lboost_program_options$(BOOST_SFX) -lgsl -lgslcblas -lm -lgmp -lfftw3f -lfftw3
 # FFTW's threads: their own libraries, or (a Windows build made --with-combined-threads) inside libfftw3[f]
 FFTW_THREADS_LIBS := $(if $(and $(filter windows,$(PLATFORM)),$(if $(wildcard $(FFTW_PATH)/lib/libfftw3f_threads*),,1)),,-lfftw3f_threads -lfftw3_threads)
 HDF5_LIBS = -lhdf5 -lhdf5_cpp
@@ -655,7 +655,7 @@ LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++
                -Wall -Wno-sign-compare -MMD -MP $(ARCH_FLAGS) $(DEBUG_FLAGS) $(EXTRA_FLAGS) $(MACOS_ISYSROOT) $(WIN_DEFS)
 # (Boost.JSON from 1.87 formats numbers with Boost.Charconv, a library of its own: MSYS2's Boost)
 BOOST_CHARCONV = $(if $(filter windows,$(PLATFORM)),$(if $(wildcard $(BOOST_PATH)/lib/libboost_charconv$(BOOST_SFX).*),-lboost_charconv$(BOOST_SFX)))
-LAMINA_LIBS = $(LIBRARIES) -lhdf5 $(filter -lmpi,$(HDF5_LIBS)) $(BLOSC_LIBS) -lboost_program_options$(BOOST_SFX) $(BOOST_CHARCONV) $(filter -lfftw3f_threads,$(FFTW_THREADS_LIBS)) -lfftw3f $(filter -lfftw3_threads,$(FFTW_THREADS_LIBS)) -lfftw3 -lgsl -lgslcblas -lgmp -lmpfr -lz -lm
+LAMINA_LIBS = $(LIBRARIES) -lhdf5 $(filter -lmpi,$(HDF5_LIBS)) $(BLOSC_LIBS) -lboost_program_options$(BOOST_SFX) $(BOOST_CHARCONV) $(filter -lfftw3f_threads,$(FFTW_THREADS_LIBS)) -lfftw3f $(filter -lfftw3_threads,$(FFTW_THREADS_LIBS)) -lfftw3 -lgsl -lgslcblas -lz -lm
 # Windows: lamina and lamina-app link the POSIX shims and the manifest too
 LAMINA_WIN_OBJS = $(if $(filter windows,$(PLATFORM)),$(LAMINA_OBJ_DIR)/win_compat$(OBJ_EXT) $(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT))
 LAMINA_LIBS += $(WIN_LIBS)

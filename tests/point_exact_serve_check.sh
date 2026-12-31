@@ -211,7 +211,7 @@ with Estimator(snap, mpc_unit=1, per_stream=True, per_stream_ids=True, density_g
           and q.streams.shape == (4, 4, 1), f"grid() shapes {q.density.shape} {q.velocity.shape}")
 
 # V6: a request of image points is answered through the cell index whatever its size (ps_serve.cc requestShare: its points
-# fill a thin layer of the box); the answers equal --sample-points on the same plane, one tessellation and the composite's
+# fill a thin layer of the box); the answers equal --sample-points on the same plane, with no partition given to rounding and the composite's
 # split, whose partitions are flat meshes in memory (single precision), or with LAMINA_FLAT_PARTITION=0 CGAL's tessellations
 # (they earn their index after 8 walks: the 9th and 10th requests go through it, the log says so)
 PL = np.fromfile(sys.argv[8]).reshape(-1, 3)
@@ -220,8 +220,11 @@ def same_plane(f, root):
             and np.array_equal(f.velocity.ravel(), pts(root, "vel"))
             and np.array_equal(f.dispersion.ravel(), pts(root, "velDisp"))
             and np.array_equal(f.velocity_gradient.ravel(), pts(root, "velGrad")))
-with Estimator(snap, mpc_unit=1, velocity_gradient=True) as est:
-    ok1 = est.n_vertices > 0 and len(PL) * 64 >= 6 * est.n_vertices and same_plane(est(PL), "pxs_ps_plane")
+with Estimator(snap, mpc_unit=1, velocity_gradient=True) as est:       # (another split than the run's: other last digits)
+    g = est(PL)
+    ok1 = np.array_equal(g.streams, pts("pxs_ps_plane", "streams", np.int32)) and all(
+        np.abs(a.ravel() - b).max() < 1e-11 * np.sqrt((b * b).mean()) for a, b in ((g.density, pts("pxs_ps_plane", "den")), (g.velocity, pts("pxs_ps_plane", "vel")),
+        (g.dispersion, pts("pxs_ps_plane", "velDisp")), (g.velocity_gradient, pts("pxs_ps_plane", "velGrad"))))
 plane_log = f"{tmp}/pxs_plane_server.log"
 def plane_session(flat):
     if not flat:
@@ -237,7 +240,7 @@ ok3, log3 = plane_session(True)
 indexed = "building its cell index" in log2
 meshes = log3.count("built as a flat mesh")
 check("V6", ok1 and ok2 and indexed and ok3 and meshes == (0 if PREC == "double" else 8),
-      f"PS --serve, a {len(PL)}-point image plane: == --sample-points, one tessellation ({ok1}) and the composite 2x2x2 over 10 "
+      f"PS --serve, a {len(PL)}-point image plane: == --sample-points, with no partition given to 1e-11 of the rms ({ok1}) and the composite 2x2x2 over 10 "
       f"requests, its partitions CGAL's ({ok2}), answering through their cell indices ({indexed}), and {meshes} flat meshes in memory ({ok3})")
 
 # V7: with memory for the streams of a small part of the points only, a request is taken in parts (ps_serve.cc servePoints)
@@ -339,19 +342,22 @@ with Estimator(snap, partition=2, **kw) as est:
     check("C1", est.n_partitions == 8 and same_as_ref(comp, "pxs_ps_comp_ref"),
           f"PS composite ({est.n_partitions} partitions in memory) == --sample-points --partition 2 2 2, every output")
 import os, shutil, glob
-tess = f"{sys.argv[7]}/C"
-shutil.rmtree(tess, ignore_errors=True); os.makedirs(tess)
-with Estimator(snap, partition=2, tessellation_cache=tess, resident=1, **kw) as est:
-    a = est(P); b = est(P[:40])
-    ok1 = est.resident == 1 and same_as_ref(a, "pxs_ps_comp_ref") and np.array_equal(b.density, a.density[:40])
-occ = sorted(glob.glob(f"{tess}/*.occ"))
-stamps = {f: os.stat(f).st_mtime_ns for f in glob.glob(f"{tess}/*")}
-with Estimator(snap, partition=2, tessellation_cache=tess, resident=1, **kw) as est:
-    c = est(P)
-untouched = stamps == {f: os.stat(f).st_mtime_ns for f in glob.glob(f"{tess}/*")}
-check("C2", ok1 and same_as_ref(c, "pxs_ps_comp_ref") and len(occ) == 8 and untouched,
-      f"out-of-core composite (1 resident, reloads from the cache) bit-identical; a second session "
-      f"starts from the {len(occ)} cache + occupancy files without rewriting any ({untouched})")
+# the partitions of a cached composite: compact copies, all mapped at once, or with LAMINA_FLAT_PARTITION=0 CGAL's
+# tessellations (so in double precision), in memory by the budget and with an occupancy file each
+CGAL = {"LAMINA_FLAT_PARTITION": "0"}
+for tess, env, ends in ((f"{sys.argv[7]}/flat", {}, "tess" if PREC == "double" else "flat"), (f"{sys.argv[7]}/C", CGAL, "tess")):
+    shutil.rmtree(tess, ignore_errors=True); os.makedirs(tess)
+    with Estimator(snap, partition=2, tessellation_cache=tess, resident=1, env=env, **kw) as est:
+        a = est(P); b = est(P[:40])
+        ok1 = est.resident == (8 if ends == "flat" else 1) and same_as_ref(a, "pxs_ps_comp_ref") and np.array_equal(b.density, a.density[:40])
+    kept, occ = glob.glob(f"{tess}/*.{ends}"), glob.glob(f"{tess}/*.occ")
+    stamps = {f: os.stat(f).st_mtime_ns for f in glob.glob(f"{tess}/*")}
+    with Estimator(snap, partition=2, tessellation_cache=tess, resident=1, env=env, **kw) as est:
+        c = est(P)
+    untouched = stamps == {f: os.stat(f).st_mtime_ns for f in glob.glob(f"{tess}/*")}
+    check("C2", ok1 and same_as_ref(c, "pxs_ps_comp_ref") and len(kept) == 8 and len(occ) == (0 if ends == "flat" else 8) and untouched,
+          f"out-of-core composite bit-identical; a second session starts from the {len(kept)} '.{ends}' and {len(occ)} occupancy files "
+          f"without rewriting any ({untouched})")
 with h5py.File(snap) as fh:
     Xp = fh["PartType1/Coordinates"][:].astype(np.float64)
 Q = np.vstack([C[::7], Xp[::3]])
@@ -386,12 +392,12 @@ check("C4", nparts > 1 and side ** 3 == nparts and same,
 
 import re
 def budget_session(budget_gb, requests, name):
-    """a composite session from the C2 cache under LAMINA_SERVE_BUDGET_GB; its answers, its reported
+    """a composite session from CGAL's tessellations of C2 under LAMINA_SERVE_BUDGET_GB; its answers, its reported
     resident count and its progress log"""
     log = f"{sys.argv[7]}/{name}.log"
     os.environ["LAMINA_SERVE_BUDGET_GB"] = repr(float(budget_gb))
     try:
-        with Estimator(snap, partition=2, tessellation_cache=tess, progress=True, log_path=log, **kw) as est:
+        with Estimator(snap, partition=2, tessellation_cache=tess, progress=True, log_path=log, env=CGAL, **kw) as est:
             outs = [est(q) for q in requests]
             nres = est.resident
     finally:
@@ -431,14 +437,14 @@ if ok5:
             f"3 largest: {nres_c} of the largest fit, 2nd loaded {lc[1]}", "answers bit-identical"]
 check("C5", ok5, "automatic resident set by bytes: " + "; ".join(msg5))
 
-# C6: --ps-vertex-mass on partitions read back from the cache: the parallel loads (the automatic resident set: every needed
+# C6: --ps-vertex-mass on CGAL's partitions read back from the cache: the parallel loads (the automatic resident set: every needed
 # partition fits) and the one-at-a-time loads (resident 1) run the vertex-mass pass as an in-memory partition does (a
 # parallel load once skipped it: every point density read 0)
 vm = {}
 for label, extra in (("parallel", {}), ("one at a time", {"resident": 1})):
     tess6 = f"{sys.argv[7]}/C6_{len(vm)}"
     shutil.rmtree(tess6, ignore_errors=True); os.makedirs(tess6)
-    with Estimator(snap, mpc_unit=1, partition=2, tessellation_cache=tess6, options=["--ps-vertex-mass"], **extra) as est:
+    with Estimator(snap, mpc_unit=1, partition=2, tessellation_cache=tess6, env=CGAL, options=["--ps-vertex-mass"], **extra) as est:
         vm[label] = est(P)
 ok6 = all(np.array_equal(f.density, pts("pxs_ps_vm_P2", "den")) and np.array_equal(f.dispersion.ravel(), pts("pxs_ps_vm_P2", "velDisp"))
           for f in vm.values())

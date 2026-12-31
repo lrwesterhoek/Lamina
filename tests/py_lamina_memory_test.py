@@ -92,14 +92,14 @@ def t_plan():
                 assert got["partition"] == want["partition"], (program, grid, ram, got, want)
                 assert 0.98 * want["predicted_gb"] - 0.01 <= got["predicted_gb"] <= 1.1 * want["predicted_gb"] + 0.2, (program, grid, got, want)
     # PS-DTFE in one sweep of the box (many cells a particle, an output folder that is there): its planes are planned, not whole
-    # grids. One that is to keep its tessellation goes so too, from 250,000 particles on
+    # grids. One that is to keep its tessellation goes so too
     (TMP / "there").mkdir(exist_ok=True)
     sweep = ["--grid", "512", "--periodic", *fields[:3]]
     got, want = (report("PS-DTFE", snap, *sweep, plan=plan, folder="there", LAMINA_RAM_GB="64") for plan in (True, False))
     assert got and want and "planes_gb" in got and "planes_gb" in want and abs(got["predicted_gb"] - want["predicted_gb"]) <= 0.1, (got, want)
     kept = report("PS-DTFE", snap, *sweep, "--tessellation-cache", str(TMP / "there"), "--flat-mesh", plan=True, folder="there",
                   LAMINA_RAM_GB="64")
-    assert kept and "planes_gb" not in kept and kept["predicted_gb"] > got["predicted_gb"], (kept, got)
+    assert kept and "planes_gb" in kept and kept["predicted_gb"] > got["predicted_gb"], (kept, got)
     # a snapshot whose particles cannot be read is planned all the same: only its header is
     head = snapshot(TMP / "head.hdf5", 540, particles=False)
     bare, kept = (report("PS-DTFE", head, *sweep, *more, plan=True, folder="there", LAMINA_RAM_GB="64")
@@ -373,13 +373,14 @@ def t_own_file():
 
 
 def t_stack():
-    """One run makes a whole slice stack only where the memory holds the particles and 32 planes: 11 GB for 540³."""
+    """One run makes a whole slice stack wherever the memory holds the partitions at work: the particles can be on the disk, and the planes
+    be made some rows at a time."""
     need(LAMINA)
     snapshot(SIM / "snapdir_099" / "combined_099.hdf5", 540, particles=False)
-    base = grids(output="stack", stack_method="exact", stack_fields=["density", "streams"], favor="accuracy", grid=1024)["spec"]
+    base = grids(output="stack", stack_method="exact", stack_fields=["density", "streams"], favor="accuracy", grid=8192)["spec"]
     env = environment(LAMINA_RAM_GB="64")
     pr = subprocess.run([str(LAMINA), "job", "grids"], input=json.dumps([{**base, "advanced": a} for a in (
-        {}, {"mem_budget_gb": 8}, {"mem_budget_gb": 16})]), capture_output=True, text=True, timeout=60, env=env)
+        {}, {"mem_budget_gb": 1}, {"mem_budget_gb": 16})]), capture_output=True, text=True, timeout=60, env=env)
     one_run = [r["stack_run_bytes"] == 0 for r in json.loads(pr.stdout)]
     assert one_run == [True, False, True], (one_run, pr.stderr)
 

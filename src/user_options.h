@@ -309,6 +309,7 @@ struct User_options
     bool   psNoDiagnostics = false;   // --ps-no-diagnostics: no '.hidden_streams' grids, no '.caustic' file
     bool   psPointValues = false;     // --point-values: the plain fields hold each cell centre's own values (dtfe/ps_grid_sweep.cc, point_raster.h)
     bool   psGridSweep = false;       // DTFE(): this run goes in one sweep of the box, not in partitions (dtfe/ps_grid_sweep.cc)
+    int    psSweepUnit = 0;           // ... the unit of its cells' sums is coarser by so many powers of 2 than usual (dtfe/ps_plane_sweep.cc)
     // ... its fields without '_a' in a pass of their own (psPasses there): this is it, and it comes back where it cannot make them; it leaves the
     // particles for the averages' pass; that one makes the caustics' files alone. Why the first could not, and the bytes of the grids it left in memory
     bool   psCentresPass = false, psKeepsParticles = false, psCausticsAlone = false;
@@ -381,6 +382,7 @@ struct User_options
     bool   outputsWritten = false;     // ... and it did: the outputs are in their (staged) files, main only puts them in place
     std::string sweepRefuses() const;  // standard DTFE: what of these options keeps the run off the sweep of the whole box (dtfe/std_sweep_run.cc); "": nothing
     std::string gridMethodOption() const;      // the option of the grid method that takes DTFE's place, '--cic' say; "": none does
+    bool massScheme() const;           // NGP, CIC, TSC or PCS of the whole grid at once, straight from the particles (dtfe/mass_scheme_run.cc)
     bool   stdSweep = false;           // ... the run goes in one sweep, so nothing plans partitions
     Real   averageDensity;// density normalization (computed as the box average if not given)
     // The same mean density in double (total mass / box volume, from the particles or the globals record), -1 when only
@@ -411,7 +413,7 @@ struct User_options
     bool   interlace;     // true if to use interlacing to reduce aliasing in density field
     int    SPH_neighbors; // keep track of the number of neighbors used for the SPH grid interpolation
     Real   MpcValue;      // the value of 1Mpc in input units
-    bool   extensive;     // true if scalar fields are extensive (else intensive); matters for TSC/SPH
+    bool   extensive;     // true if scalar fields are extensive (else intensive); of the grid methods
     bool   approxPSD;     // compute approximate phase-space density f = rho * g (velocity-space DTFE)
     Real   hubbleParam;  // the header's Hubble parameter h (-1 = not read; recorded with the PS globals for a resume)
     Real   scaleFactor;  // the header's scale factor a ('Time'; -1 = not read; recorded likewise)
@@ -520,6 +522,8 @@ private:
 #if defined(PHASE_SPACE) && NO_DIM==3
 // Whether the fields without '_a' are the values at the cell centres (dtfe/ps_grid_sweep.cc)
 bool psPlainAtCentres(User_options const &given, std::string &why);
+// '--tessellation-cache' alone: what the run keeps in the folder
+void psKeepsCompactCopies(User_options &u);
 #endif
 #ifdef PHASE_SPACE
 // ... in words; 'why': the reason why they are not after all, where the sweep has found one

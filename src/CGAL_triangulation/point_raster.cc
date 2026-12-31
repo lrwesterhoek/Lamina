@@ -84,6 +84,7 @@ inline void Raster::add(Four const &t, uint32_t const bits)
     {
         a[d] = long( std::ceil( lo[d] - P.slack ) );
         b[d] = long( std::floor( hi[d] + P.slack ) );
+        if ( !P.periodic ) { a[d] = std::max( a[d], 0L ); b[d] = std::min( b[d], P.n[d] - 1 ); }
         if ( a[d] > b[d] ) return;
     }
     ++rep.tets;
@@ -115,14 +116,15 @@ inline void Raster::add(Four const &t, uint32_t const bits)
     Vec const wx = nx * is, wy = ny * is, wz = nz * is;                       // d(barycentric coordinate i)/dx, dy, dz
     double const x0 = X[0] - OFF[0], y0 = Y[0] - OFF[1], z0 = Z[0] - OFF[2];   // (OFF decides on which side of a face a centre is, not what is there)
     double const r0 = flat ? 0.25 * sum( R ) : R[0], gx = sum( R * wx ), gy = sum( R * wy ), gz = sum( R * wz );
-    double v0[3], vx[3], vy[3], vz[3], grad[9], rBounds[2] = {}, vBounds[3][2] = {};      // (the least and the largest at the corners)
-    if ( P.at ) bounds( R, rBounds );
+    double v0[3], vx[3], vy[3], vz[3], grad[9], rBounds[2], vBounds[3][2];
+    // (never beyond the corners' values: a centre that OFF or the slack takes into a sliver lies past its face, and far in units of its height)
+    bounds( R, rBounds );
     if ( VEL || GRA )
         for (int j = 0; j < 3; ++j)
         {
             Vec const V = t.vf[0] ? Vec{ double( t.vf[0][j] ), double( t.vf[1][j] ), double( t.vf[2][j] ), double( t.vf[3][j] ) }
                                   : Vec{ t.vd[0][j], t.vd[1][j], t.vd[2][j], t.vd[3][j] };
-            if ( P.at ) bounds( V, vBounds[j] );
+            bounds( V, vBounds[j] );
             v0[j] = flat ? 0.25 * sum( V ) : V[0]; vx[j] = sum( V * wx ); vy[j] = sum( V * wy ); vz[j] = sum( V * wz );
             if ( GRA )
             {
@@ -200,8 +202,6 @@ inline void Raster::add(Four const &t, uint32_t const bits)
                     rep.centres += size_t( len );
                     if ( P.at )
                     {
-                        // (never beyond the corners' values: a centre that OFF or the slack takes into a sliver lies past its face, and far in units
-                        // of its height)
                         double *own = reinterpret_cast<double*>( P.at[pi] ) + P.from;
                         size_t const centres = size_t( P.n[1] ) * size_t( P.n[2] ), n = size_t( P.lanes );
                         if ( P.counts )
@@ -227,8 +227,7 @@ inline void Raster::add(Four const &t, uint32_t const bits)
                         double *const sums = P.sum + 2 * c;
                         for (long k = 0; k < len; ++k)
                         {
-                            double const r = rj + gz * ( dz + double( k ) );
-                            sums[2*k] += double( float( r > 0. ? r : 0. ) );
+                            sums[2*k] += double( float( within( rj + gz * ( dz + double( k ) ), rBounds ) ) );
                             sums[2*k+1] += 1.;
                         }
                     }
@@ -236,7 +235,7 @@ inline void Raster::add(Four const &t, uint32_t const bits)
                     {
                         double *const v = P.velocity + 3 * c;
                         for (long k = 0; k < len; ++k)
-                            for (int d = 0; d < 3; ++d) v[3*k+d] += double( float( w[d] + vz[d] * ( dz + double( k ) ) ) );
+                            for (int d = 0; d < 3; ++d) v[3*k+d] += double( float( within( w[d] + vz[d] * ( dz + double( k ) ), vBounds[d] ) ) );
                     }
                     if ( GRA )
                     {

@@ -19,17 +19,18 @@
 #   F9 a server with nothing cached makes the same meshes from its own Delaunay, and no tessellation file
 #   F10 an exact zoom ('--grid-window') on the meshes alone equals the one on the cached tessellations (to the last digit's rounding)
 #      (interior, corner of the box, slab), reads a part of the files, and never the snapshot
-#   F11 partitions the own Delaunay leaves (equal positions, a NaN velocity) get their mesh from CGAL's, with the same answers
+#   F11 partitions the own Delaunay leaves (a NaN velocity) get their mesh from CGAL's, with the same answers; a server makes particles with one start one
+#      vertex, with the answers of the one particle that they are together
 #   F12 sample points and a scalar in the run (which take CGAL's tessellation): its files unchanged, the scalar served and zoomed
 #   F13 a damaged mesh: a zoom says so and builds the partition or stops, a second grid run leaves the good ones and writes it again
 #   F14 no room: the grids are the same bytes, no mesh or part of one is left, and the run says why
 #   F15 a run that is not split keeps nothing and says so
 #   F16 four partitions in flight and room for one and a half meshes: one is refused while another is being written
 #   F17 '--interlace': the run reports its meshes once (its second pass, on shifted particles, keeps none)
-#   F18 a server given no partition takes the split of meshes with its own scalar dataset, and not of meshes with another
+#   F18 a server given no partition takes the split of meshes with its own scalar dataset, and makes its own beside meshes with another
 # ... and flat meshes that stay in memory, for a server without a cache folder and for '--sample-points' in a grid run:
 #   F19 a server without a cache holds its partitions as flat meshes; bit-identical to the cached composite of the CGAL tessellations, for
-#      large and small requests, 1 and 4 threads; --ps-vertex-mass to 1e-12; equal positions and NaN velocities go to CGAL
+#      large and small requests, 1 and 4 threads; --ps-vertex-mass to 1e-12; partitions with NaN velocities go to CGAL
 #   F20 points of a grid run read from its flat partitions, before their deposit: the bytes of a run on CGAL's tessellations, for scattered
 #      points, repeated ones, planes and a cube of points, in the haloes, on the box's faces and the partitions' edges
 #   F21 a server given neither a partition nor a cache splits a box of 262,144 particles by itself, into flat meshes; == CGAL's
@@ -47,6 +48,9 @@
 #   F32 ... an exact zoom on the meshes alone, on a halo inside the box and across the box's corner; the dispersion without a gradient too,
 #       and in one sweep of the window without and beside one
 #   F33 ... a box that a server splits by itself
+# ... and what a folder gets without '--flat-mesh' ('--tessellation-cache' alone):
+#   F35 compact copies too, whatever the box's size: from a sweep of averages, of values at the cell centres or of both, and from a server
+#   F36 nothing more, where it holds the tessellation that CGAL made of this snapshot, whole or in a cube of partitions; a server reads that
 # Usage: tests/ps_flat_mesh_check.sh [--no-build] [--write [KEY ...]]   (needs numpy and h5py; --write: with a program that has CGAL's way)
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -135,7 +139,9 @@ def files(d):
 
 tess = f"{work}/tess"
 os.makedirs(tess)
-with Estimator(snap, partition=2, tessellation_cache=tess, resident=1, **kw) as est:
+CGAL = {"LAMINA_FLAT_PARTITION": "0"}
+THEIRS = dict(resident=1, env=CGAL)        # a server that keeps CGAL's tessellations in its folder, one of them in memory
+with Estimator(snap, partition=2, tessellation_cache=tess, **THEIRS, **kw) as est:
     ref = ask(est)
 with Estimator(snap, partition=2, tessellation_cache=tess, flat_mesh=True, progress=True,
                log_path=f"{work}/f1.log", **kw) as est:
@@ -155,7 +161,7 @@ log = open(f"{work}/f2.log").read()
 check("F2", all_same(ref, b) and before == files(tess) and log.count(": flat mesh,") == 8 and "loading" not in log,
       "second session: every partition mapped from its flat mesh, nothing written or loaded; bit-identical")
 
-with Estimator(snap, partition=2, tessellation_cache=tess, resident=1, options=["--ps-vertex-mass"], **kw) as est:
+with Estimator(snap, partition=2, tessellation_cache=tess, **THEIRS, options=["--ps-vertex-mass"], **kw) as est:
     vref = ask(est)
 with Estimator(snap, partition=2, tessellation_cache=tess, flat_mesh=True, options=["--ps-vertex-mass"], **kw) as est:
     v = ask(est)
@@ -286,9 +292,9 @@ check("F7", ok and worst < 2e-2 and kinds(kept) == (8, 0, 0) and alike and "comp
       f"a grid run leaves {kinds(kept)[0]} flat meshes and no tessellation; its grids are a plain run's to {worst:.1e} of their rms "
       f"(counts and caustics the same); on 1 thread the same files: {alike}")
 
-cgal = answers(halo, ref, resident=1)
+cgal = answers(halo, ref, **THEIRS)
 mine = answers(halo, kept, flat_mesh=True)
-rel = rounding(answers(halo, ref, True, resident=1), answers(halo, kept, True, flat_mesh=True))
+rel = rounding(answers(halo, ref, True, **THEIRS), answers(halo, kept, True, flat_mesh=True))
 check("F8", all_same(cgal, mine) and rel < 1e-12 and kinds(kept) == (8, 0, 0) and kinds(ref)[1] == 8,
       f"served from the run's meshes: bit-identical to CGAL's cached composite (haloes, faces, partition edges); "
       f"--ps-vertex-mass to {rel:.1e}")
@@ -338,21 +344,37 @@ check("F10", all(equal) and loads > 6 and kinds(kept) == (8, 0, 0),
 pairs = rng.choice(len(q), 60, replace=False)
 q2, x2 = q.copy(), x.copy()
 q2[pairs[30:]], x2[pairs[30:]] = q[pairs[:30]], x[pairs[:30]]
+v4 = v.copy()
+v4[pairs[:30]] = 0.5 * (v[pairs[:30]].astype(np.float32).astype(float) + v[pairs[30:]].astype(np.float32))
+alone4 = np.setdiff1d(np.arange(len(q)), pairs[30:])
+write_snap(f"{work}/together.hdf5", q[alone4], x[alone4], v4[alone4])
 v2 = v.copy()
 v2[rng.choice(len(q), 8, replace=False), 1] = np.nan
+def as_one(xs, ys):      # what the points are given (a stream's IDs and place in the list may be others)
+    for F, G in ((arrays(f), arrays(g)) for f, g in zip(xs, ys)):
+        if not np.array_equal(F["streams"], G["streams"]):
+            return False
+        for name in F:
+            if not name.startswith("stream") and name != "offsets" and F[name].dtype.kind == "f":
+                if np.nanmax(np.abs(F[name] - G[name])) > (1e-4 if name == "density_gradient" else 1e-5) * np.sqrt(np.nanmean(F[name].astype(float) ** 2)):
+                    return False
+    return True
 good = []
 for name, (qq, xx, vv) in {"equal": (q2, x2, v), "nan": (q, x, v2)}.items():
     f = f"{work}/{name}.hdf5"
     write_snap(f, qq, xx, vv)
     dk, dr = cache(name + "_kept"), cache(name + "_ref")
     _, log = grid_run(name, f, "--tessellation-cache", dk, "--flat-mesh")
-    theirs = answers(f, dr, resident=1)
+    merged = single and name == "equal"
+    theirs, alike = answers(f, dr, **THEIRS), all_same
     good.append(("8 by CGAL" in log or not single) and kinds(dk) == (8, 0, 0) and all_same(theirs, answers(f, dk, flat_mesh=True)))
+    if merged:          # (a server's own tessellations hold two particles with one start as one)
+        theirs, alike = answers(f"{work}/together.hdf5", cache("together_ref"), **THEIRS), as_one
     said, dn = f"{work}/{name}.serve", cache(name + "_own")       # (a server with an empty cache does the same, and says why)
-    good.append(all_same(theirs, answers(f, dn, flat_mesh=True, progress=True, log_path=said)) and kinds(dn) == (8, 8, 0)
-                and (not single or open(said).read().count(": tessellated with CGAL (") == 8))
-check("F11", all(good), "particles at one place, and NaN velocities: the partitions CGAL tessellates leave their meshes too, in a run "
-      "and in a server, which says why; served bit-identically")
+    good.append(alike(theirs, answers(f, dn, flat_mesh=True, progress=True, log_path=said)) and kinds(dn) == ((8, 0, 0) if merged else (8, 8, 0))
+                and (not single or open(said).read().count(": tessellated with CGAL (") == (0 if merged else 8)))
+check("F11", all(good), f"NaN velocities: the partitions CGAL tessellates leave their meshes too, in a run and in a server, which says why; served "
+      f"bit-identically; two particles with one start: a server's own are one particle with their mean velocity {good}")
 
 pts = f"{work}/pts.bin"
 rng.uniform(0, 100, (3000, 3)).astype(np.float64).tofile(pts)
@@ -360,7 +382,7 @@ withpts = cache("pts")
 r1, _ = grid_run("p1", halo, *VALUES, "--sample-points", pts)
 r2, _ = grid_run("p2", halo, *VALUES, "--sample-points", pts, "--tessellation-cache", withpts, "--flat-mesh")
 valued = cache("valued")
-same12 = all_same(answers(halo, valued, values="Potential", resident=1), answers(halo, withpts, values="Potential", flat_mesh=True))
+same12 = all_same(answers(halo, valued, values="Potential", **THEIRS), answers(halo, withpts, values="Potential", flat_mesh=True))
 u, _ = zoom("zv1", halo, valued, (44, 56, 44, 56, 48, 52), *VALUES)
 w, logz = zoom("zv2", halo, withpts, (44, 56, 44, 56, 48, 52), *VALUES)
 check("F12", bytes_of(r1) == bytes_of(r2) and kinds(withpts) == (8, 0, 0) and same12 and same_zoom(u, w) and any("scalar" in s.lower() for s in u)
@@ -389,7 +411,7 @@ check("F14", bytes_of(out14) == bytes_of(out7) and kinds(none) == (0, 0, 0) and 
 whole1 = cache("whole")
 p = subprocess.run([psbin, halo, f"{work}/w1", *FULL, "--partition", "1", "1", "1", "--tessellation-cache", whole1, "--flat-mesh"],
                    capture_output=True, text=True, env=dict(os.environ, OMP_NUM_THREADS="2"))
-check("F15", p.returncode == 0 and kinds(whole1) == (0, 0, 0) and "its tessellation is not kept" in " ".join(p.stdout.split()),
+check("F15", p.returncode == 0 and kinds(whole1) == (0, 0, 0) and "one tessellation of the whole box, which is not kept" in " ".join(p.stdout.split()),
       "a run in one piece keeps nothing, and says so")
 
 own = float(" ".join(log14.split()).split(" GB of which the run's own files take")[0].split()[-1]) * 1e9
@@ -414,9 +436,9 @@ check("F17", p.returncode == 0 and p.stdout.count("compact copies: 8 written") =
 splits = []
 for values in ("Potential", None):
     with Estimator(halo, tessellation_cache=withpts, flat_mesh=True, **dict(kw, scalar_dataset=values)) as est:
-        splits.append(est.n_partitions)
-check("F18", splits[0] == 8 and splits[1] != 8, f"no partition given, 8 meshes with a scalar: a server with it takes {splits[0]} partitions, "
-      f"one without it {splits[1]}")
+        splits.append((est.n_partitions, *kinds(withpts)))
+check("F18", splits[0] == (8, 8, 0, 0) and (splits[1] == (splits[1][0], 8 + splits[1][0], 0, 0) if single else splits[1][0] != 8), "no partition given, 8 meshes with a scalar: a server with it takes "
+      f"these {splits[0][0]}, one without it makes {splits[1][0]} of its own")
 # ---------------------------------------------------------------- flat meshes that stay in memory
 class setenv:
     def __init__(self, **kv):
@@ -435,18 +457,19 @@ def held(source, vertex_mass=False, threads=2, parts=2):
             got = [est(p) for p in asked] + [est(asked[1][:20]), est(asked[2][:1])]
             return got, est.n_partitions, open(said).read()
 few = [asked[1][:20], asked[2][:1]]
-with Estimator(halo, partition=2, tessellation_cache=ref, resident=1, **dict(kw, scalar_dataset=None)) as est:
+with Estimator(halo, partition=2, tessellation_cache=ref, **THEIRS, **dict(kw, scalar_dataset=None)) as est:
     theirs = cgal + [est(p) for p in few]
 runs19 = [held(halo, threads=t) for t in (1, 4)]
 ok19 = [all_same(theirs, got) and log.count("built as a flat mesh") == (8 if single else 0) for got, _, log in runs19]
-rel = rounding(answers(halo, ref, True, resident=1), held(halo, True)[0][:len(asked)])
+rel = rounding(answers(halo, ref, True, **THEIRS), held(halo, True)[0][:len(asked)])
 odd = []
 for name in ("equal", "nan"):
     got, _, log = held(f"{work}/{name}.hdf5")
-    odd.append(all_same(answers(f"{work}/{name}.hdf5", f"{work}/{name}_ref", resident=1), got[:len(asked)])
-               and (not single or log.count(": tessellated with CGAL (") == 8))
+    merged = single and name == "equal"
+    odd.append((as_one if merged else all_same)(answers(f"{work}/{'together' if merged else name}.hdf5", f"{work}/{'together' if merged else name}_ref", **THEIRS), got[:len(asked)])
+               and (not single or log.count(": tessellated with CGAL (") == (0 if merged else 8)))
 check("F19", all(ok19) and rel < 1e-12 and all(odd), f"a server without a cache: {8 if single else 0} of 8 partitions are flat meshes in "
-      f"memory; bit-identical to the cached composite on 1 and 4 threads {ok19}, --ps-vertex-mass to {rel:.1e}, equal positions and NaN "
+      f"memory; bit-identical to the cached composite on 1 and 4 threads {ok19}, --ps-vertex-mass to {rel:.1e}, equal starts and NaN "
       f"velocities {odd}")
 
 g = (np.arange(24) + 0.5) * 100 / 24
@@ -464,7 +487,6 @@ def run_points(options, f, env, threads):
     if p.returncode:
         raise SystemExit(f"FAIL p20: {p.stdout[-2000:]} {p.stderr[-2000:]}")
     return {s: b for s, b in bytes_of(out).items() if ".pts_" in s}
-CGAL = {"LAMINA_FLAT_PARTITION": "0"}
 for name, points in sets.items():
     f = f"{work}/{name}.bin"
     points.astype(np.float64).tofile(f)
@@ -517,7 +539,7 @@ with h5py.File(ajar, "w") as f:             # a clump that reaches over the box'
 low, span = np.array([85.0, 36, 36]), np.array([22.0, 28, 28])
 U, V = np.meshgrid(*[(np.arange(120) + 0.5) * 28 / 120 + 36] * 2)
 beyond = [low + span * rng.uniform(0, 1, (3000, 3)), np.stack([np.full(U.size, 102.0), U.ravel(), V.ravel()], 1), low + span * inside]
-ajar_ref = requests(ajar, beyond, cache("ajar_ref"), resident=1, periodic=False)
+ajar_ref = requests(ajar, beyond, cache("ajar_ref"), **THEIRS, periodic=False)
 got22 = [requests(ajar, [p] * 6, cache(f"ajar{i}"), flat_mesh=True, periodic=False) for i, p in enumerate(beyond)]
 out = [int((f.streams[p[:, 0] > 100] > 0).sum()) for f, p in zip(ajar_ref, beyond)]
 check("F22", all(same(f, r) for fs, r in zip(got22, ajar_ref) for f in fs) and min(out[0], out[2]) > 0,
@@ -531,7 +553,7 @@ dense = f"{work}/dense.hdf5"
 write_snap(dense, np.mod(q4, 100), x4, np.zeros_like(q4))
 core = 50.3 + 0.03 * rng.uniform(-0.9, 0.9, (2048, 3))
 flat_tets = dict(partition=(2, 1, 1), options=["--ps-flat-tets"], per_stream=False, per_stream_ids=False, lagrangian_positions=False)
-theirs = requests(dense, [core], cache("dense_ref"), resident=1, **flat_tets)[0]
+theirs = requests(dense, [core], cache("dense_ref"), **THEIRS, **flat_tets)[0]
 with setenv(OMP_NUM_THREADS="2"):
     with Estimator(dense, tessellation_cache=cache("dense"), flat_mesh=True, **{**kw, "scalar_dataset": None, **flat_tets}) as est:
         est(rng.uniform(0, 100, (2000, 3)))
@@ -544,7 +566,7 @@ ref24, own24, slow = cache("ref24"), cache("own24"), []
 sides = [np.stack(np.meshgrid(*[lo + (np.arange(c) + 0.5) * wide / c] * 3, indexing="ij"), -1).reshape(-1, 3)
          for c, lo, wide in ((4, 0, 100), (8, 0, 100), (12, 0, 100), (13, 0, 100), (8, -1, 2), (8, 49, 2))]
 few24 = dict(per_stream=False, per_stream_ids=False, lagrangian_positions=False, scalar_dataset=None)
-theirs = requests(large, sides, ref24, resident=1, **few24)
+theirs = requests(large, sides, ref24, **THEIRS, **few24)
 with Estimator(large, partition=2, tessellation_cache=own24, flat_mesh=True, **{**kw, **few24}) as est:
     mine = [est(p) for p in sides]
     single24 = []
@@ -620,7 +642,7 @@ folded = f"{work}/folded.hdf5"
 write_snap(folded, np.mod(q6, 100), np.mod(x7, 100), np.zeros_like(q6))
 v = lambda c, w: (np.arange(c) + 0.5) / c * w - w / 2
 zooms = [centre + np.stack(np.meshgrid(*a, indexing="ij"), -1).reshape(-1, 3) for a in ((v(60, 0.4), v(60, 0.4), [0.]), [v(12, 0.4)] * 3, [v(6, 0.3)] * 3)]
-theirs, slow = requests(folded, zooms, cache("folded_ref"), resident=1, **few24), []
+theirs, slow = requests(folded, zooms, cache("folded_ref"), **THEIRS, **few24), []
 mine, single29, own29 = [], [], cache("folded")
 for held29 in (True, False) if single else (False,):        # trees of the cells from the start, or the files' own index
     for p in zooms:
@@ -648,12 +670,12 @@ if single:
     some30, told30 = np.concatenate([P[:200], plane[::400]]), []
     for i, options in enumerate(([], ["--ps-vertex-mass"])):
         told30.append(as_stored("waves" + " vertex mass" * i, ask_one(snap, some30, tess, flat_mesh=True, options=options, scalar_dataset="Potential"),
-                                lambda: ask_one(snap, some30, cache(f"theirs30{i}"), resident=1, options=options, scalar_dataset="Potential")))
+                                lambda: ask_one(snap, some30, cache(f"theirs30{i}"), **THEIRS, options=options, scalar_dataset="Potential")))
     check("F30", all(ok for ok, _ in told30), "the stored answers, folded waves: " + "; --ps-vertex-mass: ".join(line for _, line in told30))
     told31 = []
     for name, points in (("elsewhere", np.concatenate([asked[0][:200], edge[::60], plane[::400]])), ("haloes", inner[:200])):
         def theirs31():
-            return ask_one(halo, points, ref, resident=1)
+            return ask_one(halo, points, ref, **THEIRS)
         for d in (kept, None):
             told31.append(as_stored(name, ask_one(halo, points, d, **({"flat_mesh": True} if d else {})), theirs31))
         points.astype(np.float64).tofile(f"{work}/thin.bin")
@@ -681,6 +703,40 @@ if single:
     check("F33", ok, "the stored answers of a box that a server splits by itself: " + line)
     left = stored.finish()
     check("F34", not left, left or "every stored answer was asked for")
+# ---------------------------------------------------------------- '--tessellation-cache' alone
+def swept(name, d, *fields, env=None):
+    p = subprocess.run([psbin, halo, f"{work}/{name}", "--periodic", "--mpc-unit", "1", "--grid", "24", "--field", *fields, "--tessellation-cache", d],
+                       capture_output=True, text=True, env=dict(os.environ, OMP_NUM_THREADS="2", LAMINA_RAM_GB="64", LAMINA_FREE_GB="64", **(env or {})))
+    return p.returncode == 0, " ".join((p.stdout + p.stderr).split()), bytes_of(f"{work}/{name}")
+if single:
+    strict, good35, told35 = {"LAMINA_SWEEP_ONLY": "1"}, [], []
+    for i, fields in enumerate((["density_a"], ["density", "velocity"], ["density", "density_a", "gradient_a"])):
+        d = cache(f"alone35_{i}")
+        ok, said, _ = swept(f"run35_{i}", d, *fields, env=strict)
+        n35, stamps = kinds(d), files(d)
+        again = swept(f"run35_{i}", d, *fields, env=strict)[0]
+        with Estimator(halo, tessellation_cache=d, **dict(kw, scalar_dataset=None)) as est:
+            near35 = rounding(cgal[:1], [est(asked[0])])
+            told35.append(f"{n35[0]} of {est.n_partitions}")
+            good35.append(ok and again and n35 == (est.n_partitions, 0, 0) and files(d) == stamps and near35 < 1e-9)
+    d = cache("alone35")
+    with Estimator(halo, tessellation_cache=d, **dict(kw, scalar_dataset=None)) as est:
+        near35 = rounding(cgal[:1], [est(asked[0])])
+        good35.append(kinds(d) == (est.n_partitions, 0, 0) and est.n_partitions > 1 and near35 < 1e-9)
+        told35.append(f"{kinds(d)[0]} of {est.n_partitions}")
+    check("F35", all(good35), f"compact copies of a box of 32^3, from averages, centres, both, and a server: {', '.join(told35)}; a second run and a server add no file "
+          f"{good35}")
+    good36 = []
+    for parts in (1, 2):
+        d = cache(f"theirs36_{parts}")
+        requests(halo, [asked[0][:5]], d, partition=parts, **THEIRS)
+        stamps = files(d)
+        ok, said, made = swept(f"run36_{parts}", d, "density_a", env=strict)
+        with Estimator(halo, tessellation_cache=d, **dict(kw, scalar_dataset=None)) as est:
+            mine = [est(p) for p in asked]
+            good36.append(ok and "has the tessellation of this snapshot: this run keeps no other" in said and files(d) == stamps and kinds(d)[0] == 0 and est.n_partitions == parts ** 3
+                          and (parts == 1 or all_same(cgal, mine)))
+    check("F36", all(good36), f"a folder with CGAL's tessellation, whole and in 8 partitions: a run and a server write no file, and the server reads it {good36}")
 print("-" * 60)
 print("RESULT:", "FAIL " + " ".join(fails) if fails else "PASS  (flat meshes answer bit-identically to the cached tessellations)")
 sys.exit(1 if fails else 0)

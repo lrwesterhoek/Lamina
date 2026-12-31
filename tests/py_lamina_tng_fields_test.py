@@ -11,7 +11,9 @@ here (the merged dark matter without h, the gas in raw chunks) with NumPy and sc
 Usage:  python3 tests/py_lamina_tng_fields_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy, scipy)"""
 import json
 import os
+import resource
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -66,19 +68,20 @@ def points(rng, n, clumps):
 
 
 class Snapshot:
-    def __init__(self, name, grid_type=np.float32):
+    def __init__(self, name, grid_type=np.float32, dark=None):
         rng = np.random.default_rng(3)
         self.dir = TMP / name / f"snapdir_{SNAP:03d}"
         self.dir.mkdir(parents=True)
         self.root = self.dir / "output"
-        x = points(rng, DM, 12).astype(np.float32)
+        x = (points(rng, DM, 12) if dark is None else dark).astype(np.float32)
+        count = len(x)
         wave = np.cos(2 * np.pi * x[:, 0]) + 0.5 * np.sin(4 * np.pi * x[:, 1])
-        self.dm = {"Coordinates": (x * BOX * 1000).astype(np.float32), "ParticleIDs": rng.permutation(DM).astype(np.uint64),
-                   "Velocities": rng.normal(0, 100, (DM, 3)).astype(np.float32),
-                   "Potential": (-2e6 + 1e5 * wave).astype(np.float32), "SubfindVelDisp": (50 + 40 * rng.random(DM)).astype(np.float32)}
+        self.dm = {"Coordinates": (x * BOX * 1000).astype(np.float32), "ParticleIDs": rng.permutation(count).astype(np.uint64),
+                   "Velocities": rng.normal(0, 100, (count, 3)).astype(np.float32),
+                   "Potential": (-2e6 + 1e5 * wave).astype(np.float32), "SubfindVelDisp": (50 + 40 * rng.random(count)).astype(np.float32)}
         np.ones((N, N, N), grid_type).tofile(f"{self.root}.a_den")
         with h5py.File(self.dir / f"combined_{SNAP:03d}.hdf5", "w") as f:
-            header(f, True, (0, DM), (0, DM), 1)
+            header(f, True, (0, count), (0, count), 1)
             for k, v in self.dm.items():
                 f[f"PartType1/{k}"] = v
         g = points(rng, GAS, 12)
@@ -241,6 +244,46 @@ def t_dark():
             check(f"{name}: ./DTFE --scalar-dataset gives the same grid", p.returncode == 0 and off < 1e-5, (off, p.stdout[-300:] + p.stderr[-300:]))
 
 
+def t_limits():
+    """What the tessellation of the dark matter has to take: few particles, a crowd, a ball at the box's edge, a full disk"""
+    rng = np.random.default_rng(8)
+    ball = rng.normal(0, 1, (22 ** 3, 3))
+    ball *= 0.02 * rng.random((len(ball), 1)) ** (1 / 3) / np.linalg.norm(ball, axis=1)[:, None]
+    crowd = rng.random((300000, 3))
+    crowd[:270000] = 0.506 + 0.002 * crowd[:270000]
+    for name, x, more in (("20^3 particles", rng.random((20 ** 3, 3)), {}), ("all particles in a ball across the box's edge", ball % 1.0, {}),
+                          ("nine in ten particles in a crowd, little memory", crowd, {"LAMINA_FREE_GB": "1.12"})):
+        s = Snapshot(name.replace(" ", "_").replace("'", ""), dark=x)
+        rc, log = s.run("--fields", "tng_dispersion", **more)
+        d = s.grid("tngVelDisp") if rc == 0 else np.zeros(1)
+        check(f"{name}: made", rc == 0 and d.min() >= 2500 * (1 - 1e-6) and d.max() <= 8100 * (1 + 1e-6), log[-600:])
+        if more:
+            check("... with a warning", "the densest part of the box needs" in log and "expect swapping" in log, log[-600:])
+            rc, log = s.run("--fields", "tng_dispersion", "--force", LAMINA_FREE_GB="8")
+            off = np.abs(s.grid("tngVelDisp") - d).max()
+            check("... the same grid as with memory", rc == 0 and "expect swapping" not in log and off < 0.01, (off, log[-300:]))
+
+    s = Snapshot("too_many")
+    many = 2 ** 32 + 5
+    with h5py.File(s.dir / f"combined_{SNAP:03d}.hdf5", "r+") as f:
+        for k, v in s.dm.items():
+            del f[f"PartType1/{k}"]
+            f.create_dataset(f"PartType1/{k}", (many, *v.shape[1:]), v.dtype, chunks=(2 ** 20, *v.shape[1:]))      # (no chunk is written)
+        f["Header"].attrs.update({"NumPart_ThisFile": np.array([0, many, 0, 0, 0, 0], np.uint64), "NumPart_Total": np.array([0, many % 2 ** 32, 0, 0, 0, 0], np.uint32),
+                                  "NumPart_Total_HighWord": np.array([0, 1, 0, 0, 0, 0], np.uint32)})
+    rc, log = s.run("--fields", "tng_dispersion")
+    check("more than 2^32 particles: said, before anything is read", rc == 1 and f"particles, and these are {many}" in log, log[-600:])
+
+    def small_disk():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (3 * N ** 3, 3 * N ** 3))
+    s = Snapshot("full")
+    p = subprocess.run([str(LAMINA), "tng-fields", str(s.root), "--fields", "tng_dispersion"], capture_output=True, text=True, preexec_fn=small_disk)
+    log = p.stdout + p.stderr
+    left = [f.name for f in s.dir.iterdir() if "tngVelDisp" in f.name]
+    check("a file that cannot be written: said as such, nothing half stays", p.returncode == 1 and "a_tngVelDisp" in log and "tessellation of the dark matter failed" not in log and not left, (left, log[-600:]))
+
+
 def t_columns():
     s = Snapshot("columns")
     rc, log = s.run("--fields", "gas_temperature")
@@ -388,6 +431,6 @@ def t_driver():
 
 
 if __name__ == "__main__":
-    for t in (t_gas, t_uniform, t_dark, t_columns, t_averages, t_driver):
+    for t in (t_gas, t_uniform, t_dark, t_limits, t_columns, t_averages, t_driver):
         t()
     sys.exit(summary())

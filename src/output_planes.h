@@ -11,8 +11,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -75,7 +77,9 @@ inline double outputCopiesRoom(User_options const &u, int const threads, double 
     return free >= most.least ? std::min( free, most.most ) : 0.;
 }
 
-// The run's output files in the making: '<file>.unfinished.<pid>', made whole by writes of planes in any order
+// The run's output files in the making: '<file>.unfinished.<pid>', made whole by writes of planes in any order. Where their folder
+// takes no more they move to the rescue folder (output_staging.h), and the run goes on.
+// LAMINA_TEST_WRITE_FAILS=K: from the K-th write on their first folder is full
 struct OutputPlanes
 {
     struct File { std::string name, what, path, suffix; int fd = -1; size_t bytes = 0; };   // (bytes: of a cell)
@@ -83,8 +87,12 @@ struct OutputPlanes
     std::mutex m;
     std::string error;                    // the first write that failed
     std::atomic<bool> failed{ false };
+    std::shared_mutex moving;             // shared: a thread works on the files; whole: they move
+    bool moved = false;
+    std::atomic<long> writes{ 0 };
     size_t plane = 0, planes = 0;         // cells of a plane, and their number
     std::unique_ptr<gridCopies::Maker> copies;            // the coarse and the fast-read copies, made with them
+    std::function<void()> dropBeside;     // the run's files in the making that are not planes: gone with these where a write has failed
 
     ~OutputPlanes() { drop(); }
     void add(std::string const &name, std::string const &what, size_t const bytes)
@@ -140,18 +148,22 @@ struct OutputPlanes
         if ( error.empty() ) return;
         copies.reset();
         for (File &f : file) { if ( f.fd >= 0 ) ::close( f.fd ); f.fd = -1; std::remove( f.path.c_str() ); }
+        if ( dropBeside ) dropBeside();
         throwError( error, "." );
     }
     void fail(File const &f)
     {
         std::lock_guard<std::mutex> const lock( m );
         failed = true;
-        if ( error.empty() ) error = "the output file '" + f.path + "' could not be written: " + std::strerror( errno );
+        if ( error.empty() )
+            error = "The output file '" + f.path + "' could not be written (" + std::strerror( errno )
+                    + "), and the folder for rescued files, in '" + lamina_temp_folder() + "', does not take them either: free some space and start the run again";
     }
     // the row of plane u that starts at cell 'from' of it: 'n' cells
     void write(size_t const k, size_t const u, size_t const from, size_t const n, void const *const data)
     {
         put( k, u, from, n, data );
+        std::shared_lock<std::shared_mutex> const lock( moving );
         if ( copies and not failed ) copies->cells( file[k].suffix, u, from, n, data );
     }
     void put(size_t const k, size_t const u, size_t const from, size_t const n, void const *const data)
@@ -160,16 +172,58 @@ struct OutputPlanes
         char const *p = static_cast<char const*>( data );
         size_t left = n * f.bytes, at = ( u * plane + from ) * f.bytes;
         int tries = 0;
+        static long const last = Env::integer( "LAMINA_TEST_WRITE_FAILS", 0 );
         while ( left )
         {
-            bool const full = gridCopies::fullInTest();
-            ssize_t const w = full ? -1 : ::pwrite( f.fd, p, std::min( left, size_t( 1 ) << 26 ), off_t( at ) );
-            if ( full ) errno = ENOSPC;
-            if ( w < 0 and errno == EINTR ) continue;
-            if ( w <= 0 and not failed and gridCopies::tryAgain( errno, tries ) ) continue;     // (the copies had taken the room)
-            if ( w <= 0 ) { fail( f ); return; }
-            p += w; at += size_t( w ); left -= size_t( w );
+            ssize_t w = -1;
+            int why = ENOSPC;
+            bool before = false;
+            {
+                std::shared_lock<std::shared_mutex> const lock( moving );
+                before = not moved;
+                if ( not gridCopies::fullInTest() and not ( last > 0 and before and ++writes >= last ) )
+                {
+                    w = ::pwrite( f.fd, p, std::min( left, size_t( 1 ) << 26 ), off_t( at ) );
+                    why = w < 0 ? errno : EIO;
+                }
+            }
+            if ( w > 0 ) { p += w; at += size_t( w ); left -= size_t( w ); continue; }
+            if ( why == EINTR ) continue;
+            if ( not failed and gridCopies::tryAgain( why, tries ) ) continue;     // (the copies had taken the room)
+            if ( failed or not before or not move( why ) ) { errno = why; fail( f ); return; }
         }
+    }
+    // to the rescue folder, for the reason 'why', once. False: they do not fit there either
+    bool move(int const why)
+    {
+        std::unique_lock<std::shared_mutex> const lock( moving );
+        if ( moved or failed ) return moved;
+        size_t cell = 0;
+        for (File const &f : file) cell += f.bytes;
+        double const bytes = double( cell ) * double( plane ) * double( planes );
+        struct statvfs disk;
+        if ( ::statvfs( lamina_temp_folder().c_str(), &disk ) != 0 or double( disk.f_bavail ) * double( disk.f_frsize ) < bytes ) return false;
+        copies.reset();                    // (what there is of them stands beside the files that were to be)
+        std::string const dir = outputStageRescue( file[0].name.substr( 0, file[0].name.rfind( '.' ) ), std::strerror( why ) );
+        std::vector<int> fd;
+        std::vector<std::string> path;
+        for (File const &f : file)
+        {
+            struct stat now;
+            path.push_back( outputStageUnfinished( dir + "/" + outputStageBaseOf( f.name ) ) );
+            fd.push_back( ::fstat( f.fd, &now ) == 0 and copy( f, f.path, path.back(), size_t( now.st_size ) ) ? ::open( path.back().c_str(), O_RDWR ) : -1 );
+            if ( fd.back() >= 0 ) continue;
+            for (size_t k = 0; k < path.size(); ++k) { if ( fd[k] >= 0 ) ::close( fd[k] ); std::remove( path[k].c_str() ); }
+            return false;
+        }
+        for (size_t k = 0; k < file.size(); ++k)
+        {
+            ::close( file[k].fd );
+            std::remove( file[k].path.c_str() );
+            file[k].fd = fd[k];
+            file[k].path = path[k];
+        }
+        return moved = true;
     }
     void addTo(size_t const k, size_t const u, size_t const from, size_t const n, float const *const data)
     {
@@ -179,6 +233,7 @@ struct OutputPlanes
         size_t left = n * f.bytes, at = ( u * plane + from ) * f.bytes;
         while ( left )
         {
+            std::shared_lock<std::shared_mutex> const lock( moving );
             ssize_t const got = ::pread( f.fd, p, left, off_t( at ) );
             if ( got < 0 and errno == EINTR ) continue;
             if ( got <= 0 ) { fail( f ); return; }
@@ -186,6 +241,7 @@ struct OutputPlanes
         }
         for (size_t i = 0; i < there.size(); ++i) there[i] += data[i];
         put( k, u, from, n, there.data() );
+        std::shared_lock<std::shared_mutex> const lock( moving );
         if ( copies ) copies->changed( u );
     }
     // planes [u, u + some) of a file back from it
@@ -223,7 +279,7 @@ struct OutputPlanes
 #endif
         std::vector<char> named( file.size(), 0 );
         for (size_t k = 0; k < file.size(); ++k)      // (from here on a run that is killed leaves files that nobody removes)
-            named[k] = lamina_rename( file[k].path.c_str(), outputStagePartOf( file[k].name ).c_str() ) == 0;
+            named[k] = not moved and lamina_rename( file[k].path.c_str(), outputStagePartOf( file[k].name ).c_str() ) == 0;
         outputStageBegin( u.outputFilename );
         MESSAGE::Message message( u.verboseLevel );
         for (size_t k = 0; k < file.size(); ++k)
@@ -231,7 +287,7 @@ struct OutputPlanes
             File &f = file[k];
             message << "Writing the " << f.what << " to the binary file '" << f.name << "' ...  ";
             std::string const from = named[k] ? outputStagePartOf( f.name ) : f.path, to = outputStagePath( f.name );
-            if ( from != to and lamina_rename( from.c_str(), to.c_str() ) != 0 and not copy( f, from, to ) )
+            if ( from != to and lamina_rename( from.c_str(), to.c_str() ) != 0 and not copy( f, from, to, planes * plane * f.bytes ) )
                 throwError( "The finished output '" + from + "' could not be put into '" + to + "': " + std::strerror( errno )
                             + ". It is whole: once its folder is back, and before another run of this name, move it to '" + f.name + "'." );
             if ( f.fd >= 0 and ::close( f.fd ) != 0 ) { f.fd = -1; fail( f ); throwError( error, "." ); }
@@ -240,12 +296,11 @@ struct OutputPlanes
         }
         message << MESSAGE::Flush;
     }
-    // the file's bytes, from its open descriptor where there is one, to another disk
-    bool copy(File const &f, std::string const &from, std::string const &to)
+    // the file's bytes, 'all' of them, from its open descriptor where there is one, to another disk
+    bool copy(File const &f, std::string const &from, std::string const &to, size_t const all)
     {
         int const in = f.fd >= 0 ? f.fd : ::open( from.c_str(), O_RDONLY ), out = in < 0 ? -1 : ::open( to.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644 );
         std::vector<char> part( out < 0 ? 0 : size_t( 1 ) << 24 );
-        size_t const all = planes * plane * f.bytes;
         size_t at = 0;
         bool good = out >= 0;
         while ( good and at < all )

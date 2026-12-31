@@ -34,6 +34,7 @@
 #include "box.h"
 #include "io/store_files.h"
 #include "particle_data.h"
+#include "ps_start_marks.h"
 
 struct User_options;
 
@@ -62,12 +63,25 @@ public:
     std::string refusal;                   // what the disk said to a write 'begin' gave up on, or 'capped' (none: "")
     bool   capped = false;                 // ... it gave up on LAMINA_PARTICLE_STORE_GB, not on the disk
     // the particles over a coarse grid of their initial positions (modulo the box, z fastest): how many a cell has, and the least and the
-    // most they come to beside it along each axis (empty: not measured; y and z are for a '--grid-window'). What a sweep of the box
+    // most they come to beside it along each axis (empty: not measured; y and z are for a '--grid-window' and a '--ps-stack'). What a sweep of the box
     // asks before it has any of them (dtfe/ps_plane_sweep.cc)
     static constexpr int COARSE = 128;
     std::vector<uint32_t> coarseCount;
     std::vector<float> coarseLow[NO_DIM], coarseHigh[NO_DIM];
-    double fastest = 0.;                   // the largest velocity component of all ('begin'; infinite: one is no number)
+    double coarseBytes() const
+    {
+        double sum = 4. * double( coarseCount.size() );
+        for (int d = 0; d < NO_DIM; ++d) sum += 4. * double( coarseLow[d].size() + coarseHigh[d].size() );
+        return sum;
+    }
+    void forgetCoarse()
+    {
+        std::vector<uint32_t>().swap( coarseCount );
+        for (int d = 0; d < NO_DIM; ++d) { std::vector<float>().swap( coarseLow[d] ); std::vector<float>().swap( coarseHigh[d] ); }
+    }
+    PSStartMarks marks;                    // ... and which cells of a far finer grid hold one
+    double fastest = 0.;                   // the largest velocity component of all ('begin')
+    std::string bad;                       // ... and what is wrong with the first particle whose velocity or mass cannot be used (ParticleFault; "": none)
     double openPeak = 0.;                  // the memory the pass took: the table of initial positions, the sample, two blocks
     double tableBytes = 0.;                // ... and what of it stays until 'begin' has written the first round: the table
 
@@ -75,15 +89,18 @@ public:
 
     // The split's geometry: 'lo' and 'hi' [axis][slab], the padded box of each slab of partitions (partition = the slabs'
     // indices in C order), and the box lengths the periodic images are shifted by. Counts each partition's copies on the
-    // sample; frees the sample.
-    void split(std::vector<Real> const (&lo)[NO_DIM], std::vector<Real> const (&hi)[NO_DIM], Real const eulerLen[]);
+    // sample; frees the sample. 'own': partitions with another box than their slabs', and those numbered beyond the slabs' product
+    struct Own { int partition; Box box; };
+    void split(std::vector<Real> const (&lo)[NO_DIM], std::vector<Real> const (&hi)[NO_DIM], Real const eulerLen[], std::vector<Own> const &own = {});
     // the partitions that will be loaded, in the order they will be: writes the first round. False: no folder has the room,
     // and the particles must be read into memory after all (a folder named by '--particle-store': the run ends, unless 'otherWay': it
-    // has another that asks less of the disk). A partition may be there twice, for two loads
+    // has another that asks less of the disk). A partition may be there more than once, for as many loads
     bool begin(std::vector<int> const &partitions, std::vector<Claim> const &claims, int verboseLevel, bool otherWay = false);
-    // partition pi's originals: those a periodic image of which lies in its padded box. Once a partition ('again': its second place in
-    // the order), from any thread; nullptr: they are not needed after all
-    void load(int pi, std::vector<Particle_data> *out, bool again = false);
+    // partition pi's originals: those a periodic image of which lies in its padded box. Once for each of its places in the order ('time': 0,
+    // 1, ...), from any thread; nullptr: they are not needed after all
+    void load(int pi, std::vector<Particle_data> *out, int time = 0);
+    // the originals of any box, from the snapshot once more: a rare partition that turns out to need more than its padded box. From any thread
+    void loadWide(User_options const &userOptions, Box const &box, Real const eulerLen[], std::vector<Particle_data> &out);
     void close();                          // gives the files back (the last partition's load does too)
 
     PSParticleStore();
@@ -96,9 +113,11 @@ public:
 // would pass the memory budget. True: the options hold the box, the mean density and the count (psPresetN,
 // psPresetLagBox, psParticlesDeferred) and the store (psParticleStore). False: nothing was changed, and the general reader
 // takes the run (psStoreNoRoom: it was wanted, and no folder had room). 'planned': the predicted peak of a run already planned
-// without its particles, which the list then comes on top of (0: not planned yet); 'listNow': the bytes of a list in memory
+// without its particles, which the list then comes on top of (0: not planned yet; infinite: no list can hold them); 'listNow': the bytes of a list in memory
 // while the store is opened.
 bool psOpenParticleStore(User_options *userOptions, double planned = 0., double listNow = 0.);
+// Why a run cannot use it, whatever room there is ("": it can)
+std::string psParticleStoreRefusal(User_options const &userOptions);
 
 // After the general reader: a list whose run, planned with the partitions' sub-grids measured on it, passes the budget after
 // all goes to the store too ('auto'). True: as above, and the list is freed.

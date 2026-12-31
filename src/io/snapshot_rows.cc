@@ -8,6 +8,7 @@
 #include "../h5_rows.h"
 
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <memory>
 
@@ -136,7 +137,10 @@ public:
         bool has(size_t const c) const { return not data[c].empty(); }
     };
 
-    SnapshotReader(std::vector<SnapshotSegment> const &s, std::vector<Column> const &c) : segs( s ), columns( c ), rows( snapshotBlockRows() )
+    // some: of the m rows from 'at' on, how many to leave out and then how many to read (without it: all)
+    using Some = std::function<std::pair<size_t, size_t>(size_t at, size_t m)>;
+    SnapshotReader(std::vector<SnapshotSegment> const &s, std::vector<Column> const &c, Some const &someOf = Some())
+        : segs( s ), columns( c ), rows( snapshotBlockRows() ), some( someOf )
     {
         name.assign( segs.size(), std::vector<std::string>( columns.size() ) );
         for (size_t i = 0; i < segs.size(); ++i)   // every shape before any row: a bad file ends the run here
@@ -195,6 +199,7 @@ private:
     std::vector<Column> columns;
     std::vector<std::vector<std::string>> name;   // [segment][column]: the dataset's name
     hsize_t rows;
+    Some some;
     Block block[2];
     int ahead = 0;                                // the block being read
     std::future<std::string> pending;
@@ -221,8 +226,16 @@ private:
     std::string read(Block &b)
     {
         b.n = 0;
-        if ( seg < segs.size() and lo >= segs[seg].rows ) { closeSegment(); ++seg; lo = 0; }
-        if ( seg >= segs.size() ) return "";
+        for (;;)
+        {
+            if ( seg < segs.size() and lo >= segs[seg].rows ) { closeSegment(); ++seg; lo = 0; }
+            if ( seg >= segs.size() ) return "";
+            if ( not some ) break;
+            size_t const left = size_t( segs[seg].rows - lo ), out = some( at, left ).first;
+            lo += out;
+            at += out;
+            if ( out < left ) break;
+        }
         SnapshotSegment const &g = segs[seg];
         if ( file < 0 )
         {
@@ -238,7 +251,8 @@ private:
                     step = std::max( step, ( ( rows + L.chunk[0] - 1 ) / L.chunk[0] ) * L.chunk[0] );
             }
         }
-        hsize_t const m = std::min<hsize_t>( step, g.rows - lo );
+        hsize_t m = std::min<hsize_t>( step, g.rows - lo );
+        if ( some ) m = some( at, size_t( m ) ).second;
         b.data.resize( columns.size() );
         for (size_t k = 0; k < columns.size(); ++k)
         {

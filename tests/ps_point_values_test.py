@@ -9,6 +9,7 @@
   P6  the files are those of '--list-outputs', also with the grids in memory and without the density; refusals
   P7  tetrahedra whose corners lie in a plane (two particles at one place): no centre in them, an odd number of streams everywhere
   P8  the memory report counts the grids that stay in memory
+  P9  some layers of the sheet pressed into a plane of centres, tetrahedra a millionth of a cell thick: no velocity beyond the particles'
 Usage: tests/ps_point_values_test.py [--no-build] [--binary PS-DTFE]"""
 
 import argparse
@@ -295,6 +296,23 @@ def main():
             wrong = [int((got[0]["streams"] % 2 == 0).sum()), int((got[0]["streams"] != got[1]["streams"]).sum())] if ok else []
             check(f"P7 two particles at one place, {step}, {kind}, {m} cut(s)", wrong == [0, 0],
                   f"{wrong} centres with an even number of streams, with another than all but at one place; at most {got[0]['streams'].max():.0f}" if ok else "")
+
+    n, grid = 24, 48
+    rng = np.random.default_rng(9)
+    q = (np.stack(np.meshgrid(*[np.arange(n)] * 3, indexing="ij"), -1) + 0.5 + rng.uniform(-0.05, 0.05, (n, n, n, 3))) * BOX / n
+    x, v = q.copy(), rng.uniform(-300, 300, (n, n, n, 3)).astype("f4")
+    x[10:14, ..., 0] = (24.5 + 3e-6 * rng.uniform(-1, 1, (4, n, n))) * BOX / grid
+    path = os.path.join(TMP, "pressed.hdf5")
+    shutil.copy(waves, path)
+    with h5py.File(path, "a") as f:
+        for key, value in dict(Coordinates=x, InitialCoordinates=q, Velocities=v).items():
+            del f["PartType1/" + key]
+            f["PartType1/" + key] = value.reshape(-1, 3)
+        f["PartType1/ParticleIDs"][...] = np.arange(1, n ** 3 + 1)
+    got = values(path, "p9", (grid,) * 3, fields=("density", "velocity"))
+    streams, there = (got[k][24] for k in ("streams", "velocity")) if got else (np.zeros((grid, grid)), np.zeros((grid, grid, 3)))
+    past = np.abs(there).max()
+    check("P9 no velocity at a centre lies beyond the particles'", streams.max() > 3 and past <= np.abs(v).max(), f"{past:.0f} km/s of {np.abs(v).max():.0f}, up to {streams.max():.0f} streams")
 
     gb = {}
     for write in ("1", "0"):

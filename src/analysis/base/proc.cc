@@ -36,6 +36,18 @@ volatile std::sig_atomic_t g_interrupted = 0;
 namespace {
 
 void on_sigint(int) { g_interrupted = 1; }
+bool g_flagged = false;                       // install_interrupt_flag() ran
+
+// Before a read that may block: until there is something to read, or a Ctrl-C. One that comes while no call is blocked (between
+// two lines, say) only sets the flag: a read after it would wait for the child's next output, or never look at the flag
+void wait_to_read(int fd) {
+    while (g_flagged && fd >= 0) {
+        if (g_interrupted) throw Interrupted();
+        struct pollfd pf {fd, POLLIN, 0};
+        const int r = ::poll(&pf, 1, 200);
+        if (r > 0 || (r < 0 && errno != EINTR)) return;
+    }
+}
 
 // One child is started at a time: started between another's pipe() and its fcntl(), it would inherit the pipe, and the end
 // of the other's output would be seen only once both have ended
@@ -60,6 +72,7 @@ void install_interrupt_flag() {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;                       // no SA_RESTART: a blocked call returns EINTR
     sigaction(SIGINT, &sa, nullptr);
+    g_flagged = true;
 #ifdef _WIN32
     set_waitpid_interrupt(&g_interrupted);   // (Windows interrupts no blocked call)
 #endif
@@ -233,6 +246,7 @@ bool Child::read_exact(void* buf, size_t n, size_t* got_out) {
     // what read_line() buffered comes first
     while (got < n && pos_ < buf_.size()) p[got++] = buf_[pos_++];
     while (got < n) {
+        wait_to_read(out_);
         const ssize_t k = ::read(out_, p + got, n - got);
         if (k > 0) {
             got += size_t(k);
@@ -284,6 +298,7 @@ bool Child::read_line(std::string& line) {
             if (c == '\n') return true;
         }
         if (eof_) return !line.empty();
+        wait_to_read(out_);
         buf_.assign(65536, '\0');
         pos_ = 0;
         ssize_t k;

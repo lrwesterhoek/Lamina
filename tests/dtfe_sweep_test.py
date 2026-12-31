@@ -505,8 +505,7 @@ def main():
     check("W7 the same bytes with 8, 0.6 and 0.25 GB of memory", all(SWEPT in log for log in logs) and all(same_bytes("v8", v, ["density_a", "velocity_a", "gradient_a"]) for v in ("v0.6", "v0.25")),
           "threads: " + " ".join(re.search(r"on (\d+) thread", log).group(1) for log in logs))
 
-    for label, more, env in (("--partition 2 2 2", ["--partition", "2", "2", "2"], {}), ("--sampled", ["--sampled"], {}),
-                             ("a region", ["--region", "0", "0.5", "0", "0.5", "0", "0.5"], {}), ("LAMINA_STD_SWEEP=0", [], {"LAMINA_STD_SWEEP": "0"})):
+    for label, more, env in (("--partition 2 2 2", ["--partition", "2", "2", "2"], {}), ("--sampled", ["--sampled"], {}), ("LAMINA_STD_SWEEP=0", [], {"LAMINA_STD_SWEEP": "0"})):
         cmd = [c for c in command(poisson, "o", 24, ["density_a"], more) if not (label == "--sampled" and c == "--exact")]
         r = subprocess.run(cmd, cwd=TMP, env=dict(os.environ, **env), capture_output=True, text=True)
         check(f"W10 {label}: not the sweep", r.returncode == 0 and SWEPT not in r.stdout + r.stderr, "" if r.returncode == 0 else (r.stdout + r.stderr)[-300:])

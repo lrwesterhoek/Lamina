@@ -3193,7 +3193,11 @@ def same_picture(x, y):
     if x.shape != y.shape:
         return False
     d = np.abs(x - y).max(-1)
-    return d.max() <= 64 and (d > 8).sum() <= 40
+    if d.max() <= 64 and (d > 8).sum() <= 40:
+        return True
+    at = np.argwhere(d > 8)
+    print(f"        two pictures apart by up to {d.max()} of 255 levels, {len(at)} pixels by more than 8, rows and columns {at.min(0)} to {at.max(0)}")
+    return False
 
 
 def grabbed(st, env, tag, dirs=(CUSTOM,)):

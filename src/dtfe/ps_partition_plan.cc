@@ -85,6 +85,19 @@ struct PSPartitionPlan
         // (findParticlesInBoxLagrangianPeriodic); not known without the particles or when a lagPos is not a number
     Real   lagExtent[2*NO_DIM];
     bool   lagExtentKnown = false;
+        // where some partitions of the grid have far more particles than others ('zoom' simulations): the boxes of all, the ones of the grid
+        // first and then what was cut off from them (ps_plane_sweep.cc cutCrowds; empty: the grid's), and the particles in each
+    std::vector<Box>    pieces;
+    std::vector<double> holds;
+    size_t              most = 0;      // ... of a sweep then: the most points of a partition with those around it
+    bool   isPiece(int const pi) const { return not pieces.empty() and ( pi >= int( cutFrom.size() ) or cutFrom[size_t(pi)] ); }
+    std::vector<char>   cutFrom;       // ... per partition of the grid: whether it was cut
+    double spacingIn(int const pi) const
+    {
+        double volume = 1.;
+        for (int d=0; d<NO_DIM; ++d) volume *= double( pieces[size_t(pi)].coords[2*d+1] ) - double( pieces[size_t(pi)].coords[2*d] );
+        return std::pow( volume / std::max( 1., holds[size_t(pi)] ), 1. / double(NO_DIM) );
+    }
     Real const* selectionExtent() const { return lagExtentKnown ? lagExtent : nullptr; }
 
     void init(DTFE_State &state, Box &lagBoxGlobal, bool const hasLagrangianPeriodicCopies,
@@ -124,6 +137,9 @@ struct PSPartitionPlan
             for (int i=0; i<2*NO_DIM; ++i) lagExtent[i] = facts.lagExtent[i];
             lagExtentKnown = facts.lagOrdered;
         }
+        for (int d=0; lagExtentKnown and not state.options.planFromHeader and d<NO_DIM; ++d)
+            if ( not ( lagExtent[2*d] < lagExtent[2*d+1] ) )
+                throwError( "PS-DTFE cannot tessellate these particles, because all initial positions have the same ", "xyz"[d], ": check the initial positions." );
 
         // Eulerian box length per axis: the period used to shift each partition's deferred copies
         for (int d=0; d<NO_DIM; ++d)
@@ -184,6 +200,12 @@ struct PSPartitionPlan
     // selects its particles
     void regions(int const pi, Box &lagRegion, Box &lagPadded)      // read-only (Box has no const operator[])
     {
+        if ( pieces.empty() ) gridRegion( pi, lagRegion );
+        else lagRegion = pieces[size_t(pi)];
+        pad( lagRegion, lagPadded );
+    }
+    void gridRegion(int const pi, Box &lagRegion)
+    {
         // unflatten the linear partition index pi into per-axis partition coordinates
         int idx[NO_DIM];
         {
@@ -218,7 +240,9 @@ struct PSPartitionPlan
             if (periodicCopies && idx[d] + 1 == int(grid[d]))
                 lagRegion[2*d+1] = lagBox[2*d+1];
         }
-
+    }
+    void pad(Box const &lagRegion, Box &lagPadded)
+    {
         lagPadded = lagRegion;
         for (int d=0; d<NO_DIM; ++d)
         {
@@ -235,7 +259,7 @@ struct PSPartitionPlan
 
     // the partition index along axis d of an original Lagrangian coordinate x: the slice of regions() it falls in
     // (periodic, exact seam: x wrapped into the period first -- an original above the seam is owned through its -L
-    // copy). For psPartitionCosts' ETA proxy only; ownership itself is psFilterCell's.
+    // copy). For estimates of cost and number only; ownership itself is psFilterCell's.
     int axisIndex(int const d, Real const x) const
     {
         int i;
@@ -254,6 +278,18 @@ struct PSPartitionPlan
         return std::max( 0, std::min( int(grid[d]) - 1, i ) );
     }
 };
+
+// A partition's options: its ownership region and the partition-path switches. They are part of its name in the tessellation cache, so that the sweep, the
+// server, the '--grid-window' skip and the partition loop must form them alike
+static User_options psPartitionOptions(User_options const &run, Box const &lagRegion)
+{
+    User_options o = run;
+    o.lagrangianRegion = lagRegion;    // for cell ownership check
+    o.psSuppressGridStats = true;      // per-partition stats misleading; aggregate printed after the loop
+    o.psDeferNormalization = true;     // keep fields as moments; normalize once after summing
+    o.psUseSubgrid = true;             // store only this partition's Eulerian bounding box
+    return o;
+}
 
 /* Each partition's predicted COST, for the partition loop's ETA. Partitions hold about the same number of particles, so the particle
    count says nothing; collapsed structure makes one dearer (folded tets inside a halo span it in Eulerian space). The proxy: each

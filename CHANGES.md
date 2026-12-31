@@ -52,6 +52,21 @@ the results as they were, but for the last digits of single precision. New comma
   Of a gradient at the centres, which jumps from tetrahedron to tetrahedron, one cell in 100,000 to a million has the
   neighbouring tetrahedron's value: its centre lies on a face to seven digits. The new ones are nearer to a brute force in
   double precision. *Redo* nothing.
+- **Standard DTFE with `--region` or `--region-mpc`** in a periodic box, and boxes of fewer than 10,000 particles or a few spacings thick,
+  go in one sweep: other last digits (small boxes 1e-7 of a field's rms, 1e-5 in one cell of a gradient; a region of a TNG box 4e-8
+  and 2e-5, but across the box's edge 5e-4 of the rms for the density's gradient and 0.1 of it in one cell, where the partitions
+  rounded the positions of the images). A region's cells are the whole box's now, to 1e-7. *Redo* only regions that reach a whole box
+  length, or nearly so, beyond the box: up to a quarter of their cells, at that end, had wrong densities (some half of the true one).
+- **`--ngp`, `--cic`, `--tsc` and `--pcs`** go through the particles in one loop, without partitions, and sum in double precision:
+  standard DTFE's density changes by up to 1e-4 of itself in the densest cells and the velocity by 1e-6 of the rms, the last digits
+  that sums in single precision lost. The bytes are the same on any number of threads, and the grid holds all of the mass to 1e-8 (it
+  lacked 1e-6). They make scalars now, also with `--scalars-extensive`. *Redo* every grid that PS-DTFE made with one of the four:
+  those lacked particles near the box's faces (1 to 4% of the mass), or, made in partitions (which a larger run chose by itself) or
+  with the particle store, held the particles that two partitions share twice: 1.4 to 2.5 times the mass in one test, more in smaller
+  boxes. Nothing of standard DTFE's. PS-DTFE takes neither `--partition` nor `--resume` with them any more.
+- **PS-DTFE's `--point-values` and its other values at the cell centres** never lie beyond the values at the corners of the tetrahedron:
+  a centre on the face of a sliver took what the slope gives far outside it. Only tetrahedra a millionth of a cell thick can
+  do so: none does on a 128³ grid of a TNG box of as many particles. *Redo* nothing.
 - **PS-DTFE with `--grid-window`** goes in one sweep as the whole box does, more than twice as fast: other last digits (the
   density by 4e-8 of itself (rms) and 4e-6 (one cell), the velocity by at most 3e-6 of the rms, its gradient by 2e-5 (rms) and
   2e-4 (one cell)). Its `.tetTouch` is written only with `--ps-diagnostics`. In windows on grids of 65,536 cells a side and more
@@ -71,6 +86,23 @@ the results as they were, but for the last digits of single precision. New comma
   other last digits (3e-5 of the rms, 5e-4 in one cell of a halo). *Redo* nothing but the dispersion of voids in windows on very fine
   grids: in the calm cells of a 42 Mpc box (0.1 to 2 km/s) σ² was off by 0.005% of itself (median) on 1024³ cells, 0.05% on 2048³ and
   5% on 4096³ (44% in one cell), and beside a gradient by 0.5%, 2% and 6%. Now it is right to 1e-5 of itself.
+- **`lamina stack`'s velocity, dispersion and divergence** come from one sweep of the box, as its density did: other last digits
+  than the window runs' (in units of a field's rms: 2e-7, 4e-6 and 8e-7 (rms)). *Redo* nothing.
+- **PS-DTFE's `--ps-cell-streams`** goes in one sweep of the box, too: the same streams, but for some that cover less than a
+  millionth of their cell (14 cells in a million of a 42 Mpc box at z = 0 have one more or less). The streams' velocities, of thin
+  pieces right to 1e-3 of the rms, are right to single precision now. *Redo* nothing.
+- **The density's gradient and the density-weighted velocity's derivatives of PS-DTFE** on very fine grids: other last
+  digits, from sums with 16 more bits (1e-5 of the rms on 2048³ cells). *Redo* nothing.
+- **PS-DTFE in boxes with uneven initial positions** (holes of more than 3.4 particle spacings, zoom simulations, particles that
+  share a start, neighbours that moved half a box apart, starts far outside the box, masses near 1e-30) and on a grid of one cell
+  goes in one sweep now. In partitions a tetrahedron as long as half the box was folded back to its nearest image; it now lies
+  where its particles are, as a brute force has it, and particles with one start are one vertex, where one of them alone counted
+  before. *Redo* grids of such boxes; no box of an evenly started simulation is touched. A box whose initial positions all have the
+  same x, y or z ends with a line that says so, where it crashed. In zoom simulations with more than a
+  million particles in one partition, four times the mean one, the last digits change, because that partition is cut on: *redo* nothing there.
+- **The point server of PS-DTFE** (Explore's values at a point, `dtfelib.Estimator`, `--serve`) splits a periodic box of any size now,
+  from 250,000 particles on before: the values in smaller boxes change in their fourteenth digit. *Redo* nothing. `--tessellation-cache` keeps
+  compact copies (`.flat`) in place of CGAL's tessellation (`.tess`), which a folder that has it goes on using.
 - **Standard DTFE on a very coarse grid** with most of millions of particles spread evenly in one cell: that cell's density wrapped
   round (2.5 instead of 34.5 for half of two million particles in one cell of 4³). *Redo* such grids; no simulation's are.
 - **Text output** (`--output-format 111` to `114`): 9 digits (17 from the `-double` programs), which read back exactly, no longer

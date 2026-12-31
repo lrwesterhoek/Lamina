@@ -117,6 +117,17 @@ struct PSFlatRef
         for (int k = 0; k < 4; ++k) v[k] = uint32_t( c[idx[k]] );
     }
 };
+// The volume at the start of a tetrahedron with the corners q, in CGAL's order of operations: the last digits of kept files and of points
+// hang on it
+static double psFlatVolume(double const *const (&q)[4])
+{
+    double a[3][3];
+    for (int v = 0; v < 3; ++v) for (int d = 0; d < 3; ++d) a[v][d] = q[v+1][d] - q[0][d];
+    double const m01 = a[0][0] * a[1][1] - a[1][0] * a[0][1];
+    double const m02 = a[0][0] * a[2][1] - a[2][0] * a[0][1];
+    double const m12 = a[1][0] * a[2][1] - a[2][0] * a[1][1];
+    return ( m01 * a[2][2] - m02 * a[1][2] + m12 * a[0][2] ) / 6;
+}
 // The flat mesh's numbers of the vertices of the partition's own tetrahedra ('need'), from all tetrahedra around them, which are
 // here ('real': a finite one; 'deposits': the filter kept it; F.degree is whole for every vertex of these): the density as
 // vertexDensity forms it, the mass ratio as prepareVertexMass does, each term the same arithmetic on the same canonical order
@@ -134,8 +145,7 @@ static void psFlatKeepStars(PSFlatPartition &F, flatDelaunay::Tessellation const
         PSFlatRef const cell( F, C.v );
         double const *q[4];
         for (int v = 0; v < 4; ++v) q[v] = &F.lag[3*size_t(cell.v[v])];
-        double const lag = double( K::Tetrahedron_3( Point( q[0][0], q[0][1], q[0][2] ), Point( q[1][0], q[1][1], q[1][2] ),
-                                                     Point( q[2][0], q[2][1], q[2][2] ), Point( q[3][0], q[3][1], q[3][2] ) ).volume() );
+        double const lag = psFlatVolume( q );
         double E[3][3];
         for (int v = 0; v < 3; ++v) for (size_t d = 0; d < 3; ++d) E[v][d] = F.pos[3*size_t(cell.v[v+1])+d] - F.pos[3*size_t(cell.v[0])+d];
         double const euler = double( simplexVolume( E ) );
@@ -169,6 +179,67 @@ static void psFlatKeepStars(PSFlatPartition &F, flatDelaunay::Tessellation const
     }
 }
 
+// The points that lie on another ('left'): each such place is one vertex, with their mass together and what else they have
+// weighted by it, the first of their IDs. Summed in an order that every partition finds
+void psFlatMerge(PSFlatPartition &F, std::vector<uint32_t> const &left, User_options const &userOptions)
+{
+    Box const &own = userOptions.lagrangianRegion;
+    double const *const q = F.lag.data();
+    auto const before = [&](uint32_t const a, uint32_t const b)
+    {
+        for (size_t d = 0; d < 3; ++d) if ( q[3*size_t(a)+d] != q[3*size_t(b)+d] ) return q[3*size_t(a)+d] < q[3*size_t(b)+d];
+        return false;
+    };
+    std::vector<uint32_t> places( left ), members;
+    std::sort( places.begin(), places.end(), before );
+    places.erase( std::unique( places.begin(), places.end(), [&](uint32_t const a, uint32_t const b) { return !before( a, b ) && !before( b, a ); } ), places.end() );
+    for (size_t i = 0; i < F.n; ++i) if ( std::binary_search( places.begin(), places.end(), uint32_t( i ), before ) ) members.push_back( uint32_t( i ) );
+    std::vector<uint8_t> isLeft( F.n, 0 );
+    for (uint32_t const i : left) isLeft[i] = 1;
+    size_t const S = F.scalar.size() / F.n;
+    std::sort( members.begin(), members.end(), [&](uint32_t const a, uint32_t const b)
+    {
+        if ( before( a, b ) ) return true;
+        if ( before( b, a ) ) return false;
+        if ( F.weight[a] != F.weight[b] ) return F.weight[a] < F.weight[b];
+        for (size_t d = 0; d < 3; ++d) if ( F.pos[3*size_t(a)+d] != F.pos[3*size_t(b)+d] ) return F.pos[3*size_t(a)+d] < F.pos[3*size_t(b)+d];
+        for (size_t d = 0; d < 3; ++d) if ( F.vel[3*size_t(a)+d] != F.vel[3*size_t(b)+d] ) return F.vel[3*size_t(a)+d] < F.vel[3*size_t(b)+d];
+        return a < b;
+    } );
+    std::vector<double> mean( 6 + S );
+    for (size_t i = 0, j; i < members.size(); i = j)
+    {
+        double mass = 0.;
+        uint32_t keep = members[i];
+        uint64_t id = ~uint64_t( 0 );
+        std::fill( mean.begin(), mean.end(), 0. );
+        for (j = i; j < members.size() && !before( members[i], members[j] ); ++j)
+        {
+            size_t const p = members[j];
+            double const w = double( F.weight[p] );
+            mass += w;
+            for (size_t d = 0; d < 3; ++d)
+            {   // (their places as moved from the one start, by less than half a box)
+                double const L = double( userOptions.region.coords[2*d+1] ) - double( userOptions.region.coords[2*d] ), s = F.pos[3*p+d] - q[3*p+d];
+                mean[d] += w * ( s - L * std::nearbyint( s / L ) );
+                mean[3+d] += w * double( F.vel[3*p+d] );
+            }
+            for (size_t k = 0; k < S; ++k) mean[6+k] += w * double( F.scalar[S*p+k] );
+            if ( F.keep or F.named ) id = std::min( id, F.id[p] );
+            if ( !isLeft[p] ) keep = uint32_t( p );
+        }
+        size_t const p = keep;
+        F.weight[p] = float( mass );
+        for (size_t d = 0; d < 3; ++d) { F.pos[3*p+d] = q[3*p+d] + mean[d] / mass; F.vel[3*p+d] = float( mean[3+d] / mass ); }
+        for (size_t k = 0; k < S; ++k) F.scalar[S*p+k] = float( mean[6+k] / mass );
+        if ( F.keep or F.named ) F.id[p] = id;
+        bool here = true;
+        for (size_t d = 0; d < 3; ++d) here = here && q[3*p+d] >= double( own.coords[2*d] ) && q[3*p+d] < double( own.coords[2*d+1] );
+        if ( here ) F.nMerged += j - i - 1;
+    }
+    for (uint32_t const i : left) F.weight[i] = 0.f;     // (no corner of a tetrahedron, and no mass twice)
+}
+
 } // namespace
 
 void psFlatCanonical(PSFlatPartition const &F, uint32_t const *const c, uint32_t *const out)
@@ -181,8 +252,8 @@ void psFlatCanonical(PSFlatPartition const &F, uint32_t const *const c, uint32_t
 bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string &why)
 {
     size_t const n = F.n;
-    if ( n < 5 ) { why = "too few points"; return false; }
-    if ( n > size_t( 1 ) << 26 ) { why = "more than 67 million points in one partition"; return false; }   // (its cells' links are 32-bit)
+    if ( n < 5 ) { why = F.sweep ? "margin" : "too few points"; return false; }
+    if ( n > psFlatMostPoints() ) { why = "more than " + std::to_string( psFlatMostPoints() / 1000000 ) + " million points in one partition"; return false; }
     for (size_t i = 0; i < n; ++i)
         if ( !( F.weight[i] > 0.f && std::isfinite( F.weight[i] ) ) ) { why = "a particle without weight"; return false; }
     {   // (a sum that is no number tells of any term that is none; a double holds 1e4 particles' worth of the largest floats)
@@ -211,7 +282,11 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     F.signs += T.signs;
     F.delaunaySec += PSCpuProfile::now() - t0;
     t0 = PSCpuProfile::now();
-    if ( !T.left.empty() ) { why = "equal Lagrangian positions"; return false; }
+    if ( !T.left.empty() )
+    {
+        if ( !F.sweep ) { why = "equal Lagrangian positions"; return false; }
+        psFlatMerge( F, T.left, userOptions );
+    }
 
     // the grid, as the pass has it (interpolateGrid_phaseSpace, psMeshDeposit)
     Box &box = userOptions.region;
@@ -267,12 +342,12 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     double const lagBox = ( top[0] - corner[0] ) * ( top[1] - corner[1] ) * ( top[2] - corner[2] );
     F.massBound = std::max( wSum, std::fabs( rhoBar ) * lagBox );
     F.spacing = std::cbrt( lagBox / double( n ) );
-    if ( !( F.spacing > 0. ) ) { why = "points in a plane"; return false; }
+    if ( !( F.spacing > 0. ) ) { why = F.sweep ? "margin" : "points in a plane"; return false; }
 
     // OWNERSHIP (psFilterCell's: the centroid in the partition's box, told by the vertices where they all lie in it or beyond one of
     // its sides, else by its exact differences) and the CERTIFICATE: a tetrahedron whose circumsphere lies in the padded box is one
     // of the whole set's tessellation. The owned ones go into the mesh as they come
-    enum : uint8_t { LIVE = 1, CERTAIN = 2, OWNED = 4, DEPOSITS = 8 };
+    enum : uint8_t { LIVE = 1, CERTAIN = 2, OWNED = 4, DEPOSITS = 8, ASKED = 16 };
     size_t const nc = T.cells();
     F.cells = nc;
     std::vector<uint8_t> state( nc, 0 ), need( n, 0 );
@@ -304,7 +379,7 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
                 if ( sLo < 0. || sHi >= 0. ) owned = false;
             }
         }
-        bool const certain = flatDelaunay::Tessellation::within( C, padded );
+        bool const certain = flatDelaunay::Tessellation::within( C, padded ) || ( owned && F.clear && F.clear( T, c ) );
         state[c] = uint8_t( LIVE | ( certain ? CERTAIN : 0 ) | ( owned ? OWNED : 0 ) );
         if ( !certain ) doubtful.push_back( uint32_t( c ) );
         if ( !owned ) { others.push_back( uint32_t( c ) ); continue; }
@@ -316,7 +391,7 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     }
     mesh.tet.insert( mesh.tet.end(), some, some + nSome );
     size_t const nOwned = mesh.tet.size() / 4;
-    if ( nOwned == 0 ) { why = "margin"; return false; }
+    if ( nOwned == 0 && !F.clear ) { why = "margin"; return false; }      // (one in a wide hole may have none)
     double lagVolume = 0.;
     for (uint32_t const *t = mesh.tet.data(), *const end = t + mesh.tet.size(); t != end; t += 4)
     {
@@ -343,14 +418,23 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     }
     std::vector<uint8_t> const &whole = F.keep ? ring : need;
 
+    // whether nothing else lies in a tetrahedron's sphere (of one that reaches out of the padded box it is asked once it matters)
+    auto const sure = [&](size_t const c)
+    {
+        if ( ( state[c] & ( CERTAIN | ASKED ) ) || !F.clear ) return ( state[c] & CERTAIN ) != 0;
+        int32_t const *const v = T.at( c ).v;
+        state[c] = uint8_t( state[c] | ( v[0] < N && v[1] < N && v[2] < N && v[3] < N && F.clear( T, c ) ? CERTAIN : ASKED ) );
+        return ( state[c] & CERTAIN ) != 0;
+    };
     // a sliver whose sphere the arithmetic cannot tell (its four points all but on one circle): between four of the whole set's
     // tetrahedra nothing else fits
     for (uint32_t const c : doubtful)
     {
         flatDelaunay::Cell const &C = T.at( c );
         if ( C.v[0] >= N || C.v[1] >= N || C.v[2] >= N || C.v[3] >= N || std::isfinite( C.out ) ) continue;
+        if ( sure( c ) ) continue;
         bool among = true;
-        for (int k = 0; k < 4; ++k) among = among && C.n[k] >= 4 && ( state[size_t(C.n[k] >> 2)] & CERTAIN );
+        for (int k = 0; k < 4; ++k) among = among && C.n[k] >= 4 && sure( size_t(C.n[k] >> 2) );
         if ( among ) state[c] |= CERTAIN;
     }
     // Every tetrahedron of the whole set that meets the partition's box is here: from one of them each other one is reached through
@@ -364,8 +448,10 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
         for (int v = 0; v < 4; ++v) bad = bad || ( C.v[v] < N && whole[size_t(C.v[v])] );
         for (int k = 0; k < 4 && !bad; ++k)
         {
-            if ( C.n[k] < 4 || !( state[size_t(C.n[k] >> 2)] & CERTAIN ) ) continue;
+            if ( C.n[k] < 4 ) continue;
             bool meets = true;
+            for (int j = 0; j < 4; ++j) if ( j != k && C.v[j] >= N ) meets = false;     // (a face of the hull's outside: no certain one behind it)
+            if ( !meets ) continue;
             for (int d = 0; d < 3; ++d)
             {
                 double fLo = 1e300, fHi = -1e300;
@@ -373,9 +459,9 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
                     if ( j != k ) { double const x = Q[3*size_t(C.v[j])+size_t(d)]; fLo = std::min( fLo, x ); fHi = std::max( fHi, x ); }
                 meets = meets && fLo <= oHi[d] && fHi >= oLo[d];
             }
-            bad = meets;
+            bad = meets && sure( size_t(C.n[k] >> 2) );
         }
-        if ( bad ) { why = "margin"; return false; }
+        if ( bad && !sure( c ) ) { why = "margin"; return false; }
     }
     double const t1 = PSCpuProfile::now();
     F.ownSec += t1 - t0;
@@ -436,6 +522,13 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
         upright = det > 0.;
         size = float( std::fabs( det ) );
         if ( over < 0. && std::fabs( det ) > 1.001 * flat + blur * star ) return KEPT;
+        // (half a box long or longer: its corners lie where their displacements put them, not at the nearest image of the first)
+        if ( F.sweep && over >= 0. )
+        {
+            if ( std::fabs( det ) > flat ) return KEPT;
+            if ( owned ) ++F.nFlatDropped;
+            return DROPPED;
+        }
         int32_t const c[4] = { int32_t( t[0] ), int32_t( t[1] ), int32_t( t[2] ), int32_t( t[3] ) };
         PSFlatRef cell( F, c );
         PSCellGeometry geo;
@@ -530,7 +623,7 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
             F4 const kept = { float( kind[0] != DROPPED ), float( kind[1] != DROPPED ), float( kind[2] != DROPPED ), float( kind[3] != DROPPED ) };
             for (size_t s = 0; s < 4; ++s)
             {   // the planes it starts at and ends before
-                if ( !all && kind[s] != KEPT ) continue;
+                if ( F.sweep || ( !all && kind[s] != KEPT ) ) continue;     // (a sweep has its own)
                 I4 const a = __builtin_convertvector( low[s], I4 ) * I4{ 1, 1, 1, 0 } + from4, b = __builtin_convertvector( high[s], I4 ) * I4{ 1, 1, 1, 0 } + end4;
                 I4 const bad = I4( a < I4{ 0, 0, 0, 0 } ) | I4( b > planes4 );
                 if ( __builtin_expect( ( bad[0] | bad[1] | bad[2] ) != 0, 0 ) ) { inRange = false; return; }
@@ -692,7 +785,7 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     F.bounds.B[PS_FX_M2] = bSecond;
     // (velocities or masses next to nothing: the sums' bounds have no fixed-point unit, and the loop adds them up in Real)
     bool const moves = userOptions.aField.selectedVelocity();
-    for (double const b : { F.massBound, moves ? momentum : 0., moves ? faceS : 0., moves ? bP : 0., F.bounds.gradBound(), bR, bMean,
+    if ( !F.sweep ) for (double const b : { F.massBound, moves ? momentum : 0., moves ? faceS : 0., moves ? bP : 0., F.bounds.gradBound(), bR, bMean,
                             field.velocity_dispersion ? bSecond : 0. })
     {
         float unit = 0.f;

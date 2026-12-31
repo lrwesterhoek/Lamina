@@ -244,7 +244,12 @@ across faces, 2 also across edges (the default), 3 also across corners).
 
 - It needs `--exact`, `density_a` and `velocity_a`. It combines with `--grid-window` and `--partition`, but not with
   `--serve`, `--sample-points` or `--interlace`.
-- Memory and time grow with the deposit's pieces (tetrahedra x cells each reaches), so use it with a modest grid
+- A run in [one sweep of the box](#phase-space-dtfe-in-one-sweep), the default where it fits the memory, joins the pieces of
+  a few planes at a time, as the planes go out. The tetrahedra that reach planes still to come wait in memory (about 300
+  bytes a particle of those partitions, in the run's memory plan), and nothing goes to the disk on the way. The time grows with
+  the pieces (tetrahedra x cells each reaches).
+- A run in partitions (`--partition`, `LAMINA_CELL_STREAMS_JOIN=cubes`, a box that is not periodic, no room for the sweep)
+  finds the same streams, but keeps every piece to the end, so use it with a modest grid
   or a `--grid-window`. The records (40 B each) are kept per x slab of the output grid. Past
   `LAMINA_CELL_STREAMS_GB` (default a quarter of RAM) they spill to `<root>.streams-spill.<i>.slab<k>` files in
   `--scratch-dir` (else beside the output), which the run removes at the end, and the end reads them back in groups
@@ -434,9 +439,9 @@ half with the dispersion.
 
 The other ways to run cut every tetrahedron by itself (engine `cell by cell`), three to eight times slower, with the
 same grids to single-precision rounding: the gradients of a `--grid-window` that goes in partitions,
-`--per-tet-gradient` with any gradient field, a scalar field in partitions, `--ps-cell-streams`, `--ps-halo-release`,
+`--per-tet-gradient` with any gradient field, a scalar field in partitions, `--ps-cell-streams` in partitions, `--ps-halo-release`,
 `--ps-caustic-cusps`, `--ps-diagnostics`, `--ps-map` (a way of its own), a box that is not periodic and the `-double`
-programs. `--tessellation-cache` without `--flat-mesh` and, in partitions, a field without `_a` keep CGAL's tessellation
+programs. In partitions a `--tessellation-cache` without `--flat-mesh` and a field without `_a` keep CGAL's tessellation
 and still cut each face once; a partition with a velocity that is not a number goes that way too. One whose sums are too
 small for fixed point (velocities of next to nothing) goes by CGAL and cell by cell, and the log says so. Sampled
 averages (`--sampled`) are the slower choice.
@@ -451,7 +456,7 @@ dispersion is right to 1e-5 of itself, also on 4096³ cells, where a run in part
 
 ## Standard DTFE in one sweep
 
-For a whole periodic box standard DTFE makes its Exact grids (density, velocity, momentum, the scalars, the gradients of
+For a periodic box, or a part of it (`--region`, `--region-mpc`), standard DTFE makes its Exact grids (density, velocity, momentum, the scalars, the gradients of
 the density, the velocity and the scalars, and the divergence, shear and vorticity) and the values at the cell centres
 (the fields without `_a`) in one sweep along x instead of partition by partition: small groups of particles are
 tessellated and cut into the grid side by side, each face between two tetrahedra once for both, and a plane of the grid
@@ -460,20 +465,35 @@ and the planes in the making are, and where the list of particles is too long fo
 ([particles on disk](#memory-and-long-runs)). With little free memory it makes the box's slabs one after the other, at
 some 15% more time, and if that is not enough on fewer threads. The result equals the partitioned run's to
 single-precision rounding, and its bytes depend neither on the number of threads nor on the memory: the groups are of
-about 50,000 particles in every run. Only where not even one thread has the memory for the densest of them are they
-smaller, which changes the last digits; the run log says so. The momentum (the density times the velocity, both linear
-inside a tetrahedron), and every three components of scalars beside a velocity, go over the faces once more.
-`--poisson` and `--particle-fraction` draw their particles first. What takes the partitions: `--partition`, `--region`,
-a tessellation cache, the per-tetrahedron gradient, sampled averages, a box that is not periodic, fewer than 10,000
-particles, the `-double` programs, or a grid whose planes do not fit the memory budget even so while partitions need
-less. The `--verbose 2` log says why. A stopped sweep starts again from the beginning; it has no checkpoints.
+about 50,000 particles in every run (of a part of the box with many cells to a particle fewer). Only where not even one
+thread has the memory for the densest of them are they smaller, which changes the last digits; the run log says so. The
+momentum (the density times the velocity, both linear inside a tetrahedron), and every three components of scalars
+beside a velocity, go over the faces once more. `--poisson` and `--particle-fraction` draw their particles first. A part
+of the box is made of the particles in it and around it, as far out as the tetrahedra that meet it can reach (the log
+says how far; no `--padding` is needed), and its cells are those of the whole box's run. Of a part smaller than about
+half the box the positions of all particles are read once, to count them; the velocities and the masses are read only of
+the stretches of the snapshot that hold particles near it, and only these particles are kept. What takes the partitions:
+`--partition`, a tessellation cache, the per-tetrahedron gradient, sampled averages, a box that is not periodic, the
+`-double` programs, or a grid whose planes do not fit the memory budget even so while partitions need less. The
+`--verbose 2` log says why, and names a particle that no sweep can take (without a mass, with a value that is not a
+number, more than a box length outside the box). A stopped sweep starts again from the beginning; it has no checkpoints.
+
+## NGP, CIC, TSC and PCS
+
+`--ngp`, `--cic`, `--tsc` and `--pcs` (both programs) share each particle's mass out to 1, 2, 3 or 4 cells along each axis,
+without a tessellation: of the whole box or of a part of it (`--region`), periodic or not, with `--interlace` too. They make
+the density, the velocity (the momentum in a cell over its mass) and the scalar, which is the mean over the mass too; with
+`--scalars-extensive` it is an amount that the particles hold, and the grid has the sum per Mpc³. The memory is that of the
+particles, of the grids and of some planes to a thread (fewer planes, then fewer threads, where the memory budget is small); the
+bytes depend on neither. All particles are in memory at once: `--particle-store` is not used, and PS-DTFE refuses `--partition` and
+`--resume`.
 
 ## Phase-space DTFE in one sweep
 
 PS-DTFE has such a sweep for the density, the velocity and its gradient, divergence, shear and vorticity (with the
 stream counts, the averages of the streams' own gradients, the mass flux and `--ps-caustics`), the dispersion, the
-momentum, the gradient of the density, up to three scalars and their gradients, and the density-weighted velocity and
-its derivatives, with its own tessellation and shared faces. A run of a periodic box takes it by itself wherever it fits
+momentum, the gradient of the density, up to three scalars and their gradients, the density-weighted velocity and
+its derivatives, and [each cell's streams](#per-stream-values-on-the-delaunay-path), with its own tessellation and shared faces. A run of a periodic box takes it by itself wherever it fits
 the memory budget, whatever the number of cells a particle: a partitioned run keeps whole grids in memory, and more for
 every partition at work, while the sweep holds the planes in the making and the tetrahedra that wait for theirs. Where
 all planes together take no more than that, or less than a quarter of the budget, it holds them all until the end, which
@@ -483,15 +503,30 @@ rounding, and do not depend on the number of threads.
 The run plans its memory before it starts, with `--auto-tune-plan` from the snapshot's header alone. With less of it, the
 sweep holds fewer planes (the last digits can change) and tessellates some partitions at the ends of the box twice (they do
 not). Where the list of particles leaves too little room, they stay [on disk](#memory-and-long-runs) and each partition's
-share is read when the sweep reaches it. A run that does not fit goes in partitions, as does one whose disk has no room for
-the particles beside the growing output files, and one with `--partition`, `--max-concurrent`, a
-tessellation cache without `--flat-mesh`, `--ps-flat-tets` or whatever leaves the shared faces: the log says why. A
+share is read when the sweep reaches it; without the room for them beside the growing output files they are read into memory
+after all, with a warning. A run that does not fit goes in partitions, as does one with `--partition`, `--max-concurrent`,
+`--ps-flat-tets` or whatever leaves the shared faces: the log says why. A
 `--grid-window` is swept as the whole box is. The points of `--sample-points` and the
-[compact copies](#memory-and-long-runs) of `--flat-mesh` come from the tessellations of the sweep, before they are cut
+[compact copies](#memory-and-long-runs) of `--tessellation-cache` come from the tessellations of the sweep, before they are cut
 into the grid; points under a `--grid-window` take the partitions outside it too. `--scratch-dir` holds the grids of a
 sweep that cannot write its planes straight into the output files (another `--output-format` than 101); every other
 sweep has no large grids to put there. A sweep has no checkpoints: a stopped one starts again from the beginning, and
 `--resume` continues partitioned runs only. `LAMINA_PS_SWEEP=0` turns it off, `1` takes it whatever memory it needs.
+
+The initial positions may lie in the periodic box as they like, evenly or not:
+
+- A partition looks for the particles that its tetrahedra need as far as the gaps between the initial positions ask for, up to
+  the whole box. A tetrahedron as long as half the box, whose particles have moved that far apart, lies where its particles are.
+  `--sample-points` and the server of points still take it at its shortest across the box's faces, and may miss points where the
+  initial positions lie a whole period or more outside the box: use `--point-values` for such a box.
+- In a zoom simulation a partition with far more particles than the others is cut on, until each has a million or two.
+- Particles with one and the same initial position are one vertex, with their mass together and their mean position and velocity,
+  each weighted by its mass; the log says how many there are.
+- A cell that would hold more than 6e7 times the mean density or so many streams has the sweep begin again with coarser sums: in
+  steps of 2^-25 of the mean on 4096³ cells, in place of 2^-36.
+- A sweep cannot use a particle without mass, or with a velocity, a position or a scalar that is not a finite number: the log
+  names its ID, and the run goes in partitions (`--point-values`, a stack and the annihilation signal end there). Particles whose
+  initial positions all have the same x, y or z are refused.
 
 ## Run mode
 
@@ -528,7 +563,7 @@ they use.
 memory-mapped files on a local disk, so a grid larger than the RAM runs with bit-identical results. DIR must be on a
 local, non-synced volume.
 
-**Particles on disk.** A PS-DTFE run, in partitions or in one sweep, works on a few partitions at a time, but a list of all
+**Particles on disk.** A PS-DTFE run, in partitions or in one sweep (`--point-values` and the slices of a stack too), works on a few partitions at a time, but a list of all
 the particles, 72 bytes each, would stay in memory beside them. When the
 run would go over the memory budget with that list, PS-DTFE keeps the particles on disk instead and loads each partition's
 share as its turn comes (`--particle-store auto`, the default; the run says so). The grids of a given split are
@@ -540,6 +575,7 @@ else the output's folder, else `$TMPDIR`: the first with room for all of it besi
 It leaves 20 GB free there (`LAMINA_PARTICLE_STORE_KEEP_GB`); with less room it writes the partitions in rounds, each of
 which reads the snapshot once more. The files have no name in the folder, so they are gone when the run ends, however it
 ends. `--particle-store DIR` always uses the store, in DIR (a local, non-synced volume); `off` never does.
+A sweep of more than 4.29e9 particles always works from the store, and goes in partitions where the store cannot serve it.
 It serves periodic runs of a Gadget HDF5 snapshot on more than one partition; lattice runs, `--interlace`,
 scalar fields and `--serve` read the particles into memory.
 
@@ -558,17 +594,18 @@ miss and a rebuild, never a wrong result. A PS-DTFE `--grid-window` run (a zoom,
 cells within reach of its window from a cached partition that has an occupancy map, with byte-identical grids;
 `LAMINA_WINDOW_LOAD=0` loads every cell.
 
-**Compact copies.** With `--flat-mesh` the cache holds each partition as a compact copy instead (`<cache file>.flat`:
-the tetrahedra it owns, their vertices and a cell index as plain arrays, 280 to 550 bytes a particle, more in large
-partitions). A PS-DTFE grid run of 250,000 particles or more, in one sweep or in partitions, writes them as it goes,
-from the tessellation it makes anyway, and saves no tessellation file; its grids are those of a run without the option
-to rounding, because the box is cut into other partitions: those whose copies the folder has already, else cubes of some
-84 particles a side. A copy that finds no room beside the run's own files is left out, and the run says so; so does one of
-fewer particles, which is one tessellation and keeps none.
-`./lamina run ps` passes the option for Explore (`KEEP_TESSELLATION`), but not with a `SCALAR_DATASET`: a file with
-particle values serves only programs that ask for the same values, and Explore's server asks for none. A PS-DTFE
-composite server with `--flat-mesh` maps the files, so no partition is reloaded between requests; a partition without
-one it makes from its cached tessellation, or tessellates itself. The answers are bit-identical to those from the cached
+**Compact copies.** The sweep of a periodic PS-DTFE box and its server of points keep each partition in the cache as a compact
+copy instead (`<cache file>.flat`: the tetrahedra it owns, their vertices and a cell index as plain arrays, 280 to 550 bytes a
+particle, more in large partitions and in boxes of a few thousand particles). A grid run writes them as it goes, from the
+tessellation it makes anyway, and saves no tessellation file; its grids are those of a run that keeps nothing to rounding,
+because the box is cut into other partitions: those whose copies the folder has already, else cubes of some 84 particles a side.
+A folder that has CGAL's tessellation of the snapshot, whole or in all its partitions, keeps that: a server loads it, and a sweep
+writes nothing. A copy that finds no room beside the run's own files is left out, and the run says so. `--flat-mesh` asks for the
+copies in any other run of exact averages in partitions, and beside CGAL's partitions.
+`./lamina run ps` passes that option for Explore (`KEEP_TESSELLATION`), but not with a `SCALAR_DATASET`: a file with
+particle values serves only programs that ask for the same values, and Explore's server asks for none. The server maps
+the files, so no partition is reloaded between requests and `--serve-resident` has nothing to count; a partition without one it
+makes from its cached tessellation (`--flat-mesh`), or tessellates itself. The answers are bit-identical to those from the cached
 tessellations, with `--ps-vertex-mass` equal to 1e-12; in a box so far from the origin that its float32 coordinates are
 coarse the densities are equal to 1e-7, as between two splits. Explore's server and `./lamina stack --method point` use
 it (`LAMINA_FLAT_MESH=0`, `--no-flat-mesh` turn it off). A `--grid-window` run whose partitions are there only as
@@ -621,8 +658,8 @@ all the centres, many times faster and without that list.
 and writes one record per point (`.pts_den`, ...). `--serve` keeps the tessellation in memory and answers point
 requests on stdin; `dtfelib.Estimator` drives it from Python.
 
-- PS-DTFE splits a periodic box of 250,000 particles and more by itself and keeps the parts as [compact copies](#memory-and-long-runs) in
-  memory, about 600 bytes a particle. With `--tessellation-cache DIR --flat-mesh` they go into files and the next start takes half a second.
+- PS-DTFE splits a periodic box by itself and keeps the parts as [compact copies](#memory-and-long-runs) in
+  memory, about 600 bytes a particle. With `--tessellation-cache DIR` they go into files and the next start takes half a second.
   The answers are those of CGAL's tessellations (`LAMINA_FLAT_PARTITION=0`), bit-identical but for the two cases named there.
 - Seconds for 128^3 particles of a 42 Mpc box at z = 0 on 4 cloud cores: 6.6 until a server answers, then 0.9 for a plane of 2048^2
   points and 1.3 for a million scattered ones.

@@ -198,7 +198,7 @@ bool buildTessellation(vector<Particle_data> *p,
     bool const flatOnly = userOptions.psServeFlat and not userOptions.psServe;
     if ( flatOnly and not userOptions.psUseSubgrid and not userOptions.psWindowOn )
         MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) ) << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset()
-                << " this run is one tessellation of the whole box, as those of fewer than 250,000 particles are: its tessellation is not kept "
+                << " this run is one tessellation of the whole box, which is not kept "
                    "('--flat-mesh' keeps partitions), and Explore makes it when it needs it.\n" << MESSAGE::Flush;
 #else
     bool const flatOnly = false;

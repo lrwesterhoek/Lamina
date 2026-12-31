@@ -15,7 +15,11 @@ nothing with the program (_ps_moments_ref.py), on small boxes (_engine_boxes.py)
       the brute force; the mean density with 4096 particles a cell
   C1  values at the cells' centres: '--sample-points' there with all it writes, and the fields without '_a': alone, by '--point-values', beside
       averages and the caustics' files, with the particles on disk and with the grids in memory
-  S1  '--ps-stack': slices of density, streams and folds are the planes of the whole grid, along each axis, also beyond the box's end
+  S1  '--ps-stack': slices of every field it makes are the planes of the whole grid, along each axis, also beyond the box's end; the same bytes
+      with the particles on disk, some rows at a time or on fewer threads where the memory is short, on one thread and of a stopped stack that goes on; and the
+      way it says no
+  S2  a stack that takes several sweeps: a little more memory never means many times the sweeps, the program stays within the memory it plans (also
+      with the particles on disk and many threads), and one stopped between two sweeps goes on after them, to the same bytes
   N1  '--ps-annihilation': its two grids (a sum over points: within its own accuracy), and the same ones with every column clipped
   O1  a box that is not periodic: every average, and all that '--sample-points' writes at the centres
   P1  '--ps-cell-streams', on tetrahedra and on the smooth sheet: how many streams each cell has, its two heaviest and the maps of them;
@@ -26,6 +30,7 @@ Usage: tests/ps_fields_test.py [--no-build] [--binary PS-DTFE] [--reference] [--
 --reference: the brute force on the boxes of A1 too (a minute each)."""
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +40,7 @@ import numpy as np
 import _engine_boxes
 import _ps_moments_ref
 from _grids import Stored, close, off
+from _harness import _PEAK
 from ps_test_helpers import DOUBLE, binary, make_cmd, require
 
 TMP = os.path.join(os.environ.get("LAMINA_TEST_TMP") or os.path.join(os.environ.get("TMPDIR") or "/tmp", "dtfe-tests"), "ps_fields_test")
@@ -112,8 +118,8 @@ def main():
     def program(name, box, *options, shape, exact=True, periodic=True, **env):
         """The run's grids by their files' endings, [x][y][z][part] of the shape given; None (and its last words) when it fails, or an exact
         run of a periodic box leaves the sweep"""
-        if exact and periodic and not {"--interlace", "--ps-cell-streams", "--sample-points"} & set(options):
-            env["LAMINA_SWEEP_ONLY"] = "1"
+        if exact and periodic and not {"--interlace", "--sample-points"} & set(options):
+            env.setdefault("LAMINA_SWEEP_ONLY", "1")
         for file in os.listdir(TMP):
             if file.startswith("run."):
                 os.unlink(os.path.join(TMP, file))
@@ -304,25 +310,117 @@ def main():
     for (a, u, v), (nu, nv), (u0, v0, first), slices in (((2, 0, 1), (24, 24), (0, 0, 0), ((0, 24),)), ((0, 1, 2), (10, 7), (20, 3, 5), ((0, 3), (6, 7))), ((1, 2, 0), (5, 24), (2, 21, 20), ((0, 9),))):
         label = f"S1 slices {' '.join(f'{b}..{e}' for b, e in slices)} from plane {first} along axis {a}, {nu} x {nv} pixels"
         many = slices[-1][1]
-        files = {"density": "<f4", "streams": "<u2", "caustic": "u1"}
-        lines = [f"axes {a} {u} {v}", f"pixels {nu} {nv}", f"corner {u0} {v0} {first}", *(f"slices {b} {e}" for b, e in slices)]
-        for what, kind in files.items():
-            path = os.path.join(TMP, "stack." + what)
-            np.zeros(many * nv * nu, kind).tofile(path)
-            lines.append(f"{what} {path}")
-        with open(os.path.join(TMP, "stack.request"), "w") as f:
-            f.write("\n".join(lines) + "\n")
-        if program("folds", box, "--grid", 24, "--field", "density_a", "--ps-vertex-mass", "--ps-caustics", "--ps-stack", os.path.join(TMP, "stack.request"), shape=cube(24)) is None or not want:
-            check(label, False, "the run failed" if want else "no grid to hold it against")
-            continue
+        files = {"density": ("<f4", 1), "streams": ("<u2", 1), "caustic": ("u1", 1), "velocity": ("<f4", 3), "dispTrace": ("<f4", 1), "velDiv": ("<f4", 1)}
+
+        def stack(parts, *options, memory=None, fresh=True, **env):
+            """The slices of these parts, and what the program said"""
+            lines = [f"axes {a} {u} {v}", f"pixels {nu} {nv}", f"corner {u0} {v0} {first}", f"depth {many}", "expansion 0.25", *(f"slices {b} {e}" for b, e in parts)]
+            for what, (kind, parts_) in files.items():
+                path = os.path.join(TMP, "stack." + what)
+                if fresh:
+                    np.zeros(many * nv * nu * parts_, kind).tofile(path)
+                lines.append(f"{what} {path}")
+            if memory:
+                lines.append(f"memory {memory:.0f}")
+            with open(os.path.join(TMP, "stack.request"), "w") as f:
+                f.write("\n".join(lines) + "\n")
+            p = subprocess.run([ps, os.path.join(TMP, "folds" + str(len(box["q"])) + ".hdf5"), os.path.join(TMP, "run"), "--input-format", "105", "--mpc-unit", "1", "--periodic", "--exact",
+                                "--grid", "24", "--field", "density_a", "velocity_a", "dispersion_a", "divergence_a", "--ps-vertex-mass", "--ps-caustics", "--verbose", "2",
+                                "--ps-stack", os.path.join(TMP, "stack.request"), *options], capture_output=True, text=True, env={**os.environ, "LAMINA_PARTICLE_STORE_KEEP_GB": "0", **env})
+            got = {what: np.fromfile(os.path.join(TMP, "stack." + what), kind).reshape(many, nv, nu, parts_)[made] for what, (kind, parts_) in files.items()}
+            return got, p.stdout + p.stderr, p.returncode
+
         made = np.concatenate([np.arange(b, e) for b, e in slices])
-        got = {what: np.fromfile(os.path.join(TMP, "stack." + what), kind).reshape(many, nv, nu)[made] for what, kind in files.items()}
+        got, said, status = stack(slices)
+        if status or not want:
+            check(label, False, "the run failed: " + said[-300:] if status else "no grid to hold it against")
+            continue
         cells = {a: (made + first) % 24, u: (np.arange(nu) + u0) % 24, v: (np.arange(nv) + v0) % 24}
-        part = {k: want[k][..., 0][np.ix_(*(cells[i] for i in range(3)))].transpose(a, v, u) for k in ("a_den", "a_streams", "causticClass")}
+        part = {k: want[k][np.ix_(*(cells[i] for i in range(3)))].transpose(a, v, u, 3) for k in ("a_den", "a_streams", "causticClass", "a_vel", "a_velDisp", "a_velDiv")}
         rms, most, _ = off(part["a_den"], got["density"], "own")
         counts = np.abs(got["streams"] - part["a_streams"]).max()             # (whole numbers: the nearest to the cell's average)
         classes = int((got["caustic"] != part["causticClass"]).sum())
         check(label, most < 5e-5 and counts < 0.5001 and classes == 0, f"density {most:.1e}, streams within {counts:.4f}, {classes} classes differ")
+        for what, true, name in (("velocity", part["a_vel"] * 0.5, "a_vel"), ("dispTrace, squared", part["a_velDisp"] * 0.25, "a_velDisp"), ("velDiv", part["a_velDiv"] * 0.5, "a_velDiv")):
+            check(f"S1 ... {what}, in km/s of a snapshot at redshift 3", *close({name: true}, {name: got[what] if what in got else got["dispTrace"] ** 2}, limits))
+        # (what one sweep takes, and of it the planes: half of them is too little for that; those of the small stacks are lost in the numbers' digits)
+        need, _, planes = (float(re.search(r, said).group(1)) for r in (r"about ([-+.e\d]+) GB of", r"of ([-+.e\d]+) GB\.", r"planes held \(([-+.e\d]+) GB\)"))
+        short = (need - 0.5 * planes) * 2 ** 30
+        os.makedirs(os.path.join(TMP, "store"), exist_ok=True)
+        disk = ("--particle-store", os.path.join(TMP, "store"))
+        for how, options, more, words in (("on one thread", (), {"OMP_NUM_THREADS": "1"}, "in one sweep"), ("with the particles on disk", disk, {}, "particle copies"), *([("some rows at a time", (), {"memory": short}, "rows each")] if many * nu * nv > 10000 else [])):
+            again, said, status = stack(slices, *options, **more)
+            check(f"S1 ... {how}: the same bytes", status == 0 and words in said and all(np.array_equal(got[k], again[k]) for k in files), "" if status == 0 else said[-300:])
+        if many * nu * nv > 10000:
+            alone = float(re.search(r"about ([-+.e\d]+) GB of", stack(slices, OMP_NUM_THREADS="1")[1]).group(1))
+            again, said, status = stack(slices, memory=1.01 * alone * 2 ** 30, OMP_NUM_THREADS="16")
+            team = re.search(r"partitions, (\d+) threads", said)
+            check("S1 ... on fewer of 16 threads where the memory has no room for their tessellations: the same bytes",
+                  status == 0 and int(team.group(1)) < 16 and all(np.array_equal(got[k], again[k]) for k in files), team.group() if team else said[-300:])
+        b, e = slices[0]
+        stack([(b, b + 2)])
+        again, said, status = stack([(b + 2, e), *slices[1:]], fresh=False)
+        check("S1 ... stopped after two slices and gone on with: the same bytes", status == 0 and all(np.array_equal(got[k], again[k]) for k in files))
+    again, said, status = stack(slices, memory=1e6)
+    check("S1 no memory at all: exit status 4, and what it would take", status == 4 and "not one row of the slices fits" in said, said[-200:] if status != 4 else "")
+
+    # S2: the program is let go once it has said how many sweeps it takes, or to its end
+    side, planes = 200, 8
+    wide = {"density": 4, "streams": 2, "caustic": 1, "velocity": 12, "dispTrace": 4, "velDiv": 4}
+
+    def sweeps(memory, *options, until=None, fresh=True, begun=False, threads=8):
+        """What the program said up to a line with these words (or its end), the files' bytes, the exit status and the most memory it had"""
+        lines = ["axes 2 0 1", f"pixels {side} {side}", "corner 0 0 3", f"depth {planes}", "expansion 0.25", f"slices 0 {planes}", f"memory {memory * 2 ** 30:.0f}",
+                 *(["begun " + os.path.join(TMP, "stack.begun")] if begun else [])]
+        for what, size in wide.items():
+            path = os.path.join(TMP, "stack." + what)
+            if fresh:
+                with open(path, "wb") as f:
+                    f.truncate(planes * side * side * size)
+            lines.append(f"{what} {path}")
+        with open(os.path.join(TMP, "stack.request"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+        note = os.path.join(TMP, "peak")
+        p = subprocess.Popen([*([] if until else [sys.executable, "-S", "-c", _PEAK, note]), ps, os.path.join(TMP, "folds" + str(len(box["q"])) + ".hdf5"), os.path.join(TMP, "run"),
+                              "--input-format", "105", "--mpc-unit", "1", "--periodic", "--exact", "--grid", str(side), "--field", "density_a", "velocity_a", "dispersion_a", "divergence_a",
+                              "--ps-vertex-mass", "--ps-caustics", "--verbose", "2", "--ps-stack", os.path.join(TMP, "stack.request"), *options],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**os.environ, "LAMINA_PARTICLE_STORE_KEEP_GB": "0", "OMP_NUM_THREADS": str(threads)})
+        said = ""
+        for line in p.stdout:
+            said += line
+            if until and re.search(until, line):
+                p.kill()
+                break
+        p.communicate()
+        if until:
+            return said, b"", p.returncode, 0.
+        data = b"".join(open(os.path.join(TMP, "stack." + what), "rb").read() for what in wide)
+        return said, data, p.returncode, float(open(note).read()) / 2 ** (30 if sys.platform == "darwin" else 20)
+
+    def count(said):
+        many = re.search(r"pixels in (?:one sweep|(\d+) sweeps)", said)
+        return int(many.group(1) or 1) if many else 0
+
+    memory = [0.1 * 1.015 ** i for i in range(80)]
+    counts = [count(sweeps(m, until="a stack of|refused|cannot")[0]) for m in memory]
+    worst = max((b / max(a, 1), m) for a, b, m in zip(counts, counts[1:], memory[1:]))
+    check("S2 the number of sweeps does not rise tenfold where the memory grows by 2%", min(counts) > 0 and counts[0] > counts[-1] and worst[0] < 5,
+          f"{counts[0]} sweeps at {memory[0]:.2f} GB, {counts[-1]} at {memory[-1]:.2f} GB; the largest rise {worst[0]:.1f} times, at {worst[1]:.3f} GB")
+    # (60 MB: the program itself and what the allocator keeps)
+    room, some, disk = 0.06, 0.1, ("--particle-store", os.path.join(TMP, "store"))
+    os.makedirs(disk[1], exist_ok=True)
+    said, whole, status, _ = sweeps(8.)
+    check("S2 with memory enough: one sweep", status == 0 and count(said) == 1, said[-300:] if status else "")
+    for how, options, threads in (("several sweeps", (), 8), ("... with the particles on disk, by 12 threads", disk, 12)):
+        said, data, status, peak = sweeps(some, *options, threads=threads)
+        plan = re.search(r"about ([-+.e\d]+) GB of", said)
+        check(f"S2 {how}: the same bytes, within the memory planned", status == 0 and count(said) > 2 and data == whole and peak < float(plan.group(1)) + room,
+              f"{count(said)} sweeps, {peak * 1024:.0f} MB for {float(plan.group(1)) * 1024:.0f} planned" if status == 0 else said[-300:])
+    all_of_them = count(sweeps(some, until="a stack of")[0])
+    said = sweeps(some, until="stack: sweep 2 of", begun=True)[0]
+    more, data, status, _ = sweeps(some, fresh=False, begun=True)
+    check("S2 stopped after two sweeps and gone on with: the others only, the same bytes", status == 0 and "stack: sweep 2 of" in said and "are there from a run that was stopped" in more
+          and count(more) == all_of_them - 2 and data == whole, f"{count(more)} of {all_of_them} sweeps" if status == 0 else more[-300:])
 
     options = ("--ps-annihilation", "--ps-annihilation-error", 0.01, "--ps-annihilation-cap", 1000, "--ps-vertex-mass")
     got, whole = (program("folds", box, "--grid", 16, *options, shape=cube(16), **env) for env in ({}, {"LAMINA_TEST_EXACT_NO_FOOTPRINT": "1"}))
@@ -376,6 +474,12 @@ def main():
             truth = _ps_moments_ref.at_centres(b["q"], b["x"], b["v"], SIDE, n, b["m"], b["s"], by_volume=not options)
             got = centres(name, n, *options, box=b)
             check("R1 ... the values at the centres", *(close({k: truth[k] for k in AT_POINTS}, got, limits) if got else (False, "the run failed")))
+        # each cell's streams
+        truth = _ps_moments_ref.cell_streams(b["q"], b["x"], b["v"], SIDE, n, b["m"])
+        for way, env in (("in one sweep", {}), ("in partitions", {"LAMINA_PS_SWEEP": "0", "LAMINA_SWEEP_ONLY": "0"})):
+            got = program(name, b, "--grid", n, "--field", "density_a", "velocity_a", "--ps-vertex-mass", "--ps-cell-streams", 1000000, shape=shape, **env)
+            files = [np.fromfile(os.path.join(TMP, "run." + file), kind) for file, kind in (("a_stream_n", "<u4"), ("a_stream_rec", "<f4"))] if got else []
+            check(f"R1 ... the streams of the cells, {way}", *(_ps_moments_ref.hold_streams(n ** 3, truth, *files) if got else (False, "the run failed")))
 
     print("-" * 60)
     left = stored.finish()

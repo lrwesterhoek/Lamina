@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <limits>
 #include <mutex>
+#include <string>
 #include <vector>
 
 // 0 + m + m + ..., n times, each addition rounded: the sum a loop over n equal masses ends with. Between two powers of two
@@ -42,6 +43,28 @@ inline double sumOfEqual(double const m, size_t n)
     }
     return s;
 }
+
+// The first particle, in the snapshot's order, with a number that nothing can be made of
+struct ParticleFault
+{
+    char const *what = nullptr;                                // 'velocity', 'position', ... (null: it has no mass)
+    size_t row = std::numeric_limits<size_t>::max();
+    uint64_t id = 0;
+
+    // particle 'at': 'number' is not finite (null: all are), or it is without mass
+    void add(char const *const number, bool const massless, size_t const at, uint64_t const itsID)
+    {
+        if ( ( number or massless ) and at < row ) { what = number; row = at; id = itsID; }
+    }
+    void add(ParticleFault const &other) { if ( other.row < row ) *this = other; }
+    // "": no particle has one
+    std::string text(bool const haveIDs) const
+    {
+        if ( row == std::numeric_limits<size_t>::max() ) return "";
+        std::string const name = haveIDs ? "the particle with ID " + std::to_string( id ) : "particle " + std::to_string( row + 1 ) + " of the snapshot";
+        return what ? "the " + std::string( what ) + " of " + name + " is no finite number" : name + " has no mass";
+    }
+};
 
 // What the setup needs of the list, from one pass.
 struct ParticleFacts

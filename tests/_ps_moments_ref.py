@@ -2,6 +2,8 @@
 tessellation of the periodic sheet, every tetrahedron cut into tetrahedra of one cell each (numpy, double precision), and plain sums over
 those. Shares nothing with the program but its rule for flat tetrahedra. (Standard DTFE's: _std_moments_ref.py.)"""
 import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import Delaunay
 
 from _grids import parts
@@ -27,8 +29,9 @@ def together(q, m, *values):
 
 
 def particles(q, x, v, side, m=None, s=None):
-    """(q, m, x, v, s), in double precision, x beside its start, those with one start made one"""
+    """(q, m, x, v, s), in double precision, the starts in the box and x beside its start, those with one start made one"""
     q, x, v = (np.asarray(a, float) for a in (q, x, v))
+    q = np.mod(q, side)
     m = np.ones(len(q)) if m is None else np.asarray(m, float)
     s = np.zeros(len(q)) if s is None else np.asarray(s, float)
     return together(q, m, x + side * np.round((q - x) / side), v, s)
@@ -36,9 +39,9 @@ def particles(q, x, v, side, m=None, s=None):
 
 def images(p, side, h):
     """The points with their copies up to h beyond the box's faces, and whose each one is"""
-    points, who = [], []
-    for s in np.ndindex(3, 3, 3):
-        there = p + (np.array(s) - 1) * side
+    points, who, far = [], [], np.ceil(h / np.broadcast_to(side, 3)).astype(int)
+    for s in np.ndindex(*(2 * far + 1)):
+        there = p + (np.array(s) - far) * side
         k = ((there > -h) & (there < side + h)).all(1)
         points.append(there[k])
         who.append(np.flatnonzero(k))
@@ -49,15 +52,29 @@ def volumes(P):
     return np.abs(np.linalg.det(P[:, 1:] - P[:, :1])) / 6
 
 
+def spheres(P):
+    """The circumspheres of tetrahedra: centres and radii"""
+    e = P[:, 1:] - P[:, :1]
+    c = np.linalg.solve(e, (e ** 2).sum(2)[..., None] / 2)[..., 0]
+    return P[:, 0] + c, np.sqrt((c ** 2).sum(1))
+
+
 def tetrahedra(q, x, side, m, pad=5.0, by_volume=False):
     """The tetrahedra of the sheet (centroid in the box): corners' places, whose corners they are, masses, and volumes at the start.
     Each particle's mass is shared evenly by its tetrahedra, or (by_volume) the box's by their volume at the start. Those flatter than
-    1e-6 of their size cubed get none, as in the program"""
+    1e-6 of their size cubed get none, as in the program. 'pad' mean spacings of copies around the box, or as many more as it takes
+    for the sphere of each to lie within them"""
     h = pad * side / round(len(q) ** (1 / 3))
-    points, who = images(q, side, h)
-    t = Delaunay(points).simplices
-    c = points[t].mean(1)
-    t = t[((c >= 0) & (c < side)).all(1)]
+    while True:
+        points, who = images(q, side, h)
+        t = Delaunay(points).simplices
+        c = points[t].mean(1)
+        t = t[((c >= 0) & (c < side)).all(1)]
+        there = volumes(points[t]) > 1e-9 * (np.ptp(points[t], 1).max(1)) ** 3     # (a flat one of a lattice has no sphere to tell)
+        o, r = spheres(points[t[there]])
+        if (o - r[:, None] > -h).all() and (o + r[:, None] < side + h).all():
+            break
+        h *= 1.5
     p, start, t = (x[who] + points - q[who])[t], volumes(points[t]), who[t]
     size = ((p[:, :, None] - p[:, None, :]) ** 2).sum(-1).sum(2).max(1) / 3
     keep = 6 * volumes(p) >= 1e-6 * size ** 1.5
@@ -204,6 +221,73 @@ def averages(q, x, v, side, grid, m=None, s=None, by_volume=False):
     return {name: a.reshape(*shape, -1) for name, a in out.items()}
 
 
+def cell_streams(q, x, v, side, grid, m=None):
+    """The streams of each cell as '--ps-cell-streams' has them: the tetrahedra with a part in the cell, of one orientation, from face to face.
+    (cell, rows) of all of them, the cells in order and each one's heaviest first: density, volume, mean velocity by mass"""
+    q, m, x, v, _ = particles(q, x, v, side, m)
+    P, t, w, _ = tetrahedra(q, x, side, m)
+    P, t, w = P[w > 0] * grid / side, t[w > 0], w[w > 0]
+    start = P * side / grid - (x - q)[t]                        # (an edge can be longer than half the box)
+    turned = np.linalg.det(start[:, 1:] - start[:, :1]) * np.linalg.det(P[:, 1:] - P[:, :1]) < 0
+    # each tetrahedron's neighbours over its faces, those of its own orientation
+    faces = np.concatenate([np.sort(np.delete(t, k, 1), 1) for k in range(4)])
+    whose, order = np.tile(np.arange(len(t)), 4), np.lexsort(faces.T)
+    faces, whose = faces[order], whose[order]
+    pair = (faces[1:] == faces[:-1]).all(1) & (turned[whose[1:]] == turned[whose[:-1]])
+    beside = np.stack([whose[1:][pair], whose[:-1][pair]], 1)
+    rho, parts_ = w / volumes(P), []
+    for _, u, w1, k, _, i in pieces(P, v[t], w, (grid,) * 3):
+        key, of = np.unique(i * len(t) + k, return_inverse=True)
+        parts_.append((key, np.stack([np.bincount(of, a) for a in (w1, w1 / rho[k], *(w1[:, None] * u.mean(1)).T)], 1)))
+    key, sums = (np.concatenate([p[k] for p in parts_]) for k in range(2))
+    order = np.argsort(key)
+    key, sums = key[order], sums[order]
+    cell, who = key // len(t), key % len(t)
+    first, second = [], []
+    order = np.argsort(beside[:, 0], kind="stable")
+    start = np.searchsorted(beside[order, 0], np.arange(len(t) + 1))
+    for n in range(4):                                           # (the n-th neighbour of each, where it has a part in the same cell)
+        some = np.flatnonzero(start[who] + n < start[who + 1])
+        there = cell[some] * len(t) + beside[order[start[who[some]] + n], 1]
+        at = np.minimum(np.searchsorted(key, there), len(key) - 1)
+        first.append(some[key[at] == there])
+        second.append(at[key[at] == there])
+    first, second = np.concatenate(first), np.concatenate(second)
+    _, stream = connected_components(coo_matrix((np.ones(len(first)), (first, second)), (len(key), len(key))), directed=False)
+    out = np.stack([np.bincount(stream, a) for a in sums.T], 1)
+    of = np.empty(len(out), int)
+    of[stream] = cell
+    out[:, 2:] /= out[:, :1]
+    out[:, 0] *= grid ** 3 / m.sum()
+    order = np.lexsort((-out[:, 0], of))
+    return of[order], out[order]
+
+
+def hold_streams(cells, truth, many, records):
+    """Whether the files of '--ps-cell-streams' (each cell's number of streams, and their rows) have cell_streams' streams, those of a millionth of a cell and
+    more, and a line that says how far. (A cell whose streams meet in a corner of a tetrahedron as small as the rounding can have one more or less)"""
+    cell, rows = truth
+    records = records.reshape(-1, 5).astype(float)
+    mine = np.repeat(np.arange(cells), many)
+    a, b = (np.bincount(c[r[:, 1] > 1e-6], minlength=cells) for c, r in ((cell, rows), (mine, records)))
+    good = a == b
+    left, right = (r[(r[:, 1] > 1e-6) & good[c]] for c, r in ((cell, rows), (mine, records)))
+    left, right = (r[np.lexsort((r[:, 0], np.repeat(np.arange(cells)[good], a[good])))] for r in (left, right))
+    worst = np.abs(left - right).max(0) / np.sqrt((left ** 2).mean(0)) if len(left) else np.full(5, np.inf)
+    return (~good).mean() < 2e-3 and worst.max() < 1e-3, f"up to {a.max()} in a cell, {(~good).sum()} of {cells} cells with another number, differences up to " + " ".join(f"{w:.1e}" for w in worst) + " of the rms"
+
+
+def same_stream(q, x, side, grid, m=None):
+    """The mean of each tetrahedron's density squared in a cell, summed over them, in units of the mean density's square ('a_annihilationSame')"""
+    q, m, x, _, _ = particles(q, x, x, side, m)
+    P, _, w, _ = tetrahedra(q, x, side, m)
+    P, w = P[w > 0] * grid / side, w[w > 0] * grid ** 3 / m.sum()
+    rho, out = w / volumes(P), np.zeros(grid ** 3)
+    for _, _, w1, k, _, i in pieces(P, P, w, (grid,) * 3):
+        out += np.bincount(i, w1 * rho[k], len(out))
+    return out.reshape(grid, grid, grid, 1)
+
+
 def along_x(q, x, v, side, grid):
     """averages() where places and velocities depend on q_x alone, for equal masses on a lattice: line pieces in place of tetrahedra, so the
     choice among a lattice's equal ones is no matter. 'grid' cells along x of any width across: [x][1][1][part]"""
@@ -311,7 +395,7 @@ def at_centres(q, x, v, side, grid, m=None, s=None, by_volume=False):
     P, t, w, start = tetrahedra(q, x, side, m, by_volume=by_volume)
     before, now, mass, volume = (np.bincount(t.ravel(), np.repeat(a, 4), len(q)) for a in (start, volumes(P), w, start * (w > 0)))
     P, t = P[w > 0], t[w > 0]
-    V = np.concatenate([(before / now * mass / volume * side ** 3 / m.sum())[:, None], v, s[:, None]], 1)[t]
+    V = np.concatenate([(before / now * mass / np.maximum(volume, 1e-300) * side ** 3 / m.sum())[:, None], v, s[:, None]], 1)[t]
     G, cells = slopes(P, V), grid ** 3
     k, b, i = middles(P * grid / side, np.full(3, grid))
     at = np.einsum("nc,ncj->nj", b, V[k])

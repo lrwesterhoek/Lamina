@@ -71,7 +71,7 @@ for b in STD PS; do
 done
 if ! precision_double; then   # (the sweep is the single build's)
     RUN_ENV=(OMP_NUM_THREADS=1); go "$TMP/D5" "$STD" "${B0[@]}" --field density_a velocity_a --exact --gpu; r=$?; RUN_ENV=()
-    [ "$r" = 0 ] && grep -aq 'DTFE: the whole box in one sweep' "$TMP/D5.log"   # (the line of the try: so few particles are too few)
+    [ "$r" = 0 ] && grep -aq 'DTFE: the whole box in one sweep' "$TMP/D5.log"
     check "D5 STD: '--gpu' does not keep the Exact grids of a whole box from their one sweep (exit $r)" $?
 fi
 

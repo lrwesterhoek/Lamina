@@ -116,6 +116,9 @@ try
 
     User_options userOptions;		// program options plus program-wide constants
     userOptions.readOptions( argc, argv );
+#if defined(PHASE_SPACE) && NO_DIM==3
+    if ( not userOptions.listOutputs ) psKeepsCompactCopies( userOptions );
+#endif
     sweepOnly::begins( userOptions.programOptions );   // (a particle store plans its run before DTFE() begins it)
 
     // '--list-outputs': the files this run would write (output_plan.h), before anything is read or written
@@ -235,6 +238,12 @@ try
     // a list of particles the memory does not hold stays on disk: each partition's share is loaded as its turn comes
     // (ps_particle_store.h)
     if ( not particlesDeferred and psOpenParticleStore( &userOptions ) ) particlesDeferred = true;
+    // (a stack has another way, by a few slices each: 'lamina stack')
+    if ( not particlesDeferred and userOptions.psStoreNoRoom and not userOptions.psStackFile.empty() )
+    {
+        std::printf( "PS-DTFE stack: refused: neither the memory nor a folder has the room for the particles\n" );
+        return 4;
+    }
 #endif
 #if NO_DIM==3 && !defined(PHASE_SPACE)
     if ( stdOpenParticleStore( &userOptions ) ) particlesDeferred = true;     // ... or each group of layers' for the sweep (std_particle_store.h)

@@ -141,7 +141,7 @@ and 0, false, no and off turn a switch off (`LAMINA_NO_PRELOAD=0` leaves the pre
 | `LAMINA_PARTICLE_STORE_GB` | the most of the particle store's copies on disk at a time (PS-DTFE: a round, the initial positions come on top; standard DTFE, whose store is one file, does without it where it needs more), in GB | the disk's room |
 | `LAMINA_PARTICLE_STORE_SAMPLE` | PS-DTFE: about how many particles stand for all of them in the plans of a run with the particle store | 16000000 |
 | `LAMINA_DEPOSIT_SLABS`, `LAMINA_DEPOSIT_NSLABS` | PS-DTFE's deposit in slabs along x (`1` forces, `0` forbids); their number | automatic |
-| `LAMINA_SWEEP_TASK` | standard DTFE's sweep: about how many particles a task tessellates (the same grids to rounding) | 50000 |
+| `LAMINA_SWEEP_TASK` | standard DTFE's sweep: about how many particles a task tessellates (the same grids to rounding) | 50000; down to 1000 in a part of the box with many cells to a particle |
 | `LAMINA_SWEEP_WRITE` | standard DTFE's sweep and PS-DTFE's lattice cells: `0` keeps their grids in memory and writes them at the end (the same bytes) | writes as it goes |
 | `LAMINA_TRIANGULATION_THREADS` | forces the parallel insert with this many threads (`1`: sequential) | the rule |
 | `LAMINA_CPU_PROFILE` | `1`: where PS-DTFE's deposit loop spends its time, per pass and per run (changes no output) | off |
@@ -182,7 +182,10 @@ checks), `LAMINA_GPU_FAULT_AT` (a simulated fault of the tree solver's GPU), `LA
 tessellation kept for Explore leaves free), `LAMINA_TEST_CACHE_FREE` (the bytes the tessellation cache's disk is taken to have
 free), `LAMINA_TEST_CACHE_HOLD_S` (the seconds between a compact copy's claim of its room and its writing),
 `LAMINA_TEST_COPIES_ROOM` (the bytes a run has for the planes of its coarse and fast-read copies), `LAMINA_TEST_DISK_FULL=K`
-(from the K-th write of its grids on, the disk is full as long as there are such copies in the making) and
+(from the K-th write of its grids on, the disk is full as long as there are such copies in the making),
+`LAMINA_TEST_WRITE_FAILS=K` (from the K-th write of its grids on, the disk of the output folder is full),
+`LAMINA_TEST_STORE_DAMAGE=short` or `count` (the particle store of standard DTFE is cut to half its length, or holds another number
+of particles than it notes) and
 `LAMINA_PROVISIONAL_BYTES` (the bytes a colour range must read for the map to be drawn in its own colours first).
 
 Which runs still leave the sweep of the box, for partitions or a tessellation by CGAL, and why: `LAMINA_SWEEP_ONLY=1` ends such
@@ -191,6 +194,8 @@ line for it to FILE (function, reason, command, between tabs), also without the 
 with both and prints the runs by reason; with `LAMINA_SWEEP_ONLY=0` it lets them go on, so that the list holds them all,
 `STRICT_SUITES="name name"` takes these suites alone, and `STRICT_OUT` is the folder for the logs.
 `LAMINA_TEST_EXIT_AFTER_PLANES=K` kills a sweep once K planes of its grid have gone out.
+`LAMINA_TEST_PARTITION_POINTS=N` is the most points of one tessellation of PS-DTFE (2^26); one with more than a 64th of that, and more than
+four times the mean partition's particles, is cut on; `LAMINA_TEST_MOST_PARTICLES=N` is how many particles PS-DTFE can number in memory (2^32 - 1).
 `LAMINA_TEST_LATE_TASK=K` holds the sweep's K-th task back until the other threads can do no more without it, before it adds to the grid.
 
 ## Upstream

@@ -112,9 +112,9 @@ echo ">> the tessellation cache + occupancy maps: a window run skips the partiti
 CACHE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/dtfe-window-check.XXXXXX")" || { echo "FAIL: no temp dir"; exit 1; }
 trap 'rm -rf "$CACHE_ROOT"' EXIT
 CACHE="$CACHE_ROOT/serve"; mkdir -p "$CACHE"
-# a composite server builds and caches its 2x2x2 partitions (tessellation + occupancy map each), then
+# a composite server of CGAL's tessellations builds and caches its 2x2x2 partitions (tessellation + occupancy map each), then
 # exits when stdin closes -- exactly what the launcher's query server leaves on disk
-"$PS_BIN" "$SNAP" "$TMP/serve" --serve --periodic --mpc-unit 1 --partition 2 2 2 --tessellation-cache "$CACHE" \
+LAMINA_FLAT_PARTITION=0 "$PS_BIN" "$SNAP" "$TMP/serve" --serve --periodic --mpc-unit 1 --partition 2 2 2 --tessellation-cache "$CACHE" \
     --ps-per-stream --verbose 1 < /dev/null > "$TMP/serve.log" 2>&1 || { echo "FAIL: the composite server did not build its cache (see $TMP/serve.log)"; exit 1; }
 nt=$(ls "$CACHE"/*.tess 2>/dev/null | wc -l | tr -d ' '); no=$(ls "$CACHE"/*.tess.occ 2>/dev/null | wc -l | tr -d ' ')
 [ "$nt" = 8 ] && [ "$no" = 8 ] && echo "  PASS the server cached 8 tessellations + 8 occupancy maps" || { echo "  FAIL the server cached $nt tessellations, $no maps"; exit 1; }

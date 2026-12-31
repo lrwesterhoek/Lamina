@@ -12,7 +12,7 @@ make -s test-platform > "$TMP/info" 2>/dev/null
 of() { sed -n "s/^$1: //p" "$TMP/info"; }
 CXX="${CXX:-$(of Compiler)}"
 read -r -a FOLDERS <<< "$(of 'Include flags') $(of 'Compile flags' | tr ' ' '\n' | grep -A1 '^-isysroot' | tr '\n' ' ')"
-read -r -a LIBS <<< "$(of Libraries | tr ' ' '\n' | grep '^-L' | tr '\n' ' ') -lgmp -lmpfr"
+read -r -a LIBS <<< "$(of Libraries | tr ' ' '\n' | grep '^-L' | tr '\n' ' ') -lgmp"
 FLAGS=( -std=c++17 -O3 -Wall -Wextra -Wno-psabi -pthread -frounding-math "${FOLDERS[@]}" -Isrc/CGAL_triangulation ${EXTRA_FLAGS:-} )
 FAST=( -ffp-contract=fast -fno-rounding-math -fno-math-errno )      # (the Makefile's FAST_FLOAT)
 compile() { "$CXX" "${FLAGS[@]}" "$@" || { echo "FAIL: does not compile: $*"; exit 1; }; }

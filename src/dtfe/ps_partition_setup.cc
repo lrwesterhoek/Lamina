@@ -1,5 +1,5 @@
 // Part of src/DTFE.cpp (inside its PHASE_SPACE block), included once by that file, never compiled alone: the PS partitioned run's
-// setup (cloud normalization, Lagrangian periodic setup, window, composite serve, grids, window skips, psReadDeferredParticles).
+// setup (cloud normalization, Lagrangian periodic setup, window, grids, window skips, psReadDeferredParticles).
 
 // --ps-vertex-mass over an open cloud: its tetrahedra share out the particles' own masses, so the mean density is the total mass
 // over the Lagrangian volume of the tetrahedra the run keeps, whatever part of the bounding box they fill. The volume comes from a
@@ -306,67 +306,6 @@ static void psResolveWindow(DTFE_State &state, User_options &userOptions)
         message << "--grid-window: the output grid is the window of " << dims << " cells at (" << lo
                 << ") of the " << MESSAGE::printElements( state.options.gridSize, "x" ) << " grid.\n" << MESSAGE::Flush;
     }
-}
-
-// '--serve --partition', PS-DTFE: every Lagrangian partition to the composite server, which serves; no return.
-template <class PartitionOptions>
-static void psServeComposite(DTFE_State &state, User_options &userOptions, PSPartitionPlan &plan,
-                             PartitionOptions &partitionOptions)
-{
-    int concurrency = plan.total;
-    if ( userOptions.maxConcurrent > 0 and userOptions.maxConcurrent < concurrency )
-        concurrency = userOptions.maxConcurrent;
-#ifdef OPEN_MP
-    concurrency = std::max( 1, std::min( concurrency, dtfeOmpMax() ) );
-#endif
-    psServeCompositeBegin( state.options, plan.total );
-#if NO_DIM==3
-    // '--flat-mesh': a partition with neither its flat mesh nor its tessellation in the cache is tessellated as a grid run does it
-    // (ps_flat_partition.h), several times faster than CGAL's insertion; the bins are made when the first one asks
-    double const flatSpacing = psLagMeanSpacing( Real(1.), double( state.particles.size() ), plan.eulerLen );
-    bool const flatWay = plan.periodicCopies and flatSpacing > 0. and psFlatServeWanted( state.options );
-    PSLagrangianBins flatBins;
-    std::once_flag flatBinsMade;
-#endif
-    ConcurrentTriangulationPlan triangulationPlan( concurrency, plan.total );
-#ifdef OPEN_MP
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(concurrency)
-#endif
-    for (int pi=0; pi<plan.total; ++pi)
-    {
-    ConcurrentTriangulationGuard concurrentTriangulation;
-        Box lagRegion, lagPadded;
-        plan.regions( pi, lagRegion, lagPadded );
-        // the batch loop's per-partition options (dtfe/ps_partitioned_run.cc), so the cache files are shared
-        User_options tempOpt = partitionOptions( lagRegion );
-        int tnum = 0;
-#ifdef OPEN_MP
-        tnum = omp_get_thread_num();
-#endif
-        tempOpt.verboseLevel = (tnum == 0) ? std::min( userOptions.verboseLevel, 1 ) : 0;
-        std::function<std::shared_ptr<PSFlatPartition>(User_options&, std::string&)> flatOf;
-#if NO_DIM==3
-        if ( flatWay )
-            flatOf = [&, pi](User_options &partOpts, std::string &why) -> std::shared_ptr<PSFlatPartition>
-            {
-                std::call_once( flatBinsMade, [&]() { flatBins.build( state.particles, plan, concurrency ); } );
-                User_options o = partOpts;
-                if ( o.gridSize.size() != size_t(NO_DIM) ) o.gridSize.assign( NO_DIM, size_t(64) );   // (a grid run's: any will do)
-                int tries = 0;
-                if ( flatBins.on ) return psFlatPartition( state.particles, flatBins, plan, pi, flatSpacing, o, why, tries, true );
-                why = "no particles, or more than 2^32 of them";
-                return nullptr;
-            };
-#endif
-        psServeCompositeAddPartition( pi, tempOpt,
-            [&](std::vector<Particle_data> &out)
-            {
-                findParticlesInBoxLagrangianPeriodic( state.particles, &out, lagPadded,
-                                                      plan.eulerLen, plan.periodicCopies, 0, plan.selectionExtent() );
-            }, nullptr, nullptr, flatOf );
-    }
-    std::vector<Particle_data>().swap( state.particles );
-    psServeCompositeRun( state.options );   // answers requests until stdin closes; never returns
 }
 
 // Sizes the main grids: the selected fields and the PS accumulators the options ask for (streams, hidden streams,

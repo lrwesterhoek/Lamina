@@ -161,8 +161,9 @@ def t_jobs():
     assert not levels(r[2], "error"), r[2]["problems"]
     # the lattice path's refusals, said by the checks
     assert "--ps-elements" not in cmd[4], cmd[4]
-    for k, level, n in ((3, "error", 3), (5, "error", 1), (6, "warning", 1), (8, "error", 2), (10, "error", 1)):
+    for k, level, n in ((3, "error", 3), (5, "error", 1), (8, "error", 2), (10, "error", 1)):
         assert len(levels(r[k], level)) >= n, (k, level, r[k]["problems"])
+    assert not r[6]["problems"], r[6]["problems"]            # (the streams of a whole grid need no more memory than the averages)
     # curved cells in a window with the zoom's fields and caustics: no route flag (each sub-tetrahedron's gradient)
     c = cmd[9]
     assert not levels(r[9], "error"), r[9]["problems"]

@@ -6,7 +6,7 @@ multi-stream snapshot (tests/generate_ps_test_data.py --crossed-waves, 24^3 part
   * a 2:1 rectangle gets square cells (res along its longer side, half as many along the shorter);
   * a slab of 3 cells is the average of the three one-cell zooms (density by volume, velocity by mass), the
     fold flag the middle cell's;
-  * standard DTFE: the region with its padding, square cells about the dragged centre;
+  * standard DTFE: the region alone (the program takes the particles around it that it needs), square cells about the dragged centre;
   * a run on curved lattice cells (its sidecar's 'elements'): the zoom cuts the same cells in the window, without a
     tessellation, and gets the full run's cells; a short time estimate;
   * an output whose snapshot is gone: a note, no command.
@@ -125,7 +125,7 @@ def t_square_cells():
     d = zoom(req("output", a0=[x0 + 8.0, x0 + 24.0], a1=[x0 + 10.5, x0 + 17.5], run=False))[0]
     assert not d["ps"] and d["grid"] == [16, 7, 1], d["grid"]
     assert abs((d["e1"][1] - d["e1"][0]) - 7.0) < 1e-9 and abs(sum(d["e1"]) / 2 - (x0 + 14.0)) < 1e-9, d["e1"]
-    assert "--padding" in d["cmd"] and "--region-mpc" in d["cmd"], d["cmd"]
+    assert "--padding" not in d["cmd"] and "--region-mpc" in d["cmd"], d["cmd"]
     return f"PS {me['grid']}, DTFE {d['grid']}"
 
 

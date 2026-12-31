@@ -143,7 +143,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             << " partitions [" << MESSAGE::printElements( userOptions.partition, "," ) << "]"
             << MESSAGE::cReset() << ".\n" << MESSAGE::Flush;
 
-    // the partition geometry (bounding box, lengths, padding), shared with the composite server
+    // the partition geometry (bounding box, lengths, padding)
     PSPartitionPlan plan;
     plan.init( state, lagBoxGlobal, hasLagrangianPeriodicCopies, message );
 
@@ -184,7 +184,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     }
 
     // Eulerian region/padding for the full box (needed by DTFE_interpolation; also part of every
-    // partition's tessellation-cache identity, so it is set before the composite server too)
+    // partition's tessellation-cache identity)
     if ( not userOptions.regionOn and not (userOptions.partitionOn and userOptions.partNo>=0) )
     {
         state.options.region = state.options.boxCoordinates;
@@ -192,22 +192,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         state.options.paddedBox.addPadding( state.options.paddingLength );
     }
 
-    // a partition's options: its ownership region and the partition-path switches. They are part of
-    // its tessellation-cache identity, so the composite server, the --grid-window skip and the batch
-    // loop must form them identically -- hence one definition
-    auto partitionOptions = [&](Box const &lagRegion) -> User_options
-    {
-        User_options o = state.options;
-        o.lagrangianRegion = lagRegion;    // for cell ownership check
-        o.psSuppressGridStats = true;      // per-partition stats misleading; aggregate printed after the loop
-        o.psDeferNormalization = true;     // keep fields as moments; normalize once after summing
-        o.psUseSubgrid = true;             // store only this partition's Eulerian bounding box
-        return o;
-    };
-
-    // '--serve --partition': a composite server of the partition tessellations instead of grids
-    if ( state.options.psServe )
-        psServeComposite( state, userOptions, plan, partitionOptions );   // never returns
+    auto partitionOptions = [&](Box const &lagRegion) -> User_options { return psPartitionOptions( state.options, lagRegion ); };
 
     double const peakBeforeGrids = runProgressPeak();
     psReserveGrids( state, uQuantities, aQuantities );

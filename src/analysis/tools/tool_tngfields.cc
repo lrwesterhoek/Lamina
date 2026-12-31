@@ -24,6 +24,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -78,20 +79,21 @@ public:
         fs::remove(part_, ec);
     }
     const std::string& field() const { return field_; }
-    // a plane, by one thread
-    void write(int64_t i, const std::vector<double>& v) const {
-        if (bytes_ == 8) return file_->write(v.data(), v.size() * 8, place(i));
+    // a plane, by one thread, or some rows of it from row j on
+    void write(int64_t i, const std::vector<double>& v, int64_t j = 0) const {
+        if (bytes_ == 8) return file_->write(v.data(), v.size() * 8, place(i, j));
         const std::vector<float> f(v.begin(), v.end());
-        file_->write(f.data(), f.size() * 4, place(i));
+        file_->write(f.data(), f.size() * 4, place(i, j));
     }
-    std::vector<double> read(int64_t i) const {
-        std::vector<double> v(size_t(n_ * n_));
+    std::vector<double> read(int64_t i) const { return read(i, 0, n_); }
+    std::vector<double> read(int64_t i, int64_t j, int64_t rows) const {
+        std::vector<double> v(size_t(rows * n_));
         if (bytes_ == 8) {
-            file_->read(v.data(), v.size() * 8, place(i));
+            file_->read(v.data(), v.size() * 8, place(i, j));
             return v;
         }
         std::vector<float> f(v.size());
-        file_->read(f.data(), f.size() * 4, place(i));
+        file_->read(f.data(), f.size() * 4, place(i, j));
         std::copy(f.begin(), f.end(), v.begin());
         return v;
     }
@@ -111,7 +113,7 @@ public:
     }
 
 private:
-    size_t place(int64_t i) const { return size_t(i) * size_t(n_ * n_) * bytes_; }
+    size_t place(int64_t i, int64_t j) const { return size_t(i * n_ + j) * size_t(n_) * bytes_; }
     std::string field_;
     const fieldtable::Row& row_;
     int64_t n_;
@@ -344,6 +346,7 @@ void dark_matter_fields(const TngColumns& dm, const std::vector<std::string>& na
     struct Particle {
         float x[3], v[3], weight;
     };
+    if (const std::string why = stdSweep::tooMany(size_t(particles)); !why.empty()) throw std::runtime_error("dark matter: " + why);
     // (13: the positions while the particles are filled, the sweep's order of them later)
     const double planes_of = double(n * n) * 8. * 4., held = double(particles) * (sizeof(Particle) + 13.), left = set.memory - held;
     const double spacing = double(n) / std::cbrt(double(particles));
@@ -383,25 +386,41 @@ void dark_matter_fields(const TngColumns& dm, const std::vector<std::string>& na
     for (int d = 0; d < 3; d++) in.lo[d] = 0., in.length[d] = 1., in.grid[d] = long(n);
     in.meanDensity = 1e20 * double(particles);               // (the density is not used: this keeps it from filling its words)
     in.cells.velocity = true;
-    // (a plane's rows come one after the other, from one thread)
+    // (a plane's rows come one after the other, from one thread: some at a time, or many threads' whole planes would add up)
+    const int64_t together = std::max<int64_t>(1, 65536 / n);
+    std::string no_file;
+    std::mutex saying;
     const auto row = [&](long i, long j, const stdSweep::Rows& cells, const stdSweep::Rows&, bool more) {
-        static thread_local std::vector<double> plane[3];
+        static thread_local std::vector<double> some[3];
+        const int64_t at = j % together;
         for (size_t f = 0; f < out.size(); f++) {
-            plane[f].resize(size_t(n * n));
-            for (int64_t k = 0; k < n; k++) plane[f][size_t(j * n + k)] = double(cells.velocity[3 * k + int64_t(f)]);
-            if (j + 1 < n) continue;
-            if (more) {
-                const std::vector<double> before = out[f]->read(i);
-                for (size_t c = 0; c < before.size(); c++) plane[f][c] += before[c];
+            some[f].resize(size_t((at + 1) * n));
+            for (int64_t k = 0; k < n; k++) some[f][size_t(at * n + k)] = double(cells.velocity[3 * k + int64_t(f)]);
+            if (j + 1 < n && at + 1 < together) continue;
+            try {
+                if (more) {
+                    const std::vector<double> before = out[f]->read(i, j - at, at + 1);
+                    for (size_t c = 0; c < before.size(); c++) some[f][c] += before[c];
+                }
+                out[f]->write(i, some[f], j - at);
+            } catch (const std::runtime_error& e) {
+                const std::lock_guard<std::mutex> lock(saying);
+                no_file = e.what();
+                throw;
             }
-            out[f]->write(i, plane[f]);
         }
     };
     in.threads = share.threads;
     in.mostPlanes = size_t(std::max(share.planes, left - share.tasks) / planes_of) + 1;
     in.taskBytes = std::max(share.tasks, left - share.planes);
     stdSweep::Report report;
-    if (std::string why; !stdSweep::run(in, row, nullptr, report, why)) throw std::runtime_error("the tessellation of the dark matter failed: " + why);
+    const auto begins = [&](size_t done, size_t) {
+        if (done == 0 && report.wanted > 0.)
+            say("  the particles are so uneven that the densest part of the box needs " + gb::memory(report.wanted) + " of memory at once, more than the " + gb::memory(in.taskBytes) +
+                " there are for it: expect swapping; with other programs closed it is faster");
+    };
+    if (std::string why; !stdSweep::run(in, row, begins, report, why))
+        throw std::runtime_error(no_file.empty() ? "the tessellation of the dark matter failed: " + why + (report.ownFault ? ", which is a fault of the program: please report it" : "") : no_file);
     if (report.taskPoints < stdSweep::taskPoints) say("  clustered particles: in tasks of " + std::to_string(report.taskPoints) + " to stay within the memory");
     std::vector<Particle>().swap(p);
 

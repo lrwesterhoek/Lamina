@@ -34,7 +34,7 @@
  ],
  "the tessellation: before, loaded by a zoom, unloaded": [
   "before: Made in memory when needed  []",
-  "loaded: Loaded: 35,937 vertices  [Unload]",
+  "loaded: Loaded: # vertices  [Unload]",
   "unloaded: Ready, < 0.1 GB  []"
  ],
  "a tessellation to build first": [
@@ -93,7 +93,7 @@
   "  Tessellation not kept: about < # GB in <TMP>/root/SERVE-1-Dark/snapdir_099/.lamina-tessellation-cache would leave less than # GB free (# GB free)",
   "    | ",
   "  Building the tessellation for Explore: about < 0.1 GB in <TMP>/root/SERVE-1-Dark/snapdir_099/.lamina-tessellation-cache",
-  "  35,937 vertices",
+  "  # vertices",
   "  Tessellation kept: < 0.1 GB in <TMP>/root/SERVE-1-Dark/snapdir_099/.lamina-tessellation-cache",
   "  Tessellation kept already: < 0.1 GB in <TMP>/root/SERVE-1-Dark/snapdir_099/.lamina-tessellation-cache",
   "Ready, < 0.1 GB"

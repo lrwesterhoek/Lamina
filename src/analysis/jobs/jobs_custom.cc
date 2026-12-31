@@ -616,8 +616,6 @@ Problems new_method_problems(const CustomSpec& s) {
             out.emplace_back("error", "Per-stream values take no sample points: clear them");
         if (s.cell_streams < 2 || s.cell_streams > 1000000)
             out.emplace_back("error", "Per-stream values keep at least 2 streams a cell");
-        if (!s.lattice() && s.window.empty() && s.grid >= 512)
-            out.emplace_back("warning", "Per-stream values on the whole " + std::to_string(s.grid) + kCube + " grid need much memory: set a grid window");
     }
     return out;
 }
@@ -853,10 +851,10 @@ std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vecto
         add(fates, "void fates", snapshots.size());
     }
     if (s.keep_tess && !s.smooth()) {               // (the smooth sheet: kept by the run itself)
-        // (a PS-DTFE run in partitions writes it itself, as it goes: tool_run.cc keep_flat_args; exact averages go in
-        // partitions from kFlatMinN particles on, the others where the memory asks for it)
+        // (a PS-DTFE run of exact averages writes it itself, as it goes: tool_run.cc keep_flat_args; the others do in partitions, where the memory
+        // asks for them)
         const bool writes = ps && q.precision == "single" && s.tess_cache.empty();
-        const bool splits = q.exact && q.particles >= memory_budget::kFlatMinN;
+        const bool splits = q.exact.value_or(false);
         // (each while it leaves the disk its free space)
         size_t fresh = 0;
         double taken = 0;

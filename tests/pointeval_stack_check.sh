@@ -10,11 +10,12 @@
 #   E6  stream counts above the cap (65535; lowered to 1 here) are stored capped and kept exactly in streams.u16.over:
 #       an exact stack's slices, rows and columns (also from the column copy) read the full grid's counts, and a point
 #       stack's read the counts of an uncapped run
-#   E7  one sweep of the box (the default for density, streams and caustic; E1-E6 name a '--slices-per-run', so they check
-#       the window runs) equals the full exact grid along z, x and y and in a sub-window, densities to float rounding and
-#       the counts and classes exactly; stopped after 7 slices and resumed, on one thread, or with other planes and
-#       partitions held it gives the same stack; counts above the cap go to the overflow file; a field it does not make,
-#       '--window-runs' and too little memory take the window runs
+#   E7  one sweep of the box (the default; E1-E6 name a '--slices-per-run', so they check the window runs) equals the full
+#       exact grid along z, x and y and in a sub-window, densities to float rounding and the counts and classes exactly,
+#       and with every field at once the velocity, sigma_3D and velDiv too; stopped after 7 slices and resumed, on one
+#       thread, with the particles on disk, or with other planes and partitions held it gives the same stack; counts above
+#       the cap go to the overflow file; '--window-runs' and too little memory take the window runs; a stack that takes
+#       several sweeps tells of each and, stopped between two of them before any slice is whole, goes on after them
 #   E8  the time of each finished stack is kept, by the way it was made, for the app's expected times; not of one that
 #       found its tessellations built
 #   E9  a stopped stack goes on with its own snapshot and initial positions only (also when the snapshot got more columns),
@@ -158,6 +159,10 @@ sweep Vr --nu 64 --slices 32
 agrep "E7 the second invocation sweeps the 25 slices left" "${SW} 25 slices" "${TMP}/Vr.log"
 sweep Vt OMP_NUM_THREADS=1 --nu 64 --slices 32
 sweep Vp LAMINA_STACK_PLANES=16 LAMINA_STACK_PARTITIONS=3 --nu 64 --slices 32
+sweep W --nu 64 --slices 32 --fields "${ALL[@]}"
+agrep "E7 every field in one sweep" "${SW} 32 slices" "${TMP}/W.log"
+sweep Wr --nu 64 --slices 32 --fields "${ALL[@]}" --max-slices 9
+sweep Wr --nu 64 --slices 32 --fields "${ALL[@]}"
 sweep Vx --axis x --nu 64 --slices 32
 sweep Vy --axis y --nu 32 --slices 32 --window 50 100 25 75 --range 25 75
 sweep Vc LAMINA_STACK_STREAMS_CAP=1 --nu 64 --slices 32 --fields density streams
@@ -173,11 +178,31 @@ check_ok "E7 '--gpu-split' and '--gpu-share' of an older script: one line says t
          && cmp -s "${TMP}/V/density.f32" "${TMP}/Vg/density.f32" && echo 1 || echo 0)"
 sweep Vm LAMINA_MEM_BUDGET_GB=0.01 --nu 64 --slices 32
 sweep Vq LAMINA_MEM_BUDGET_GB=0.001 --nu 64 --slices 32 --max-slices 1
-why="it would take"   # (the sweep is of the single-precision programs: the double ones always leave the stack to the window runs)
-[ "${LAMINA_TEST_PRECISION:-single}" != double ] || why="the options leave the sweep no way"
+if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then
+    few=(--nu 64 --slices 32 --fields "${ALL[@]}")
+    sweep Ws LAMINA_MEM_BUDGET_GB=0.045 "${few[@]}"
+    check_ok "E7 several sweeps: a line tells of each, and the log of the run speaks of one run" \
+        "$([ "$(grep -acE '^sweep [0-9]+/[0-9]+ [|] [0-9]+/32 written' "${TMP}/Ws.log")" -gt 2 ] && has "${TMP}/Ws/exact.log" "  32 slices in one run" && echo 1 || echo 0)"
+    LAMINA_MEM_BUDGET_GB=0.045 "${PY}" - "${TOOL[@]}" --method exact "${few[@]}" -o "${TMP}/Wt" > "${TMP}/Wt.log" 2>&1 <<'PY'
+import signal, subprocess, sys
+p = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+for line in p.stdout:
+    print(line, end="")
+    if line.startswith("sweep 2/"):
+        p.send_signal(signal.SIGINT)
+p.wait()
+PY
+    check_ok "E7 ... stopped after two sweeps: no slice is whole" "$(! od -An -v -tu1 "${TMP}/Wt/done.u8" | grep -q '[1-9]' && [ -f "${TMP}/Wt/rows.begun" ] && echo 1 || echo 0)"
+    sweep Wt "${few[@]}"
+    agrep "E7 ... the next run has their rows" "rows of slices 0 to 31 are there from a run that was stopped" "${TMP}/Wt/exact.log"
+    check_ok "E7 ... and no file of them is left" "$([ ! -e "${TMP}/Wt/rows.begun" ] && [ ! -e "${TMP}/Ws/rows.begun" ] && echo 1 || echo 0)"
+fi
+why="one sweep would take"   # (the sweep is of the single-precision programs: the double ones always leave the stack to the window runs)
+[ "${LAMINA_TEST_PRECISION:-single}" != double ] || why="the double-precision build has no sweep"
 agrep "E7 with too little memory the window runs make the stack" "the sweep cannot make this stack: ${why}" "${TMP}/Vm.log"
-agrep "E7 ... and where it does not even hold the particles they are not read" "the sweep cannot make this stack: it keeps all the particles" "${TMP}/Vq.log"
-check_ok "E7 --window-runs makes no sweep, nor do other fields" \
+agrep "E7 ... and where it does not even hold the particles they stay on the disk" "the sweep cannot make this stack: ${why}" "${TMP}/Vq.log"
+[ "${LAMINA_TEST_PRECISION:-single}" = double ] || agrep "E7 ... as the program's log says" "particle store: the list of 32768 particles" "${TMP}/Vq/exact.log"
+check_ok "E7 --window-runs makes no sweep, nor does --slices-per-run" \
     "$(! has "${TMP}/Vw.log" "${SW}" && ! has "${TMP}/E1a.log" "${SW}" && echo 1 || echo 0)"
 echo ">> E8: a stack of points and one of window runs, each with a cache of its own, then again with the tessellations there"
 mv "${LAMINA_CACHE_DIR}/run-times.jsonl" "${LAMINA_CACHE_DIR}/run-times.jsonl.E7"
@@ -264,12 +289,14 @@ check_ok "E5 a sidecar without 'method' goes on as a point stack, also where the
 set +e
 "${PY}" - "${TMP}" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, "python")
 from dtfelib.pointstack import PointStack
 tmp = Path(sys.argv[1])
+DOUBLE = os.environ.get("LAMINA_TEST_PRECISION") == "double"
 real = np.float64 if __import__("os").environ.get("LAMINA_TEST_REAL") == "float64" else np.float32
 fails = 0
 def ok(label, cond):
@@ -356,6 +383,18 @@ def ysub(g):                                                         # w = y 25.
 yall = [grid("refy", n, (64, 64, 64)) for n in ("a_den", "a_streams", "causticClass")]
 close("a window along y", "Vy", *(ysub(g) for g in yall))
 same("stopped and resumed: the same bytes", "V", "Vr")
+close("every field at once", "W", want["density"], zyx(grid("ref", "a_streams", sh)), zyx(grid("ref", "causticClass", sh)))
+for n in ("velocity", "dispTrace", "velDiv"):
+    have = np.asarray(PointStack(tmp / "W").array(n), dtype=np.float64)
+    err = float(np.abs(have - want[n]).max()) / float(np.abs(want[n]).max())
+    ok(f"E7 ... {n}: the full exact grid's to float rounding (max rel {err:.1e})", err < 1e-5)
+if DOUBLE:                                        # (window runs: a window's edge cuts the faces elsewhere, which can move a derivative's last digit)
+    a, b = (np.asarray(PointStack(tmp / n).array("velDiv"), dtype=np.float64) for n in ("W", "Wr"))
+    ok("E7 velDiv, stopped and resumed: the same to float rounding", np.abs(a - b).max() < 1e-6 * np.abs(a).max())
+same("every field, stopped and resumed: the same bytes", "W", "Wr", tuple(n for n in want if not (DOUBLE and n == "velDiv")))
+if (tmp / "Ws").exists():
+    same("every field in several sweeps: the same bytes", "W", "Ws", tuple(want))
+    same("... stopped between two of them and resumed: the same bytes", "W", "Wt", tuple(want))
 same("on one thread: the same bytes", "V", "Vt")
 p, q = np.asarray(PointStack(tmp / "V").array("density"), float), np.asarray(PointStack(tmp / "Vp").array("density"), float)
 ok("E7 with 16 planes and 27 partitions: the same to float rounding", np.allclose(p, q, rtol=3e-7, atol=0))

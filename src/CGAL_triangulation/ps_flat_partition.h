@@ -16,9 +16,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
+#include "../env_knobs.h"
 #include "flat_delaunay.h"
 #include "mesh_deposit.h"
 #include "ps_deposit_params.h"
@@ -34,10 +36,18 @@ struct PSFlatPartition
     std::vector<double> lag, pos;        // 3 each: the Lagrangian position, the Eulerian one (its image is of no matter)
     std::vector<float> vel, weight;      // 3, 1
 
+    // Nothing else takes what this path cannot (a sweep of the box): points at one place are one vertex, tetrahedra of half a box and
+    // more go into the mesh like the others, and there are no planes touched and no bounds of a pass's sums
+    bool sweep = false;
+    size_t nMerged = 0;                  // ... the points that became part of another in the partition's box
+    // whether a cell's circumsphere, which reaches past the padded box, holds no particle that is not here (null: none has been asked for)
+    std::function<bool(flatDelaunay::Tessellation const &, size_t)> clear;
+
     // '--flat-mesh' (ps_flat_mesh.h): each point's ID and scalars, and of the vertices of the partition's tetrahedra the density
     // (vertexDensity's) and the mass ratio c_v (prepareVertexMass's), which psFlatTessellate forms
     bool keep = false;
     std::vector<uint64_t> id;
+    bool named = false;                  // (the IDs alone: '--ps-cell-streams')
     bool tracer = false;                 // (the scalars alone, of a run that grids them)
     std::vector<float> scalar;
     std::vector<Real> density;
@@ -67,6 +77,9 @@ struct PSFlatPartition
 // Tessellates the points and reduces the result to what the deposit reads. False, with why: "margin" when the padded box is too
 // small, else a reason this path does not take the partition at all (equal points, a weight of zero, a number that is none).
 bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string &why);
+
+// The most points of one partition: its cells' links are 32-bit. (LAMINA_TEST_PARTITION_POINTS: fewer)
+inline size_t psFlatMostPoints() { static size_t const n = size_t( Env::integer( "LAMINA_TEST_PARTITION_POINTS", 1L << 26 ) ); return n; }
 
 // A tetrahedron's four points in the canonical vertex order (ps_vertex_order.h), as every cell of CGAL's has them
 void psFlatCanonical(PSFlatPartition const &F, uint32_t const *c, uint32_t *out);

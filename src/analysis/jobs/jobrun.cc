@@ -195,7 +195,7 @@ std::optional<int64_t> plan_of(std::string_view line) {
     return std::nullopt;
 }
 
-// 'lamina stack': 'slices N/M', a line of its own, or (--verbose) '| N/M written' somewhere in one; after both
+// 'lamina stack': 'slices N/M' (', sweep K/L'), a line of its own, or (--verbose) '| N/M written' somewhere in one; after both
 // ', ETA 3 h 05 min (about 05:07)' while slices are left
 bool stack_of(std::string_view line, Progress& out) {
     const auto rest_blank = [&](size_t z) {
@@ -207,7 +207,9 @@ bool stack_of(std::string_view line, Progress& out) {
         if (b == a || !starts_at(line, b, "/")) return false;
         const size_t c = b + 1, e = digits_end(line, c);
         if (e == c || !starts_at(line, e, word)) return false;
-        const size_t w = e + word.size();
+        size_t w = e + word.size();
+        if (word.empty() && starts_at(line, w, ", sweep "))
+            if (const size_t s = digits_end(line, w + 8); starts_at(line, s, "/")) w = digits_end(line, s + 1);
         std::string eta;
         bool with = false;
         if (starts_at(line, w, ", ETA ")) {

@@ -71,6 +71,25 @@ struct PlaneSums
     double cellVol = 1.;
 };
 
+// The dispersion of a cell about its mass-weighted mean velocity, <v v^T>_m - mu mu^T with a diagonal >= 0: from its mass, mass x velocity and
+// mass x velocity second moment. 'close': psCloseDispersion too
+inline Pvector<Real,noDispComp> dispersionOf(double const w, double const *const dM, double const *const dS, bool const close)
+{
+    Pvector<Real,noDispComp> s;
+    double mu[3] = { 0., 0., 0. };
+    if ( w > 0. ) for (int j = 0; j < 3; ++j) mu[j] = dM[j] / w;
+    int k = 0;
+    for (int d = 0; d < 3; ++d)
+        for (int e = d; e < 3; ++e, ++k)
+        {
+            double v = w > 0. ? dS[k] / w - mu[d] * mu[e] : 0.;
+            if ( d == e && v < 0. ) v = 0.;
+            s[k] = Real( v );
+        }
+    if ( close ) psCloseDispersion( s, Real( 1. ) );
+    return s;
+}
+
 /* The run's fields from them, a plane at a time and in any order, from any thread: into its grids, or straight into its output files
    (output_planes.h), with what writeOutputData and web_fields.cc make of the grids at the end made here */
 class PlaneOutput
@@ -221,23 +240,10 @@ public:
                 if ( a.shear_rho ) q.velocity_shear_rho[g] = velocityShear( e );
                 if ( a.vorticity_rho ) q.velocity_vorticity_rho[g] = velocityVorticity( e );
             }
-            // the dispersion about the mass-weighted mean, as the Delaunay path's: <v v^T>_m - mu mu^T, the diagonal >= 0; the standard
-            // deviation is the root of its trace
+            // (the standard deviation is the root of the dispersion's trace)
             if ( dispersion || a.velocity_std )
             {
-                double const w = S.dW ? S.dW[c] : S.sum[2*c];
-                Pvector<Real,noDispComp> s;
-                double mu[3] = { 0., 0., 0. };
-                if ( w > 0. ) for (int j = 0; j < 3; ++j) mu[j] = S.dM[3*c + j] / w;
-                int k = 0;
-                for (int d = 0; d < 3; ++d)
-                    for (int e = d; e < 3; ++e, ++k)
-                    {
-                        double v = w > 0. ? S.dS[6*c + k] / w - mu[d] * mu[e] : 0.;
-                        if ( d == e && v < 0. ) v = 0.;
-                        s[k] = Real( v );
-                    }
-                if ( tetrahedra ) psCloseDispersion( s, Real( 1. ) );
+                Pvector<Real,noDispComp> const s = dispersionOf( S.dW ? S.dW[c] : S.sum[2*c], S.dM + 3 * c, S.dS + 6 * c, tetrahedra );
                 if ( dispersion ) q.velocity_dispersion[g] = s;
                 if ( a.velocity_std ) q.velocity_std[g] = std::sqrt( s[0] + s[3] + s[5] );
             }
@@ -322,6 +328,7 @@ public:
         return false;
     }
     void check() { files.stopOnError(); }
+    void beside(std::function<void()> const &drop) { files.dropBeside = drop; }       // (OutputPlanes)
 
 private:
     struct Own { Quantities q; std::vector<Real> trace; };       // a thread's plane

@@ -1350,18 +1350,20 @@ int64_t RunSpec::stack_bytes() const {
 
 bool RunSpec::stack_sweeps() const {
     // ('lamina stack' sweep_wanted, with the options stack_command gives it)
-    if (stack_method != "exact") return false;
-    for (const auto& n : stack_fields)
-        if (n != "density" && n != "streams" && n != "caustic") return false;
-    return ::Env::tristate("LAMINA_STACK_SWEEP") != 0 &&
-           stack_sweep_fits(run_particles(*this), double(grid) * double(grid), stack_budget_gb(*this));
+    return stack_method == "exact" && ::Env::tristate("LAMINA_STACK_SWEEP") != 0 &&
+           stack_sweep_fits(stack_fields, run_particles(*this), double(grid) * double(grid), stack_budget_gb(*this));
 }
 
 double stack_sweep_room(double budget_gb) {
     return budget_gb > 0 ? budget_gb * gb::kMemory : kSweepMemoryShare * physical_memory_bytes();
 }
-bool stack_sweep_fits(double particles, double pixels, double budget_gb) {
-    return kSweepParticleBytes * particles + 32 * 18.0 * pixels <= stack_sweep_room(budget_gb);
+int64_t stack_sweep_cell_bytes(const std::vector<std::string>& fields) {
+    return 18 + 24 * contains(fields, "velocity") + 100 * contains(fields, "dispTrace") + 96 * contains(fields, "velDiv");
+}
+bool stack_sweep_fits(const std::vector<std::string>& fields, double particles, double pixels, double budget_gb) {
+    // (a thread at a partition of 72^3 particles takes some 1000 bytes for each; one thread makes the stack where there is no room for more)
+    const double work = 1000 * std::min(particles, 72.0 * 72 * 72);
+    return work + 96.0 / 64 * double(stack_sweep_cell_bytes(fields)) * pixels <= stack_sweep_room(budget_gb);
 }
 
 int64_t stack_cell_bytes(const std::vector<std::string>& fields) {

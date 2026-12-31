@@ -24,7 +24,7 @@ inline constexpr Choice kSites[] = {
 };
 
 inline constexpr const char* kStreamsText = "Write each cell's streams";
-inline constexpr const char* kStreamsTip = "Each stream's density, velocity and share; needs much memory";
+inline constexpr const char* kStreamsTip = "Each stream's density, velocity and share; the files are large";
 inline constexpr const char* kCapSuffix = " streams a cell at most";
 inline constexpr const char* kCapTip = "The last one holds the rest";
 

@@ -35,6 +35,7 @@
 #include <exception>
 #include <memory>
 #include <map>
+#include <unordered_set>
 #include <functional>
 #ifdef OPEN_MP
     #include <omp.h>
@@ -74,10 +75,12 @@
 #include "CGAL_triangulation/ps_mass_audit.h"
 #include "ps_merge_spill.h"
 #include "ps_particle_store.h"
+#include "ps_start_marks.h"
 #endif
 #include "io/io.h"
 #include "CGAL_triangulation/ps_deposit_params.h"
 #include "CGAL_triangulation/ps_flat_partition.h"
+#include "CGAL_triangulation/whole_numbers.h"
 
 
 using namespace std;
@@ -165,13 +168,15 @@ static int dtfeParallelThreads(User_options const &userOptions);
 #ifdef PHASE_SPACE
 #include "dtfe/ps_flat_select.cc"
 #include "dtfe/ps_partition_setup.cc"
+#include "dtfe/ps_serve_run.cc"
 #include "dtfe/ps_plane_sweep.cc"
 #include "dtfe/ps_stack_run.cc"
 #include "dtfe/ps_annihilation_run.cc"
 #include "dtfe/ps_partition_loop.cc"
 #include "dtfe/ps_partitioned_run.cc"
-#include "dtfe/ps_grid_sweep.cc"
 #include "dtfe/ps_cell_stream_maps.cc"
+#include "dtfe/ps_cell_streams_sweep.cc"
+#include "dtfe/ps_grid_sweep.cc"
 #include "dtfe/ps_lattice_run.cc"
 #include "dtfe/ps_cell_streams_finish.cc"
 #endif // PHASE_SPACE
@@ -214,6 +219,8 @@ static void dtfeFinishFields(DTFE_State &state, User_options &userOptions, Quant
     fixedShareDropsReact( userOptions );
 }
 
+#include "dtfe/mass_scheme_run.cc"
+
 // Top-level DTFE interpolation onto a grid; dispatches to the standard, partitioned, or PS-DTFE path. Clears allParticles.
 void DTFE(vector<Particle_data> *allParticles,
           vector<Sample_point> &samples,
@@ -222,6 +229,9 @@ void DTFE(vector<Particle_data> *allParticles,
           Quantities *aQuantities)
 {
     sweepOnly::begins( userOptions.programOptions );
+#if NO_DIM==3
+    if ( userOptions.massScheme() and samples.empty() ) return massSchemeRun( allParticles, userOptions, uQuantities, aQuantities );
+#endif
     std::string noSweep;                                       // why the run leaves the sweep of the box
     bool sampled = false;                                      // the particles are the '--particle-fraction' already
 #if NO_DIM==2
@@ -259,14 +269,13 @@ void DTFE(vector<Particle_data> *allParticles,
 #if defined(PHASE_SPACE) && NO_DIM==3
     bool const atCentres = userOptions.psPointValues and userOptions.psElements == "delaunay";
     bool const plain = userOptions.uField.selected() and not userOptions.psPointValues;     // (fields without '_a', the values at the cell centres)
-    size_t const nRead = userOptions.tunePlanOnly or userOptions.psParticleStore ? userOptions.psPresetN : allParticles->size();
     if ( not samples.empty() ) noSweep = "the values are asked for at given points";
     else if ( plain and psPlainAtCentres( userOptions, noSweep ) )
     {
         if ( psCentresFirst( allParticles, samples, userOptions, uQuantities, aQuantities, noSweep ) ) return;
         sampled = true;
     }
-    if ( atCentres or ( samples.empty() and not plain and psGridSweepTakes( userOptions, nRead, noSweep ) ) )   // a whole grid in one sweep, no partitions
+    if ( atCentres or ( samples.empty() and not plain and psGridSweepTakes( userOptions, noSweep ) ) )   // a whole grid in one sweep, no partitions
     {
         User_options const asGiven = userOptions;
         userOptions.psGridSweep = true;
@@ -286,7 +295,8 @@ void DTFE(vector<Particle_data> *allParticles,
             wayOut.partition = userOptions.partition;
             wayOut.partitionOn = wayOut.partitionGiven = true;
         }
-        if ( psGridSweepRun( sweep, userOptions, atCentres ? *uQuantities : *aQuantities, lagBox, periodicCopies, noSweep, atCentres ? nullptr : &wayOut ) )
+        PSSwept const end = psGridSweepRun( sweep, userOptions, atCentres ? *uQuantities : *aQuantities, lagBox, periodicCopies, noSweep, atCentres ? nullptr : &wayOut );
+        if ( end == PSSwept::MADE )
         {
             userOptions.psGridSweep = false;
             dtfeFinishFields( sweep, userOptions, uQuantities, aQuantities );
@@ -297,7 +307,24 @@ void DTFE(vector<Particle_data> *allParticles,
             if ( userOptions.psKeepsParticles ) *allParticles = std::move( sweep.particles );
             return;
         }
+        if ( end != PSSwept::LEAVES )                          // (once more, another way)
+        {
+            int const unit = userOptions.psSweepUnit;
+            userOptions = asGiven;
+            userOptions.psSweepUnit = unit;
+            userOptions.randomSample = Real(-1.);              // (they are the '--particle-fraction' already)
+            ( atCentres ? *uQuantities : *aQuantities ) = Quantities();
+            *allParticles = std::move( sweep.particles );
+            sweep = DTFE_State();
+            psOnceMore( userOptions, *allParticles, end, noSweep );
+            shortSplitSaid = false;
+            DTFE( allParticles, samples, userOptions, uQuantities, aQuantities );
+            userOptions.randomSample = asGiven.randomSample;
+            userOptions.psSweepUnit = 0;
+            return;
+        }
         if ( atCentres and not userOptions.psCentresPass ) throwError( "'--point-values' cannot make this grid: ", noSweep, ". '--sample-points' takes a list of the cell centres." );
+        if ( psSweepKeeps( wayOut ) ) wayOut.partition = sweep.options.partition;      // (cut finer on the way, for very many particles)
         userOptions = wayOut;
         if ( userOptions.psParticleStore and userOptions.psParticleStore->sample.empty() )     // (split for the sweep, or used up: opened anew)
         {
@@ -319,6 +346,14 @@ void DTFE(vector<Particle_data> *allParticles,
                 << ( sampled ? "): in partitions instead.\n" : userOptions.DTFE and not psSweepKeeps( userOptions ) ? "): in partitions.\n" : ").\n" );
         if ( sampled ) message << MESSAGE::cYellowD() << "   plain fields      : " << MESSAGE::cReset() << psPlainValues( userOptions, noSweep ) << "\n";
         message << MESSAGE::Flush;
+    }
+#endif
+#if defined(PHASE_SPACE) && NO_DIM==3
+    std::string stays;
+    if ( not userOptions.psStackFile.empty() and not userOptions.psParticleStore and allParticles->size() >= PSLagrangianBins::most() )
+    {   // (a stack has no way but the sweep)
+        std::string const why = psTooMany( userOptions, allParticles->size(), stays );
+        if ( stays.empty() ) psOnceMore( userOptions, *allParticles, PSSwept::TO_DISK, why );
     }
 #endif
     sweepOnly::chosen( noSweep );
@@ -382,6 +417,8 @@ void DTFE(vector<Particle_data> *allParticles,
 #endif
 
 #ifdef PHASE_SPACE
+    if ( userOptions.psServe and userOptions.partitionOn and userOptions.partNo<0 )
+        psServeRun( state, userOptions, lagBoxGlobal, hasLagrangianPeriodicCopies );       // (no return)
     if ( userOptions.partitionOn and userOptions.partNo<0 )
     {
         // PS-DTFE partitions in Lagrangian space (Eulerian partitioning fails because Lagrangian cells

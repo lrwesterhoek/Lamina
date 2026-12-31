@@ -152,12 +152,15 @@ def t_ps_pancake():
 def t_standard_identities():
     need()
     snap = snapshot("pancake")
-    run("st", snap, "stp", 32)
-    run("st", snap, "str3d", 32, env={"LAMINA_TEST_EXACT_R3D": "1"})
+    whole = {"LAMINA_STD_SWEEP": "0"}                                      # (one partition, not the sweep)
+    run("st", snap, "stp", 32, env=whole)
+    run("st", snap, "str3d", 32, env={**whole, "LAMINA_TEST_EXACT_R3D": "1"})
     run("st", snap, "stsplit", 32, extra=("--partition", "2", "2", "2"))
+    run("st", snap, "stsweep", 32)
     for sfx, c in (("a_momentum", 3), ("a_denGrad", 3), ("a_den", 1), ("a_vel", 3)):
         assert same("stp", "str3d", sfx, 32, c), ("r3d", sfx)
         assert same("stp", "stsplit", sfx, 32, c), ("split", sfx)
+        assert rel(grid("stsweep", sfx, 32, c), grid("stp", sfx, 32, c)) < 1e-5, ("sweep", sfx)
     for b in BINS:
         run(b, snap, f"{b}plain", 32, fields=("density_a", "velocity_a"))
         run(b, snap, f"{b}with", 32)
@@ -325,7 +328,7 @@ check("additivity: 32^3 block averages are the 16^3 grids (momentum, density gra
 check("the bulk flow: + c moves the momentum by (rho/rho_bar) c, not the density or its gradient", t_bulk_flow)
 check("PS-DTFE: box mean momentum = particles' mean velocity; the unjittered pancake's gradient is along x and "
       "periodic", t_ps_pancake)
-check("standard DTFE: r3d's bytes, a 2x2x2 split's bytes; the other grids unchanged by the extras (both binaries)",
+check("standard DTFE: r3d's bytes, a 2x2x2 split's bytes, the sweep's grids to rounding; the others unchanged by the extras (both binaries)",
       t_standard_identities)
 check("each extra alone or beside the density only, one domain and split 2x2x2: the full run's grids", t_alone_and_split)
 check("lamina diskplan counts each extra once (the run's or the mean-field step's)", t_disk_plan)

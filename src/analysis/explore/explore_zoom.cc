@@ -485,7 +485,8 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         for (auto v : grid) cmd.push_back(std::to_string(v));
         if (periodic) cmd.push_back("--periodic");
         cmd.insert(cmd.end(), kw->options.begin(), kw->options.end());
-        if (std::none_of(kw->options.begin(), kw->options.end(), [](const std::string& v) { return v == "--padding" || v == "--padding-mpc"; }))
+        // (one sweep, of a periodic box in 3D, takes as many particles around the region as it needs)
+        if ((flat || !periodic) && std::none_of(kw->options.begin(), kw->options.end(), [](const std::string& v) { return v == "--padding" || v == "--padding-mpc"; }))
             cmd.insert(cmd.end(), {"--padding", "15"});
         cmd.push_back("--region-mpc");
         for (size_t a = 0; a < grid.size(); a++) {
@@ -498,6 +499,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         cmd.push_back("--exact");
         if (!ds.empty()) cmd.insert(cmd.end(), {"--scalar-dataset", ds});
         cmd.insert(cmd.end(), {"--run-mode", "balanced"});
+        plan.periodic = periodic;
     }
     for (char** e = environ; e && *e; e++) {
         const std::string s(*e);
@@ -639,7 +641,7 @@ std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ra
     std::string route;                                   // (the way it goes: zooms that go another way take other times)
     if (!plan.ps || plan.grid.size() == 2) {
         e.work.particles = n_part;
-        route = (plan.ps ? "ps " : "dtfe ") + std::to_string(plan.grid.size()) + "d";
+        route = (plan.ps ? "ps " : "dtfe ") + std::to_string(plan.grid.size()) + "d" + (!plan.ps && plan.periodic && plan.grid.size() == 3 ? ", one sweep" : "");
     } else if (!plan.elements.empty()) {
         // lattice cells: every particle onto its site, then the elements that reach the window cut; an element reaches
         // about 3 spacings beyond the window on each side

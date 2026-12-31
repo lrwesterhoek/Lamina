@@ -35,7 +35,7 @@ ROOT = TMP / "root"
 CACHE = TMP / "cache"
 os.environ["LAMINA_BIN_DIR"] = str(REPO)          # the Estimator's binaries: this tree's
 NUMBER = r"[-−]?\d+(?:,\d{3})*(?:\.\d+)?(?:e[-+]?\d+)?"
-words = AppGolden("py_lamina_explore_server_test", TMP, mask=[(r"\b[\d.]+ s\b", "<time>")])
+words = AppGolden("py_lamina_explore_server_test", TMP, mask=[(r"\b[\d.]+ s\b", "<time>"), (r"\b[\d,]+ vertices\b", "# vertices")])    # (a server's split, by its cores)
 answers = Answers("py_lamina_explore_server_test", TMP)
 
 
@@ -925,28 +925,28 @@ def t_keep_tessellation():
     p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env={**env, "LAMINA_KEEP_TESS_FREE": "1"})
     assert p.returncode == 0, p.stdout + p.stderr[-2000:]
     refused = p.stdout
-    assert not any(cache.glob("*.tess")), "the disk guard built it anyway"
+    assert not any(cache.glob("*.tess.flat")), "the disk guard built it anyway"
     p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env=env)
     assert p.returncode == 0, p.stdout + p.stderr[-2000:]
     kept = p.stdout
-    assert any(cache.glob("*.tess")), f"nothing in {cache}: {p.stdout}"
+    assert any(cache.glob("*.tess.flat")), f"nothing in {cache}: {p.stdout}"
     plan = server(req("ps_output", "plan", cache_dir=""))[0]
     assert plan["cache_dir"] == str(cache), plan
-    made = {p.name: p.stat().st_mtime_ns for p in cache.glob("*.tess")}
+    made = {p.name: p.stat().st_mtime_ns for p in cache.glob("*.tess.flat")}
     p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env=env)
-    assert p.returncode == 0 and made == {p.name: p.stat().st_mtime_ns for p in cache.glob("*.tess")}, p.stdout
+    assert p.returncode == 0 and made == {p.name: p.stat().st_mtime_ns for p in cache.glob("*.tess.flat")}, p.stdout
     words.say("a run keeps its tessellation: too little disk, kept, kept already, its line in the app",
               [re.sub(NUMBER + " (of|GB)", r"# \1", refused), *kept.splitlines(), *p.stdout.splitlines(), plan["text"]])
     p = subprocess.run([*keep, "--cache", str(TMP / "elsewhere tess")], capture_output=True, text=True, timeout=900, env=env)
     assert p.returncode == 0 and "kept already" in p.stdout and not (TMP / "elsewhere tess").exists(), p.stdout    # (not twice)
     away = cache.rename(TMP / "away tess")
     p = subprocess.run([*keep, "--cache", str(TMP / "elsewhere tess")], capture_output=True, text=True, timeout=900, env=env)
-    assert p.returncode == 0 and any((TMP / "elsewhere tess").glob("*.tess")) and not cache.exists(), p.stdout
+    assert p.returncode == 0 and any((TMP / "elsewhere tess").glob("*.tess.flat")) and not cache.exists(), p.stdout
     away.rename(cache)
     old = cache.rename(d / ".dtfe-tessellation-cache")                  # (an earlier version's folder stays in use)
     p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env=env)
     assert p.returncode == 0 and not cache.exists(), p.stdout
-    assert made == {p.name: p.stat().st_mtime_ns for p in old.glob("*.tess")}, p.stdout
+    assert made == {p.name: p.stat().st_mtime_ns for p in old.glob("*.tess.flat")}, p.stdout
     assert server(req("ps_output", "plan", cache_dir=""))[0]["cache_dir"] == str(old)
     cache.mkdir()                                                       # (also with a folder of the later name beside it)
     (cache / "globals_other.txt").write_text("end\n")
@@ -962,7 +962,7 @@ def t_keep_tessellation():
         shutil.rmtree(f, ignore_errors=True)
     other = d / "kept"                                                  # (the app's Tessellation folder)
     p = subprocess.run([*keep, "--cache", str(other)], capture_output=True, text=True, timeout=900, env=env)
-    assert p.returncode == 0 and any(other.glob("*.tess")) and not cache.exists(), p.stdout + p.stderr[-2000:]
+    assert p.returncode == 0 and any(other.glob("*.tess.flat")) and not cache.exists(), p.stdout + p.stderr[-2000:]
     shutil.rmtree(other)
     # the time that build took is said the next time one is to be built (here for a computer with little memory)
     built = [t for t in map(json.loads, (Path(os.environ["LAMINA_CACHE_DIR"]) / "run-times.jsonl").read_text().splitlines())

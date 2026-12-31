@@ -213,16 +213,13 @@ prec = "double" if REAL == np.float64 else "single"
 with Estimator(f"{tmp}/in_crw.hdf5", mpc_unit=1, per_stream=True, density_gradient=True, velocity_gradient=True,
                binary=os.path.abspath(binary), precision=prec, options=["--ps-vertex-mass"]) as est:
     f = est(P)
-    ok = (np.array_equal(f.density, pts("d_both_grid", "den"))
-          and np.array_equal(f.velocity.ravel(), pts("d_both_grid", "vel"))
-          and np.array_equal(f.dispersion.ravel(), pts("d_both_grid", "velDisp"))
-          and np.array_equal(f.velocity_gradient.ravel(), pts("d_both_grid", "velGrad"))
-          and np.array_equal(f.density_gradient.ravel(), pts("d_both_grid", "denGrad"))
-          and np.array_equal(np.column_stack([f.stream_density, f.stream_velocity]).ravel(),
-                             pts("d_both_grid", "stream_records")))
+    ok = np.array_equal(f.streams, pts("d_both_grid", "streams", np.int32)) and all(
+        np.abs(a.ravel() - b).max() <= tol * np.abs(b).max() for a, b in ((f.density, pts("d_both_grid", "den")), (f.velocity, pts("d_both_grid", "vel")),
+            (f.dispersion, pts("d_both_grid", "velDisp")), (f.velocity_gradient, pts("d_both_grid", "velGrad")), (f.density_gradient, pts("d_both_grid", "denGrad")),
+            (np.column_stack([f.stream_density, f.stream_velocity]), pts("d_both_grid", "stream_records"))))
     g2 = est(P[::397])          # a small request: the server's cell index, the same vertex ratios
     ok2 = np.array_equal(g2.density, f.density[::397]) and np.array_equal(g2.velocity, f.velocity[::397])
-check("F1", ok and ok2, "--serve with --ps-vertex-mass: bit-identical to --sample-points with --ps-vertex-mass "
+check("F1", ok and ok2, "--serve with --ps-vertex-mass, which splits the box: --sample-points with --ps-vertex-mass to E1's rounding "
       "(full walk and a small request)")
 
 print("-" * 60)

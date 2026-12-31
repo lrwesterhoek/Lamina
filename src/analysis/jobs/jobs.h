@@ -209,13 +209,14 @@ inline constexpr int64_t kStackMaxSlicesPerRun = 128;
 int64_t stack_cell_bytes(const std::vector<std::string>& fields);       // the program's peak memory per window cell
 int64_t stack_slices_per_run(const std::vector<std::string>& fields, int64_t nu, int64_t nv, double budget_gb);
 // The memory the sweep that makes a whole stack in one run may take: the budget (GB; 0: none set), else this share of the
-// memory (the program is also given at most kSweepAvailableShare of what is free when it starts); and whether the least it
-// needs fits there: its particles, and 32 planes of the slices' pixels (src/dtfe/ps_stack_run.cc)
+// memory (the program is also given at most kSweepAvailableShare of what is free when it starts); its bytes for a pixel of each
+// plane at hand; and whether the least it needs fits there: the slices' rows in 64 sweeps, 96 planes each, beside the
+// tessellations at work, the particles on the disk where they do not fit (src/dtfe/ps_stack_run.cc)
 inline constexpr double kSweepMemoryShare = 0.7, kSweepAvailableShare = 0.85;
-inline constexpr double kSweepParticleBytes = 76;    // PS-DTFE's particle and its place in the bins
+int64_t stack_sweep_cell_bytes(const std::vector<std::string>& fields);
 double stack_window_room(double budget_gb);    // ... and the memory a run of a few slices may take
 double stack_sweep_room(double budget_gb);
-bool stack_sweep_fits(double particles, double pixels, double budget_gb);
+bool stack_sweep_fits(const std::vector<std::string>& fields, double particles, double pixels, double budget_gb);
 std::string num(double v);
 std::string snaps_text(const std::vector<int64_t>& snaps);
 std::string g_text(double v);                     // f'{v:g}'

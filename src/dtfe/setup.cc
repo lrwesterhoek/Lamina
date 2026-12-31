@@ -116,8 +116,10 @@ static bool psPartitionsPlan(User_options const &userOptions, size_t const N, PS
 }
 
 #if NO_DIM==3
-static bool psGridSweepTakes(User_options &u, size_t const N, std::string &why);
+static bool psGridSweepTakes(User_options &u, std::string &why);
 static bool psGridSweepFits(User_options const &userOptions, size_t const N, std::vector<Particle_data> const *const sample, double &need);   // (dtfe/ps_grid_sweep.cc)
+static bool psPassFits(User_options &o, size_t const N, std::vector<Particle_data> const *const sample, double &need);
+static bool psStackPlan(User_options const &userOptions, size_t const N, std::vector<Particle_data> const *const sample, PSMemoryPlan &plan);     // (dtfe/ps_stack_run.cc)
 #endif
 
 // (ps_particle_store.h) ... and of the way it will go: in one sweep of the box where that takes the run and fits
@@ -125,6 +127,17 @@ bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPla
 {
 #if NO_DIM==3
     double need = 0.;
+    if ( not userOptions.psStackFile.empty() ) return psStackPlan( userOptions, N, sample, plan );
+    if ( userOptions.psPointValues )                          // (one sweep, in whatever it takes)
+    {
+        std::string why;
+        User_options o = userOptions;
+        plan = PSMemoryPlan();
+        plan.budget = autoTuneBudget( autoTunePhysicalRAM(), why );
+        plan.partitions = 8;                                  // (many, one after another)
+        psPassFits( o, N, sample, plan.predicted );
+        return plan.predicted > 0.;
+    }
     bool const named = userOptions.psParticleStoreMode != "auto" and userOptions.psParticleStoreMode != "off";
     if ( not named and psGridSweepFits( userOptions, N, sample, need ) )
     {
@@ -140,7 +153,7 @@ bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPla
 #if NO_DIM==3
     std::string why;
     User_options o = userOptions;
-    if ( named and ( psPlainAtCentres( o, why ) or psGridSweepTakes( o, N, why ) ) ) plan.partitions = std::max( plan.partitions, 8 );     // (it takes them from the store)
+    if ( named and ( psPlainAtCentres( o, why ) or psGridSweepTakes( o, why ) ) ) plan.partitions = std::max( plan.partitions, 8 );     // (it takes them from the store)
 #endif
     return known;
 }
@@ -163,6 +176,43 @@ static bool drawParticles(vector<Particle_data> *allParticles, User_options &use
     return true;
 }
 
+// The density that the run divides by: the box's mean, where the user gave none
+static void setMeanDensity(User_options &userOptions, ParticleFacts const &facts)
+{
+    if ( not ( userOptions.averageDensity < Real(0.) ) ) return;
+    userOptions.averageDensity = averageDensity( facts.totalMass, userOptions );
+    userOptions.psAverageDensityFromParticles = true;
+    double volume = 1.;   // the same mean in double (User_options::rhoBar)
+    for (int d = 0; d < NO_DIM; ++d)
+        volume *= double( userOptions.boxCoordinates.coords[2*d+1] ) - double( userOptions.boxCoordinates.coords[2*d] );
+    userOptions.averageDensityExact = volume > 0. && facts.totalMass > 0. ? facts.totalMass / volume : -1.;
+}
+
+// --scratch-dir: the out-of-core allocator, BEFORE any full-grid allocation and before auto-tune (which excludes the disk-backed
+// grid term from its RAM model when armed). The path itself was validated at option parsing; the arming can still fail in the
+// library build, whose scratch_alloc STUB never hijacks the host program's allocator.
+static void armScratch(User_options &userOptions)
+{
+    if ( userOptions.scratchDir.empty() ) return;
+    double const thresholdBytes = userOptions.scratchThresholdBytes();
+    double const thresholdGB = thresholdBytes / 1.e9;
+    if ( ScratchAlloc::scratchArm( userOptions.scratchDir.c_str(), size_t( thresholdBytes ) ) )
+    {
+        MESSAGE::Message message( userOptions.verboseLevel );
+        message << MESSAGE::cBold() << "SCRATCH:" << MESSAGE::cReset() << " allocations >= "
+                << thresholdGB << " GB (the full-grid accumulators) are backed by mmap'ed files in '"
+                << userOptions.scratchDir << "' -- unlinked at creation, so they free themselves on any exit.\n"
+                << MESSAGE::Flush;
+    }
+    else
+    {
+        MESSAGE::Warning warning( userOptions.verboseLevel );
+        warning << "'--scratch-dir' has no effect in the library build (libDTFE must not replace the host "
+                << "program's global allocator); the full grids stay in RAM.\n" << MESSAGE::EndWarning;
+        userOptions.scratchDir.clear();   // keep auto-tune's RAM model honest
+    }
+}
+
 // Common DTFE setup: optional random/subsampled particles, consistency checks, velocity-derivative
 // selection, and region/partition extraction. Mutates userOptions (averageDensity, region).
 DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
@@ -182,44 +232,13 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 #else
     ParticleFacts const facts = ParticleFacts::of( *allParticles, dtfeOmpMax() );   // (every pass over the whole list, in one)
 #endif
-    if ( userOptions.averageDensity<0. )
-    {
-        userOptions.averageDensity = averageDensity( facts.totalMass, userOptions );
-        userOptions.psAverageDensityFromParticles = true;
-        double volume = 1.;   // the same mean in double (User_options::rhoBar)
-        for (int d = 0; d < NO_DIM; ++d)
-            volume *= double( userOptions.boxCoordinates.coords[2*d+1] ) - double( userOptions.boxCoordinates.coords[2*d] );
-        userOptions.averageDensityExact = volume > 0. && facts.totalMass > 0. ? facts.totalMass / volume : -1.;
-    }
+    setMeanDensity( userOptions, facts );
 #ifndef PHASE_SPACE
     runUnitsSetup( userOptions, facts );
 #endif
 
-    // --scratch-dir: arm the out-of-core allocator BEFORE any full-grid allocation and before
-    // auto-tune (which excludes the disk-backed grid term from its RAM model when armed). The
-    // path itself was validated at option parsing; the arming can still fail in the library
-    // build, whose scratch_alloc STUB never hijacks the host program's allocator.
     // (not for a sweep of the box whose grids go straight into the output files, nor for its plan: the particles are still to be read)
-    if ( not userOptions.scratchDir.empty() and not ( userOptions.psGridSweep and ( userOptions.tunePlanOnly or outputPlanesWanted( userOptions ) ) ) )
-    {
-        double const thresholdBytes = userOptions.scratchThresholdBytes();
-        double const thresholdGB = thresholdBytes / 1.e9;
-        if ( ScratchAlloc::scratchArm( userOptions.scratchDir.c_str(), size_t( thresholdBytes ) ) )
-        {
-            MESSAGE::Message message( userOptions.verboseLevel );
-            message << MESSAGE::cBold() << "SCRATCH:" << MESSAGE::cReset() << " allocations >= "
-                    << thresholdGB << " GB (the full-grid accumulators) are backed by mmap'ed files in '"
-                    << userOptions.scratchDir << "' -- unlinked at creation, so they free themselves on any exit.\n"
-                    << MESSAGE::Flush;
-        }
-        else
-        {
-            MESSAGE::Warning warning( userOptions.verboseLevel );
-            warning << "'--scratch-dir' has no effect in the library build (libDTFE must not replace the host "
-                    << "program's global allocator); the full grids stay in RAM.\n" << MESSAGE::EndWarning;
-            userOptions.scratchDir.clear();   // keep auto-tune's RAM model honest
-        }
-    }
+    if ( not ( userOptions.psGridSweep and ( userOptions.tunePlanOnly or outputPlanesWanted( userOptions ) ) ) ) armScratch( userOptions );
 
     // --grid-window: the auto-tuner sizes the grids by the cells actually allocated -- the window's --
     // so its cell range must be known first (the header's box is final here; DTFE() computes it again,
@@ -262,7 +281,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     User_options tuneOptions;                // the options the tuner plans a region run with
     size_t nTune = nParticles;
 #ifndef PHASE_SPACE
-    if ( userOptions.regionOn )
+    if ( userOptions.regionOn and not userOptions.stdSweep )
     {
         tuneOptions = userOptions;
         tuneOptions.region.validSubBox( tuneOptions.boxCoordinates, tuneOptions.periodic );
@@ -437,8 +456,10 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         : 0u;
 #endif
 
-    // restrict the data to the user-defined region (plus padding) and treat it as a standalone non-periodic box
-    if ( userOptions.regionOn )
+    // restrict the data to the user-defined region (plus padding) and treat it as a standalone non-periodic box. (A sweep takes the
+    // particles around it from the whole box)
+    if ( userOptions.regionOn and userOptions.stdSweep ) state.options.region.validSubBox( state.options.boxCoordinates, state.options.periodic );
+    else if ( userOptions.regionOn )
     {
         state.options.region.validSubBox( state.options.boxCoordinates, state.options.periodic );
         state.options.paddedBox = state.options.region;

@@ -48,10 +48,10 @@ struct ServerCost {
     int64_t particles = 0;
     double single_gb = 0, budget_gb = 0, cache_gb = 0, flat_gb = 0;
     bool split = false;
-    // on disk: the one file of a tessellation kept whole, or a split's partitions: their .tess files, with (flat) the
-    // compact copies, which may be all there is (alone)
+    // on disk: the compact copies where these are all there is (alone); else the one file of a tessellation kept whole, or a
+    // split's partitions: their .tess files, with (flat) the compact copies
     double disk_bytes(bool flat, bool alone) const {
-        return (flat && split ? (alone ? 0 : cache_gb) + flat_gb : cache_gb) * gb::kDisk;
+        return (flat && alone ? flat_gb : flat && split ? cache_gb + flat_gb : cache_gb) * gb::kDisk;
     }
 };
 std::optional<ServerCost> server_cost(const std::string& snapshot, bool phase_space = true, double ram_bytes = 0);

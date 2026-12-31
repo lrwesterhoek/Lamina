@@ -19,6 +19,7 @@ Usage: tests/ps_sweep_points_test.py [--no-build]"""
 
 import argparse
 import glob
+import hashlib
 import os
 import re
 import shutil
@@ -94,11 +95,12 @@ def apart(a, b, unit):
 
 
 def copies(folder):
-    """The copies in a folder by their names (bytes), and its other files: the record of the whole box, for a zoom."""
+    """The copies in a folder by their names (a digest of the bytes: a run counts the memory of the test that starts it as its own), and
+    its other files: the record of the whole box, for a zoom."""
     found, others = {}, {}
     for name in os.listdir(folder):
         with open(os.path.join(folder, name), "rb") as f:
-            (found if name.endswith(".flat") else others)[name] = f.read()
+            (found if name.endswith(".flat") else others)[name] = hashlib.sha256(f.read()).digest()
     return found, others
 
 
@@ -121,18 +123,22 @@ def random_waves(name, far, n=64):
     return path
 
 
-def cut_out(snap, middle, half):
-    """The snapshot without the particles whose initial positions lie in a cube: a hole there wider than any padding."""
-    path = snap.replace(".hdf5", "_hole.hdf5")
+def denser(snap, low, side, n):
+    """The snapshot with n more particles that start in a cube, moved as the nearest of those before: the partition there has more points than any other"""
+    path = snap.replace(".hdf5", "_denser.hdf5")
     shutil.copy(snap, path)
     with h5py.File(path, "a") as f:
-        keep = (np.abs(f["PartType1/InitialCoordinates"][:] - middle) > half).any(1)
-        for key in list(f["PartType1"]):
-            value = f["PartType1/" + key][:][keep]
-            del f["PartType1/" + key]
-            f["PartType1/" + key] = value
+        g = f["PartType1"]
+        q = g["InitialCoordinates"][:]
+        more = np.random.default_rng(3).uniform(low, np.add(low, side), (n, 3))
+        near = np.array([np.argmin(((q - a) ** 2).sum(1)) for a in more])
+        new = {"InitialCoordinates": more, "Coordinates": (g["Coordinates"][:][near] + more - q[near]) % BOX, "ParticleIDs": np.arange(len(q) + 1, len(q) + n + 1)}
+        for key in list(g):
+            value = g[key][:]
+            del g[key]
+            g[key] = np.concatenate([value, new.get(key, value[near]).astype(value.dtype)])
         for key in ("NumPart_ThisFile", "NumPart_Total"):
-            f["Header"].attrs[key] = np.array([0, keep.sum(), 0, 0, 0, 0])
+            f["Header"].attrs[key] = np.array([0, len(q) + n, 0, 0, 0, 0])
     return path
 
 
@@ -215,13 +221,14 @@ def main():
         check(f"P3 points {name}: those of the whole box", SWEEP in said and split(files)[0] == split(whole)[0] and len(split(files)[0]) > 8)
 
     print("\n>> P4: given up at the end")
-    hole = cut_out(waves, [94., 50., 50.], 6.5 * BOX / 40)
+    late = denser(waves, (84., 52., 52.), 6., 800)
+    most = dict(LAMINA_TEST_PARTITION_POINTS=2300)
     for more in ((), ("--grid-window", 30, 60, 30, 60, 30, 60)):
         options = ("--grid", 32, *GRIDS, "--sample-points", os.path.join(TMP, "scattered.bin"), *MORE, *more)
-        files, said = program(hole, "p4", *options, LAMINA_STACK_PARTITIONS=6, OMP_NUM_THREADS=1)
-        other, _ = program(hole, "p4b", *options, "--partition", 1, 1, 1, sweep=0)   # (in 2^3 partitions, as many threads take them, points beside the hole lose a stream)
-        check(f"P4 a hole in the initial positions{', in a window' if more else ''}: the points of a run in partitions",
-              "not in one sweep of the box (a tetrahedron whose circumsphere" in said and split(files)[0] == split(other)[0] and len(split(files)[0]) > 8)
+        files, said = program(late, "p4", *options, LAMINA_STACK_PARTITIONS=6, OMP_NUM_THREADS=1, **most)
+        other, _ = program(late, "p4b", *options, sweep=0, OMP_NUM_THREADS=1, **most)
+        check(f"P4 a partition with too many points{', in a window' if more else ''}: the points of a run in partitions",
+              "not in one sweep of the box (more than 0 million points in one partition)" in said and split(files)[0] == split(other)[0] and len(split(files)[0]) > 8)
 
     print("\n>> P5: compact copies")
     box = snapshot("box", "--n", 64, "--crossed-waves", "--amplitude-factor", 2., "--jitter-frac", 0.1)
@@ -242,7 +249,7 @@ def main():
     check("P5 ... nor one in partitions, which takes this cut", "0 written, 8 there already" in other and stamps(ours) == before)
     hurt = os.path.join(theirs, sorted(made)[2])
     with open(hurt, "r+b") as f:
-        f.truncate(len(made[sorted(made)[2]]) - 1000)
+        f.truncate(os.path.getsize(hurt) - 1000)
     _, said = program(box, "p5", *options, "--tessellation-cache", theirs, "--flat-mesh")
     check("P5 a copy that is cut short is written again, the others stay", SWEEP in said and "1 written, 7 there already" in said and copies(theirs) == (made, rest))
     fourth = folder("fourth")
@@ -261,9 +268,8 @@ def main():
     _, said = program(box, "p5", *options, "--interlace", "--tessellation-cache", laced, "--flat-mesh")
     check("P5 --interlace: those of its first grid", said.count(SWEEP) == 2 and copies(laced) == (made, rest))
     small = folder("small")
-    _, said = program(waves, "p5", "--grid", 32, *GRIDS, "--tessellation-cache", small, "--flat-mesh", OMP_NUM_THREADS=2)   # (with 5 and more the memory plan splits such a box, and keeps the parts)
-    check("P5 fewer than 250,000 particles: none, which the short log says once", "in partitions" not in said.replace("keeps partitions", "") and copies(small) == ({}, {})
-          and said.count("as those of fewer than 250,000 particles are: its tessellation is not kept") == 1 and "Explore makes it when it needs it" in said)
+    _, said = program(waves, "p5", "--grid", 32, *GRIDS, "--tessellation-cache", small, "--flat-mesh")
+    check("P5 a box of 64,000 particles: its copies too", SWEEP in said and "compact copies: 8 written, 0 there already" in said and len(copies(small)[0]) == 8)
     both = folder("both")
     file = os.path.join(TMP, "scattered.bin")
     files, said = program(box, "p5", *options, "--sample-points", file, *MORE, "--tessellation-cache", both, "--flat-mesh")
@@ -302,12 +308,17 @@ def main():
           and all(np.array_equal(v, vars(other)[k], equal_nan=True) for k, v in vars(mine).items() if isinstance(v, np.ndarray)))
 
     print("\n>> P8: given up, and no room")
-    hole = cut_out(box, [94., 50., 50.], 6.5 * BOX / 64)
+    late = denser(box, (77., 52., 52.), 8., 15000)
+    most = dict(LAMINA_TEST_PARTITION_POINTS=14000)
     lost, want = folder("lost"), folder("want")
-    files, said = program(hole, "p8", *options, "--tessellation-cache", lost, "--flat-mesh", LAMINA_STACK_PARTITIONS=4, OMP_NUM_THREADS=2)
-    other, _ = program(hole, "p8b", *options, "--tessellation-cache", want, "--flat-mesh", "--partition", 4, 4, 4)
-    check("P8 a sweep that gives up: its cut in partitions, the same files", "not in one sweep of the box (a tetrahedron whose circumsphere" in said and "compact copies: 64 written" in said
-          and files == other and copies(lost) == copies(want) and len(copies(lost)[0]) == 64, f"{len(copies(lost)[0])} files")
+    files, said = program(late, "p8", *options, "--tessellation-cache", lost, "--flat-mesh", LAMINA_STACK_PARTITIONS=4, OMP_NUM_THREADS=2, **most)
+    cut = round(len(copies(lost)[0]) ** (1 / 3))
+    other, _ = program(late, "p8b", *options, "--tessellation-cache", want, "--flat-mesh", "--partition", cut, cut, cut, OMP_NUM_THREADS=2, **most)
+    # (the sweep takes thinner surroundings for a partition beside the crowd: right too, but another file)
+    mine, theirs = copies(lost), copies(want)
+    others = sum(mine[0][k] != theirs[0].get(k) for k in mine[0])
+    check("P8 a sweep that gives up: its cut in partitions, the same files", "not in one sweep of the box (more than 0 million points in one partition)" in said and f"compact copies: {cut ** 3} written" in said
+          and files == other and mine[0].keys() == theirs[0].keys() and mine[1] == theirs[1] and others <= 2 and cut > 1, f"{len(mine[0])} files, {others} with other surroundings")
     none = folder("none")
     files, said = program(box, "p8", *options, "--tessellation-cache", none, "--flat-mesh", LAMINA_TEST_CACHE_FREE="1e6")
     check("P8 no room on the disk: complete grids, no copy, and a warning", SWEEP in said and files == again and copies(none) == ({}, rest) and "8 of the 8 partitions were not kept: one needs" in said)

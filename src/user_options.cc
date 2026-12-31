@@ -298,7 +298,7 @@ void User_options::addOptions(po::options_description &allOptions,
             ("ps-cell-streams", po::value<int>(&(this->psCellStreams))->default_value(0), "write the streams of each cell, at most this many, the heaviest first and the last holding the "
                     "rest (3D, '--exact', with 'velocity_a'; default 0: none). '.a_stream_n' has their number (uint32 "
                     "per cell), '.a_stream_rec' each one's rho/rho_bar, the volume fraction it covers and its mean vx "
-                    "vy vz (float32). Made on the CPU and held in memory: use '--grid-window' or a modest grid.")
+                    "vy vz (float32). A run in partitions or on lattice cells holds them all: use '--grid-window' or a modest grid there.")
             ("ps-vertex-mass", po::bool_switch(&(this->psVertexMass)), "the tetrahedra take their mass from their particles, mass / (tetrahedra at the particle) from "
                     "each of the four, instead of the mean density times their initial volume. For initial positions "
                     "that are perturbed already, such as TNG's at z = 127. The total mass is exact. Without "
@@ -371,7 +371,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     " (the grid methods, or '--ps-vertex-mass' in a periodic box)"
 #endif
                     ".")
-            ("scalars-extensive", "the scalar fields are extensive quantities (only '--tsc' and '--sph' look at it).")
+            ("scalars-extensive", "with '--ngp', '--cic', '--tsc', '--pcs' or '--sph': the scalars are amounts that the particles hold; the grid has their sum per Mpc^3.")
 #ifndef PHASE_SPACE
             ("approx-phase-space-density", "the approximate phase-space density rho * g in the scalar field, with g the DTFE density in "
                     "velocity space.")
@@ -462,7 +462,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     "grids is another; not for '--interlace'. LAMINA_CHECKPOINT=0 writes no checkpoints.")
 #endif
             ("partition-index", po::value<int>(&(this->partNo)), "compute only this partition, counted from 0, to spread the partitions over several computers.")
-            ("tessellation-cache", po::value<std::string>(&(this->tessellationCacheDir)), "keep the tessellation in this folder, on a local disk, and load it in a later run with the same "
+            ("tessellation-cache", po::value<std::string>(&(this->tessellationCacheDir)), "keep the tessellation in this folder, on a local disk, for a later server, zoom or run with the same "
                     "particles, box, padding and split, whatever its grid, fields and points. '--verbose' names what "
                     "differed when a kept one was not used.")
             ;
@@ -601,9 +601,9 @@ void User_options::addOptions(po::options_description &allOptions,
             ("point-values", po::bool_switch(&(this->psPointValues)), "stop where the values at the cell centres (the fields without '_a') cannot be made in one sweep of the box, "
                     "instead of taking one sample a cell of the deposit. 3D, '--periodic'.")
             ("ps-stack", po::value<std::string>(&(this->psStackFile)), "write planes of the '--grid' grid into the files that this file names, in one sweep of the box, "
-                    "for 'lamina stack --method exact'. 3D, periodic, '--exact', 'density_a' alone, with or without "
-                    "'--ps-caustics'. Exit status 4: not possible with these options or this memory; nothing was "
-                    "written.")
+                    "for 'lamina stack --method exact'. 3D, periodic, '--exact', 'density_a', with 'velocity_a', 'dispersion_a', "
+                    "'divergence_a' and '--ps-caustics' as the file asks. Exit status 4: not possible with these "
+                    "options or this memory.")
             ("ps-no-stream-average", po::bool_switch(&(this->psNoStreamAverage)), "with '--face-gradient': leave out the average of the streams' own gradients ('.a_velDivStreams', "
                     "'.a_vel*Streams'), to save memory and time. In a non-periodic box the gradient at the edge is "
                     "then 0.")
@@ -617,8 +617,8 @@ void User_options::addOptions(po::options_description &allOptions,
             ("sequential-triangulation", po::bool_switch(&(this->sequentialTriangulation)), "build every tessellation on one core, the same to the bit each run.")
             ("serve-progress", po::bool_switch(&(this->psServeProgress)), "with '--serve': a line on stderr for every partition built, loaded or visited and for the end of "
                     "every request.")
-            ("flat-mesh", po::bool_switch(&(this->psServeFlat)), "with '--tessellation-cache': keep the partitions as compact copies ('.flat'), which need no loading. A grid "
-                    "run in partitions writes them as it goes; '--serve --partition' answers from them.")
+            ("flat-mesh", po::bool_switch(&(this->psServeFlat)), "with '--tessellation-cache': keep the partitions as compact copies ('.flat'), which need no loading. The sweep "
+                    "of a grid and a server do so by themselves unless the folder has CGAL's tessellation.")
             ("serve-resident", po::value<int>(&(this->serveResident))->default_value(0), "with '--serve --partition --tessellation-cache': the most partitions held in memory; the others "
                     "are loaded when a request needs them. Default 0: as many as the memory budget holds.")
             ("no-padding-test", "do not test with dummy particles at the edge whether the padding is wide enough.")
@@ -1478,7 +1478,7 @@ void User_options::readRegionOptions(po::variables_map &vm)
         }
         if ( temp!=2*NO_DIM ) throwError( "You have to insert ", 2*NO_DIM, " values for the '--region' or '--region-mpc' option (e.g. '--region 0.4 0.6 0.3 0.7 0.45 0.55')." );
         for (int i=0; i<NO_DIM; ++i)
-            if( region[2*i+1]<region[2*i]) throwError( "The right coordinate of the region of interest along axis ", i+1, " (1=x, 2=y, 3=z) must be larger than the left coordinate. This is not the case in the arguments supplied to '--region' option." );
+            if( region[2*i+1]<=region[2*i]) throwError( "The right coordinate of the region of interest along axis ", i+1, " (1=x, 2=y, 3=z) must be larger than the left coordinate. This is not the case in the arguments supplied to '--region' option." );
     }
 }
 
@@ -1668,6 +1668,17 @@ std::string User_options::gridMethodOption() const
 }
 
 
+bool User_options::massScheme() const
+{
+#if NO_DIM==3
+    return ( this->NGP or this->CIC or this->TSC or this->PCS ) and this->psSamplePointsFile.empty() and not this->userDefinedSampling and not this->redshiftConeOn
+           and not this->psServe and this->partNo < 0 and not this->partitionGiven and not this->psResume;
+#else
+    return false;
+#endif
+}
+
+
 // The sweep makes the exact averages of the density, the velocity and its face gradient, or of a scalar, over the whole periodic
 // box, and their values at the cell centres: nothing asked for may need the partitions or CGAL's tessellation. LAMINA_STD_SWEEP=0: never.
 std::string User_options::sweepRefuses() const
@@ -1686,7 +1697,6 @@ std::string User_options::sweepRefuses() const
     if ( a.selected() and ( this->method != 1 or not this->exactAverage ) )
         return "the averages are sampled" + ( this->averageModeSource.empty() ? "" : ": " + this->averageModeSource );
     if ( not this->periodic ) return "the box is not periodic";
-    if ( this->regionOn ) return "'--region' cuts a part out of the box";
     if ( this->partNo >= 0 ) return "'--partition-index' computes one partition";
     if ( this->partitionGiven ) return "'--partition' splits the box";
     if ( this->psResume ) return "'--resume' continues a run in partitions";
@@ -2500,10 +2510,16 @@ void User_options::applyMethodFieldRules()
             warning << "The NGP, CIC, TSC, PCS or SPH grid interpolation methods do not have implemented a method for computing the velocity gradient. The velocity gradient will not be computed!" << MESSAGE::EndWarning;
             this->aField.scalar_gradient = false;
         }
-        if ( (this->NGP or this->CIC or this->TSC or this->PCS) and this->aField.scalar )
+        if ( this->aField.velocity_dispersion or this->aField.velocity_std )
         {
             MESSAGE::Warning warning( verboseLevel );
-            warning << "The CIC and TSC grid interpolation method does not have implemented a method for computing the scalar fields on the grid. The scalar field cannot be computed!" << MESSAGE::EndWarning;
+            warning << "'" << this->gridMethodOption() << "' makes no velocity dispersion: it will not be computed!" << MESSAGE::EndWarning;
+            this->aField.velocity_dispersion = this->aField.velocity_std = false;
+        }
+        if ( not this->SPH and not this->massScheme() and this->aField.scalar )
+        {
+            MESSAGE::Warning warning( verboseLevel );
+            warning << "'" << this->gridMethodOption() << "' makes no scalar field where the grid is split or made of points: leave '--partition', '--sample-points' and '--resume' out." << MESSAGE::EndWarning;
             this->aField.scalar = false;
         }
     }
@@ -2884,8 +2900,13 @@ void User_options::updateEntries(size_t const noTotalParticles,
             throwError( "The NGP, CIC, TSC, PCS and SPH grid interpolation methods do not have implemented a method for computing the velocity gradient. The velocity gradient cannot be computed!");
         if ( aField.scalar_gradient )
             throwError( "The NGP, CIC, TSC, PCS and SPH grid interpolation methods do not have implemented a method for computing the scalar fields gradients. The scalar gradient cannot be computed!");
-        if ( (CIC or TSC or PCS) and aField.scalar )
-            throwError( "The NGP, CIC, TSC and PCS grid interpolation methods do not have implemented a method for computing the scalar fields on the grid. The scalar field cannot be computed!");
+#ifdef PHASE_SPACE
+        if ( not SPH and ( partitionGiven or psResume ) )
+            throwError( "'", gridMethodOption(), "' goes through the whole list of particles: leave '--partition' and '--resume' out. (PS-DTFE's partitions overlap, and the grid would hold "
+                        "the particles that two of them share twice.)" );
+#endif
+        if ( not SPH and not massScheme() and aField.scalar )
+            throwError( "'", gridMethodOption(), "' makes no scalar field where the grid is split or made of points: leave '--partition', '--sample-points' and '--resume' out." );
     }
 }
 

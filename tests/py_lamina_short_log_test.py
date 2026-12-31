@@ -16,6 +16,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import h5py
+import numpy as np
+
 from _harness import REPO, Skip, check, setup, summary
 from _monofonic import stand_in
 
@@ -191,9 +194,15 @@ def not_as_asked():
     """The sweep, the particle store, the initial positions and the checkpoint: what the run did, not what was asked."""
     snapshot()
     run(LAMINA, "demo-snapshot", "--out", "small.hdf5", "--n", 16)
+    with h5py.File(TMP / "small.hdf5", "a") as f:
+        masses = np.ones(len(f["PartType1/ParticleIDs"]), "<f4")
+        masses[77] = 0
+        f["PartType1"].pop("Masses", None)
+        f["PartType1/Masses"] = masses
+        f["Header"].attrs["MassTable"] = np.zeros(6)
     args = ("--periodic", "--mpc-unit", 1, "--grid", 16, "--field", "density_a")
     said = run(REPO / "DTFE", "small.hdf5", "o1", *args)
-    assert "does not take this run (too few particles)" in said and "in one sweep" not in said and said.count("   memory ") == 1, said
+    assert "does not take this run (particle 77 (counted from 0, as they are read) has the mass 0" in said and "in one sweep" not in said and said.count("   memory ") == 1, said
     assert re.search(r"^   partitions +: 1$", said, re.M) and "engine            : CGAL Delaunay" in said, said
     said = run(REPO / "DTFE", "demo.hdf5", "o2", *args)
     assert re.search(r"^   partitions +: the whole box in one sweep$", said, re.M) and "does not take" not in said, said

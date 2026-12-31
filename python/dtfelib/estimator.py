@@ -127,8 +127,9 @@ class Estimator:
     partition          int or (nx, ny, nz): serve a COMPOSITE of partition tessellations ('--partition') for
                        boxes too large for one; with tessellation_cache at most 'resident' ('--serve-resident')
                        are held in memory. Answers are bit-identical to an unpartitioned server.
-    flat_mesh          PS-DTFE composite with tessellation_cache: answer every partition from its flat mesh beside
-                       the cache ('--flat-mesh'; written on first use), so no partition is reloaded between requests.
+    flat_mesh          PS-DTFE with tessellation_cache: answer every partition from its compact copy there
+                       ('--flat-mesh'; written on first use), so none is reloaded between requests. The server of a
+                       periodic 3D box does so by itself, unless the folder has CGAL's tessellation of the snapshot.
     max_concurrent     partitions triangulated at once while the composite starts ('--max-concurrent').
     run_mode           '--run-mode': 'gentle', 'balanced' or 'performance'; None keeps the binary's default.
     peculiar           convert velocities to peculiar km/s with the snapshot's scale factor (FieldSet

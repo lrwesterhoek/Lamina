@@ -11,6 +11,7 @@
 #include "../ps_particle_store.h"
 #include "../scratch_alloc.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -96,6 +97,9 @@ struct Axis
 } // namespace particlestore
 
 
+// (the snapshot is read by one thread at a time: HDF5 takes no more)
+static std::recursive_mutex snapshotTurn;
+
 struct PSParticleStore::Impl
 {
     // the snapshot, and what a copy of a particle holds of it (record(): the bytes, in this order)
@@ -126,11 +130,17 @@ struct PSParticleStore::Impl
     // the split
     int slabs[NO_DIM] = {}, total = 0;
     particlestore::Axis axis[NO_DIM];
+    // the partitions with a box of their own: which they are, and those that a cell of the initial positions' extent may lie in
+    std::vector<Own> own;
+    std::vector<char> isOwn;
+    static constexpr int NEAR = 32;
+    std::vector<std::vector<int>> nearOwn;     // (NEAR cells an axis; empty: there are no such partitions)
+    Real extent[2*NO_DIM] = {}, period[NO_DIM] = {};
     std::vector<double> copies;       // [partition] the particles it will hold, estimated
 
     // the loop: the partitions in loading order, of which [.., written) are or were on file; 'waiting' of them not loaded yet
     std::vector<int> order;
-    std::vector<size_t> place, again; // [partition] its place in 'order'; its second one
+    std::vector<std::vector<size_t>> places;   // [partition] its places in 'order'
     std::vector<int> slots;           // [partition] its copies' place in each block of the round on file
     size_t written = 0, waiting = 0;
     bool filling = false;
@@ -147,6 +157,7 @@ struct PSParticleStore::Impl
     size_t first = 0;                 // the first partition (in 'order') of the round on file
     int threads = 1, verbose = 0, round = 0;
     double most = 0.;                 // the largest velocity component (first round)
+    ParticleFault fault;              // ... and the first particle that cannot be used
 
     ~Impl() { closeAll(); }
     void closeAll()
@@ -171,7 +182,24 @@ struct PSParticleStore::Impl
                 for (uint64_t t = s; t; t &= t - 1) b.push_back( p * slabs[d] + __builtin_ctzll( t ) );
             a.swap( b );
         }
-        for (int const p : a) take( p );
+        for (int const p : a) if ( nearOwn.empty() or not isOwn[size_t(p)] ) take( p );
+        if ( nearOwn.empty() ) return;
+        size_t cell = 0;
+        for (int d = 0; d < NO_DIM; ++d)
+            cell = cell * size_t( NEAR ) + size_t( std::max( 0, std::min( NEAR - 1, int( ( double( q[d] ) - double( extent[2*d] ) ) / perNear( d ) ) ) ) );
+        for (int const k : nearOwn[cell]) if ( covers( own[size_t(k)].box, q, q ) ) take( own[size_t(k)].partition );
+    }
+    double perNear(int const d) const { return std::max( 1e-30, ( double( extent[2*d+1] ) - double( extent[2*d] ) ) / double( NEAR ) ); }
+    // whether a periodic image of a part of [lo, hi] lies in the box
+    bool covers(Box const &box, Real const *lo, Real const *hi) const
+    {
+        for (int d = 0; d < NO_DIM; ++d)
+        {
+            bool in = false;
+            for (int s = -1; s <= 1; ++s) in = in or ( double( hi[d] ) + s * double( period[d] ) >= double( box.coords[2*d] ) and double( lo[d] ) + s * double( period[d] ) <= double( box.coords[2*d+1] ) );
+            if ( not in ) return false;
+        }
+        return true;
     }
 
     SnapshotColumns columns() const
@@ -186,7 +214,12 @@ struct PSParticleStore::Impl
     }
     double bytesOf(int const pi) const { return copies[size_t( pi )] * double( record() ); }
     // the bytes that place i of the order adds to a round from place 'from' on: none for a partition that is there already
-    double bytesAt(size_t const i, size_t const from) const { size_t const p = place[size_t( order[i] )]; return p < i and p >= from ? 0. : bytesOf( order[i] ); }
+    double bytesAt(size_t const i, size_t const from) const
+    {
+        std::vector<size_t> const &p = places[size_t( order[i] )];     // (in rising order)
+        auto const it = std::lower_bound( p.begin(), p.end(), from );
+        return it != p.end() and *it < i ? 0. : bytesOf( order[i] );
+    }
     bool chooseFolder();
     bool fill();
     bool writeRound(size_t from, size_t to);
@@ -199,15 +232,15 @@ void PSParticleStore::close() { impl->closeAll(); }
 
 
 // why a run cannot use the store ("": it can)
-static std::string particleStoreRefusal(User_options const &u)
+std::string psParticleStoreRefusal(User_options const &u)
 {
     if ( not u.periodic ) return "the box is not periodic ('--periodic')";
     if ( u.inputFileType != 105 ) return "the input is no Gadget HDF5 snapshot";
     if ( u.psElements != "delaunay" or u.psLatticeIds ) return "a lattice run reads its particles onto their sites";
     if ( u.psServe ) return "a server keeps its tessellation";
-    if ( not u.psStackFile.empty() or u.psPointValues ) return "a sweep of the box needs them all at hand";
     if ( u.psAnnihilation ) return "a sweep for the annihilation signal needs them all at hand";
-    if ( u.interlace ) return "'--interlace' takes the particles twice";
+    if ( u.interlace or u.psNoCheckpoint ) return "'--interlace' takes the particles twice";      // (moved, the second time)
+    if ( u.massScheme() ) return "'" + u.gridMethodOption() + "' goes through the whole list of them, not from partition to partition";
     if ( u.regionOn or u.poisson != 0 or u.randomSample >= Real(0.) or u.redshiftConeOn )
         return "the particles are selected or changed after they are read";
     if ( not u.readParticleData[0] ) return "no positions are read";
@@ -230,7 +263,7 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
 {
     std::string const &mode = userOptions->psParticleStoreMode;
     if ( mode == "off" ) return false;
-    bool const named = mode != "auto";
+    bool const named = mode != "auto", must = std::isinf( planned );
     MESSAGE::Message message( userOptions->verboseLevel );
     auto label = [&]() -> MESSAGE::Message & { message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " particle store: "; return message; };
     // (what the user asked for and does not get belongs in the short log)
@@ -240,7 +273,7 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
                 << " particle store: not used, the particles are read into memory: " << why << ".\n" << MESSAGE::Flush;
         return false;
     };
-    if ( std::string const why = particleStoreRefusal( *userOptions ); not why.empty() )
+    if ( std::string const why = psParticleStoreRefusal( *userOptions ); not why.empty() )
         return named ? refused( why ) : false;
 
     // the headers, on a copy: a run the store does not take is left as it was
@@ -269,11 +302,11 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
         plan.budget = autoTuneBudget( autoTunePhysicalRAM(), why );
         bool const known = psInMemoryPlan( u, N, plan );
         if ( named and known and plan.partitions == 1 ) return refused( "the run is one triangulation of all of them" );
-        if ( planned > 0. ) plan.predicted = planned + listBytes;   // (planned already, without them)
+        if ( planned > 0. and not must ) plan.predicted = planned + listBytes;   // (planned already, without them)
         double const loadBytes = listBytes + ( I.initialInSnapshot ? 0. : double( N ) * 4. * NO_DIM );   // (the IC table)
-        if ( not named and not ( known and std::max( plan.predicted, loadBytes ) > plan.budget ) ) return false;
+        if ( not named and not must and not ( known and std::max( plan.predicted, loadBytes ) > plan.budget ) ) return false;
         // (a list this small is not what fills the memory, unless the run fits without it)
-        if ( not named and listBytes < 0.1 * plan.budget and plan.predicted - listBytes > plan.budget ) return false;
+        if ( not named and not must and listBytes < 0.1 * plan.budget and plan.predicted - listBytes > plan.budget ) return false;
         unsure = not named and planned <= 0. and loadBytes <= plan.budget and not u.planFromHeader;
         // (the streams of sample points are estimated on all the particles only: psMoveToStore, once they are read)
         if ( unsure and plan.pts > 0. ) return false;
@@ -335,7 +368,7 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     }
     if ( I.dir.empty() )
     {
-        if ( unsure ) return false;   // (over by the headers only: psMoveToStore, which measures the run once the list is read)
+        if ( unsure or must ) return false;   // (over by the headers only: psMoveToStore, which measures the run once the list is read)
         std::string const need = onlyCap ? particlestore::mostText( copies ) : "the particle store needs a folder with at least " + particlestore::gb( least ) + " beyond the "
               + particlestore::gb( particlestore::keepFree() ) + " it leaves free (LAMINA_PARTICLE_STORE_KEEP_GB): " + tried;
         if ( named ) throwError( "'--particle-store': " + need + "." );
@@ -391,17 +424,22 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     std::vector<Real> lag;
     bool const oneMass = not I.masses;   // (every segment's the same)
 #if NO_DIM==3
-    // (each thread's own, put together below)
-    struct Coarse { std::vector<uint32_t> count; std::vector<float> low[3], high[3]; };
-    int const axes = u.psWindowOn ? 3 : 1;
+    // (one map for all threads, whose particles seldom meet in a cell: a map of its own for each took more than the partitions at work)
+    int const axes = u.psWindowOn or not u.psStackFile.empty() ? 3 : 1;
     size_t const cells = size_t( PSParticleStore::COARSE ) * PSParticleStore::COARSE * PSParticleStore::COARSE;
-#ifdef OPEN_MP
-    std::vector<Coarse> coarse( static_cast<size_t>( std::max( 1, omp_get_max_threads() ) ) );
-#else
-    std::vector<Coarse> coarse( 1 );
-#endif
+    store->coarseCount.assign( cells, 0u );
+    for (int d = 0; d < axes; ++d) { store->coarseLow[d].assign( cells, 1e30f ); store->coarseHigh[d].assign( cells, -1e30f ); }
+    auto const farther = [](float &most, float x, auto const beyond)
+    {
+        float was;
+        __atomic_load( &most, &was, __ATOMIC_RELAXED );
+        while ( beyond( x, was ) and not __atomic_compare_exchange( &most, &was, &x, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED ) ) {}
+    };
     double base[3], length[3];
     for (int d = 0; d < 3; ++d) { base[d] = double( u.boxCoordinates[2*d] ); length[d] = double( u.boxCoordinates[2*d+1] ) - base[d]; }
+    PSStartMarks &marks = store->marks;
+    marks.empty( N );
+    std::vector<std::atomic<uint64_t>> marked( marks.bits.size() );
 #endif
     {
         SnapshotReader in( I.segs, c.list );
@@ -426,18 +464,6 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
             {
                 Real lo[NO_DIM], hi[NO_DIM];
                 for (int d = 0; d < NO_DIM; ++d) { lo[d] = std::numeric_limits<Real>::max(); hi[d] = std::numeric_limits<Real>::lowest(); }
-#if NO_DIM==3
-#ifdef OPEN_MP
-                Coarse &mine = coarse[size_t( omp_get_thread_num() )];
-#else
-                Coarse &mine = coarse[0];
-#endif
-                if ( mine.count.empty() )
-                {
-                    mine.count.assign( cells, 0u );
-                    for (int d = 0; d < axes; ++d) { mine.low[d].assign( cells, 1e30f ); mine.high[d].assign( cells, -1e30f ); }
-                }
-#endif
                 #pragma omp for schedule(static) reduction(+:badPos) reduction(+:badLag) reduction(min:firstMissing) reduction(min:idLo) reduction(max:idHi)
                 for (std::ptrdiff_t i = 0; i < n; ++i)
                 {
@@ -458,6 +484,7 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
 #if NO_DIM==3
                     size_t cell = 0;
                     double at[3];
+                    double const start[3] = { double( l[0] ), double( l[1] ), double( l[2] ) };
                     for (int d = 0; d < 3; ++d)
                     {
                         double t = ( double( l[d] ) - base[d] ) / length[d];
@@ -465,13 +492,14 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
                         at[d] = base[d] + t * length[d];
                         cell = cell * size_t( PSParticleStore::COARSE ) + size_t( std::max( 0, std::min( PSParticleStore::COARSE - 1, int( t * PSParticleStore::COARSE ) ) ) );
                     }
-                    ++mine.count[cell];
+                    __atomic_fetch_add( &store->coarseCount[cell], 1u, __ATOMIC_RELAXED );
+                    marks.mark( start, base, length, marked );
                     for (int d = 0; d < axes; ++d)
                     {
                         double moved = double( scale ? x[i * 3 + d] / I.unit : x[i * 3 + d] ) - double( l[d] );
                         moved -= length[d] * std::nearbyint( moved / length[d] );
-                        mine.low[d][cell] = std::min( mine.low[d][cell], float( at[d] + moved ) );
-                        mine.high[d][cell] = std::max( mine.high[d][cell], float( at[d] + moved ) );
+                        farther( store->coarseLow[d][cell], float( at[d] + moved ), std::less<float>() );
+                        farther( store->coarseHigh[d][cell], float( at[d] + moved ), std::greater<float>() );
                     }
 #endif
                 }
@@ -513,19 +541,7 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
         }
     }
 #if NO_DIM==3
-    for (Coarse &mine : coarse)
-    {
-        if ( mine.count.empty() ) continue;
-        bool const one = store->coarseCount.empty();
-        if ( one ) store->coarseCount.swap( mine.count );
-        else for (size_t k = 0; k < cells; ++k) store->coarseCount[k] += mine.count[k];
-        for (int d = 0; d < axes; ++d)
-        {
-            std::vector<float> &low = store->coarseLow[d], &high = store->coarseHigh[d];
-            if ( one ) { low.swap( mine.low[d] ); high.swap( mine.high[d] ); continue; }
-            for (size_t k = 0; k < cells; ++k) { low[k] = std::min( low[k], mine.low[d][k] ); high[k] = std::max( high[k], mine.high[d][k] ); }
-        }
-    }
+    for (size_t k = 0; k < marks.bits.size(); ++k) marks.bits[k] = marked[k];
 #endif
     if ( missing < std::numeric_limits<std::ptrdiff_t>::max() )
         throwError( "Particle ID ", missingID, " from main file not found in Lagrangian file." );
@@ -613,7 +629,7 @@ bool psMoveToStore(User_options *const userOptions, std::vector<Particle_data> *
 {
     double const listBytes = double( particles->size() ) * double( sizeof(Particle_data) );
     if ( userOptions->psParticleStoreMode != "auto" or userOptions->psStoreNoRoom or particles->empty()
-         or not particleStoreRefusal( *userOptions ).empty() ) return false;
+         or not psParticleStoreRefusal( *userOptions ).empty() ) return false;
     std::string why;
     PSMemoryPlan plan;
     // (a small list, as in psOpenParticleStore; measured only where the plan from the headers is over)
@@ -631,7 +647,7 @@ bool psMoveToStore(User_options *const userOptions, std::vector<Particle_data> *
 }
 
 
-void PSParticleStore::split(std::vector<Real> const (&lo)[NO_DIM], std::vector<Real> const (&hi)[NO_DIM], Real const eulerLen[])
+void PSParticleStore::split(std::vector<Real> const (&lo)[NO_DIM], std::vector<Real> const (&hi)[NO_DIM], Real const eulerLen[], std::vector<Own> const &own)
 {
     Impl &I = *impl;
     I.total = 1;
@@ -641,6 +657,35 @@ void PSParticleStore::split(std::vector<Real> const (&lo)[NO_DIM], std::vector<R
         I.slabs[d] = int( lo[d].size() );
         I.total *= I.slabs[d];
         I.axis[d].build( lo[d], hi[d], eulerLen[d], lagExtent[2*d], lagExtent[2*d+1] );
+    }
+    I.own = own;
+    I.nearOwn.clear();
+    for (Own const &o : own) I.total = std::max( I.total, o.partition + 1 );
+    if ( not own.empty() )
+    {
+        I.isOwn.assign( size_t( I.total ), 0 );
+        size_t cells = 1;
+        for (int d = 0; d < NO_DIM; ++d)
+        {
+            I.extent[2*d] = lagExtent[2*d]; I.extent[2*d+1] = lagExtent[2*d+1]; I.period[d] = eulerLen[d];
+            cells *= size_t( Impl::NEAR );
+        }
+        I.nearOwn.resize( cells );
+        for (size_t k = 0; k < own.size(); ++k)
+        {
+            I.isOwn[size_t( own[k].partition )] = 1;
+            for (size_t c = 0; c < cells; ++c)
+            {
+                Real a[NO_DIM], b[NO_DIM];
+                size_t r = c;
+                for (int d = NO_DIM - 1; d >= 0; --d, r /= size_t( Impl::NEAR ))       // (with room for rounding)
+                {
+                    double const w = I.perNear( d ), x = double( I.extent[2*d] ) + double( r % size_t( Impl::NEAR ) ) * w, room = 0.01 * w + 1e-6 * std::fabs( x );
+                    a[d] = Real( x - room ); b[d] = Real( x + w + room );
+                }
+                if ( I.covers( own[k].box, a, b ) ) I.nearOwn[c].push_back( int( k ) );
+            }
+        }
     }
     I.copies.assign( size_t( I.total ), 0. );
     std::vector<int> a, b;
@@ -656,13 +701,8 @@ bool PSParticleStore::begin(std::vector<int> const &partitions, std::vector<Clai
 {
     Impl &I = *impl;
     I.order = partitions;
-    I.place.assign( size_t( I.total ), partitions.size() );
-    I.again = I.place;
-    for (size_t i = 0; i < partitions.size(); ++i)
-    {
-        size_t const pi = size_t( partitions[i] );
-        ( I.place[pi] == partitions.size() ? I.place : I.again )[pi] = i;
-    }
+    I.places.assign( size_t( I.total ), {} );
+    for (size_t i = 0; i < partitions.size(); ++i) I.places[size_t( partitions[i] )].push_back( i );
 #ifdef OPEN_MP
     I.threads = std::max( 1, omp_get_max_threads() );
 #endif
@@ -672,7 +712,7 @@ bool PSParticleStore::begin(std::vector<int> const &partitions, std::vector<Clai
     if ( partitions.empty() ) { I.closeAll(); return true; }
     while ( I.chooseFolder() )
     {
-        if ( I.fill() ) { fastest = I.most; return true; }
+        if ( I.fill() ) { fastest = I.most; bad = I.fault.text( anyID ); return true; }
         if ( I.error ) refusal = "'" + I.dir + "': " + std::strerror( I.error );
         if ( I.file >= 0 ) ::close( I.file );
         I.file = -1;
@@ -764,6 +804,7 @@ bool PSParticleStore::Impl::fill()
 // The partitions 'order'[from, to), every particle copied to those that select it. False: the disk is full.
 bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
 {
+    std::lock_guard<std::recursive_mutex> const turn( snapshotTurn );
     auto const t0 = std::chrono::steady_clock::now();
     size_t const rec = record();
     size_t n = 0;
@@ -776,6 +817,7 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
     // in the snapshot's order whatever the threads
     int const pieces = 64;
     std::vector<double> speed( static_cast<size_t>( pieces ), 0. );   // (each one's largest velocity component)
+    std::vector<ParticleFault> faults( static_cast<size_t>( pieces ) );
     std::vector<std::vector<uint64_t>> at( static_cast<size_t>( pieces ), std::vector<uint64_t>( n ) );
     std::vector<Real> lag;
     bool const keepLag = initial and to < order.size();   // (the rounds to come read them back)
@@ -877,12 +919,17 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
             for (int k = 0; k < pieces; ++k)
                 for (size_t i = rowsOf( k ); i < rowsOf( k + 1 ); ++i)
                 {
-                    if ( v and round == 0 )
-                        for (int d = 0; d < NO_DIM; ++d)
+                    if ( round == 0 )
+                    {
+                        bool finite = true;
+                        for (int d = 0; v and d < NO_DIM; ++d)
                         {
                             double const y = std::fabs( double( v[i * NO_DIM + size_t( d )] ) * double( f ) );
-                            if ( not ( y <= speed[size_t(k)] ) ) speed[size_t(k)] = std::isfinite( y ) ? y : std::numeric_limits<double>::infinity();
+                            if ( not ( y <= speed[size_t(k)] ) ) { if ( std::isfinite( y ) ) speed[size_t(k)] = y; else finite = false; }
                         }
+                        double const mass = masses ? double( w ? w[i] : segMass ) : 1.;
+                        faults[size_t(k)].add( not finite ? "velocity" : not std::isfinite( mass ) ? "mass" : nullptr, mass <= 0., size_t( b->at ) + i, id[i] );
+                    }
                     bool made = false;
                     forPartitions( &lag[i * NO_DIM], s1, s2, [&](int const pi)
                     {
@@ -922,7 +969,11 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
     initial.reset();   // (no round to come, or they are on file)
     lagBytes = 0.;
     first = from;
-    if ( round == 0 ) most = *std::max_element( speed.begin(), speed.end() );
+    if ( round == 0 )
+    {
+        most = *std::max_element( speed.begin(), speed.end() );
+        for (ParticleFault const &one : faults) fault.add( one );
+    }
     ++round;
     slots.swap( slot );
     {
@@ -940,10 +991,11 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
 }
 
 
-void PSParticleStore::load(int const pi, std::vector<Particle_data> *const wanted, bool const again)
+void PSParticleStore::load(int const pi, std::vector<Particle_data> *const wanted, int const time)
 {
     Impl &I = *impl;
-    size_t const place = ( again ? I.again : I.place )[size_t( pi )];
+    std::vector<size_t> const &places = I.places[size_t( pi )];
+    size_t const place = size_t( time ) < places.size() ? places[size_t( time )] : I.order.size();
     if ( place >= I.order.size() )
     {
         if ( wanted == nullptr ) return;   // (cached when the store was written, and still)
@@ -1020,17 +1072,40 @@ void PSParticleStore::load(int const pi, std::vector<Particle_data> *const wante
     I.cv.notify_all();
 }
 
+
+void PSParticleStore::loadWide(User_options const &userOptions, Box const &box, Real const eulerLen[], std::vector<Particle_data> &out)
+{
+    std::lock_guard<std::recursive_mutex> const turn( snapshotTurn );
+    User_options u = userOptions;                      // (as before the read, for a store of its own beside this one)
+    u.verboseLevel = 0;
+    u.boxCoordinates = u.psBoxAsGiven;
+    u.psParticleStore.reset();
+    u.psParticleStoreMode = impl->dir;
+    u.psParticlesDeferred = u.psParticlesOnDisk = u.psGridSweep = u.partitionOn = u.partitionGiven = u.autoTuneReport = false;
+    u.partition.clear();
+    std::vector<Real> lo[NO_DIM], hi[NO_DIM];
+    for (int d = 0; d < NO_DIM; ++d) { lo[d].push_back( box.coords[2*d] ); hi[d].push_back( box.coords[2*d+1] ); }
+    if ( not psOpenParticleStore( &u ) ) throwError( "internal: the particle store cannot be opened a second time (please report this run's command)." );
+    PSParticleStore &again = *u.psParticleStore;
+    again.numbered = numbered;
+    again.split( lo, hi, eulerLen );
+    again.begin( { 0 }, {}, 0 );
+    again.load( 0, &out );
+}
+
 #else   // no HDF5: no snapshot the store reads
 
 #include "../ps_particle_store.h"
 struct PSParticleStore::Impl {};
 PSParticleStore::PSParticleStore() {}
 PSParticleStore::~PSParticleStore() = default;
-void PSParticleStore::split(std::vector<Real> const (&)[NO_DIM], std::vector<Real> const (&)[NO_DIM], Real const []) {}
-bool PSParticleStore::begin(std::vector<int> const &, std::vector<Claim> const &, int) { return false; }
-void PSParticleStore::load(int, std::vector<Particle_data> *, bool) {}
+void PSParticleStore::split(std::vector<Real> const (&)[NO_DIM], std::vector<Real> const (&)[NO_DIM], Real const [], std::vector<Own> const &) {}
+void PSParticleStore::loadWide(User_options const &, Box const &, Real const [], std::vector<Particle_data> &) {}
+bool PSParticleStore::begin(std::vector<int> const &, std::vector<Claim> const &, int, bool) { return false; }
+void PSParticleStore::load(int, std::vector<Particle_data> *, int) {}
 void PSParticleStore::close() {}
 bool psOpenParticleStore(User_options *, double, double) { return false; }
+std::string psParticleStoreRefusal(User_options const &) { return ""; }
 bool psMoveToStore(User_options *, std::vector<Particle_data> *) { return false; }
 
 #endif

@@ -561,7 +561,7 @@ echo "(O) the blocks that are read and the padding test's points are part of the
 # A cache of a run without velocities ('--input-format 105 3') has zeros for them, one of '--no-padding-test' no points at the
 # edge of a box that is not periodic: neither may answer the default run. The default's key has no line for either.
 BCACHE="${CACHE}-blocks"
-files() { ls -1 "${BCACHE}"/*.tess 2>/dev/null | wc -l | tr -d ' '; }
+files() { ls -1 "${BCACHE}" | grep -cE '\.(tess|flat)$' || true; }
 alike() {   # two grids to rounding (standard DTFE's run without a cache is one sweep)
     "${PY}" - "$1" "$2" "${LAMINA_TEST_PRECISION}" <<'EOF'
 import sys
@@ -581,7 +581,7 @@ for b in "${BIN}" "${DTFE_BIN}"; do
     n7=$(files)
     ok=0; if [ "${n3}" -ge 1 ] && [ "${n7}" -gt "${n3}" ] && alike "${TMP}/ptc_blk_ref.a_vel" "${TMP}/ptc_blk_7.a_vel"; then ok=1; fi
     check_yes "${ok}" "${name}: a density run without the velocity block is no cache for the velocities (${n3} file(s), then ${n7})"
-    ok=1; [ "$( { grep -l -a '^blocks=' "${BCACHE}"/*.tess || true; } | wc -l | tr -d ' ')" = "${n3}" ] || ok=0
+    ok=1; [ "$( { grep -l -a '^blocks=' "${BCACHE}"/*.tess* || true; } | wc -l | tr -d ' ')" = "${n3}" ] || ok=0
     check_yes "${ok}" "${name}: only the run with other blocks names them in its key"
     log="$("${blk[@]}" "${TMP}/ptc_blk_v" "${opt[@]}" --field density_a velocity_a --input-format 105 3 2>&1)" && ok=0 || ok=1
     [[ "${log}" == *"velocities, which the second value of '--input-format' leaves out: give '105 7'"* ]] || ok=0

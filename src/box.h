@@ -103,6 +103,12 @@ struct Box
     // Errors out unless this is a valid sub-box of mainBox: periodic allows edges up to one boxLength outside, non-periodic requires it to fit inside.
     void validSubBox(Box &mainBox, bool periodic) const
     {
+        for (int i=0; i<NO_DIM; ++i)
+            if ( not ( coords[2*i]<coords[2*i+1] ) )
+            {
+                MESSAGE::Error error;
+                error << "The region has no thickness along axis " << i+1 << " (1=x, 2=y, 3=z): single precision does not tell its two faces apart there. Take a thicker one." << MESSAGE::EndError;
+            }
         if (periodic)
             for (int i=0; i<NO_DIM; ++i)
             {

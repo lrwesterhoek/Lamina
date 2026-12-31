@@ -1,5 +1,5 @@
 // Part of src/DTFE.cpp: included once, in order, by that file and compiled only as part of its object, never alone.
-// Standard DTFE's whole periodic box in one sweep (CGAL_triangulation/std_sweep.h; User_options::sweepRefuses says which runs do
+// Standard DTFE's periodic box, or '--region' of it, in one sweep (CGAL_triangulation/std_sweep.h; User_options::sweepRefuses says which runs do
 // not take it): its memory plan, and its rows into the run's grids. Everything else, and a sweep that says no, goes the partitioned way (std_partitioned_run.cc).
 
 #if NO_DIM==3 && !defined(PHASE_SPACE)
@@ -65,20 +65,39 @@ static stdSweep::Cells stdSweepCells(User_options const &u, size_t const n)
     }
     return stdSweep::Cells( from, side, double( n ) );
 }
-// 'record': bytes of a particle that stays on disk (0: they are in memory)
-static StdSweepPlan stdSweepPlan(User_options &u, size_t const n, size_t const record)
+// (std_particle_store.h)
+void stdSweepBox(User_options const &u, stdSweep::Input &in)
+{
+    for (int d = 0; d < 3; ++d)
+    {
+        Real const corner = u.boxCoordinates.coords[2*d], side = u.boxCoordinates.coords[2*d+1] - corner;
+        in.lo[d] = double( corner );
+        in.length[d] = double( u.boxCoordinates.coords[2*d+1] ) - in.lo[d];
+        in.grid[d] = long( u.gridSize[size_t(d)] );
+        if ( not u.regionOn ) continue;
+        Real const from = u.region.coords[2*d], to = u.region.coords[2*d+1];            // (box lengths, or Mpc as User_options::updateEntries has them)
+        in.window = true;
+        in.from[d] = double( u.regionMpcOn ? from : Real( corner + from * side ) ) - in.lo[d];
+        in.side[d] = double( u.regionMpcOn ? to : Real( corner + to * side ) ) - double( u.regionMpcOn ? from : Real( corner + from * side ) );
+    }
+}
+// How the sweep has its particles: a list of them all (record 0), or 'kept' of them in records of so many bytes, on disk or in memory
+struct StdKept { size_t record = 0, kept = 0; bool inMemory = false; };
+static StdSweepPlan stdSweepPlan(User_options &u, size_t const n, StdKept const &have)
 {
     StdSweepPlan P;
     int const most = dtfeParallelThreads( u );
     P.budget = autoTuneBudget( autoTunePhysicalRAM(), P.why );
     double const plane = double( u.gridSize[1] ) * double( u.gridSize[2] );
-    StdParticleStore const *const store = record > 0 ? u.stdParticleStore.get() : nullptr;
-    P.particles = record > 0 ? stdSweep::sourceMemory( double( n ), double( record ), stdSweepCells( u, n ), store and not store->start.empty() ? store : nullptr )
-                             : double( n ) * ( sizeof( Particle_data ) + 5. );   // (and their bins)
+    StdParticleStore const *const store = have.record > 0 ? u.stdParticleStore.get() : nullptr;
+    P.particles = have.record > 0 ? stdSweep::sourceMemory( double( have.kept ), double( have.record ), stdSweepCells( u, n ), store and not store->start.empty() ? store : nullptr )
+                                    + ( have.inMemory ? double( have.kept ) * double( have.record ) : 0. )
+                                  : double( n ) * ( sizeof( Particle_data ) + 5. );   // (and their bins)
     P.grids = u.scratchThresholdBytes() > 0. or outputPlanesWanted( u ) ? 0. : stdGridBytes( u );   // (0: in files)
-    double side[3];                       // the box, and the particles' mean spacing in cells along x
-    for (int d = 0; d < 3; ++d) side[d] = double( u.boxCoordinates.coords[2*d+1] ) - double( u.boxCoordinates.coords[2*d] );
-    double const spacing = double( u.gridSize[0] ) * std::cbrt( side[1] / side[0] * ( side[2] / side[0] ) / double( std::max<size_t>( n, 1 ) ) );
+    stdSweep::Input box;                  // ... and the particles' mean spacing in cells along x
+    stdSweepBox( u, box );
+    double const spacing = double( u.gridSize[0] ) / ( box.window ? box.side[0] : box.length[0] )
+                           * std::cbrt( box.length[0] * box.length[1] * box.length[2] / double( std::max<size_t>( n, 1 ) ) );
     P.plane = plane * 8. * double( stdSweep::wordsOf( stdSweepFields( u, true ), noScalarComp ) + stdSweep::doublesOf( stdSweepFields( u, false ), noScalarComp ) );
     stdSweep::Share const s = stdSweep::share( P.budget - P.particles - P.grids, double( u.gridSize[0] ), spacing, P.plane, most );
     P.threads = s.threads; P.tasks = s.tasks; P.planes = s.planes; P.speed = s.speed;
@@ -91,19 +110,20 @@ static StdSweepPlan stdSweepPlan(User_options &u, size_t const n, size_t const r
     return P;
 }
 
-static StdSweepPlan stdSweepPlan(User_options &u, size_t const n) { return stdSweepPlan( u, n, u.stdParticleStore ? u.stdParticleStore->record() : 0 ); }
+static StdSweepPlan stdSweepPlan(User_options &u, size_t const n)
+{
+    StdParticleStore const *const s = u.stdParticleStore.get();
+    return stdSweepPlan( u, n, s ? StdKept{ s->record(), s->kept, s->inMemory } : StdKept() );
+}
 
 static double stdPartitionsNeed(User_options const &userOptions, size_t N);     // (dtfe/setup.cc)
 
 // (std_particle_store.h)
-bool stdMemoryPlan(User_options const &userOptions, size_t const N, size_t const record, StdMemoryPlan &plan)
+bool stdMemoryPlan(User_options const &userOptions, size_t const N, size_t const record, size_t const kept, StdMemoryPlan &plan)
 {
-    if ( N < 10000 or N >= size_t( 0xfffffff0u ) or userOptions.gridSize.size() != 3 ) return false;
+    if ( N == 0 or N > stdSweep::mostParticles or userOptions.gridSize.size() != 3 ) return false;
     User_options u = userOptions;
-    double const spacing = std::cbrt( double( u.boxCoordinates.volume() ) / double( N ) );
-    for (int d = 0; d < 3; ++d)
-        if ( not ( double( u.boxCoordinates.coords[2*d+1] ) - double( u.boxCoordinates.coords[2*d] ) > 20. * spacing ) or u.gridSize[size_t( d )] < 2 ) return false;
-    StdSweepPlan const memory = stdSweepPlan( u, N, 0 ), disk = stdSweepPlan( u, N, record );
+    StdSweepPlan const memory = stdSweepPlan( u, N, kept < N ? StdKept{ record, kept, true } : StdKept() ), disk = stdSweepPlan( u, N, StdKept{ record, kept, false } );
     plan.inMemory = memory.peak();
     plan.onDisk = disk.peak();
     plan.budget = memory.budget;
@@ -116,13 +136,16 @@ bool stdMemoryPlan(User_options const &userOptions, size_t const N, size_t const
 // it says where it does not
 static bool stdSweepFits(User_options &u, size_t const n, std::string &why)
 {
+    why = stdSweep::tooMany( n );
+    if ( not why.empty() ) return false;
     StdSweepPlan const plan = stdSweepPlan( u, n );
+    bool const fromDisk = u.stdParticleStore and not u.stdParticleStore->inMemory;
     if ( not ( plan.peak() > plan.budget ) or Env::integer( "LAMINA_STD_SWEEP", -1 ) == 1 ) return true;
     double const other = u.stdParticleStore ? 0. : stdPartitionsNeed( u, n );       // (they need every particle in memory)
     if ( u.stdParticleStore or plan.peak() < other )
     {
         MESSAGE::Warning warning( u.verboseLevel );
-        warning << "The run needs about " << std::round( 10. * plan.peak() / gb::kMemory ) / 10. << ( u.stdParticleStore ? " GB with its particles on disk" : " GB" )
+        warning << "The run needs about " << std::round( 10. * plan.peak() / gb::kMemory ) / 10. << ( fromDisk ? " GB with its particles on disk" : " GB" )
                 << ", more than the memory budget (" << plan.why << "): expect swapping. ";
         if ( u.stdParticleStore ) warning << "A smaller '--grid' takes less.\n" << MESSAGE::EndWarning;
         else warning << "In partitions it would need " << std::round( 10. * other / gb::kMemory ) / 10. << " GB.\n" << MESSAGE::EndWarning;
@@ -133,6 +156,16 @@ static bool stdSweepFits(User_options &u, size_t const n, std::string &why)
     why = text.str();
     MESSAGE::Message( MESSAGE::brief( u.verboseLevel ) ) << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " " << why << ": in partitions instead.\n" << MESSAGE::Flush;
     return false;
+}
+
+// Particles to a task. In a part of the box that is drawn finely their cells are the work, not their tetrahedra: fewer then, or a few
+// threads would have it all
+static size_t stdSweepTask(stdSweep::Input const &in)
+{
+    if ( not in.window ) return stdSweep::taskPoints;
+    double cells = 1. / double( in.inBox );                    // (to a particle at the mean density)
+    for (int d = 0; d < 3; ++d) cells *= in.length[d] / in.side[d] * double( in.grid[d] );
+    return size_t( std::min( 1., std::max( 0.02, 8. / cells ) ) * double( stdSweep::taskPoints ) );
 }
 
 // The sweep: true when the run's grids are made; false, with 'why' and the particles as they were, when it does not take them
@@ -146,7 +179,7 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     size_t const N = store ? store->facts.n : p.size();
     StdSweepPlan const plan = stdSweepPlan( userOptions, N );
     runProgressSetPredicted( plan.peak() );
-    message << "\n" << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " the whole box in one sweep along x" << ( store ? ", its particles from the disk" : "" )
+    message << "\n" << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << ( userOptions.regionOn ? " the region" : " the whole box" ) << " in one sweep along x" << ( store and not store->inMemory ? ", its particles from the disk" : "" )
             << " on " << plan.threads << " thread(s), " << ( userOptions.aField.selected() ? "exact averages and face gradients from the tetrahedra's shared faces" : "" )
             << ( userOptions.aField.selected() and userOptions.uField.selected() ? ", and " : "" ) << ( userOptions.uField.selected() ? "the values at the cell centres" : "" ) << "; about "
             << std::round( 10. * plan.peak() / gb::kMemory ) / 10. << " GB at the peak (LAMINA_STD_SWEEP=0: in partitions).\n" << MESSAGE::Flush;
@@ -155,7 +188,8 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     Particle_data probe;
     char const *const base = reinterpret_cast<char const*>( &probe );
     in.first = reinterpret_cast<char const*>( p.data() );
-    in.n = N;
+    in.n = store ? store->kept : N;
+    in.inBox = N;
     in.stride = sizeof( Particle_data );
     in.position = size_t( reinterpret_cast<char const*>( &probe.pos[0] ) - base );
     in.weight = size_t( reinterpret_cast<char const*>( &probe.weight() ) - base );
@@ -166,7 +200,6 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     if ( store )
     {
         in.source = store;
-        in.onlyWay = true;                 // (partitions would need them all in memory)
         in.first = nullptr;
         in.stride = store->record();
         in.position = 0;
@@ -174,14 +207,9 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
         in.weight = in.stride - sizeof(float);
         if ( not store->weights ) in.weightOfAll = store->weight;
         if ( not store->velocities ) { in.velocity = 0; in.components = 0; }
-        in.sourceBytes = stdSweep::sourceBytes( double( N ), double( in.stride ), stdSweepCells( o, N ).n[0], store );
+        in.sourceBytes = stdSweep::sourceBytes( double( store->kept ), double( in.stride ), stdSweepCells( o, N ).n[0], store );
     }
-    for (int d = 0; d < 3; ++d)
-    {
-        in.lo[d] = double( o.boxCoordinates.coords[2*d] );
-        in.length[d] = double( o.boxCoordinates.coords[2*d+1] ) - in.lo[d];
-        in.grid[d] = long( o.gridSize[size_t(d)] );
-    }
+    stdSweepBox( o, in );
     in.meanDensity = o.rhoBar();
     in.cells = stdSweepFields( userOptions, true );
     in.centres = stdSweepFields( userOptions, false );
@@ -193,7 +221,7 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
         in.taskBytes = std::max( plan.tasks, free - plan.planes );
     }
     long const asked = Env::integer( "LAMINA_SWEEP_TASK", 0 );       // (0 or less: the usual size)
-    size_t const usual = asked > 0 ? size_t( asked ) : stdSweep::taskPoints;
+    size_t const usual = asked > 0 ? size_t( asked ) : stdSweepTask( in );
     in.taskPoints = usual;
 
     // the rows go straight into the output files, a plane at a time, or into the run's grids
@@ -306,8 +334,17 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     {
         auto const t = std::chrono::steady_clock::now();
         if ( done == 0 )                   // (it takes the run)
-            return shortSplitLines( userOptions, "the whole box in one sweep" + ( R.taskPoints == usual ? std::string() : ", in tasks of "
+        {
+            if ( R.wanted > 0. )
+            {
+                MESSAGE::Warning warning( userOptions.verboseLevel );
+                warning << "The particles are so uneven that the densest part of the box needs " << std::round( 10. * R.wanted / gb::kMemory ) / 10. << " GB at once, more than the "
+                        << std::round( 10. * in.taskBytes / gb::kMemory ) / 10. << " GB that the memory budget (" << plan.why
+                        << ") leaves for it: expect swapping; on a computer with more memory, or with other programs closed, the run is faster.\n" << MESSAGE::EndWarning;
+            }
+            return shortSplitLines( userOptions, std::string( o.regionOn ? "the region" : "the whole box" ) + " in one sweep" + ( R.taskPoints == usual ? std::string() : ", in tasks of "
                                                  + std::to_string( R.taskPoints ) + " particles to stay within the memory" ), plan.peak(), plan.budget );
+        }
         if ( done < of and std::chrono::duration<double>( t - said ).count() < 5. ) return;
         said = t;
         double const elapsed = std::chrono::duration<double>( t - start ).count(), eta = elapsed * double( of - done ) / double( done );
@@ -318,9 +355,10 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     try
     {
         good = stdSweep::run( in, row, progress, R, why );
-        if ( not good and R.wanted > 0. and plan.peak() - plan.tasks + R.wanted < stdPartitionsNeed( userOptions, N ) )       // (they would take more)
+        if ( not good and R.densest > 0. )      // (a halo's core in a deep zoom)
         {
-            in.onlyWay = true;
+            in.densest = 1.01 * R.densest;  // (in tasks of another size it has other last digits)
+            files.copies.reset();          // (they have had planes: from the files, then)
             good = stdSweep::run( in, row, progress, R, why );
         }
     }
@@ -331,11 +369,12 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     }
     if ( not good )
     {
+        files.stopOnError();               // (another way would write to the same disk)
+        if ( R.ownFault ) why += ", which is a fault of the program: please report it";
         MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) ) << "\nThe sweep does not take this run (" << why << "): the partitioned way instead.\n" << MESSAGE::Flush;
         shortSplitSaid = false;            // (the split and the memory are others)
         *aQuantities = Quantities();
         *uQuantities = Quantities();
-        files.stopOnError();
         return false;
     }
     engineNote::tessellation( "flat Delaunay" );
@@ -345,21 +384,24 @@ static bool stdSweepRun(DTFE_State &state, User_options &userOptions, Quantities
     PhaseTotals::add( "sweep: vertex densities", R.densitySec );
     PhaseTotals::add( "sweep: deposit", R.depositSec );
     PhaseTotals::add( "sweep: the planes' rows", R.rowSec );
-    char b[640];
+    char b[640], sums[160];
+    if ( o.regionOn )
+        std::snprintf( sums, sizeof sums, "the region's within %.1e; it takes the particles up to %.3g Mpc beyond it", std::fabs( R.volumeError ), R.reach );
+    else std::snprintf( sums, sizeof sums, "the box's within %.1e, their mass to the particles' within %.1e", std::fabs( R.volumeError ), std::fabs( R.massError ) );
     std::snprintf( b, sizeof b, "  sweep: %zu tasks of some %zu particles, %.3g particles with their shells (%.2f x), %.3g tetrahedra; at most %zu planes of %.3g MB at once; "
                    "%.1f s before the first task\n"
                    "  deposit: %.3g faces (%.1f%% at a block's edge, %.2f%% steep), %.3g edges, %.1f%% of the tetrahedra in one cell; %.1f s gathering, "
                    "%.1f s cutting, %.1f s adding\n"
-                   "  check: the tetrahedra's volumes add up to the box's within %.1e, their mass to the particles' within %.1e%s\n",
+                   "  check: the tetrahedra's volumes add up to %s%s\n",
                    R.tasks, R.taskPoints, double( R.points ), double( R.points ) / double( in.n ), double( R.tets ), R.planesHeld, R.planeBytes / 1e6, R.planSec,
                    double( R.deposit.faces ), 100. * double( R.deposit.open ) / double( std::max<size_t>( 1, R.deposit.faces ) ),
                    100. * double( R.deposit.steep ) / double( std::max<size_t>( 1, R.deposit.faces ) ), double( R.deposit.edges ),
                    100. * double( R.deposit.inside ) / double( std::max<size_t>( 1, R.tets ) ), R.deposit.gatherSec, R.deposit.cutSec, R.deposit.flushSec,
-                   std::fabs( R.volumeError ), std::fabs( R.massError ),
+                   sums,
                    R.merged ? ( "; " + std::to_string( R.merged ) + " particle(s) at another one's place, their mass added to it" ).c_str() : "" );
     message << b;
     if ( userOptions.verboseLevel >= 3 ) message << R.signs.line();
-    if ( store ) message << "  the particles were read back from the disk " << std::round( 100. * R.readBack ) / 100. << " times\n";
+    if ( store and not store->inMemory ) message << "  the particles were read back from the disk " << std::round( 100. * R.readBack ) / 100. << " times\n";
     message << MESSAGE::Flush;
     vector<Particle_data>().swap( p );
     userOptions.stdParticleStore.reset();

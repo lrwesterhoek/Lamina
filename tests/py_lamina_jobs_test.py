@@ -102,14 +102,15 @@ def t_stacks():
 
 
 def t_stack_memory():
-    """The slices a stack takes at once: 'lamina stack' and the app's line agree, and the memory budget limits them."""
+    """The slices a stack takes at once in runs of a few each: 'lamina stack' and the app's line agree, and the memory budget limits
+    them. In one run otherwise, whatever its fields."""
     sim = ROOT / "MINI" / "snapdir_099"
     sim.mkdir(parents=True)
     subprocess.run([str(LAMINA), "demo-snapshot", "--n", "8", "--out", str(sim / "combined_099.hdf5")], check=True,
                    capture_output=True)
     got = {}
     for budget in (0, 1, 2, 1000):
-        env = {**plain_machine_env(), "LAMINA_REPO": str(REPO), "LAMINA_DATA_ROOT": str(ROOT)}
+        env = {**plain_machine_env(), "LAMINA_REPO": str(REPO), "LAMINA_DATA_ROOT": str(ROOT), "LAMINA_STACK_SWEEP": "0"}
         spec = {"data_root": str(ROOT), "sim": "MINI", "snapshots": [99], "output": "stack", "stack_method": "exact",
                 "grid": 2048, "stack_fields": ["density", "streams", "velocity"],
                 "advanced": {"mem_budget_gb": budget} if budget else {}}
@@ -120,6 +121,10 @@ def t_stack_memory():
         got[budget] = int(re.search(r"Runs: +(\d+) slices per", said.stdout).group(1))
         assert job["stack_slices_per_run"] == got[budget], (budget, job["stack_slices_per_run"], said.stdout)
     assert got[1] < got[2] < got[1000] == got[0], got
+    del env["LAMINA_STACK_SWEEP"]
+    job = lamina_job([{**spec, "stack_fields": ["density", "velocity", "dispTrace", "velDiv"]}], env)[0]
+    said = subprocess.run([*job["steps"][0]["argv"], "--estimate"], capture_output=True, text=True, env=env)
+    assert job["stack_run_bytes"] == 0 and re.search(r"Runs: +one PS-DTFE run", said.stdout), (job["stack_run_bytes"], said.stdout, said.stderr)
     text = " ".join(subprocess.run([str(LAMINA), "stack", "--help"], capture_output=True, text=True).stdout.split())
     assert "as many as fit in 45% of the memory" in text and "at most 128)" in text, text
 

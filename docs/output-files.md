@@ -395,5 +395,6 @@ The values at the cell centres are in the plain fields' grid files (`.den`, `.ve
 
 Every output is written as `<file>.part.<pid>` and the set is renamed into place after the last file. If the output
 folder is gone by then, the program waits `LAMINA_OUTPUT_WAIT` seconds, writes the set to `$TMPDIR/lamina-rescue/`,
-prints the `mv` command that puts it in place and exits with status 3. While a run goes it keeps
+prints the `mv` command that puts it in place and exits with status 3. A run in one sweep writes its grids while it computes: where
+their folder takes no more (a full disk), what there is of them moves to the rescue folder, and the run goes on there. While a run goes it keeps
 `<output root>.runlog.progress`, a small JSON file with the phase, the time left and the memory.

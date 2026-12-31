@@ -31,7 +31,8 @@ constexpr double OFF[3] = { -1.0e-6, -1.0e-8, -1.0e-10 };
 // where the centres' sums lie
 struct Planes
 {
-    long n[3];                               // the grid, periodic
+    long n[3];                               // the grid, periodic ...
+    bool periodic = true;                    // ... or not: the centres of 0 .. n - 1 alone
     long first[3], cells[3];                 // the window of it that is kept (it may wrap)
     size_t stride[3];                        // of the arrays below, in centres
     std::atomic<int> const *slot = nullptr;  // of the window's plane x: its place in the arrays (null: its number)

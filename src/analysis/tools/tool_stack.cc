@@ -56,6 +56,7 @@ namespace lamina {
 namespace {
 
 const char* const kIcsName = "combined_ics.hdf5";
+const char* const kBegun = "rows.begun";        // in the stack's folder: the rows that a sweep has made of slices that are not whole yet (PS-DTFE's)
 constexpr double kPsPadding = 50.0;            // lamina run ps's PADDING default: the production runs' value
 constexpr int kRefused = 3;                     // exit status: the folder holds another stack
 // --estimate: memory of a request per point (server records + finalize outputs + both sides' request and reply arrays)
@@ -497,6 +498,15 @@ public:
         const std::string p = path_join(out_, stack_field("streams")->file + ".over");
         over_fd_ = ::open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (over_fd_ < 0) throw std::runtime_error("[Errno " + std::to_string(errno) + "] " + std::strerror(errno) + ": '" + p + "'");
+    }
+
+    // the sweeps that make the rows of all slices left have done 'n' of 'all', in 'seconds'
+    void sweep(int64_t n, int64_t all, double seconds) {
+        const int64_t written = before_ + int64_t(times_.size());
+        const double eta = seconds / double(n) * double(all - n);
+        const std::string there = std::to_string(written) + "/" + std::to_string(geo_.slices), of = std::to_string(n) + "/" + std::to_string(all),
+                          left = n < all ? ", ETA " + duration_text(eta) + " (about " + hhmm_in(eta) + ")" : std::string();
+        log_.progress("slices " + there + ", sweep " + of + left, "sweep " + of + " | " + there + " written" + left, int(100 * n / all));
     }
 
 private:
@@ -944,21 +954,16 @@ int binary_real_bytes(const std::string& binary) {
 }
 
 // --method exact in ONE PS-DTFE run ('--ps-stack', src/dtfe/ps_stack_run.cc): it sweeps the box along the stack's axis, writes every
-// slice straight into the stack's files and names it on its output; here the slices are flushed, marked done and logged. For the
-// density, the stream counts and the caustic classes. No value: that program refused (its options, or the memory), or
-// this stack asks for more than it makes; the window runs below then make the slices.
-bool sweep_wanted(const Args& a, const std::vector<std::string>& fields) {
-    if (::Env::tristate("LAMINA_STACK_SWEEP") == 0) return false;
+// slice straight into the stack's files and names it on its output; here the slices are flushed, marked done and logged. No value:
+// that program refused (its options, or the memory); the window runs below then make the slices.
+bool sweep_wanted(const Args& a) {
     // (options that name the window runs' own settings ask for the window runs)
-    if (a.partition || a.slices_per_run > 0 || a.no_sweep) return false;
-    for (const auto& n : fields)
-        if (n != "density" && n != "streams" && n != "caustic") return false;
-    return true;
+    return ::Env::tristate("LAMINA_STACK_SWEEP") != 0 && !a.partition && a.slices_per_run <= 0 && !a.no_sweep;
 }
 
 double sweep_room() { return jobs::stack_sweep_room(memory_budget_gb()); }
 
-std::optional<int> run_sweep(const Args& a, const std::string& combined, const std::string& ics, int64_t particles, const Geometry& geo,
+std::optional<int> run_sweep(const Args& a, const std::string& combined, const std::string& ics, double redshift, const Geometry& geo,
                              const std::vector<std::string>& fields, const std::string& out, std::vector<int64_t>& todo, Log& log,
                              const std::array<int64_t, 3>& vgrid, const std::array<int64_t, 3>& voff, int64_t cap,
                              times::Summary& said) {
@@ -968,11 +973,6 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
     double room = sweep_room();
     const double avail = available_memory_bytes();
     if (avail > 0) room = std::min(room, jobs::kSweepAvailableShare * avail);
-    if (double(particles) * jobs::kSweepParticleBytes > room) {           // (said here: the program would read them all first)
-        log.detail("   the sweep cannot make this stack: it keeps all the particles in memory, " +
-            gb::memory(double(particles) * jobs::kSweepParticleBytes) + " of the " + gb::memory(room) + " it may take; runs of a few slices each instead");
-        return std::nullopt;
-    }
     if (a.max_concurrent != kExactMaxConcurrent || a.cached_partition_gb != kExactCachedPartitionGb)
         log("   the stack is made in one run: --max-concurrent and --cached-partition-gb are not used",
             "   --max-concurrent and --cached-partition-gb are for the runs of a few slices each (--window-runs): one sweep does not use them");
@@ -984,17 +984,20 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
     {
         std::ostringstream r;
         r << "axes " << ax[0] << " " << ax[1] << " " << ax[2] << "\npixels " << geo.nu << " " << geo.nv << "\ncorner "
-          << voff[size_t(ax[1])] << " " << voff[size_t(ax[2])] << " " << voff[size_t(ax[0])] << "\n";
+          << voff[size_t(ax[1])] << " " << voff[size_t(ax[2])] << " " << voff[size_t(ax[0])] << "\ndepth " << geo.slices
+          << "\nexpansion " << f("%.17g", 1.0 / (1.0 + redshift)) << "\n";
         for (const auto& run : runs_of(todo, geo.slices)) r << "slices " << run.front() << " " << run.back() + 1 << "\n";
-        for (const char* n : {"density", "streams", "caustic"})
-            if (has(n)) r << n << " " << path_join(out, stack_field(n)->file) << "\n";
+        for (const auto& n : fields) r << n << " " << path_join(out, stack_field(n)->file) << "\n";
         if (has("streams")) r << "over " << path_join(out, stack_field("streams")->file) << ".over\ncap " << cap << "\n";
-        r << "memory " << f("%.0f", room) << "\n";
+        r << "memory " << f("%.0f", room) << "\nbegun " << path_join(out, kBegun) << "\n";
         write_text(request, r.str());
     }
     std::vector<std::string> cmd{binary, combined, path_join(scratch, "w"), "--input-format", "105", "--mpc-unit", py_float_repr(a.mpc_unit), "--grid"};
     for (auto n : vgrid) cmd.push_back(std::to_string(n));
-    cmd.insert(cmd.end(), {"--periodic", "--padding", g(a.padding), "--field", "density_a", "--exact", "--ps-no-diagnostics"});
+    cmd.insert(cmd.end(), {"--periodic", "--padding", g(a.padding), "--field", "density_a"});
+    for (const auto& [n, grid] : {std::pair("velocity", "velocity_a"), std::pair("dispTrace", "dispersion_a"), std::pair("velDiv", "divergence_a")})
+        if (has(n)) cmd.push_back(grid);
+    cmd.insert(cmd.end(), {"--exact", "--ps-no-diagnostics"});
     if (has("caustic")) cmd.push_back("--ps-caustics");
     if (!a.no_vertex_mass) cmd.push_back("--ps-vertex-mass");
     if (!ics.empty()) cmd.insert(cmd.end(), {"--ps-lagrangian-input", ics});
@@ -1005,7 +1008,7 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
     if (!plog) throw std::runtime_error("cannot open " + path_join(out, "exact.log"));
     std::string joined;
     for (size_t i = 0; i < cmd.size(); i++) joined += (i ? " " : "") + cmd[i];
-    std::fprintf(plog, "\n===== %s  %zu slices in one sweep\n%s\n", now_text().c_str(), todo.size(), joined.c_str());
+    std::fprintf(plog, "\n===== %s  %zu slices in one run\n%s\n", now_text().c_str(), todo.size(), joined.c_str());
     std::fflush(plog);
     std::vector<std::string> env;
     for (char** e = environ; *e; e++)
@@ -1024,7 +1027,8 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
         spec.stderr_to_stdout = true;
         proc = std::make_unique<Child>(spec);
         std::vector<SliceWriter::Done> ready;
-        auto last = std::chrono::steady_clock::now();
+        const auto start = std::chrono::steady_clock::now();
+        auto last = start;
         // the slices named since the last flush, once there are some seconds' worth: a flush of every file costs time
         auto flush = [&](bool all) {
             const auto t = std::chrono::steady_clock::now();
@@ -1042,7 +1046,11 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
             long long k, over;
             unsigned long long top;
             double mean;
-            if (std::sscanf(line.c_str(), "PS-DTFE stack: slice %lld mean %lf streams %llu over %lld", &k, &mean, &top, &over) == 4) {
+            long long sweep, sweeps;
+            if (std::sscanf(line.c_str(), "PS-DTFE stack: sweep %lld of %lld", &sweep, &sweeps) == 2) {
+                flush(true);
+                wr.sweep(sweep, sweeps, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+            } else if (std::sscanf(line.c_str(), "PS-DTFE stack: slice %lld mean %lf streams %llu over %lld", &k, &mean, &top, &over) == 4) {
                 SliceWriter::Done d;
                 d.k = k, d.mean_den = mean, d.max_streams = int64_t(top), d.saturated = has("streams") ? over : 0;
                 if (d.saturated) wr.open_overflow();
@@ -1083,6 +1091,7 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
     std::fclose(plog);
     std::error_code ec;
     fs::remove_all(scratch, ec);
+    if (rc == 0) fs::remove(path_join(out, kBegun), ec);
     todo.erase(std::remove_if(todo.begin(), todo.end(), [&](int64_t k) { return made.count(k) > 0; }), todo.end());
     if (rc == 0 && !refused.empty()) return std::nullopt;
     if (rc == 0) wr.summary(rss);
@@ -1518,16 +1527,16 @@ int stack_main(Args& a) {
     std::string dl;
     for (size_t i = 0; i < disk.size(); i++) dl += (i ? ", " : "") + disk[i].first + " " + gb::disk(double(disk[i].second));
     std::cout << "Disk:   " << dl << "  = " << gb::disk(double(total)) << " in " << out << " (free there: " << gb::disk(free) << ")\n";
-    const bool one_sweep = exact && sweep_wanted(a, fields);
+    const bool one_sweep = exact && sweep_wanted(a);
     if (!all) {
     } else if (one_sweep) {
-        // (ps_stack_run.cc: 18 bytes per pixel for each of the planes it holds, 96 where they fit, 32 at least)
-        const double plane = 18.0 * double(pts_slice), room = sweep_room();
+        // (ps_stack_run.cc: 96 planes at hand, or all of a thinner stack; where 32 do not fit, some rows of the slices at a time)
+        const double plane = double(jobs::stack_sweep_cell_bytes(fields)) * double(pts_slice), room = sweep_room();
         const double beside = double(head.particles) * 170.0;
         std::cout << "Runs:   one PS-DTFE run along " << a.axis << " on the virtual "
                   << vgrid[0] << " x " << vgrid[1] << " x " << vgrid[2] << " grid: about " << gb::memory(beside)
-                  << " for the particles and their tessellations and " << gb::memory(plane * 32) << " to " << gb::memory(plane * 96)
-                  << " for the planes at hand (of the " << gb::memory(room) << " it may take)\n";
+                  << " for the particles and their tessellations and " << gb::memory(plane * double(std::min<int64_t>(ns, 96)))
+                  << " for the planes at hand, less where it may not take that (it may take " << gb::memory(room) << ")\n";
     } else if (exact) {
         const double win = double(k_run * pts_slice * jobs::stack_cell_bytes(fields));
         const int64_t per_cell = 2 + has("caustic") + 3 * has("velocity") + 7 * has("dispTrace") + 9 * vel_grad;
@@ -1637,6 +1646,7 @@ int stack_main(Args& a) {
         }
     } else {
         fs::create_directories(out);
+        fs::remove(path_join(out, kBegun));
         if (free < double(total) + 2e9)
             die("not enough free disk in " + out_parent + ": the stack needs " + gb::disk(double(total)) + " (+2 GB), " +
                 gb::disk(free) + " is free");
@@ -1729,7 +1739,7 @@ int stack_main(Args& a) {
     times::Summary said;
     try {
         std::optional<int> swept;
-        if (exact && sweep_wanted(a, fields)) swept = run_sweep(a, combined, ics, head.particles, geo, fields, out, todo, log, vgrid, voff, cap, said);
+        if (exact && sweep_wanted(a)) swept = run_sweep(a, combined, ics, head.redshift, geo, fields, out, todo, log, vgrid, voff, cap, said);
         rc = swept ? *swept
              : exact ? run_exact(a, combined, ics, head, geo, fields, out, cache, todo, log, vgrid, voff, k_run, cap, said)
                      : run_point(a, combined, ics, head, geo, fields, out, cache, todo, log, cap);

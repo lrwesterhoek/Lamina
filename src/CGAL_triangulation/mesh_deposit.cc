@@ -101,7 +101,12 @@ struct Limits
     static size_t crowd(int const S) { return S & FACES ? 1000 : 8000; }
     // (the sums over faces keep 200 bytes an edge: a block's fit in the second cache. Timed at 1500 to 16000)
     static size_t tets(int const S) { return S & FACES ? 3000 : 16000; }
-
+    // (halveTall, in a part of the grid: the cells of a box that may lie outside it. Timed on 512 x 512 x 8 and x 64 cells, 40 and 8 of them
+    // to a particle spacing, at 256 to 262144)
+    static constexpr size_t LOOSE = 4096;
+    // (... and how far beyond it an edge is cut, once a box is so many times as long as the part between the two cuts. Timed on sheets of 1 to 8
+    // layers, 300 to 6000 of them to a spacing, at 4.5 to 16.5 and 2 to 8. The velocity's single precision wants the cuts far apart)
+    static constexpr double BEYOND = 8.5, LONG = 4.;
 };
 
 // The box of tetrahedra t[0 .. n), in cells
@@ -889,9 +894,10 @@ struct Worker
     static MESH_INLINE uint64_t faceWeighted(Target const &T, int const f, size_t const c, WeightedSums const &q)
     {
         Words const R = T.faceDensity[f], M = T.faceMomentum[f], F = T.faceFlux[f];
-        int64_t const u = R.w ? R.w[3 * c + size_t( f )] += fixed( q.face[f][3], R.scale ) : 0;
+        if ( R.w ) finer( R, 3 * c + size_t( f ), q.face[f][3] );
+        int64_t const u = R.w ? R.w[3 * c + size_t( f )] : 0;
         if ( M.w )
-            for (int m = 0; m < 3; ++m) M.w[9 * c + size_t( 3 * f + m )] += fixed( q.face[f][m], M.scale );
+            for (int m = 0; m < 3; ++m) finer( M, 9 * c + size_t( 3 * f + m ), q.face[f][m] );
         if ( F.w ) F.w[3 * c + size_t( f )] += fixed( q.face[f][f], F.scale );
         return uint64_t( u < 0 ? -u : u );
     }
@@ -978,29 +984,35 @@ struct Worker
         for (int d = 1; d < 3; ++d)
         {
             map[d].resize( size_t( block.dim[d] ) );
-            for (int i = 0; i < block.dim[d]; ++i) map[d][size_t( i )] = ( ( first[d] + i ) % P.n[d] + P.n[d] ) % P.n[d];
+            for (int i = 0; i < block.dim[d]; ++i)
+            {
+                long const g = first[d] + i, m = ( g % P.n[d] + P.n[d] ) % P.n[d];
+                map[d][size_t( i )] = P.periodic || m == g ? m : -1;
+            }
         }
         long const *const mapZ = map[2].data();
+        int const low = P.periodic ? 0 : int( std::max( 0L, -first[2] ) ), high = P.periodic ? block.dim[2] - 1 : int( std::min( long( block.dim[2] ), P.n[2] - first[2] ) ) - 1;
         size_t const F = size_t( P.fields ), nz = size_t( P.n[2] );
         auto const plane = [&](int const i) { long const u = first[0] + i; return u >= lowest && u < long( P.at.size() ) ? P.at[size_t( u )] : nullptr; };
         auto const slot = [&](int const i, long const b) { return size_t( first[0] + i ) * size_t( P.n[1] ) + size_t( b ); };
         block.flush<SS>( [&](int const i, int const j, int const k0, int const k1, CellSums const *const s, uint16_t const *)
         {
             long const b = map[1][size_t( j )];
-            if ( int64_t *const w0 = plane( i ) )
+            int64_t *const w0 = plane( i );
+            if ( w0 && b >= 0 )
             {
                 int64_t *const row = w0 + size_t( b ) * nz * F;
                 ColumnLocks::Guard const guard( locks, slot( i, b ) );
-                for (int k = k0; k <= k1; ++k) own( row + size_t( mapZ[k] ) * F, s[k], k );
+                for (int k = std::max( k0, low ); k <= std::min( k1, high ); ++k) own( row + size_t( mapZ[k] ) * F, s[k], k );
             }
             if constexpr ( ( SS & meshFaces::SUM_FACES ) != 0 )
             {
                 auto const faces = [&](int64_t *const to, int const iTo, long const bTo, size_t const f)
                 {
-                    if ( !to ) return;
+                    if ( !to || bTo < 0 ) return;
                     int64_t *const row = to + size_t( bTo ) * nz * F;
                     ColumnLocks::Guard const guard( locks, slot( iTo, bTo ) );
-                    for (int k = k0; k <= k1; ++k) face( row + size_t( mapZ[k] ) * F, s[k], f );
+                    for (int k = std::max( k0, low ); k <= std::min( k1, high ); ++k) face( row + size_t( mapZ[k] ) * F, s[k], f );
                 };
                 if ( i + 1 < block.dim[0] ) faces( plane( i + 1 ), i + 1, b, 0 );
                 if ( j + 1 < block.dim[1] ) faces( plane( i ), i, map[1][size_t( j + 1 )], 1 );
@@ -1285,21 +1297,36 @@ Report run(Mesh const &mesh, Grid const &grid, Target const &target, int const m
     return all;
 }
 
-void halveTall(Mesh &mesh, int const axis, long const tall, std::function<bool(SweepBlock const &)> const &wanted, bool const weighted)
+void halveTall(Mesh &mesh, int const axis, long const tall, std::function<bool(SweepBlock const &)> const &wanted, bool const weighted, size_t const most, long const *const part)
 {
-    size_t const n = mesh.tets(), limit = weighted ? 4 * Limits::cells( SECONDS | PLANES ) : Limits::cells( 0 );
+    size_t const n = mesh.tets(), limit = most ? most : weighted ? 4 * Limits::cells( SECONDS | PLANES ) : Limits::cells( 0 );
     enum { FITS = -1, OUTSIDE = -2 };                // ... else the axis along which it is halved
     auto const over = [&](uint32_t const t) -> int
     {
         SweepBlock box{ size_t( t ), 1u, {}, {} };
         long const (&cells)[3] = box.cells;
         boxOf( mesh, &t, 1, box.first, box.cells );
-        if ( cells[axis] <= tall && size_t( cells[0] ) * size_t( cells[1] ) * size_t( cells[2] ) <= limit ) return FITS;
+        size_t const all = size_t( cells[0] ) * size_t( cells[1] ) * size_t( cells[2] );
+        bool const fits = cells[axis] <= tall && all <= limit;
+        if ( fits && !part ) return FITS;
         if ( wanted && !wanted( box ) ) return OUTSIDE;
+        if ( part )
+        {
+            size_t some = 1;
+            int across = -1;
+            for (int d = 0; d < 3; ++d)
+            {
+                some *= size_t( std::max( 0L, std::min( box.first[d] + cells[d], part[d] ) - std::max( box.first[d], 0L ) ) );
+                if ( double( cells[d] ) > Limits::LONG * ( double( part[d] ) + 2. * Limits::BEYOND ) ) across = d;
+            }
+            if ( some == 0 ) return OUTSIDE;
+            if ( across >= 0 ) return across;
+            if ( fits && ( all <= Limits::LOOSE || 2 * some >= all ) ) return FITS;
+        }
         return cells[axis] > tall ? axis : cells[0] >= cells[1] && cells[0] >= cells[2] ? 0 : cells[1] >= cells[2] ? 1 : 2;
     };
     std::vector<uint32_t> gone;                      // the places of those left out: the next halves take them
-    std::unordered_map<uint64_t, uint32_t> middle;   // an edge's middle, once: the halves share their faces
+    std::unordered_map<uint64_t, uint32_t> middle;   // where an edge is cut, once: the halves share their faces
     std::vector<uint32_t> todo;
     for (size_t t0 = 0; t0 < n; ++t0)
     {
@@ -1315,7 +1342,7 @@ void halveTall(Mesh &mesh, int const axis, long const tall, std::function<bool(S
                 todo.pop_back();
                 continue;
             }
-            // the edge that reaches farthest along d is halved (ties by the vertices' numbers)
+            // the edge that reaches farthest along d is halved, or cut (ties by the vertices' numbers)
             uint32_t v[4];
             for (int c = 0; c < 4; ++c) v[c] = mesh.tet[4 * size_t( t ) + c];
             int a = 0, b = 1;
@@ -1329,15 +1356,25 @@ void halveTall(Mesh &mesh, int const axis, long const tall, std::function<bool(S
             uint64_t const key = uint64_t( std::min( v[a], v[b] ) ) << 32 | std::max( v[a], v[b] );
             auto const made = middle.emplace( key, uint32_t( mesh.x.size() / 3 ) );
             if ( made.second )
+            {
+                double toB = 0.5;                        // where between a (0) and b (1)
+                if ( part )
+                {
+                    double const p = mesh.x[3 * size_t( v[a] ) + d], q = mesh.x[3 * size_t( v[b] ) + d], lo = -Limits::BEYOND, hi = double( part[d] ) + Limits::BEYOND;
+                    double const below = lo - std::min( p, q ), above = std::max( p, q ) - hi;
+                    if ( std::max( below, above ) > 0.25 * reach ) toB = ( ( below > above ? lo : hi ) - p ) / ( q - p );
+                }
+                double const toA = 1. - toB;
+                auto const between = [&](float const p, float const q) { return part ? float( toA * double( p ) + toB * double( q ) ) : 0.5f * ( p + q ); };
                 for (int k = 0; k < 3; ++k)
                 {
-                    mesh.x.push_back( 0.5 * ( mesh.x[3 * size_t( v[a] ) + k] + mesh.x[3 * size_t( v[b] ) + k] ) );
-                    if ( !mesh.q.empty() ) mesh.q.push_back( 0.5f * ( mesh.q[3 * size_t( v[a] ) + k] + mesh.q[3 * size_t( v[b] ) + k] ) );
-                    if ( !mesh.v.empty() ) mesh.v.push_back( 0.5f * ( mesh.v[3 * size_t( v[a] ) + k] + mesh.v[3 * size_t( v[b] ) + k] ) );
+                    mesh.x.push_back( toA * mesh.x[3 * size_t( v[a] ) + k] + toB * mesh.x[3 * size_t( v[b] ) + k] );
+                    if ( !mesh.q.empty() ) mesh.q.push_back( between( mesh.q[3 * size_t( v[a] ) + k], mesh.q[3 * size_t( v[b] ) + k] ) );
+                    if ( !mesh.v.empty() ) mesh.v.push_back( between( mesh.v[3 * size_t( v[a] ) + k], mesh.v[3 * size_t( v[b] ) + k] ) );
                 }
-            if ( made.second && !mesh.rho.empty() ) mesh.rho.push_back( 0.5 * ( mesh.rho[v[a]] + mesh.rho[v[b]] ) );
-            if ( made.second )
-                for (size_t k = 0; k < mesh.values; ++k) mesh.more.push_back( 0.5f * ( mesh.more[v[a] * mesh.values + k] + mesh.more[v[b] * mesh.values + k] ) );
+                if ( !mesh.rho.empty() ) mesh.rho.push_back( toA * mesh.rho[v[a]] + toB * mesh.rho[v[b]] );
+                for (size_t k = 0; k < mesh.values; ++k) mesh.more.push_back( between( mesh.more[v[a] * mesh.values + k], mesh.more[v[b] * mesh.values + k] ) );
+            }
             uint32_t const m = made.first->second;
             uint32_t const half = gone.empty() ? uint32_t( mesh.tets() ) : gone.back();
             if ( gone.empty() )
@@ -1406,15 +1443,20 @@ void sweepBlocks(Mesh &mesh, Grid const &grid, int const axis, long const tall, 
     }
 }
 
-double blockBytes(double const spacing, bool const velocity, bool const faces, bool const open, bool const momentum, bool const second, bool const faceMomentum)
+double blockBytes(double const spacing, bool const velocity, bool const faces, bool const open, bool const momentum, bool const second, bool const faceMomentum, size_t const most)
 {
     bool const weighted = momentum || second || faceMomentum;
     int const S = ( velocity || faces || weighted ? int( meshFaces::SUM_VELOCITY ) : 0 ) | ( faces ? int( meshFaces::SUM_FACES ) : 0 )
                   | ( weighted ? int( meshFaces::SUM_MOMENTUM ) : 0 ) | ( second ? int( meshFaces::SUM_SECOND ) : 0 ) | ( faceMomentum ? int( meshFaces::SUM_FACE_MOMENTUM ) : 0 );
     // (the box of a crowded block, or on a fine grid that of a large tetrahedron alone, up to where halveTall cuts it)
-    double const large = std::pow( 3. * spacing, 3 ), most = double( weighted ? 4 * Limits::cells( SECONDS | PLANES ) : Limits::cells( 0 ) );
+    double const large = std::pow( 3. * spacing, 3 ), alone = double( weighted ? 4 * Limits::cells( SECONDS | PLANES ) : Limits::cells( 0 ) );
     double const words = double( meshFaces::stride( S ) ) + ( meshFaces::plain( S ) ? 2. : 0. ) + ( open ? 12. : 0. );
-    return sizeof( double ) * words * std::min( most, std::max( large, 0.5 * double( Limits::cells( S ) ) ) );
+    return sizeof( double ) * words * ( most ? double( most ) : std::min( alone, std::max( large, 0.5 * double( Limits::cells( S ) ) ) ) );
+}
+
+size_t blockCells(bool const velocity, bool const faces, bool const second)
+{
+    return Limits::cells( ( velocity ? int( meshFaces::SUM_VELOCITY ) : 0 ) | ( faces ? int( meshFaces::SUM_FACES ) : 0 ) | ( second ? SECONDS : 0 ) );
 }
 
 struct StackDeposit::Impl
@@ -1425,7 +1467,7 @@ struct StackDeposit::Impl
     std::vector<std::unique_ptr<Worker>> workers;
 };
 
-StackDeposit::StackDeposit(Grid const &grid, Target const &target, int const axis, long const held, long const lo, long const hi, int const threads)
+StackDeposit::StackDeposit(Grid const &grid, Target const &target, int const axis, long const held, long const lo, long const hi, int const threads, size_t const most)
     : I( new Impl )
 {
     I->grid = grid;
@@ -1435,6 +1477,10 @@ StackDeposit::StackDeposit(Grid const &grid, Target const &target, int const axi
         I->workers.emplace_back( new Worker( nullptr, I->grid, I->target, sumsOf( target ), I->locks ) );
         Ring &r = I->workers.back()->ring;
         r.axis = axis; r.held = held; r.lo = lo; r.hi = hi;
+        int const S = I->workers.back()->S;
+        Block &room = I->workers.back()->block;
+        room.cell.reserve( most ? most * size_t( meshFaces::stride( S ) ) + 4 : 0 );
+        room.volume.reserve( meshFaces::plain( S ) ? 2 * most : 0 );
     }
 }
 StackDeposit::~StackDeposit() {}
@@ -1474,10 +1520,11 @@ LinearDeposit::~LinearDeposit() {}
 void LinearDeposit::mesh(int const thread, Mesh &mesh, long const lowest)
 {
     Worker &w = *I->workers[size_t( thread )];
-    w.lowest = lowest;
-    halveTall( mesh, 0, std::numeric_limits<long>::max() );
-    w.mesh = &mesh;
     Planes const &P = *I->planes;
+    long const part[3] = { long( P.at.size() ), P.n[1], P.n[2] };
+    w.lowest = lowest;
+    halveTall( mesh, 0, std::numeric_limits<long>::max(), nullptr, false, 0, P.periodic ? nullptr : part );
+    w.mesh = &mesh;
     auto const pass = [&](Part const *const part, int const S)
     {
         w.part = part;

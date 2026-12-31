@@ -82,6 +82,52 @@ def sheet(name, n=20, size=0.27):
     return clean(dict(q=q, x=x, v=v, s=s, m=m))
 
 
+def odd(name, n=16):
+    """Boxes that an even split of the box and a few spacings of padding do not do for. 'hole': no start within 0.3 of the box around its
+    middle. 'holes': nine holes of 3.4 to 4 spacings at the middle and near corners of the box's eighths. 'heavy': light particles on a lattice in an eighth of the
+    box, 56 heavy ones on a lattice around it. 'cluster': all starts in a cube of 0.06 of the box, the places spread over it. 'long':
+    particles moved by up to 0.3 of the box at random. 'row': eight pairs that share a start, their places apart. 'plane': all starts at
+    one z. 'point': all places in a ball of 1e-4 of the box. 'far': starts three boxes away. 'tiny': masses of 1e-30. 'far apart':
+    neighbours along x moved by 0.45 of the box one way and the other"""
+    names = ["hole", "holes", "heavy", "cluster", "long", "row", "plane", "point", "far", "tiny", "far apart"]
+    rng = np.random.Generator(np.random.PCG64([20 + names.index(name), n]))
+    q, m = lattice(n, jitter=0.3, rng=rng), None
+    if name == "hole":
+        q = q[length2(q - SIDE / 2) > (0.3 * SIDE) ** 2]
+    if name == "holes":
+        for i, c in enumerate([(50.0, 50.0, 50.0), *(np.array(k) * 50.0 + (3.0, -2.0, 1.0) for k in np.ndindex(2, 2, 2))]):
+            away = q - c
+            q = q[length2(away - SIDE * np.rint(away / SIDE)) > ((3.4 + 0.2 * (i % 4)) * SIDE / n) ** 2]
+    if name == "heavy":
+        light, heavy = 25 + lattice(n, jitter=0.2, rng=rng) / 2, lattice(4, jitter=0.1, rng=rng)
+        heavy = heavy[(np.abs(heavy - SIDE / 2) > SIDE / 4).any(1)]
+        q, m = np.concatenate([light, heavy]), np.concatenate([np.ones(len(light)), np.full(len(heavy), float((n // 2) ** 3))])
+    if name == "cluster":
+        q = 22 + 0.06 * q
+    move = folds(q, 0.08)
+    x = q + move
+    if name == "cluster":
+        x = (q - 22) / 0.06
+        x = x + folds(x, 0.08)
+    if name == "long":
+        x = q + 0.6 * SIDE * (rng.random(q.shape) - 0.5)
+    if name == "row":
+        q[8:16] = q[24:32]
+    if name == "plane":
+        q[:, 2] = 50
+    if name == "point":
+        x = SIDE / 2 + 0.1 + 0.01 * (rng.random(q.shape) - 0.5)
+    if name == "tiny":
+        m = np.full(len(q), 1e-30)
+    if name == "far apart":
+        x = q.copy()
+        x[:, 0] += np.where(np.floor(q[:, 0] / SIDE * n) % 2, 0.45, -0.45) * SIDE
+    box = clean(dict(q=q, x=x, v=np.array([250.0, -120.0, 60.0]) + 9.0 * move, s=np.ones(len(q)), m=m))
+    if name == "far":
+        box["q"] = box["q"] + np.float32(3 * SIDE)
+    return box
+
+
 def core(n=20):
     """Gentle folds with a ball of 13 on a side of the box's middle pressed into a hot core of 5e-4 around it: next to no volume, and
     needles from there to the particles outside, across which the velocity changes as much as in the core"""

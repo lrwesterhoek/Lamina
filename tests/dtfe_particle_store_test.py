@@ -210,14 +210,18 @@ def main():
     name = snapshot("slab", side, {1: (slab, 1.0)})
     memory = run(name, "m", 64, ["density_a"], store="off")
     said = run(name, "d", 64, ["density_a"], store=STORE)
-    check("D7 a sweep that gives up: in partitions, as from memory", "does not take this run" in memory and "does not take this run" in said and STORED in said and same("m", "d"))
+    check("D7 particles in a slab less than a cell thick: one sweep, as from memory", "does not take this run" not in memory + said and STORED in said and same("m", "d"))
 
-    for label, more in (("--partition", ["--partition", "2", "2", "2"]), ("--interlace", ["--interlace"]), ("a region", ["--region", "0", "0.5", "0", "0.5", "0", "0.5"]),
-                        ("LAMINA_STD_SWEEP=0", [])):
+    for label, more in (("--partition", ["--partition", "2", "2", "2"]), ("--interlace", ["--interlace"]), ("LAMINA_STD_SWEEP=0", [])):
         env = {} if more else {"LAMINA_STD_SWEEP": "0"}
         run(snap, "m", 24, ["density_a"], store="off", more=more, env=env)
         said = run(snap, "d", 24, ["density_a"], store=STORE, more=more, env=env)
         check(f"D8 {label}: the store is not used, and the run says so", "particle store: not used" in said and STORED not in said and same("m", "d"))
+
+    region = ["--region", "0.8", "1.3", "0", "0.5", "0.2", "0.7"]
+    run(snap, "m", 24, ["density_a", "velocity_a"], store="off", more=region)
+    said = run(snap, "d", 24, ["density_a", "velocity_a"], store=STORE, more=region)
+    check("D8 a region: as from memory", STORED in said and same("m", "d"))
 
     check("D9 nothing is left in the folder", not list(STORE.iterdir()))
     if sys.platform.startswith("linux"):
@@ -239,7 +243,7 @@ def main():
                 except OSError:
                     pass
         said = p.communicate()[0]
-        check("D9 a store that cannot be read back ends the run, once", cut_off and p.returncode != 0 and said.count("cannot read its particles back") == 1, f"exit {p.returncode}")
+        check("D9 a store that cannot be read back ends the run, once", cut_off and p.returncode != 0 and said.count("cannot be read back from the particle store") == 1, f"exit {p.returncode}")
         check("D9 ... and leaves no half files", not list(TMP.glob("r.*unfinished*")) and not list(TMP.glob("r.a_*")), ", ".join(f.name for f in TMP.glob("r.*")))
     print(f"RESULT: {'FAIL' if failed else 'OK'}")
     return 1 if failed else 0

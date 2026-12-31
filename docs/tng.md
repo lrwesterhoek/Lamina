@@ -216,7 +216,7 @@ The drivers read these environment variables; the command-line options win where
 | `COARSE_GRIDS` | both drivers: for a run of 512³ or more, the [coarse copies](output-files.md#copies-for-explore); `0` = not | 1 |
 | `BRICK_GRIDS` | both drivers: for a run of 512³ or more, the [fast-read copies](output-files.md#copies-for-explore) of the density and velocity grids, not where they would leave less than 100 GB of their disk free; `all` = every grid file, `0` = not | 1 |
 | `VOIDS` | after a run that wrote the density, its [void catalogue](output-files.md#the-void-catalogue); `0` = not | 1 |
-| `KEEP_TESSELLATION` | `1`: keep the tessellation Explore's point values load (the Grids tab's *Keep a tessellation for zooms*). A PS-DTFE run of 250,000 particles or more writes it itself, `./lamina explore keep-tessellation` builds what is missing; not when that would leave less than 100 GB of its disk free | 0 |
+| `KEEP_TESSELLATION` | `1`: keep the tessellation Explore's point values load (the Grids tab's *Keep a tessellation for zooms*). A PS-DTFE run of exact averages writes it itself, `./lamina explore keep-tessellation` builds what is missing; not when that would leave less than 100 GB of its disk free | 0 |
 | `TESSELLATION_FOLDER` | the folder for `KEEP_TESSELLATION`'s tessellations | a hidden folder beside the data |
 | `PS_MERGE` | PS-DTFE: `--ps-merge`, `index-order` or `completion-order`, always passed | `index-order` |
 | `PS_LAGRANGIAN_INPUT` | PS-DTFE: the initial-positions file, passed when it exists | `combined_ics.hdf5` of the sim |
@@ -811,16 +811,21 @@ the fields at the pixel centres, as the pipeline's hi-res slice, one request per
 server with its tessellation cache and compact copies), into `<snapdir>/pointeval_stack_<axis><nu>x<slices>/`.
 
 `--method exact` stores each pixel's exact cell average (the Exact deposit of the `_a` grids over a virtual
-`nu x nv x slices` grid, so the slabs tile the volume), into `<snapdir>/exact_stack_<axis><nu>x<slices>/`. The density,
-the stream counts and the caustic classes come from one PS-DTFE run (`--ps-stack`) that sweeps the box along the axis: it
-holds 32 to 96 planes in memory, tessellates each partition when the sweep reaches it, cuts every tetrahedron once and
-writes a plane as soon as nothing that still comes can reach it, tens of times faster than the window runs below. The slices
-equal a full exact grid's to float rounding (densities a few parts in 1e7 at most), the counts and classes are its own. A
-sweep neither reads nor writes the tessellation folder, so Explore's first exact zoom afterwards builds it.
+`nu x nv x slices` grid, so the slabs tile the volume), into `<snapdir>/exact_stack_<axis><nu>x<slices>/`. All fields
+come from one PS-DTFE run (`--ps-stack`) that sweeps the box along the axis: it holds 32 to 96 planes in memory,
+tessellates each partition when the sweep reaches it, cuts every tetrahedron once and writes a plane as soon as nothing
+that still comes can reach it, tens of times faster than the window runs below. The slices equal a full exact grid's to float
+rounding (densities a few parts in 1e7 at most, the dispersion's root 4e-6 of its rms), the counts and classes are its own.
+Where the memory is too small for the particles too they go to the disk (`--particle-store` of PS-DTFE), and where it cannot
+hold 32 planes the sweep makes some rows of all slices at a time, in up to 64 passes, with the same bytes; each thread needs
+memory of its own, and the run takes as many as finish first. The log says so, a line tells of each pass with the time left
+(the slices are whole only in the last one), and a stopped stack keeps the rows of the passes that are done
+(`rows.begun` in its folder says which). A sweep neither reads nor writes the tessellation folder, so Explore's
+first exact zoom afterwards builds it.
 
-The other fields, a `--partition` or a `--slices-per-run` of your own, and `--window-runs` (or `LAMINA_STACK_SWEEP=0`)
+A `--partition` or a `--slices-per-run` of your own, and `--window-runs` (or `LAMINA_STACK_SWEEP=0`)
 take PS-DTFE runs of a few slices each instead, with `--grid-window` over the tessellation cache, skipping the
-partitions that never reach them; so does a stack for whose planes the memory is too small. Every window equals the full
+partitions that never reach them; so does a stack that even 64 passes do not fit into the memory. Every window equals the full
 exact grid's cells. By default a run takes as many slices as fit in 45% of the memory (and 75% of what is free at the
 start, and `LAMINA_MEM_BUDGET_GB`; at most 128): each partition then loads once for all of them, and the stack stores
 one run's slices while the next run computes. The slices per run change no streams or caustic pixel and almost no

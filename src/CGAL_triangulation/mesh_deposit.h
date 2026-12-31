@@ -51,8 +51,8 @@ struct Grid
     double mean = 0.;   // the mass per cell at the mean density
 };
 
-// A sum's words: value times 'scale' to the nearest integer, or (Target's momentum, momentumWeight and second) to 2^-16 of one: 'low', where
-// it is not null, holds the 16 bits below each word. Null: not summed
+// A sum's words: value times 'scale' to the nearest integer, or (Target's momentum, momentumWeight, second, faceDensity and faceMomentum) to 2^-16 of one:
+// 'low', where it is not null, holds the 16 bits below each word. Null: not summed
 struct Words
 {
     int64_t *w = nullptr;
@@ -113,22 +113,28 @@ struct SweepBlock
 // Halves, in place, the tetrahedra that reach over more than 'tall' planes along 'axis' or whose box is too large for a block: the
 // same linear field on both halves, half the mass each. 'wanted': whether any of a box's cells are (those of a window). Of a
 // tetrahedron to be halved the parts without one are left out: in a deep zoom it spans thousands of cells a side, the window a few.
-// 'weighted': for the sums weighted by the density too, whose blocks are smaller
-void halveTall(Mesh &mesh, int axis, long tall, std::function<bool(SweepBlock const &)> const &wanted = nullptr, bool weighted = false);
+// 'weighted': for the sums weighted by the density too, whose blocks are smaller. 'most': the cells of a box that is not too large (0: by the
+// sums). 'part' (of a mesh without masses): only the cells 0 .. part - 1 along each axis are wanted. A large box most of whose cells are not
+// counts as too large as well, and an edge that reaches far beyond the part is cut there, not halved
+void halveTall(Mesh &mesh, int axis, long tall, std::function<bool(SweepBlock const &)> const &wanted = nullptr, bool weighted = false, size_t most = 0,
+               long const *part = nullptr);
 
 // The mesh in blocks of at most 'tall' planes, its tetrahedra put in their order; 'faces', 'weighted': of the size that the sums over
 // faces, and those weighted by the density, take
 void sweepBlocks(Mesh &mesh, Grid const &grid, int axis, long tall, std::vector<SweepBlock> &blocks, bool faces = false, bool weighted = false);
 
 // The bytes of a thread's blocks for these sums (Target: the velocity; over the cells' faces, 'open' with their open ones; the momentum, the second
-// moments and the density-weighted sums over the faces) on a grid of 'spacing' cells per mean particle spacing
-double blockBytes(double spacing, bool velocity, bool faces, bool open, bool momentum, bool second, bool faceMomentum);
+// moments and the density-weighted sums over the faces) on a grid of 'spacing' cells per mean particle spacing; or, 'most', of a block of so many cells
+double blockBytes(double spacing, bool velocity, bool faces, bool open, bool momentum, bool second, bool faceMomentum, size_t most = 0);
+// The most cells of a block of several tetrahedra for these sums: with halveTall's 'most' the same, of any block
+size_t blockCells(bool velocity, bool faces, bool second);
 
 class StackDeposit
 {
 public:
-    // 'grid': its origin and dims are the sub-box, 'held' planes along the axis. The sweep makes the planes lo .. hi - 1
-    StackDeposit(Grid const &grid, Target const &target, int axis, long held, long lo, long hi, int threads);
+    // 'grid': its origin and dims are the sub-box, 'held' planes along the axis. The sweep makes the planes lo .. hi - 1. 'most': the cells of the
+    // largest block, whose room each thread's then has at one place from the start (0: not known)
+    StackDeposit(Grid const &grid, Target const &target, int axis, long held, long lo, long hi, int threads, size_t most = 0);
     ~StackDeposit();
     // one block, by thread 'thread'; its planes moved by 'shift' (whole periods). What lies outside the sweep's planes is left out
     void block(int thread, Mesh const &mesh, SweepBlock const &b, long shift);
@@ -157,6 +163,7 @@ struct Planes
     bool velocity = true, faces = true;  // (faces: with the velocity)
     int densityFaces = 0, momentum = 0;  // (0: not summed)
     long n[3];                           // the grid
+    bool periodic = true;                // (along y and z; not: what lies outside goes nowhere)
     std::vector<int64_t*> at;            // the planes x = 0 .. of the unwrapped grid (n[0] and on: images of 0 ..); null: not made
     double densityScale, velocityScale;  // what a word counts: value times scale
     double faceScale, momentumScale;     // ... of the density's over a face

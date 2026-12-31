@@ -20,9 +20,9 @@ force.) Checks of what goes in partitions stay as long as there are any.
       with more threads than partitions;
       the plan from a header alone: 625^3 particles on 1024^3 cells fit in 38.4 GB, two fields and six; where neither way fits
   G11 a whole box whose planes all fit is made in one ring: no more faces cut than in partitions, no tessellation kept or made twice
-  G12 a small disk: a sweep given up on its way leaves it to the partitions' own particles; one that would not fit beside its output
-      files goes in partitions, which write these once the particles are gone
-  G13 a hole in the initial positions with a tetrahedron across it that reaches planes already given out: in partitions
+  G12 a small disk: a sweep given up on its way leaves it to the partitions' own particles; particles that would not fit beside its output
+      files go to memory
+  G13 a hole in the initial positions with a tetrahedron across it that reaches far past its partition
   G14 a run whose sweep of the cell centres is given up says so in the short log, why, and what the fields without '_a' hold instead
   G15 the plan has the room for the blocks that 8 threads deposit on a fine grid
   G7  any other option with it: the same end and the same files as in partitions
@@ -38,7 +38,7 @@ import h5py
 import numpy as np
 
 import _engine_boxes
-from _grids import Stored
+from _grids import Stored, close
 from ps_test_helpers import DOUBLE, binary, make_cmd, require, run
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -288,7 +288,7 @@ def main():
     for grid, options, sweep, taken, why in ((40, both, None, True, ""), (16, both, None, True, ""), (16, both, 0, False, "LAMINA_PS_SWEEP=0"), (40, (*both, "gradient_a"), None, True, ""),
                                              (40, (*both, "--scratch-dir", TMP), None, True, ""), (40, (*both, "dispersion_a"), None, True, ""),
                                              (40, (*both, "gradient_a", "--per-tet-gradient"), None, False, "option"), (40, (*both, "--ps-flat-tets"), None, False, "--ps-flat-tets"),
-                                             (40, (*both, "--tessellation-cache", os.path.join(TMP, "cache")), None, False, "keeps CGAL's tessellations"),
+                                             (40, (*both, "--tessellation-cache", os.path.join(TMP, "cache")), None, True, ""),
                                              (40, (*both, "--partition", 2, 2, 2), None, False, "--partition"), (40, (*both, "--max-concurrent", 2), None, False, "--max-concurrent"),
                                              (40, (*both, "--grid-window", 0, 50, 0, 50, 0, 50), None, True, ""), (40, (*both, "--ps-diagnostics"), None, False, "tetTouch"),
                                              (40, (*both, "--ps-tet-touch"), None, False, "tetTouch"), (40, (*both, "--ps-diagnostics", "--ps-no-diagnostics"), None, True, ""), (40, (*both, "--ps-elements", "lattice-linear"), None, False, "")):
@@ -326,9 +326,11 @@ def main():
     parts, other = program(waves, "g6", "--grid", 40, *both, "--particle-fraction", 0.5, "--seed", 5, sweep=0, **small)
     check("G6 --particle-fraction, over the budget: the particles drawn once", "not in one sweep of the box" in said and said.count("random subsample of the data") == 1
           and files == parts and ".a_den" in files, f"{said.count('random subsample of the data')} draws")
+    # a sweep given up on its way: tessellations that may hold no more than some hundred points
+    given_up = dict(LAMINA_TEST_PARTITION_POINTS="400")
     options = ("--grid", 24, *both, "--particle-fraction", 0.5, "--seed", 5)
     as_stored("G6 --particle-fraction in one sweep", program(waves, "g6", *options), "fraction", waves, *options, shape=(24, 24, 24))
-    hollow = os.path.join(TMP, "hollow.hdf5")         # a hole wider than the padding: given up during the sweep
+    hollow = os.path.join(TMP, "hollow.hdf5")         # a hole wider than the padding of the first try
     shutil.copy(snapshot("h32", "--n", 32, "--crossed-waves", "--jitter-frac", 0.05), hollow)
     with h5py.File(hollow, "a") as f:
         keep = (np.abs(f["PartType1/InitialCoordinates"][:] - [62., 30., 30.]) > 6.5 * BOX / 32).any(1)
@@ -339,14 +341,15 @@ def main():
         for key in ("NumPart_ThisFile", "NumPart_Total"):
             f["Header"].attrs[key] = np.array([0, keep.sum(), 0, 0, 0, 0])
     for more in (("--particle-fraction", 0.5, "--seed", 5), ("--particle-fraction", 0.5, "--seed", 5, "--interlace")):
-        (files, said), (parts, other) = (program(hollow, "g6", "--grid", 32, "--field", "density_a", *more, sweep=s) for s in (1, 0))
+        (files, said), (parts, other) = (program(hollow, "g6", "--grid", 32, "--field", "density_a", *more, sweep=s, **given_up) for s in (1, 0))
         drawn = [t.count("random subsample of the data") for t in (said, other)]
-        check(f"G6 given up during the sweep, {' '.join(map(str, more))}: the same particles", "a tetrahedron whose circumsphere" in said and drawn[0] == drawn[1]
+        check(f"G6 given up during the sweep, {' '.join(map(str, more))}: the same particles", "points in one partition): in partitions instead" in said and drawn[0] == drawn[1]
               and files == parts and ".a_den" in files, f"drawn {drawn[0]} times, {drawn[1]} in partitions")
     for write in ("1", "0"):
-        (files, said), (parts, _) = (program(hollow, "g6", "--grid", 32, "--field", "velocity_a", sweep=s, LAMINA_SWEEP_WRITE=write) for s in (1, 0))
+        (files, said), (parts, _) = (program(hollow, "g6", "--grid", 32, "--field", "velocity_a", sweep=s, LAMINA_SWEEP_WRITE=write, **given_up) for s in (1, 0))
         check(f"G6 ... the velocity alone, {'straight to files' if write == '1' else 'the grids in memory'}: the bytes of the partitions",
-              "a tetrahedron whose circumsphere" in said and files == parts and ".a_vel" in files)
+              "points in one partition): in partitions instead" in said and files == parts and ".a_vel" in files)
+    alike("G6 ... a hole wider than the padding of the first try: the grids of the partitions", *(program(hollow, "g6", "--grid", 32, *both, "gradient_a", "--ps-caustics", sweep=s) for s in (None, 0)))
     # a ball of 3.9 spacings without particles but one at its lower end and three at the upper one: their tetrahedron reaches 5.3 spacings
     # past its partition, where the planes foreseen end at a cell of the particles' own grid (hence 16 partitions a side)
     step = BOX / 32
@@ -370,13 +373,14 @@ def main():
         for key in ("NumPart_ThisFile", "NumPart_Total"):
             f["Header"].attrs[key] = np.array([0, len(value), 0, 0, 0, 0])
     options = ("--grid", 1010, 16, 16, "--field", "density_a")
-    (files, said), (parts, _) = (program(ball, "g13", *options, sweep=s, LAMINA_STACK_PLANES="48", LAMINA_STACK_PARTITIONS="16") for s in (None, 0))
+    whole_ball = [program(ball, "g13", *options, sweep=s, LAMINA_STACK_PLANES="48", LAMINA_STACK_PARTITIONS="16") for s in (None, 0)]
     for window in ((16.2, 16.8, 40.4, 41, 60, 60.6), (20, 116.7, 40.4, 41, 60, 60.6)):         # (a window that one end of it lies in)
         options = ("--grid", 1010, "--field", "density_a", "--grid-window", *window)
         made = program(ball, "g13", *options, LAMINA_STACK_PLANES="48", LAMINA_STACK_PARTITIONS="16")
         nx = len(made[0].get(".a_den", b"")) // (4 * 7 * 7)
         as_stored(f"G13 ... --grid-window {' '.join(map(str, window))}: found all the same", made, f"ball {window[0]}", ball, *options, shape=(nx, 7, 7), limits=wide, own_sums=1e-4)
-    check("G13 a tetrahedron that reaches planes given out already: the bytes of the partitions", "a hole in the initial positions" in said and files == parts and ".a_den" in files)
+    mine, theirs = ({k: np.frombuffer(files["." + k], np.float32).reshape(1010, 16, 16) for k in ("a_den", "a_streams") if "." + k in files} for files, _ in whole_ball)
+    check("G13 the whole box: the grids of the partitions", *((False, "it leaves the sweep") if SWEEP not in whole_ball[0][1] else close(theirs, mine, wide)))
 
     # a disk of its own for the particles (and the outputs): a small tmpfs in a namespace of the run's own, where the system gives one
     disk = os.path.join(TMP, "disk")
@@ -388,20 +392,44 @@ def main():
     else:
         env = dict(LAMINA_PARTICLE_STORE_KEEP_GB="0", LAMINA_RAM_GB="64", LAMINA_MEM_BUDGET_GB="0.05")
         options = ("--grid", 32, "--field", "density_a", "--particle-store", disk)
-        parts, _ = program(hollow, "g12", *options, sweep=0, before=small_disk(3500), **env)
+        parts, _ = program(hollow, "g12", *options, sweep=0, before=small_disk(3500), **env, **given_up)
         for size in (1400, 2000, 3500):
-            files, said = program(hollow, "g12", *options, sweep=1, before=small_disk(size), **env)
-            check(f"G12 given up during the sweep, on a disk of {size} kB: the bytes of the partitions", "a tetrahedron whose circumsphere" in said and files == parts and ".a_den" in files)
+            files, said = program(hollow, "g12", *options, sweep=1, before=small_disk(size), **env, **given_up)
+            check(f"G12 given up during the sweep, on a disk of {size} kB: the bytes of the partitions", "points in one partition): in partitions instead" in said and files == parts and ".a_den" in files)
         filled, options = os.path.join(TMP, "h32.hdf5"), ("--grid", 48, *both, "--particle-store", disk)       # (2.5 MB of files)
-        parts, _ = program(filled, "g12", *options, sweep=0, before=small_disk(2900), out=disk, **env)
+        held, _ = program(filled, "g12", "--grid", 48, *both, sweep=1, LAMINA_RAM_GB="64")
         files, said = program(filled, "g12", *options, sweep=1, before=small_disk(2900), out=disk, **env)
-        check("G12 no room for the particles beside the output files: in partitions", "beside the output files" in said and files == parts and ".a_den" in files)
+        check("G12 no room for the particles beside the output files: in memory after all, the same bytes", "beside the output files" in said and "read into memory after all" in " ".join(said.split())
+              and SWEEP in said and files == held and ".a_den" in files)
 
     cone = ("--redshift-cone", 0, 50, 0, 90, 0, 90, "--cone-origin", 0, 0, 0)
     (files, said), (parts, other) = (program(waves, "g6", "--grid", 40, *both, *cone, sweep=s) for s in (None, 0))
     check("G6 --redshift-cone is refused as ever", not files and not parts and "redshift cone" in said and "redshift cone" in other)
-    (files, said), (parts, other) = (program(waves, "g6", "--grid", 40, *both, "--ps-cell-streams", 4, sweep=s) for s in (None, 0))
-    check("G6 --ps-cell-streams has its files", SWEEP not in said and files.keys() == parts.keys() and ".a_stream_rec" in files, f"{len(files)} files")
+    # each cell's streams: the partitions' (whose tetrahedra are those of CGAL), but for the pieces that are rounding
+    streams = ("--grid", 40, *both, "--ps-cell-streams", 5)
+    (files, said), (parts, _), (without, _) = (program(waves, "g6", *o, sweep=s) for o, s in ((streams, None), (streams, 0), (streams[:-2], None)))
+    check("G6 --ps-cell-streams: the other files as without it", SWEEP in said and bool(without) and all(files.get(k) == without[k] for k in without))
+
+    def heavy(of):                                       # the number of a cell's streams that cover a millionth of it, and those, by their masses
+        kept = np.minimum(np.frombuffer(of[".a_stream_n"], "<u4").astype(int), 5)
+        cell, rows = np.repeat(np.arange(kept.size), kept), np.frombuffer(of[".a_stream_rec"], "<f4").reshape(-1, 5).astype(float)
+        good = rows[:, 1] > 1e-6
+        rows, cell = rows[good], cell[good]
+        # (each column sorted within its cell: streams of equal mass may change places)
+        return np.bincount(cell, minlength=kept.size), np.stack([rows[np.lexsort((rows[:, k], cell)), k] for k in range(5)], axis=1), kept
+    (many, rows, kept), (other, more, _) = heavy(files), heavy(parts)
+    worst = np.abs(rows - more).max(axis=0) / np.sqrt((more ** 2).mean(axis=0)) if np.array_equal(many, other) else [np.inf]
+    check("G6 ... each cell has the streams of a run in partitions, up to the fifth", files.keys() == parts.keys() and np.array_equal(many, other) and (kept == 5).any() and max(worst) < 1e-4,
+          f"{len(rows)} and {len(more)} streams, differences of {', '.join(f'{w:.1e}' for w in worst)} of the rms")
+    for how, options, more in (("on 1 thread", (), {"OMP_NUM_THREADS": "1"}), ("on 12", (), {"OMP_NUM_THREADS": "12", "LAMINA_RAM_GB": "64", "LAMINA_FREE_GB": "64"}),
+                               ("the particles on disk", ("--particle-store", TMP), {"LAMINA_PARTICLE_STORE_KEEP_GB": "0"})):
+        again, said = program(waves, "g6", *streams, *options, **more)
+        check(f"G6 ... the same bytes {how}", SWEEP in said and again == files)
+    # (the density that the streams share hangs on where the blocks end, in its last digit)
+    again, said = program(waves, "g6", *streams, LAMINA_STACK_PLANES="16")
+    one, other = (np.frombuffer(f[".a_stream_rec"], "<f4").reshape(-1, 5) for f in (files, again))
+    check("G6 ... the same streams 16 planes at a time", "16 of 40 x planes" in said and again[".a_stream_n"] == files[".a_stream_n"] and np.array_equal(one[:, 1:], other[:, 1:])
+          and np.abs(one[:, 0] - other[:, 0]).max() < 1e-6 * one[:, 0].max())
     for size in (1e-17, 1e-6, 0., 1e6):
         path = os.path.join(TMP, "speeds.hdf5")
         shutil.copy(waves, path)
@@ -434,10 +462,10 @@ def main():
     _engine_boxes.write(twice, _engine_boxes.sheet("pairs"))
     one = ("--sampled", "--subsamples", 1)
     for fields, other, holds in ((("density",), ("density_a", *one), "one sample a cell of the deposit"), (("density", "density_a"), ("density_a",), "the averages over the cells")):
-        (a, said), (b, _) = (program(twice, "g14", "--grid", 24, "--ps-vertex-mass", "--field", *f, exact="--sampled" not in other, LAMINA_VERBOSE="1") for f in (fields, other))
+        (a, said), (b, _) = (program(twice, "g14", "--grid", 24, "--ps-vertex-mass", "--field", *f, exact="--sampled" not in other, LAMINA_VERBOSE="1", **given_up) for f in (fields, other))
         told = [t for t in said.splitlines() if "plain fields" in t]
-        check(f"G14 {' '.join(fields)} of particles with equal starts: {holds}, and the short log says so", bool(b) and a.get(".den") == b[".a_den"] and len(told) == 2 and holds in told[1]
-              and "not in one sweep of the box (equal Lagrangian positions): in partitions instead" in said and said.count("partitions        : ") == 2, str(told))
+        check(f"G14 {' '.join(fields)}: {holds}, and the short log says so", bool(b) and a.get(".den") == b[".a_den"] and len(told) == 2 and holds in told[1]
+              and "not in one sweep of the box (more than 0 million points in one partition): in partitions instead" in said and said.count("partitions        : ") == 2, str(told))
 
     fine = os.path.join(TMP, "fine.hdf5")
     _engine_boxes.write(fine, _engine_boxes.sheet("folds", 32))
@@ -451,7 +479,7 @@ def main():
     points = os.path.join(TMP, "points.bin")
     np.random.default_rng(1).uniform(0, BOX, (50, 3)).tofile(points)
     swept = []
-    for options in ("--box 0 50 0 100 0 100", "--face-gradient", "--interlace", "--ps-vertex-mass --mean-density 0.001", "--output-format 100", "--padding 10", "--per-tet-gradient", "--poisson 8",
+    for options in ("--box 0 100 0 100 0 100", "--face-gradient", "--interlace", "--ps-vertex-mass --mean-density 0.001", "--output-format 100", "--padding 10", "--per-tet-gradient", "--poisson 8",
                     "--ps-alpha-shape 20", "--ps-caustics --ps-caustic-cusps", "--ps-flat-tets", "--ps-halo-release 100", "--ps-lagrangian-padding 30", "--ps-no-diagnostics", "--ps-no-diagnostics --grid-window 10 70 10 60 0 100",
                     "--ps-no-mass-flux", "--ps-no-stream-average", "--ps-diagnostics", "--region 0 0.5 0 0.5 0 0.5", "--scalar-dataset Masses", "--subsamples 20",
                     f"--sample-points {points}", f"--scratch-dir {TMP}", "--field dispersion_a"):
